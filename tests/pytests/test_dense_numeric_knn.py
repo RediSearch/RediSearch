@@ -173,6 +173,28 @@ def test_dense_field_schema_and_reload():
                     ("NUMERIC", "DENSE", "NOINDEX")):
         env.expect("FT.CREATE", "bad", "SCHEMA", "price", *options).error().contains("DENSE")
 
+    # Two otherwise identical indexes on the same hash differ by their dense allocation.
+    for idx, opts in (("regular", []), ("indexed", ["DENSE"])):
+        env.expect("FT.CREATE", idx, "PREFIX", 1, "mem:", "SCHEMA", "n", "NUMERIC", *opts).ok()
+    conn.hset("mem:1", "n", 7)
+
+    def memory(idx):
+        data = env.cmd("FT.INFO", idx)
+        return round(float(dict(zip(data[::2], data[1::2]))["total_index_memory_sz_mb"]) * 2**20)
+
+    stats = env.cmd("_FT.DEBUG", "NUMIDX_SUMMARY", "indexed", "n")
+    allocated = dict(zip(stats[::2], stats[1::2]))["denseBytes"]
+    env.assertEqual(memory("indexed") - memory("regular"), allocated)
+
+    # A field type can itself be the next field's name. Cover both parser entry points.
+    env.expect("FT.CREATE", "names", "PREFIX", 1, "names:", "SCHEMA",
+               "a", "NUMERIC", "DENSE", "text", "TEXT", "tag", "TAG").ok()
+    env.expect("FT.ALTER", "names", "SCHEMA", "ADD", "b", "NUMERIC", "DENSE",
+               "vector", "VECTOR", "FLAT", 6, "TYPE", "FLOAT32", "DIM", 4,
+               "DISTANCE_METRIC", "L2").ok()
+    env.expect("FT.CREATE", "legacy", "PREFIX", 1, "legacy:", "SCHEMA",
+               "a", "NUMERIC", "dense", "NUMERIC", "text", "TEXT").ok()
+
     # A field named "dense" must keep parsing as a field name.
     env.expect("FT.CREATE", "items", "ON", "HASH", "PREFIX", 1, "i:", "SCHEMA",
                "x", "NUMERIC", "SORTABLE", "dense", "NUMERIC", "price", "NUMERIC", "dense", "SORTABLE").ok()
@@ -232,8 +254,14 @@ def test_dense_field_budget_fallback():
 
     conn.hset("i:1", "price", 1)
     env.assertFalse("denseBytes" in summary("price"))
-    env.expect("FT.DROPINDEX", "full").ok()
-    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    # DRAIN waits for search workers, but a dropped spec normally uses the clean pool.
+    free = "search-_free-resource-on-thread"
+    previous = env.cmd("CONFIG", "GET", free)[1]
+    env.expect("CONFIG", "SET", free, "no").ok()
+    try:
+        env.expect("FT.DROPINDEX", "full").ok()
+    finally:
+        env.expect("CONFIG", "SET", free, previous).ok()
     conn.hset("i:2", mapping={"price": 2, "later": 2})
     env.assertEqual(summary("later")["denseChunks"], 1)
     env.assertFalse("denseBytes" in summary("price"))
@@ -244,6 +272,18 @@ def test_dense_field_budget_fallback():
 def test_flat_dense_independent_slots():
     """Compare both vector fields with the postings plan after their slot orders diverge."""
     env = Env(env="oss", decodeResponses=True, moduleArgs="WORKERS 2")
+    settings = ("search-enable-unstable-features", "search-_dense-numeric-chunk-size",
+                "search-_dense-numeric-knn")
+    previous = {key: env.cmd("CONFIG", "GET", key)[1] for key in settings}
+    try:
+        _check_independent_slots(env)
+        _check_nan_distances(env)
+    finally:
+        for key in reversed(settings):
+            env.expect("CONFIG", "SET", key, previous[key]).ok()
+
+
+def _check_independent_slots(env):
     conn = env.getConnection()
     ex = conn.execute_command
     flag = "search-_dense-numeric-knn"
@@ -312,3 +352,28 @@ def test_flat_dense_independent_slots():
     env.expect("FT.SEARCH", "idx", "@a:[1000 1000]", "NOCONTENT", "DIALECT", 4).equal(
         [1, "d:no_vector"]
     )
+
+
+def _check_nan_distances(env):
+    """A NaN distance must never occupy a result slot, regardless of insertion order."""
+    conn = env.getConnection()
+    ex = conn.execute_command
+    good = struct.pack("<4f", 0, 0, 0, 0)
+    bad = struct.pack("<4f", float("nan"), 0, 0, 0)
+    for i, order in enumerate(((bad, good), (good, bad))):
+        name = f"nan{i}"
+        ex("FT.CREATE", name, "ON", "HASH", "PREFIX", 1, name + ":", "SCHEMA",
+           "n", "NUMERIC", "DENSE", "v", "VECTOR", "FLAT", 6, "TYPE", "FLOAT32",
+           "DIM", 4, "DISTANCE_METRIC", "L2")
+        for vector in order:
+            suffix = "good" if vector == good else "bad"
+            conn.hset(f"{name}:{suffix}", mapping={"n": 7, "v": vector})
+        for k in (1, 2):
+            args = (f"(@n:[7 7])=>[KNN {k} @v $q AS d]", "SORTBY", "d", "NOCONTENT",
+                    "PARAMS", 2, "q", good, "DIALECT", 4)
+            ex("CONFIG", "SET", "search-_dense-numeric-knn", "yes")
+            result, plan = ex("FT.PROFILE", name, "SEARCH", "QUERY", *args)
+            env.assertContains("FLAT-DENSE-NUMERIC", repr(plan))
+            env.assertEqual(result, [1, f"{name}:good"])
+            ex("CONFIG", "SET", "search-_dense-numeric-knn", "no")
+            env.assertEqual(result, ex("FT.SEARCH", name, *args))

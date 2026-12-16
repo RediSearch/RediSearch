@@ -7,6 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 #include "vecsim/vec_sim.h"
+#include <cmath>
 #include "vecsim/algorithms/brute_force/brute_force_single.h"
 #include "vecsim/query_results.h"
 #include "vecsim/query_result_definitions.h"
@@ -362,6 +363,10 @@ extern "C" VecSimQueryReply *VecSimIndex_FlatFilteredKnn(VecSimIndex *index, con
         }
         const double score =
             flat->calcDistanceForQuery(flat->getDataByInternalId(slot), processed.get());
+        // Match ADHOC_BF. NaN has no ordering and could pin an invalid heap root.
+        if (std::isnan(score)) {
+            continue;
+        }
         VecSimQueryResult candidate{label, score};
         if (heap.size() == k) {
             if (!better(candidate, heap.front())) {

@@ -67,10 +67,18 @@ void NumericRangeTree_DebugDumpTree(struct RedisModuleCtx *ctx, const struct Num
 void NumericRangeTree_DebugSummary(struct RedisModuleCtx *ctx, const struct NumericRangeTree *t);
 
 /**
+ * Return the bytes in the tree-owned dense directory and value blocks.
+ *
+ * # Safety
+ * 1. The caller must hold a valid, shared reference to the numeric tree.
+ */
+size_t NumericRangeTree_DenseBytes(const struct NumericRangeTree *tree);
+
+/**
  * Get the numeric value visible to the postings reader.
  *
  * # Safety
- * `tree` must refer to a live numeric tree under the index lock.
+ * 1. `tree` must refer to a live numeric tree under the index lock.
  */
 double NumericRangeTree_DenseStoredValue(const struct NumericRangeTree *tree, double value);
 

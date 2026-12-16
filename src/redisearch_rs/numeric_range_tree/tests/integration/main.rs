@@ -12,6 +12,14 @@
 #[cfg(not(miri))]
 mod debug;
 mod dense_values;
+
+// Miri cannot call the C memory-pressure helper. These tests exercise the
+// independent payload limit with memory pressure disabled.
+#[cfg(miri)]
+#[unsafe(no_mangle)]
+extern "C" fn RSConfig_DenseNumericKnnCanCache() -> bool {
+    true
+}
 mod find;
 mod gc;
 mod iter;

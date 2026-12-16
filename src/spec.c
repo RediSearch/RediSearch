@@ -390,6 +390,10 @@ size_t IndexSpec_collect_numeric_overhead(IndexSpec *sp) {
       }
 
       overhead += NumericRangeTree_BaseSize();
+      if (FieldSpec_IsDense(fs)) {
+        // Vector-aligned columns are already included in the VecSim total.
+        overhead += NumericRangeTree_DenseBytes(rt);
+      }
     }
   }
   return overhead;
@@ -1270,6 +1274,25 @@ static bool startsFieldDefinition(const ArgsCursor *ac) {
   return false;
 }
 
+// A field may be named DENSE, and the next fields may be named after their
+// types. Count consecutive type keywords in name/type pairs. An odd one out
+// needs DENSE as its field name, as in "dense NUMERIC text TEXT". An even
+// run, as in "DENSE text TEXT vector VECTOR FLAT ...", leaves DENSE as an
+// option. AS disambiguates the preceding name and ends the lookahead.
+static bool consumeDenseOption(ArgsCursor *ac) {
+  ArgsCursor next = *ac;
+  if (!AC_AdvanceIfMatch(&next, SPEC_DENSE_STR)) return false;
+  ArgsCursor probe = *ac;
+  bool isOption = true;
+  while (startsFieldDefinition(&probe)) {
+    probe.offset++;
+    isOption = !isOption;
+    if (AC_AdvanceIfMatch(&probe, SPEC_AS_STR)) break;
+  }
+  if (isOption) *ac = next;
+  return isOption;
+}
+
 // Field creation already parsed the path; validation only checks its result.
 static bool validateJsonFieldPath(const IndexSpec *sp, const FieldSpec *fs, QueryError *status) {
   if (fs->compiledPath) {
@@ -1554,15 +1577,20 @@ static int parseFieldSpec(ArgsCursor *ac, IndexSpec *sp, StrongRef sp_ref, Field
       }
     } else if (AC_AdvanceIfMatch(ac, SPEC_NOINDEX_STR)) {
       fs->options |= FieldSpec_NotIndexable;
-    } else if (startsFieldDefinition(ac)) {
-      break;
-    } else if (AC_AdvanceIfMatch(ac, SPEC_DENSE_STR)) {
+    } else if (consumeDenseOption(ac)) {
       if (!FIELD_IS(fs, INDEXFLD_T_NUMERIC) || FieldSpec_IsDense(fs)) {
         QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS,
                             "DENSE is allowed once on a NUMERIC field");
         goto error;
       }
+      if (!isSpecHash(sp)) {
+        QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                            "NUMERIC DENSE requires an ON HASH index");
+        goto error;
+      }
       fs->options |= FieldSpec_Dense;
+    } else if (startsFieldDefinition(ac)) {
+      break;
     } else {
       size_t offset = ac->offset;
       if (!parseFieldTypeOptions(fs, ac, status)) goto error;
@@ -2852,6 +2880,12 @@ fail:
   return REDISMODULE_ERR;
 }
 
+// The wire word is unsigned, but older readers keep only its low 16 bits in
+// FieldSpec.options. Keep this optional accelerator outside that range so an
+// older reader gets an ordinary NUMERIC field, including its SORTABLE flag.
+// Saving the in-memory DENSE bit directly would break older Rust flag readers.
+#define RDB_FIELD_DENSE (UINT64_C(1) << 16)
+
 static void FieldSpec_RdbSave(RedisModuleIO *rdb, FieldSpec *f, int contextFlags,
                               bool saveTagDictionary, bool takeLocks) {
   HiddenString_SaveToRdb(f->fieldName, rdb);
@@ -2862,7 +2896,9 @@ static void FieldSpec_RdbSave(RedisModuleIO *rdb, FieldSpec *f, int contextFlags
     RedisModule_SaveUnsigned(rdb, 0);
   }
   RedisModule_SaveUnsigned(rdb, f->types);
-  RedisModule_SaveUnsigned(rdb, f->options);
+  uint64_t options = f->options & ~FieldSpec_Dense;
+  if (FieldSpec_IsDense(f)) options |= RDB_FIELD_DENSE;
+  RedisModule_SaveUnsigned(rdb, options);
   RedisModule_SaveSigned(rdb, f->sortIdx);
   // Save text specific options
   if (FIELD_IS(f, INDEXFLD_T_FULLTEXT) || (f->options & FieldSpec_Dynamic)) {
@@ -2933,6 +2969,7 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
   char* name = NULL;
   size_t len = 0;
   uint64_t types = 0;
+  uint64_t options = 0;
   LoadStringBufferAlloc_IOErrors(rdb, name, &len, true, goto fail);
   if (memchr(name, '\0', len)) {
     rm_free(name);
@@ -2956,7 +2993,11 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
     goto fail;
   }
   f->types = types;
-  f->options = LoadUnsigned_IOError(rdb, goto fail);
+  options = LoadUnsigned_IOError(rdb, goto fail);
+  f->options = options & UINT16_MAX;
+  if (encver >= INDEX_DENSE_NUMERIC_VERSION && (options & RDB_FIELD_DENSE)) {
+    f->options |= FieldSpec_Dense;
+  }
   f->sortIdx = LoadSigned_IOError(rdb, goto fail);
 
   if (encver < INDEX_MIN_MULTITYPE_VERSION) {
@@ -3649,6 +3690,11 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
 
   if (SchemaRule_RdbLoad(spec_ref, rdb, encver, status) != REDISMODULE_OK) {
     QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Failed to load schema rule");
+    goto cleanup;
+  }
+  if (sp->hasDenseNumeric && !isSpecHash(sp)) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                        "NUMERIC DENSE requires an ON HASH index");
     goto cleanup;
   }
   if (isSpecJson(sp)) {

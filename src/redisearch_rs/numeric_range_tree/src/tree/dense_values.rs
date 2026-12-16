@@ -245,6 +245,11 @@ impl NumericRangeTree {
         }
     }
 
+    /// Directory and value blocks charged to this tree. VecSim owns FLAT columns.
+    pub fn dense_bytes(&self) -> usize {
+        self.dense_stats().map_or(0, |(_, _, bytes)| bytes)
+    }
+
     /// Width, resident chunks and reserved bytes for NUMIDX_SUMMARY.
     pub fn dense_stats(&self) -> Option<(usize, usize, usize)> {
         let column = self.dense.as_ref()?.read();

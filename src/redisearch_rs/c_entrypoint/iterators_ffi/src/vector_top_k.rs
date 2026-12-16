@@ -122,7 +122,7 @@ pub unsafe extern "C" fn NewVectorTopKIterator(
             max_doc_id,
         )
     };
-    // SAFETY: the optional filter is valid for the duration of this call.
+    // SAFETY: guaranteed by 8. The iterator copies the filter before returning.
     if let NewVectorTopK::Filtered(it) = &mut reduced
         && let Some(filter) = unsafe { flat_filter.as_ref() }
     {

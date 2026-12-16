@@ -2,7 +2,7 @@
 
 ### Requirement: Explicit dense numeric storage
 
-An in-memory index SHALL accept `DENSE` once per indexed `NUMERIC` field on creation or field addition. It SHALL reject the option on other field types, with `NOINDEX`, and on disk indexes.
+An in-memory HASH index SHALL accept `DENSE` once per indexed `NUMERIC` field on creation or field addition. It SHALL reject the option on other field types, with `NOINDEX`, on JSON indexes and on disk indexes.
 
 #### Scenario: Select fields independently
 
@@ -49,3 +49,13 @@ Each eligible single-value FLOAT32 FLAT field SHALL maintain its own slot-aligne
 
 - **WHEN** a caller specifies ADHOC_BF or BATCHES
 - **THEN** that policy takes precedence over the FLAT scan
+
+#### Scenario: JSON fields remain on the ordinary path
+
+- **WHEN** a user requests `NUMERIC DENSE` on a JSON index at creation or through ALTER
+- **THEN** the command fails with a HASH requirement and leaves existing fields unchanged
+
+#### Scenario: Invalid distances
+
+- **WHEN** an otherwise eligible FLAT candidate produces a NaN distance
+- **THEN** the scan ignores that candidate even if it appears before every finite distance

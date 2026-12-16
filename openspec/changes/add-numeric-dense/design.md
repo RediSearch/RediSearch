@@ -5,7 +5,9 @@ FT.CREATE products ON HASH SCHEMA price NUMERIC DENSE rating NUMERIC SORTABLE DE
 FT.ALTER products SCHEMA ADD weight NUMERIC DENSE
 ```
 
-Store the opt-in bit in the existing field options word. Older schemas have the bit clear. Report the request in `FT.INFO` even when the column is unavailable. Rebuild the data during ordinary indexing, including initial scans and reload. `FT.ALTER` accepts the option when adding a field. Existing fields require a new index to change the option.
+Accept the option on in-memory HASH indexes. JSON arrays can emit a single posting even when the indexer supplies an array. Reject the option on JSON until the two representations can be reconciled.
+
+Encoding 32 stores the request in bit 16 of the unsigned field options word. Readers with the older 16-bit field layout discard this optional hint and still see the ordinary numeric field. A rollback followed by a save loses the hint. The in-memory flag is separate because older Rust readers reject unknown low bits. Older schemas have the bit clear. Report the request in `FT.INFO` even when the column is unavailable. Rebuild the data during ordinary indexing, including initial scans and reload. `FT.ALTER` accepts the option when adding a field. Existing fields require a new index to change the option.
 
 `SORTABLE` stores sort keys per document. Making it imply a dense column would charge existing schemas for an extra copy. Explicit opt-in lets each field pay for the capabilities it uses.
 
@@ -15,7 +17,7 @@ A schema with a single-value FLOAT32 FLAT vector field uses vector-aligned stora
 
 The index write lock covers both the vector operation and the numeric refresh. Resolve each field once its numeric tree has encoded the posting. A missing field contributes NaN. The vector is located using the existing label lookup. Refresh the row even when the update only relabels an unchanged vector. Updating an existing vector alone can keep the row. Adding a vector to a document without one requires a full index update. Deletion copies the last row to the vacated slot and releases an empty tail block immediately. The highest document ID does not determine capacity.
 
-For AUTO KNN with a single scalar range or two ranges joined by AND or OR, the planner passes the bounds by value. The locked scan checks the predicate in physical order, skips rejected distances and retains the best candidates by distance and document ID. Only scores and logical IDs leave the scan. It runs in linear time in the vector count, so selective filters may favor postings. A caller can still force ADHOC_BF or BATCHES. The profile reports `FLAT-DENSE-NUMERIC` for a completed fused scan.
+For AUTO KNN with a single scalar range or two ranges joined by AND or OR, the planner passes the bounds by value. The locked scan checks the predicate in physical order, skips rejected distances and skips NaN distances and retains the best candidates by distance and document ID. Only scores and logical IDs leave the scan. It runs in linear time in the vector count, so selective filters may favor postings. A caller can still force ADHOC_BF or BATCHES. The profile reports `FLAT-DENSE-NUMERIC` for a completed fused scan.
 
 Keep the child iterator available for unsupported or incomplete coverage. The fast path declines after a lock release, for expiration or pending slot deletion, for rich results, and for a missing column. A field added to an already populated FLAT index can require a rebuild. Memory pressure disables partial columns. Ordinary filters continue to use numeric postings, including for documents without vectors. In mixed schemas HNSW uses the ordinary plan when there is no document-ordered column. Extending the slot plan to tiered indexes would require coordinating migrations and background deletions.
 

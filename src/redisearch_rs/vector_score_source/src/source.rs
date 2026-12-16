@@ -276,8 +276,10 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
     type Batch = VecSimScoreBatch;
     fn try_filtered_top_k(&mut self) -> Option<Result<Option<Self::Batch>, RQEIteratorError>> {
         let filter = self.flat_filter.as_ref()?;
-        // SAFETY: the planner enables this only for locked, in-memory FLAT queries.
-        // A lock release clears the filter before any attempt to resume collection.
+        // SAFETY:
+        // 1. The planner requires the read lock and clears the filter on suspension.
+        // 2. This source holds the query blob prepared for its own vector index.
+        // 3. The request owns the stop context until this synchronous call returns.
         let reply = unsafe {
             self.index.flat_filtered_knn(
                 &self.query_vector,

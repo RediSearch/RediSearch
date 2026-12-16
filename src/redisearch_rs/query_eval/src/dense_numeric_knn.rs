@@ -65,7 +65,7 @@ fn numeric_tree(
     }
     // SAFETY: the caller holds the read lock and the field index is in bounds.
     let field_ptr = unsafe { spec.fields.add(field_idx) };
-    // SAFETY: the read lock also pins the field and its name buffers.
+    // SAFETY: 1. The read lock pins the field. 2. It also pins both name buffers.
     let field = unsafe { FieldSpec::from_raw(field_ptr) };
     if !field.types().contains(FieldSpecType::Numeric) {
         return None;

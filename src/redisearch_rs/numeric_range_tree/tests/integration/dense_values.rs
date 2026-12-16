@@ -23,8 +23,10 @@ fn gc_releases_only_empty_chunks(#[values(64, 128, 256, 512, 1024, 4096)] width:
     tree.invalidate_dense(1);
     tree.invalidate_dense(width as u64);
     assert_eq!(tree.dense_stats().unwrap(), initial);
+    let before = tree.mem_usage();
     tree.reclaim_dense();
     tree.reclaim_dense();
+    assert_eq!(before - tree.mem_usage(), width * 8);
     assert_eq!(
         tree.dense_stats().unwrap(),
         (width, 2, initial.2 - width * 8)
