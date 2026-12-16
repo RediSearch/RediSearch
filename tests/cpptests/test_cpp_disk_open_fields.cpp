@@ -75,6 +75,9 @@ class DiskSchemaOpenTest : public ::testing::Test {
   static inline int closeOnMainThreadCalls = 0;
   static inline int closeIndexSpecCalls = 0;
   static inline int markToBeDeletedCalls = 0;
+  // Handles passed to closeIndexSpec and markToBeDeleted, in call order.
+  static inline std::vector<RedisSearchDiskIndexSpec *> closedHandles;
+  static inline std::vector<RedisSearchDiskIndexSpec *> markedHandles;
   static inline int rdbStateToken = 0;
   static inline SearchDiskCompactionCallbacks compactionCallbacks{};
 
@@ -124,6 +127,8 @@ class DiskSchemaOpenTest : public ::testing::Test {
     openError = nullptr;
     initMissingResult = true;
     closeOnMainThreadCalls = closeIndexSpecCalls = markToBeDeletedCalls = 0;
+    closedHandles.clear();
+    markedHandles.clear();
 
     api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t, size_t) { return true; };
     api.basic.reserveOpenFiles = [](RedisSearchDisk *) { return true; };
@@ -160,11 +165,15 @@ class DiskSchemaOpenTest : public ::testing::Test {
     api.basic.freeRdbState = [](RedisSearchDiskRdbState *) {};
     api.basic.closeIndexOnMainThread = [](RedisModuleCtx *, RedisSearchDisk *,
                                           RedisSearchDiskIndexSpec *) { ++closeOnMainThreadCalls; };
-    api.basic.closeIndexSpec = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) {
+    api.basic.closeIndexSpec = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *index) {
       ++closeIndexSpecCalls;
+      closedHandles.push_back(index);
     };
     api.basic.close = [](RedisModuleCtx *, RedisSearchDisk *) {};
-    api.index.markToBeDeleted = [](RedisSearchDiskIndexSpec *) { ++markToBeDeletedCalls; };
+    api.index.markToBeDeleted = [](RedisSearchDiskIndexSpec *index) {
+      ++markToBeDeletedCalls;
+      markedHandles.push_back(index);
+    };
 
     api.vector.createVectorIndex = [](RedisModuleCtx *, RedisSearchDiskIndexSpec *index,
                                       const VecSimParamsDisk *params) -> void * {
@@ -315,6 +324,67 @@ TEST_F(DiskSchemaOpenTest, SstLoadStartKeepsIndexStorage) {
   ASSERT_NE(create("load_start_b", {"tags", "TAG"}, &err), nullptr);
 
   Indexes_StartRDBLoadingEvent(RSDummyContext, true);
+  Indexes_EndLoading();
+  created.clear();
+
+  EXPECT_EQ(dictSize(specDict_g), 0u);
+  EXPECT_EQ(closeOnMainThreadCalls, 2);
+  EXPECT_EQ(markToBeDeletedCalls, 0);
+}
+
+// A query holding the old index defers its close past the load start, but its files are already
+// marked. Reloading the same name opens a new handle under a fresh specId, which the release of
+// the old index leaves alone.
+TEST_F(DiskSchemaOpenTest, NonSstLoadStartDefersCloseOfIndexInUse) {
+  QueryError err = QueryError_Default();
+  IndexSpec *old = create("load_start_in_use", {"title", "TEXT"}, &err);
+  ASSERT_NE(old, nullptr);
+  RedisSearchDiskIndexSpec *oldHandle = old->diskSpec;
+  const uint64_t oldSpecId = old->specId;
+  StrongRef query = StrongRef_Clone(created.back());
+
+  Indexes_StartRDBLoadingEvent(RSDummyContext, false);
+  Indexes_EndLoading();
+  created.clear();
+
+  EXPECT_EQ(markedHandles, (std::vector<RedisSearchDiskIndexSpec *>{oldHandle}));
+  EXPECT_EQ(closeIndexSpecCalls, 0);
+
+  IndexSpec *reloaded = create("load_start_in_use", {"title", "TEXT"}, &err);
+  ASSERT_NE(reloaded, nullptr);
+  EXPECT_NE(reloaded->specId, oldSpecId);
+  ASSERT_NE(reloaded->diskSpec, oldHandle);
+
+  StrongRef_Release(query);
+  EXPECT_EQ(closedHandles, (std::vector<RedisSearchDiskIndexSpec *>{oldHandle}));
+  EXPECT_EQ(markedHandles, (std::vector<RedisSearchDiskIndexSpec *>{oldHandle}));
+}
+
+// A failed non-SST load deletes the files of the indexes it already rebuilt: their specIds are
+// fresh, so no later load reopens them.
+TEST_F(DiskSchemaOpenTest, FailedNonSstLoadDeletesRebuiltIndexStorage) {
+  Indexes_StartRDBLoadingEvent(RSDummyContext, false);
+  QueryError err = QueryError_Default();
+  ASSERT_NE(create("load_failed_a", {"title", "TEXT"}, &err), nullptr);
+  ASSERT_NE(create("load_failed_b", {"tags", "TAG"}, &err), nullptr);
+
+  Indexes_AbortDiskLoading(RSDummyContext, false);
+  Indexes_EndLoading();
+  created.clear();
+
+  EXPECT_EQ(dictSize(specDict_g), 0u);
+  EXPECT_EQ(closeOnMainThreadCalls, 2);
+  EXPECT_EQ(markToBeDeletedCalls, 2);
+}
+
+// A failed SST load leaves the shipped files alone.
+TEST_F(DiskSchemaOpenTest, FailedSstLoadKeepsIndexStorage) {
+  Indexes_StartRDBLoadingEvent(RSDummyContext, true);
+  QueryError err = QueryError_Default();
+  ASSERT_NE(create("load_failed_a", {"title", "TEXT"}, &err), nullptr);
+  ASSERT_NE(create("load_failed_b", {"tags", "TAG"}, &err), nullptr);
+
+  Indexes_AbortDiskLoading(RSDummyContext, true);
   Indexes_EndLoading();
   created.clear();
 

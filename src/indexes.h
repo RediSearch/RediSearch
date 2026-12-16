@@ -158,12 +158,13 @@ void Indexes_FinishSSTReplication(RedisModuleCtx *ctx);
 
 // Replica-side SST replication abort.
 //
-// Tear down everything staged for SST replication. Frees any pending disk RDB
-// state, closes any opened-but-unregistered disk specs, and unregisters +
+// Tear down everything staged by a failed load on Flex. Frees any pending disk
+// RDB state, closes any opened-but-unregistered disk specs, and unregisters +
 // closes any specs that had already been registered. Removes the affected
-// specs from specDict_g. Called from the REDISMODULE_SUBEVENT_SST_REPL_ABORT
-// handler.
-void Indexes_AbortSSTReplicationLoading(RedisModuleCtx *ctx);
+// specs from specDict_g. `useSst` is whether the load reused the on-disk index
+// files; otherwise the files of the indexes it opened are deleted. Called from
+// the REDISMODULE_SUBEVENT_LOADING_FAILED handler.
+void Indexes_AbortDiskLoading(RedisModuleCtx *ctx, bool useSst);
 
 #ifdef __cplusplus
 }

@@ -1423,19 +1423,22 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
                     finishSst ? "reuse-from-SST" : "rebuild-from-keyspace");
     break;
   }
-  case REDISMODULE_SUBEVENT_LOADING_FAILED:
-    // If the failure happens in the middle of an SST replication round (master
-    // aborted, network dropped, validation rejected, etc.) Redis fires LOADING_FAILED. Tear down anything we
-    // staged for the round so the next attempt starts from a clean slate.
-    // No-op when no specs are staged.
+  case REDISMODULE_SUBEVENT_LOADING_FAILED: {
+    // If the failure happens in the middle of a load (master aborted, network
+    // dropped, validation rejected, etc.) Redis fires LOADING_FAILED. Tear down
+    // anything we staged for the load so the next attempt starts from a clean
+    // slate. No-op when no specs are staged.
+    // As in LOADING_ENDED, the server may already have cleared the SST_RDB flag.
+    bool abortSst = useSst || g_sstLoadStaged;
     g_sstLoadStaged = false;
     if (SearchDisk_IsEnabled()) {
-      Indexes_AbortSSTReplicationLoading(ctx);
+      Indexes_AbortDiskLoading(ctx, abortSst);
     }
     workersThreadPool_OnEventEnd(true);
     Indexes_EndLoading();
     RedisModule_Log(RSDummyContext, "notice", "LOAD end ok=false");
     break;
+  }
   default:
     RS_LOG_ASSERT_FMT(0, "Unknown sub-event %llu", (unsigned long long)subevent);
     break;
