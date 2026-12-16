@@ -2203,9 +2203,7 @@ failure:  // Result-like contract: on failure the error is set in `status`, the
           // partially-built spec (never registered) is torn down here, and
           // INVALID_STRONG_REF is returned. On success a valid spec is returned.
   spec->flags &= ~Index_Temporary;
-  if (spec->diskSpec) {
-    SearchDisk_CloseIndexOnMainThread(ctx, spec);
-  }
+  SearchDisk_CloseSpec(ctx, spec, false);
   IndexSpec_Unlink(spec_ref, false);
   return INVALID_STRONG_REF;
 }
@@ -3848,10 +3846,7 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
   return sp;
 
 cleanup:
-  if (sp->diskSpec) {
-    // Idempotent — no-op if the open never registered on this path.
-    SearchDisk_CloseIndexOnMainThread(ctx, sp);
-  }
+  SearchDisk_CloseSpec(ctx, sp, false);
   IndexSpec_RdbLoadDiscard(spec_ref);
   goto cleanup_no_index;
 cleanup_name:

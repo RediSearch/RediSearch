@@ -34,8 +34,8 @@ void Indexes_FinishSSTReplication(RedisModuleCtx *ctx);
 // Tear down everything staged for SST replication. Frees any pending disk RDB
 // state, closes any opened-but-unregistered disk specs, and unregisters +
 // closes any specs that had already been registered. Removes the affected
-// specs from specDict_g. Called from the REDISMODULE_SUBEVENT_SST_REPL_ABORT
-// handler.
+// specs from specDict_g. Called by DiskEvents_LoadingFailed on
+// REDISMODULE_SUBEVENT_LOADING_FAILED.
 void Indexes_AbortSSTReplicationLoading(RedisModuleCtx *ctx);
 
 #ifdef __cplusplus
