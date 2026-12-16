@@ -31,8 +31,8 @@ use ref_mode::{Active, Ref, Suspended};
 use rqe_core::DocId;
 
 use crate::{
-    IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome, UnionFullFlat,
+    IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
+    SkipToOutcome, UnionFullFlat,
     c2rust::CRQEIterator,
     interop::RQEIteratorWrapper,
     profile_print::{ProfilePrint, ProfilePrintCtx},
@@ -85,7 +85,7 @@ const _: () = {
     use crate::Wildcard;
     use std::mem::{align_of, size_of};
     type AChild = Wildcard<'static>;
-    type SChild = <Wildcard<'static> as RQEIteratorBoxed<'static>>::Suspended;
+    type SChild = <Wildcard<'static> as RQEIterator<'static>>::Suspended;
     type A = RawUnionVariant<'static, Active<'static>, AChild>;
     type S = RawUnionVariant<'static, Suspended, SChild>;
     assert!(size_of::<A>() == size_of::<S>());
@@ -114,7 +114,7 @@ impl<'index, I: RQEIterator<'index>> UnionVariant<'index, I> {
         };
         match trimmed {
             Some(t) => *self = Self::Trimmed(t),
-            // Should not happen — TrimUnionIterator guards on >= 3 children.
+            // Should not happen: `trim_union_iterator` guards on >= 3 children.
             None => unreachable!("trim called with fewer than 3 children"),
         }
     }
@@ -124,11 +124,11 @@ impl<'index, I: RQEIterator<'index>> UnionVariant<'index, I> {
 macro_rules! delegate_variant_ref {
     ($self:expr, $method:ident $(, $arg:expr)*) => {
         match &$self.variant {
-            UnionVariant::FlatFull(it) => it.$method($($arg),*),
-            UnionVariant::FlatQuick(it) => it.$method($($arg),*),
-            UnionVariant::HeapFull(it) => it.$method($($arg),*),
-            UnionVariant::HeapQuick(it) => it.$method($($arg),*),
-            UnionVariant::Trimmed(it) => it.$method($($arg),*),
+            RawUnionVariant::FlatFull(it) => it.$method($($arg),*),
+            RawUnionVariant::FlatQuick(it) => it.$method($($arg),*),
+            RawUnionVariant::HeapFull(it) => it.$method($($arg),*),
+            RawUnionVariant::HeapQuick(it) => it.$method($($arg),*),
+            RawUnionVariant::Trimmed(it) => it.$method($($arg),*),
         }
     };
 }
@@ -160,7 +160,7 @@ macro_rules! delegate_variant_ref_mut {
 ///    and [`query_string`](Self::query_string). So
 ///    `RawUnionOpaque<Active, I>` and `RawUnionOpaque<Suspended, I::Suspended>`
 ///    are layout-identical, which is what lets
-///    [`suspend`](RQEIteratorBoxed::suspend) /
+///    [`suspend`](RQEIterator::suspend) /
 ///    [`resume`](RQESuspendedIterator::resume) reuse the allocation.
 #[repr(C)]
 pub struct RawUnionOpaque<'query, Rf: Ref, I> {
@@ -185,7 +185,7 @@ const _: () = {
     use crate::Wildcard;
     use std::mem::{align_of, offset_of, size_of};
     type AChild = Wildcard<'static>;
-    type SChild = <Wildcard<'static> as RQEIteratorBoxed<'static>>::Suspended;
+    type SChild = <Wildcard<'static> as RQEIterator<'static>>::Suspended;
     type A = RawUnionOpaque<'static, Active<'static>, AChild>;
     type S = RawUnionOpaque<'static, Suspended, SChild>;
     assert!(offset_of!(A, variant) == offset_of!(S, variant));
@@ -195,15 +195,7 @@ const _: () = {
     assert!(align_of::<A>() == align_of::<S>());
 };
 
-impl<'index, I: RQEIterator<'index>> UnionOpaque<'index, I> {
-    /// Set the weight on the union's aggregate result.
-    /// Must be called before the first read/skip.
-    pub fn set_result_weight(&mut self, weight: f64) {
-        if let Some(result) = self.current() {
-            result.weight = weight;
-        }
-    }
-
+impl<'query, Rf: Ref, I> RawUnionOpaque<'query, Rf, I> {
     /// Returns the total number of children (including exhausted ones).
     pub const fn num_children_total(&self) -> usize {
         delegate_variant_ref!(self, num_children_total)
@@ -220,6 +212,21 @@ impl<'index, I: RQEIterator<'index>> UnionOpaque<'index, I> {
         delegate_variant_ref!(self, child_at, idx)
     }
 
+    /// Returns every child still held, skipping removed ones.
+    pub fn children(&self) -> Vec<&I> {
+        delegate_variant_ref!(self, children)
+    }
+}
+
+impl<'index, I: RQEIterator<'index>> UnionOpaque<'index, I> {
+    /// Set the weight on the union's aggregate result.
+    /// Must be called before the first read/skip.
+    pub fn set_result_weight(&mut self, weight: f64) {
+        if let Some(result) = self.current() {
+            result.weight = weight;
+        }
+    }
+
     /// Returns a mutable iterator over all children (including exhausted ones).
     pub fn children_mut(&mut self) -> Box<dyn Iterator<Item = &mut I> + '_> {
         match &mut self.variant {
@@ -232,7 +239,114 @@ impl<'index, I: RQEIterator<'index>> UnionOpaque<'index, I> {
     }
 }
 
-impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for UnionOpaque<'index, I> {
+/// Trim the union behind `it` to the children needed for the first `limit`
+/// results in `asc` order, then switch it to unsorted sequential-read mode.
+///
+/// A union with fewer than 3 children is left as is, so it keeps its sorted
+/// variant and can still skip to a document id.
+///
+/// # Safety
+///
+/// 1. `it` must be the header of a live [`RQEIteratorWrapper`] around a
+///    [`UnionOpaque`] over [`CRQEIterator`] children, created via
+///    [`RQEIteratorWrapper::boxed_new`] or
+///    [`RQEIteratorWrapper::boxed_new_compound`]. A header reporting
+///    [`IteratorType::Union`] is not enough: an [`IndexLoad`](crate::index_load::IndexLoad)
+///    decorator reports its child's union type too.
+/// 2. Nothing else may access the iterator for the duration of the call.
+/// 3. The iterator must not be suspended, and the index data its children
+///    read stays valid for the duration of the call: trimming reads each
+///    child's estimate.
+pub unsafe fn trim_union_iterator(it: NonNull<QueryIterator>, limit: usize, asc: bool) {
+    // SAFETY: `it` is valid and aligned, being the header of a live iterator (1.),
+    // and nothing mutates it concurrently (2.).
+    debug_assert_union_header(unsafe { it.as_ref() });
+    // SAFETY: 1. and 2. of `mut_ref_from_header_ptr` by 1. 3. by 2. 4. by 3.
+    let wrapper =
+        unsafe { RQEIteratorWrapper::<UnionOpaque<'_, CRQEIterator>>::mut_ref_from_header_ptr(it) };
+    let union = wrapper.inner_mut();
+
+    if union.num_children_total() < 3 {
+        return;
+    }
+
+    // `trim` builds a fresh result with weight 0, so carry the weight over.
+    let weight = union.current().map_or(0.0, |r| r.weight);
+    union.variant.trim(limit, asc);
+    union.set_result_weight(weight);
+
+    // `trim` dropped the previous variant and its result, which the header
+    // still points to.
+    wrapper.sync_current();
+}
+
+/// Check the part of [`trim_union_iterator`]'s precondition 1 that can be
+/// checked: the header reports a union. It cannot tell a union from an
+/// [`IndexLoad`](crate::index_load::IndexLoad) decorator around one.
+#[track_caller]
+fn debug_assert_union_header(header: &QueryIterator) {
+    debug_assert_eq!(
+        header.type_,
+        IteratorType::Union,
+        "only a union iterator can be trimmed"
+    );
+}
+
+impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for UnionOpaque<'index, I>
+where
+    I: RQEIterator<'index>,
+{
+    type Suspended = RawUnionOpaque<'index, Suspended, I::Suspended>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        // The const proof on `RawUnionOpaque` fixes a representative child; the
+        // whole-box cast below is generic over `I`, so check every instantiation.
+        const {
+            crate::boxed::assert_layout_compatible::<Self, Self::Suspended>();
+        };
+
+        let raw = Box::into_raw(self);
+
+        // Each payload goes through the slot helper rather than being covered by
+        // the whole-box cast alone: the inner union's own `suspend` is what
+        // transitions its children. The tag is left untouched, so by invariant 1
+        // on `RawUnionVariant` the cast below lands on the same variant.
+        //
+        // SAFETY: `raw` came from `Box::into_raw` (non-null, aligned,
+        // initialised, exclusively owned); the `&mut` borrow is confined to the
+        // match, and each payload is a valid, exclusively-owned value that the
+        // helper leaves as its suspended counterpart at the same address.
+        match unsafe { &mut (*raw).variant } {
+            UnionVariant::FlatFull(it) => {
+                // SAFETY: `it` is the valid, exclusively-owned payload.
+                unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) }
+            }
+            UnionVariant::FlatQuick(it) => {
+                // SAFETY: as above.
+                unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) }
+            }
+            UnionVariant::HeapFull(it) => {
+                // SAFETY: as above.
+                unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) }
+            }
+            UnionVariant::HeapQuick(it) => {
+                // SAFETY: as above.
+                unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) }
+            }
+            UnionVariant::Trimmed(it) => {
+                // SAFETY: as above.
+                unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) }
+            }
+        }
+
+        // SAFETY: the variant now holds its suspended form at the same offset
+        // under the same tag; the other fields are `Rf`-free. `Self` and
+        // `Self::Suspended` are layout-compatible per the guard above.
+        // `Box::from_raw` reuses the same allocation, so the box and every
+        // interior address survive the cycle.
+        unsafe { Box::from_raw(raw as *mut RawUnionOpaque<'index, Suspended, I::Suspended>) }
+    }
+
     #[inline(always)]
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         delegate_variant_ref_mut!(self, current)
@@ -249,14 +363,6 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for UnionOpaque<'index,
         doc_id: DocId,
     ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
         delegate_variant_ref_mut!(self, skip_to, doc_id)
-    }
-
-    #[inline(always)]
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        delegate_variant_ref_mut!(self, revalidate, spec)
     }
 
     #[inline(always)]
@@ -287,11 +393,30 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for UnionOpaque<'index,
     fn intersection_sort_weight(&self, prioritize_union_children: bool) -> f64 {
         delegate_variant_ref!(self, intersection_sort_weight, prioritize_union_children)
     }
+
+    fn reports_score_bounds(&self) -> bool {
+        delegate_variant_ref!(self, reports_score_bounds)
+    }
+
+    fn current_max_score(&self) -> f64 {
+        delegate_variant_ref!(self, current_max_score)
+    }
+
+    fn current_block_bound(&self) -> Option<crate::score_bound::BlockBound> {
+        delegate_variant_ref!(self, current_block_bound)
+    }
+
+    fn read_with_threshold(
+        &mut self,
+        min_competitive_score: crate::score_bound::MinCompetitiveScore,
+    ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
+        delegate_variant_ref_mut!(self, read_with_threshold, min_competitive_score)
+    }
 }
 
-impl<'index, I> ProfilePrint for UnionOpaque<'index, I>
+impl<'query, Rf: Ref, I> ProfilePrint for RawUnionOpaque<'query, Rf, I>
 where
-    I: RQEIterator<'index> + ProfilePrint,
+    I: ProfilePrint,
 {
     fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
         let node_type = self.query_node_type;
@@ -336,14 +461,7 @@ where
         let num_children = self.num_children_total();
 
         if print_full {
-            let mut arr = map.kv_array(c"Child iterators");
-            for i in 0..num_children {
-                if let Some(child) = self.child_at(i) {
-                    let mut child_map = arr.map();
-                    let mut child_ctx = ctx.child_ctx();
-                    child.print_profile(&mut child_map, &mut child_ctx);
-                }
-            }
+            print_union_children(map, ctx, self.children());
         } else {
             let msg = format!("The number of iterators in the union is {num_children}");
             let msg_cstr = std::ffi::CString::new(msg).unwrap();
@@ -352,8 +470,35 @@ where
     }
 }
 
+/// Print the `Child iterators` array of a union profile, one entry per child.
+pub(crate) fn print_union_children<'c, I: ProfilePrint + 'c>(
+    map: &mut redis_reply::MapBuilder<'_>,
+    ctx: &ProfilePrintCtx<'_>,
+    children: impl IntoIterator<Item = &'c I>,
+) {
+    let mut arr = map.kv_array(c"Child iterators");
+    for child in children {
+        let mut child_map = arr.map();
+        let mut child_ctx = ctx.child_ctx();
+        child.print_profile(&mut child_map, &mut child_ctx);
+    }
+}
+
+/// Print a bare union variant, for when it is printed outside a
+/// [`UnionOpaque`]. The variant does not know the query node type, so it
+/// prints no `Query type` and always lists its children in full.
+pub(crate) fn print_union_variant<'c, I: ProfilePrint + 'c>(
+    map: &mut redis_reply::MapBuilder<'_>,
+    ctx: &mut ProfilePrintCtx<'_>,
+    children: impl IntoIterator<Item = &'c I>,
+) {
+    map.kv_simple_string(c"Type", c"UNION");
+    ctx.print_optional_counters(map);
+    print_union_children(map, ctx, children);
+}
+
 /// Concrete [`RQEIteratorWrapper`] used to expose a [`UnionOpaque`] to C.
-type UnionWrapper<'index> = RQEIteratorWrapper<UnionOpaque<'index, CRQEIterator>>;
+type UnionWrapper<'index> = RQEIteratorWrapper<'index, UnionOpaque<'index, CRQEIterator>>;
 
 /// `ProfileChildren` callback for union iterators.
 ///
@@ -371,9 +516,11 @@ unsafe extern "C" fn union_profile_children(base: *mut QueryIterator) -> *mut Qu
     debug_assert!(!base.is_null());
     // SAFETY: the caller guarantees `base` is a valid owning pointer, so it is non-null.
     let base = unsafe { NonNull::new_unchecked(base) };
-    // SAFETY: caller guarantees `base` is valid and points to a union wrapper.
+    // SAFETY: 1. and 2. the caller passes a union wrapper built by `build_union`. 3. The
+    // pointer is owning, so nothing else borrows the wrapper. 4. The borrow ends within this
+    // call, while the caller keeps the iterator alive.
     let wrapper = unsafe { UnionWrapper::mut_ref_from_header_ptr(base) };
-    for child in wrapper.inner.children_mut() {
+    for child in wrapper.inner_mut().children_mut() {
         // Read the child's owning pointer without consuming the slot; ownership
         // is moved out here and handed back in place below.
         let it = child.as_raw();
@@ -495,62 +642,6 @@ unsafe fn build_union_with_q_str_opt(
     };
     dispatch.set_result_weight(weight);
     RQEIteratorWrapper::boxed_new_inner(dispatch, Some(union_profile_children))
-}
-
-impl<'index, I> RQEIteratorBoxed<'index> for UnionOpaque<'index, I>
-where
-    I: RQEIteratorBoxed<'index>,
-{
-    type Suspended = RawUnionOpaque<'index, Suspended, I::Suspended>;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        // The const proof on `RawUnionOpaque` fixes a representative child; the
-        // whole-box cast below is generic over `I`, so check every instantiation.
-        const {
-            crate::boxed::assert_layout_compatible::<Self, Self::Suspended>();
-        };
-
-        let raw = Box::into_raw(self);
-
-        // Each payload goes through the slot helper rather than being covered by
-        // the whole-box cast alone: the inner union's own `suspend` is what
-        // transitions its children. The tag is left untouched, so by invariant 1
-        // on `RawUnionVariant` the cast below lands on the same variant.
-        //
-        // SAFETY: `raw` came from `Box::into_raw` (non-null, aligned,
-        // initialised, exclusively owned); the `&mut` borrow is confined to the
-        // match, and each payload is a valid, exclusively-owned value that the
-        // helper leaves as its suspended counterpart at the same address.
-        match unsafe { &mut (*raw).variant } {
-            UnionVariant::FlatFull(it) => {
-                // SAFETY: `it` is the valid, exclusively-owned payload.
-                unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) }
-            }
-            UnionVariant::FlatQuick(it) => {
-                // SAFETY: as above.
-                unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) }
-            }
-            UnionVariant::HeapFull(it) => {
-                // SAFETY: as above.
-                unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) }
-            }
-            UnionVariant::HeapQuick(it) => {
-                // SAFETY: as above.
-                unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) }
-            }
-            UnionVariant::Trimmed(it) => {
-                // SAFETY: as above.
-                unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) }
-            }
-        }
-
-        // SAFETY: the variant now holds its suspended form at the same offset
-        // under the same tag; the other fields are `Rf`-free. `Self` and
-        // `Self::Suspended` are layout-compatible per the guard above.
-        // `Box::from_raw` reuses the same allocation, so the box and every
-        // interior address survive the cycle.
-        unsafe { Box::from_raw(raw as *mut RawUnionOpaque<'index, Suspended, I::Suspended>) }
-    }
 }
 
 impl<'query, S> RQESuspendedIterator<'query> for RawUnionOpaque<'query, Suspended, S>

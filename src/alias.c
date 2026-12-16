@@ -72,7 +72,7 @@ static int AliasTable_Del(AliasTable *table, const HiddenString *alias, StrongRe
   ssize_t idx = -1;
   for (size_t ii = 0; ii < array_len(spec->aliases); ++ii) {
     // note, NULL might be here if we're clearing the spec's aliases
-    if (spec->aliases[ii] && !HiddenString_CaseInsensitiveCompare(spec->aliases[ii], alias)) {
+    if (spec->aliases[ii] && !HiddenString_Compare(spec->aliases[ii], alias)) {
       idx = ii;
       break;
     }

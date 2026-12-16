@@ -10,7 +10,7 @@
 #include <stddef.h>
 #include "gc/gc.h"
 #include "rs_wall_clock.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -33,6 +33,8 @@ typedef struct {
   size_t min_mem;    // Memory used by the smallest (local) index
   size_t max_mem;    // Memory used by the largest (local) index
   uint64_t text_ram_metadata_bytes;
+  uint64_t tag_ram_metadata_bytes;
+  VecSimMemoryBreakdown disk_vector_ram;
 
   // Indexing
   rs_wall_clock_ns_t indexing_time;  // Time spent on indexing

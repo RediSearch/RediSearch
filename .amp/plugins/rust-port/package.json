@@ -11,7 +11,8 @@
   },
   "dependencies": {
     "@octokit/rest": "22.0.1",
-    "execa": "10.1.1"
+    "execa": "10.1.1",
+    "web-tree-sitter": "0.27.2"
   },
   "devDependencies": {
     "@ampcode/plugin": "0.0.0-20261123001411-g03d1fb9",

@@ -53,6 +53,53 @@ float queryDispatchTestFunc(const void *, const void *, size_t) { return 22.0f; 
 
 } // namespace
 
+TEST(HNSWPruningTest, AlphaControlsEdgesAtInsertion) {
+    for (double alpha : {0.25, 0.5, 1.0, 4.0}) {
+        SCOPED_TRACE(alpha);
+        HNSWParams params = {.dim = 2, .metric = VecSimMetric_L2, .M = 2, .alpha = alpha};
+        auto *index = test_utils::CreateNewIndex(params, VecSimType_FLOAT32, false);
+        float first[] = {1, 0};
+        float second[] = {0, 1};
+        if (alpha >= 1) {
+            second[0] = 2;
+            second[1] = 0;
+        }
+        float center[] = {0, 0};
+        VecSimIndex_AddVector(index, first, 0);
+        VecSimIndex_AddVector(index, second, 1);
+        VecSimIndex_AddVector(index, center, 2);
+        int **neighbors;
+        VecSimDebug_GetElementNeighborsInHNSWGraph(index, 2, &neighbors);
+        EXPECT_EQ(neighbors[0][0], (alpha == 0.5 || alpha == 4.0) ? 2 : 1);
+        VecSimDebug_ReleaseElementNeighborsInHNSWGraph(neighbors);
+        VecSimIndex_Free(index);
+    }
+}
+
+TEST(HNSWPruningTest, ReloadPreservesAlpha) {
+    HNSWParams params = {.dim = 2, .metric = VecSimMetric_L2, .M = 2, .alpha = 4.0};
+    auto *index = test_utils::CreateNewIndex(params, VecSimType_FLOAT32, false);
+    float first[] = {1, 0};
+    float second[] = {2, 0};
+    VecSimIndex_AddVector(index, first, 0);
+    VecSimIndex_AddVector(index, second, 1);
+
+    const auto path = testing::TempDir() + "hnsw-pruning-alpha-v6.index";
+    static_cast<HNSWIndex<float, float> *>(index)->saveIndex(path);
+    VecSimIndex_Free(index);
+    index = HNSWFactory::NewIndex(path);
+    std::remove(path.c_str());
+    ASSERT_NE(index, nullptr);
+
+    float center[] = {0, 0};
+    VecSimIndex_AddVector(index, center, 2);
+    int **neighbors;
+    VecSimDebug_GetElementNeighborsInHNSWGraph(index, 2, &neighbors);
+    EXPECT_EQ(neighbors[0][0], 2);
+    VecSimDebug_ReleaseElementNeighborsInHNSWGraph(neighbors);
+    VecSimIndex_Free(index);
+}
+
 TEST(HNSWDistanceDispatchTest, UsesStoredToQueryDispatch) {
     constexpr size_t dim = 4;
     HNSWParams params = {
@@ -1318,6 +1365,20 @@ TYPED_TEST(HNSWTest, hnsw_resolve_epsilon_runtime_params) {
                                         QUERY_TYPE_RANGE, nullptr),
               VecSim_OK);
     ASSERT_FLOAT_EQ(qparams.hnswRuntimeParams.epsilon, 0.001);
+    const char epsilon_with_trailing_digit[] = "0.19";
+    rparams[0].value = epsilon_with_trailing_digit;
+    rparams[0].valLen = 3;
+    ASSERT_EQ(VecSimIndex_ResolveParams(index, rparams.data(), rparams.size(), &qparams,
+                                        QUERY_TYPE_RANGE, nullptr),
+              VecSim_OK);
+    ASSERT_DOUBLE_EQ(qparams.hnswRuntimeParams.epsilon, 0.1);
+
+    const char hexadecimal_epsilon[] = "0x1p-1";
+    rparams[0].value = hexadecimal_epsilon;
+    rparams[0].valLen = sizeof(hexadecimal_epsilon) - 1;
+    ASSERT_EQ(VecSimIndex_ResolveParams(index, rparams.data(), rparams.size(), &qparams,
+                                        QUERY_TYPE_RANGE, nullptr),
+              VecSimParamResolverErr_BadValue);
 
     rparams[0] = (VecSimRawParam){.name = "wrong_name",
                                   .nameLen = strlen("wrong_name"),
