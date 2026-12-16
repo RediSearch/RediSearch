@@ -504,6 +504,11 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
     /// Leave `false` (the default) whenever a downstream scorer or highlighter
     /// reads the child's term records.
     pub fn with_trim_deep_results(mut self, trim: bool) -> Self {
+        // This builder can be called again after installing the predicate.
+        // Rich results require real child records at collection time.
+        if !trim {
+            self.batch_filter = None;
+        }
         self.can_trim_deep_results = trim;
         self
     }
@@ -511,6 +516,8 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
     /// Replace only the batch intersection. The predicate must cover the
     /// entire child, including visibility, and the child must yield no metrics.
     /// The original child still supplies estimates and any ad-hoc scan.
+    /// The callback receives a nonempty slice of at most 64 ordered pairs.
+    /// Compact matches into its prefix in order and return the prefix length.
     pub fn set_batch_filter(
         &mut self,
         filter: impl Fn(&mut [(DocId, f64)]) -> usize + Send + 'static,
@@ -651,6 +658,10 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
                                 break;
                             }
                         }
+                    }
+                    if len == 0 {
+                        read_result?;
+                        break;
                     }
                     // Keep len as the number consumed: even an entirely rejected
                     // chunk can have more matches later in this same batch.

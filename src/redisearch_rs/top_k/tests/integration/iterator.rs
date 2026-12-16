@@ -696,6 +696,36 @@ fn rich_results_require_the_child_even_with_a_batch_filter() {
 }
 
 #[test]
+fn restoring_rich_results_discards_an_installed_filter() {
+    let source = MockScoreSource::new(vec![vec![(1, 0.1)]], vec![], |_, _| BatchStrategy::Stop);
+    let mut it = TopKIterator::new(source, make_child(vec![1]), NonZeroUsize::MIN, Ascending)
+        .with_trim_deep_results(true);
+    it.set_batch_filter(|rows| rows.len());
+    let mut rich = it.with_trim_deep_results(false);
+    assert_eq!(rich.read().unwrap().unwrap().doc_id, 1);
+    assert_eq!(rich.metrics().batch_filter_probes, 0);
+}
+
+#[test]
+fn exact_chunk_does_not_probe_an_empty_tail() {
+    let batch = (1..=64).map(|id| (id, id as f64)).collect();
+    let source = MockScoreSource::new(vec![batch], vec![], |_, _| BatchStrategy::Stop);
+    let mut it = TopKIterator::new(
+        source,
+        make_child((1..=64).collect()),
+        NonZeroUsize::MIN,
+        Ascending,
+    )
+    .with_trim_deep_results(true);
+    it.set_batch_filter(|rows| {
+        assert!(!rows.is_empty());
+        rows.len()
+    });
+    assert_eq!(it.read().unwrap().unwrap().doc_id, 1);
+    assert_eq!(it.metrics().batch_filter_probes, 64);
+}
+
+#[test]
 fn batch_filter_checks_timeout_before_probing() {
     let source = MockScoreSource::new(vec![vec![(1, 1.0)]], vec![], |_, _| BatchStrategy::Stop)
         .with_timeout_after(0);

@@ -125,8 +125,8 @@ pub unsafe extern "C" fn NewVectorTopKIterator(
             max_doc_id,
         )
     };
-    // SAFETY: guaranteed by 8. The iterator copies the filter before returning.
     if let NewVectorTopK::Filtered(it) = &mut reduced
+        // SAFETY: guaranteed by 8. The iterator copies the filter before returning.
         && let Some(filter) = unsafe { flat_filter.as_ref() }
     {
         // SAFETY: 1. Guaranteed by 9. Suspension calls release_index_handles.

@@ -129,9 +129,11 @@ pub unsafe fn set_key_handle<'index>(
 ///
 /// # Safety
 ///
-/// The three conditions of [`own_key_ref`] apply. The filter must represent
-/// the whole metric-free child under the current index read lock. After
-/// releasing that lock callers must suspend or revalidate before collecting.
+/// 1. The header represents an active vector top-K wrapper satisfying all
+///    three conditions of [`own_key_ref`], including the default expiration checker.
+/// 2. The filter covers the whole metric-free child under the index read
+///    lock. Suspend before releasing the lock or revalidate before reading
+///    again after reacquiring it.
 ///
 /// # Panics
 ///
@@ -140,7 +142,7 @@ pub unsafe fn set_hnsw_batch_filter(
     header: NonNull<QueryIterator>,
     filter: impl Fn(&mut [(rqe_core::DocId, f64)]) -> usize + Send + 'static,
 ) {
-    // SAFETY: the caller guarantees all three conditions of wrapper_mut.
+    // SAFETY: 1. The wrapper layout, nonempty reduction and lifetime are guaranteed by 1.
     let it = unsafe { wrapper_mut(header) }.inner_mut();
     if it.source().is_ram_hnsw() {
         it.set_batch_filter(filter);

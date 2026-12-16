@@ -10,6 +10,8 @@ import struct
 import time
 
 from RLTest import Env
+from common import paused_workers, skip
+from vecsim_utils import get_tiered_frontend_debug_info
 
 
 def test_dense_numeric_knn():
@@ -463,24 +465,28 @@ def _check_first_flat_alter(env):
         mode = values("_FT.DEBUG", "VECSIM_INFO", "transition", "v")["LAST_SEARCH_MODE"]
         env.assertEqual(mode, "FLAT-DENSE-NUMERIC")
 
+
+@skip(cluster=True)
 def test_hnsw_dense_batch_membership():
     """A batch probes only its candidate IDs, including for small and sparse fields."""
-    # Use one synchronous graph so both planner settings see identical candidates.
+    # Keep foreground searches synchronous so they can run with the write buffer paused.
     env = Env(env="oss", decodeResponses=True, moduleArgs="WORKERS 0 MIN_OPERATION_WORKERS 0")
-    conn = env.getConnection()
     flag = "search-_dense-numeric-knn"
-    env.expect("CONFIG", "SET", "search-enable-unstable-features", "yes").ok()
+    unstable = "search-enable-unstable-features"
+    previous = {name: env.cmd("CONFIG", "GET", name)[1] for name in (flag, unstable)}
+    try:
+        env.expect("CONFIG", "SET", unstable, "yes").ok()
+        _check_hnsw_dense_batch_membership(env, flag)
+    finally:
+        for name, value in previous.items():
+            env.expect("CONFIG", "SET", name, value).ok()
+
+
+def _check_hnsw_dense_batch_membership(env, flag):
+    conn = env.getConnection()
     env.expect("FT.CREATE", "idx", "ON", "HASH", "SCHEMA", "a", "NUMERIC", "DENSE",
                "b", "NUMERIC", "DENSE", "plain", "NUMERIC", "v", "VECTOR", "HNSW", 6,
                "TYPE", "FLOAT32", "DIM", 2, "DISTANCE_METRIC", "L2").ok()
-    for i in range(150):
-        fields = {"v": struct.pack("<2f", i, 0), "plain": i}
-        if i % 2 == 0:
-            fields["a"] = i
-        if i % 3 == 0:
-            fields["b"] = i
-        conn.hset(f"d:{i}", mapping=fields)
-    conn.hset("no_vector", "a", 999)
     blob = struct.pack("<2f", 0, 0)
 
     def check(expr, *, dense=True, policy="HYBRID_POLICY BATCHES BATCH_SIZE 129"):
@@ -494,8 +500,25 @@ def test_hnsw_dense_batch_membership():
         env.assertEqual("Dense numeric probes" in repr(profile), dense, message=profile)
         return result
 
+    with paused_workers(env):
+        for i in range(150):
+            fields = {"v": struct.pack("<2f", i, 0), "plain": i}
+            if i % 2 == 0:
+                fields["a"] = i
+            if i % 3 == 0:
+                fields["b"] = i
+            conn.hset(f"d:{i}", mapping=fields)
+        conn.hset("no_vector", "a", 999)
+        frontend = get_tiered_frontend_debug_info(env, "idx", "v")
+        env.assertEqual(frontend["INDEX_SIZE"], 150, message=frontend)
+        buffered = check("@a:[(100 108]")
+
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    frontend = get_tiered_frontend_debug_info(env, "idx", "v")
+    env.assertEqual(frontend["INDEX_SIZE"], 0, message=frontend)
+    env.assertEqual(check("@a:[(100 108]"), buffered)
     # The first 64 candidates all miss. A rejected chunk cannot end the batch.
-    env.assertEqual(check("@a:[(100 108]")[1::2], ["d:102", "d:104", "d:106", "d:108"])
+    env.assertEqual(buffered[1::2], ["d:102", "d:104", "d:106", "d:108"])
     check("@a:[0 149] @b:[(0 120]", policy="HYBRID_POLICY BATCHES BATCH_SIZE 3")
     check("@a:[0 10] | @a:[(60 +inf]")
     check("@a:[0 10] | @b:[(60 +inf]")
@@ -505,4 +528,5 @@ def test_hnsw_dense_batch_membership():
     conn.hdel("d:104", "a")
     conn.delete("d:106")
     conn.hset("d:1", "a", 107)
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
     env.assertEqual(check("@a:[(100 108]")[1::2], ["d:1", "d:108"])

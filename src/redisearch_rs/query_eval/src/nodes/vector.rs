@@ -127,10 +127,11 @@ pub(crate) fn eval<'index>(
         && let Some(filter) =
             crate::dense_numeric_knn::batch_filter(ctx, node.as_ref().child(0), vq)
     {
-        // SAFETY: KNN Hybrid headers come from the default FieldExpirationChecker
-        // wrapper and have not reduced to Empty. The iterator and its inputs are
-        // live and exclusive. Only complete, metric-free numeric children qualify.
-        // The index read lock covers collection until suspension or revalidation.
+        // SAFETY:
+        // 1. KNN Hybrid headers use the default FieldExpirationChecker wrapper and
+        //    have not reduced to Empty. The iterator and its inputs are live and exclusive.
+        // 2. Only complete, metric-free numeric children qualify. The index read
+        //    lock covers collection until suspension or legacy revalidation.
         unsafe { vector_score_source::interop::set_hnsw_batch_filter(it, filter) };
     }
 
