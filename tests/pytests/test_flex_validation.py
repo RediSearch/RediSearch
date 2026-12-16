@@ -537,12 +537,11 @@ def test_flex_disk_hnsw_turboquant_admission(env):
     try:
         for width in ('TQ2', 'TQ3'):
             create(width, width).ok()
-            create(f'{width}_max_dim', width, dim=1_000_000).ok()
+            create(f'{width}_large_dim', width, dim=1_000_064).ok()
             for data_type, dim, metric, error in (
                 ('FLOAT16', 64, 'IP', 'are only supported for FLOAT32 vectors'),
                 ('FLOAT32', 64, 'L2', 'support only the IP and COSINE distance metrics'),
                 ('FLOAT32', 96, 'IP', 'require DIM to be a multiple of 64'),
-                ('FLOAT32', 1_000_064, 'IP', 'Disk TurboQuant DIM cannot exceed 1000000'),
             ):
                 create('invalid_tq', width, data_type, dim, metric).error().contains(error)
     finally:

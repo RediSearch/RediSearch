@@ -562,10 +562,6 @@ static bool VecSimHnswQuantParams_AreValid(const HNSWParams *params, size_t trai
     return false;
   }
   if (VecSim_IsTurboQuant(params->quantType)) {
-    if (SearchDisk_IsEnabledForValidation() &&
-        params->dim > VECSIM_DISK_MAX_QUANTIZATION_MEAN_DIM) {
-      return false;
-    }
     return params->type == VecSimType_FLOAT32 &&
            (params->metric == VecSimMetric_IP || params->metric == VecSimMetric_Cosine) &&
            params->dim % HNSW_TQ_DIM_MULTIPLE == 0;
