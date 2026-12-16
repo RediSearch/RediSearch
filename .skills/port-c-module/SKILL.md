@@ -6,15 +6,10 @@ disable-model-invocation: true
 
 # Port Module Skill
 
-Guide for porting a C module to Rust.
-
 ## Arguments
 The module name to port should be provided as an argument (e.g., `/port-module triemap`).
 
 Module to port: `$ARGUMENTS`
-
-## Usage
-Use this skill when starting to port a C module to Rust.
 
 ## Instructions
 
@@ -90,19 +85,7 @@ worth fixing first, land them as a PR of their own ahead of the two.
 
 #### Who the port affects
 
-Each port is one step in a migration carried out module by module, by a team that maintains the
-result for years. Before each design choice, ask who else it affects:
-
-- **Reviewers** read every line, and their attention is the migration's scarcest resource:
-  every file touched is one more to open, understand and approve.
-- **Others work in the same code:** changes spread across many files and crates collide with
-  work in flight. A narrow change lands sooner.
-- **Redis users depend on the behavior:** a divergence changes what applications see, and a
-  memory-safety mistake in the FFI crashes the server and can lose data.
-- **Later ports copy this one:** an abstraction, test layout or workaround becomes precedent.
-
-Prefer the change the codebase's own maintainers would make: the smallest one that does the job
-completely.
+Before design choices, consider review cost, collisions with concurrent work, user-visible divergences/FFI safety, and precedent for later ports. Keep the complete change narrow (step 10).
 
 ### 3. Create the Rust Crate
 ```bash

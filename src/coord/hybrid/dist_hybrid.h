@@ -31,6 +31,21 @@ typedef struct {
   const char *scoreAlias;
 } HybridCombineWireParams;
 
+// Resolved KNN K forwarding params for the per-shard VSIM clause.
+typedef struct {
+  // Forward resolvedKnnK instead of the client's raw K token. False for RANGE
+  // queries or an unrepresentable K of 0.
+  bool forwardResolvedKnnK;
+  // Resolved K to forward; meaningful only when forwardResolvedKnnK is true
+  // (guaranteed >= 1 in that case).
+  size_t resolvedKnnK;
+} HybridKnnWireParams;
+
+typedef struct AREQ AREQ;
+
+// Resolve the KNN K forwarding params for a parsed vector subquery.
+HybridKnnWireParams HybridKnnWireParams_Resolve(const AREQ *vectorRequest);
+
 void RSExecDistHybrid(void *arg);
 void DEBUG_RSExecDistHybrid(void *arg);
 
@@ -46,6 +61,7 @@ typedef struct {
   ProfileOptions profileOptions;
   bool sendExplainScore;
   HybridCombineWireParams combine;
+  HybridKnnWireParams knn;
   // Resolved parameter dictionary, or NULL when the client supplied no PARAMS.
   struct dict *params;
   // TIMEOUT forwarding: when forwardTimeout is true, TIMEOUT <timeoutMS> is

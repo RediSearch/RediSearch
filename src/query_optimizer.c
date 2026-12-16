@@ -11,26 +11,19 @@
 
 #include <string.h>
 
-#include "iterators/optimizer_reader.h"
-#include "iterators_ffi.h"
-#include "query_eval_ffi.h"
 #include "aggregate/aggregate_plan.h"
-#include "field.h"
 #include "field_spec.h"
-#include "obfuscation/hidden.h"
-#include "query_error.h"
-#include "query_error_ffi.h"
+#include "index_loading.h"
 #include "query_internal.h"
 #include "query_types.h"
 #include "redismodule.h"
 #include "result_processor.h"
-#include "result_processor_ffi.h"
 #include "rmalloc.h"
 #include "rmutil/rm_assert.h"
-#include "rqe_iterator_type.h"
 #include "spec.h"
 #include "util/arr/arr.h"
 #include "vector_index.h"
+
 
 QOptimizer *QOptimizer_New() {
   return rm_calloc(1, sizeof(QOptimizer));
@@ -170,22 +163,18 @@ static QueryNode *checkQueryTypes(QueryNode *node, t_fieldIndex targetFieldIndex
   return ret;
 }
 
-size_t QOptimizer_EstimateLimit(size_t numDocs, size_t estimate, size_t limit) {
-  if (numDocs == 0 || estimate == 0) {
-    return 0;
-  }
-
-  double ratio = (double)estimate / (double)numDocs;
-  size_t newEstimate = (limit / ratio) + 1;
-
-  return newEstimate;
-}
-
 void QOptimizer_QueryNodes(QueryNode *root, QOptimizer *opt) {
   const FieldSpec *field = opt->field;
   bool isSortby = !!field;
   t_fieldIndex targetFieldIndex = field ? field->index : RS_INVALID_FIELD_INDEX;
   bool hasOther = false;
+
+  // Every rewrite a numeric SORTBY enables drops the values a loading clause attaches: the numeric
+  // top-k yields results of its own. Without SORTBY the optimizer only picks the scorer.
+  if (isSortby && IndexLoading_TreeLoads(root)) {
+    opt->type = Q_OPT_NONE;
+    return;
+  }
 
   if (root->type == QN_WILDCARD) {
     opt->scorerType = SCORER_TYPE_NONE;
@@ -245,91 +234,6 @@ void QOptimizer_QueryNodes(QueryNode *root, QOptimizer *opt) {
   }
 }
 
-// creates an intersect from root and numeric
-static void updateRootIter(AREQ *req, QueryIterator *root, QueryIterator *new) {
-  if (root->type == INTERSECT_ITERATOR) {
-    AddIntersectionIteratorChild(root, new);
-  } else {
-    QueryIterator **its = rm_malloc(2 * sizeof(*its));
-    its[0] = root;
-    its[1] = new;
-    // use slop==-1 and inOrder==0 since not applicable
-    // use weight 1 since we checked at `checkQueryTypes`
-    QueryIteratorTree_SetRoot(req->iteratorTree, NewIntersectionIterator(its, 2, -1, 0, 1));
-  }
-}
-
-// wraps root with an OptimizerIterator, leaving root in place if that fails
-static int setOptimizerRoot(AREQ *req, QOptimizer *opt, QueryIterator *root, QueryError *status) {
-  QueryIterator *optimized = NewOptimizerIterator(opt, root, &req->ast.config);
-  if (!optimized) {
-    QueryError_SetError(status, QUERY_ERROR_CODE_LIMIT, "OFFSET/LIMIT too large for optimizer allocation");
-    return REDISMODULE_ERR;
-  }
-  QueryIteratorTree_SetRoot(req->iteratorTree, optimized);
-  return REDISMODULE_OK;
-}
-
-int QOptimizer_Iterators(AREQ *req, QOptimizer *opt, QueryError *status) {
-  IndexSpec *spec = AREQ_SearchCtx(req)->spec;
-  QueryIterator *root = QueryIteratorTree_Root(req->iteratorTree);
-
-  // OptimizerIterator and the Q_OPT_UNDECIDED numeric fallback both rely on
-  // the RAM DocTable / NumericRangeTree. AREQ_Compile rejects the queries that
-  // would set QEXEC_OPTIMIZE on disk specs (DIALECT 4 and WITHOUTCOUNT), so this
-  // function should never be entered for them.
-  RS_ASSERT(!spec->diskSpec);
-
-  switch (opt->type) {
-    case Q_OPT_HYBRID:
-      RS_ABORT("cannot be decided earlier");
-
-    // Nothing to do here
-    case Q_OPT_NO_SORTER:
-    case Q_OPT_NONE:
-    case Q_OPT_FILTER:
-      return REDISMODULE_OK;
-
-    // limit range to number of required LIMIT
-    case Q_OPT_PARTIAL_RANGE: {
-      if (root->type == WILDCARD_ITERATOR) {
-        if (setOptimizerRoot(req, opt, root, status) != REDISMODULE_OK) {
-          return REDISMODULE_ERR;
-        }
-      } else if (req->ast.root->type == QN_NUMERIC) {
-        // trim the union numeric iterator to have the minimal number of ranges
-        if (root->type == UNION_ITERATOR) {
-          TrimUnionIterator(root, opt->limit, opt->asc);
-        }
-      } else {
-        if (setOptimizerRoot(req, opt, root, status) != REDISMODULE_OK) {
-          return REDISMODULE_ERR;
-        }
-      }
-      return REDISMODULE_OK;
-    }
-    case Q_OPT_UNDECIDED: {
-      if (!opt->field) {
-        // TODO: For now set to NONE. Maybe add use of FILTER
-        opt->type = Q_OPT_NONE;
-        // Read `fieldIndex` rather than deriving it from a FieldSpec* captured earlier,
-        // which could already be freed by now.
-        FieldFilterContext filterCtx = {.field = {.index_tag = FieldMaskOrIndex_Index, .index = opt->sortbyNode->nn.nf->fieldIndex}, .predicate = FIELD_EXPIRATION_PREDICATE_DEFAULT};
-        QueryIterator *numericIter = NewNumericFilterIterator(AREQ_SearchCtx(req), opt->sortbyNode->nn.nf, INDEXFLD_T_NUMERIC,
-                                                              &req->ast.config, &filterCtx);
-        updateRootIter(req, root, numericIter);
-        return REDISMODULE_OK;
-      }
-      opt->type = Q_OPT_HYBRID;
-      // replace root with OptimizerIterator
-      if (setOptimizerRoot(req, opt, root, status) != REDISMODULE_OK) {
-        return REDISMODULE_ERR;
-      }
-    }
-  }
-  return REDISMODULE_OK;
-}
-
 void QOptimizer_UpdateTotalResults(AREQ *req) {
     PLN_ArrangeStep *arng = AGPLN_GetArrangeStep(AREQ_AGGPlan(req));
     size_t reqLimit = arng && arng->isLimited ? arng->limit : DEFAULT_LIMIT;
@@ -345,22 +249,4 @@ void QOptimizer_UpdateTotalResults(AREQ *req) {
     if(qctx->totalResults > reqLimit) {
       qctx->totalResults = reqLimit;
     }
-}
-
-const char *QOptimizer_PrintType(QOptimizer *opt) {
-  switch (opt->type) {
-    case Q_OPT_NONE:
-     return "No optimization";
-    case Q_OPT_PARTIAL_RANGE:
-     return "Query partial range";
-    case Q_OPT_NO_SORTER:
-     return "Quick return";
-    case Q_OPT_HYBRID:
-     return "Hybrid";
-    case Q_OPT_UNDECIDED:
-      return "Undecided";
-    case Q_OPT_FILTER:
-      return "Filter";
-  }
-  return NULL;
 }

@@ -165,10 +165,12 @@ static RedisModuleAsyncScanResult importStart(AsyncScanJob *job, RedisModuleCtx 
   // Expired keys are delivered too: their DocIdMeta must be cleared, or a later expiry or a
   // delete of the live tail would unlink the source's docIds.
   const int openMode = REDISMODULE_OPEN_KEY_ACCESS_EXPIRED | REDISMODULE_OPEN_KEY_NOEXPIRE;
-  // No filter: every key's DocIdMeta must be cleared, whether an index selects it or not.
-  return RedisModule_AsyncScanStartInSlots(ctx, cursor, imp->slots, /*include_importing=*/1, NULL,
-                                           REDISMODULE_ASYNCSCAN_MODE_META_AND_VALUE, &openMode,
-                                           key_cb, done_cb, batchSizeHint, privdata);
+  // Only a slot scope, no prefix or type filter: every key's DocIdMeta must be cleared, whether
+  // an index selects it or not.
+  const RedisModuleAsyncScanSlotScope scope = {.slots = imp->slots, .include_importing = 1};
+  RedisModuleAsyncScanFilter filter = {.slot_scope = &scope};
+  return RedisModule_AsyncScanStart(ctx, cursor, &filter, REDISMODULE_ASYNCSCAN_MODE_META_AND_VALUE,
+                                    &openMode, key_cb, done_cb, batchSizeHint, privdata);
 }
 
 // The sweep delivers each key at most once, so the clear never drops a docId this sweep wrote,

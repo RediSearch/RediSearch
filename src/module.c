@@ -129,11 +129,13 @@ struct MRCtx;
 #include <unistd.h>  // for usleep in coordinator reduce pause
 #endif
 
-#define VERIFY_ACL(ctx, idxR)                                                                     \
+#define VERIFY_ACL(ctx, idxR) VERIFY_ACL_WITH_LOOKUP(ctx, idxR, 0)
+#define VERIFY_ACL_WITH_LOOKUP(ctx, idxR, lookupFlags)                                            \
   do {                                                                                                      \
     const char *idxName = RedisModule_StringPtrLen(idxR, NULL);                                             \
     IndexLoadOptions lopts =                                                                                \
-      {.nameC = idxName, .flags = INDEXSPEC_LOAD_NOCOUNTERINC};                                             \
+      {.nameR = idxR,                                                                                       \
+       .flags = INDEXSPEC_LOAD_NOCOUNTERINC | INDEXSPEC_LOAD_KEY_RSTRING | (lookupFlags)};                  \
     StrongRef spec_ref = Indexes_LoadIndexSpecUnsafeEx(&lopts);                                                    \
     IndexSpec *sp = StrongRef_Get(spec_ref);                                                                \
     if (!sp) {                                                                                              \
@@ -235,7 +237,11 @@ static inline bool checkEnterpriseACL(RedisModuleCtx *ctx, IndexSpec *sp) {
 // Assumes the GIL is held by the caller
 static inline bool estimateOOM(void) {
   const float forcedRatio = QueryMemory_GetForcedRatio();
-  return forcedRatio >= 0 ? forcedRatio >= REDIS_MEMORY_OOM_RATIO : RedisMemory_isOutOfMemory();
+  if (forcedRatio >= 0) {
+    return forcedRatio >= REDIS_MEMORY_OOM_RATIO;
+  }
+  // Queries build their results in RAM, and this is the ratio the in-query checkpoints read.
+  return RedisMemory_GetUsedMemoryRatioEstimate() >= REDIS_MEMORY_OOM_RATIO;
 }
 
 // OOM guardrail for queries function
@@ -379,7 +385,7 @@ int SpellCheckCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   QueryAST qast = {0};
   int distanceArgPos = 0;
   long long distance = DEFAULT_LEV_DISTANCE;
-  int nextPos = 0;
+  int termsArgPos = argvOffset;
   bool fullScoreInfo = false;
   SpellCheckCtx scCtx;
 
@@ -405,10 +411,17 @@ int SpellCheckCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     goto end;
   }
 
+  // Terms shorter than MINPREFIX are rejected up front, before any reply is started.
+  if (SpellCheck_ValidateTermLengths(&qast, RSGlobalConfig.iteratorsConfigParams.minTermPrefix,
+                                     &status) != REDISMODULE_OK) {
+    RedisModule_ReplyWithError(ctx, QueryError_GetUserError(&status));
+    goto end;
+  }
+
   includeDict = array_new(const char *, DICT_INITIAL_SIZE);
   excludeDict = array_new(const char *, DICT_INITIAL_SIZE);
 
-  if ((distanceArgPos = RMUtil_ArgExists("DISTANCE", argv, argc, 0))) {
+  if ((distanceArgPos = RMUtil_ArgExists("DISTANCE", argv, argc, argvOffset))) {
     if (distanceArgPos + 1 >= argc) {
       RedisModule_ReplyWithError(ctx, "DISTANCE arg is given but no DISTANCE comes after");
       goto end;
@@ -422,13 +435,13 @@ int SpellCheckCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     }
   }  // LCOV_EXCL_LINE
 
-  while ((nextPos = RMUtil_ArgExists("TERMS", argv, argc, nextPos + 1))) {
-    if (nextPos + 2 >= argc) {
+  while ((termsArgPos = RMUtil_ArgExists("TERMS", argv, argc, termsArgPos))) {
+    if (termsArgPos + 2 >= argc) {
       RedisModule_ReplyWithError(ctx, "TERM arg is given but no TERM params comes after");
       goto end;
     }
-    const char *operation = RedisModule_StringPtrLen(argv[nextPos + 1], NULL);
-    const char *dictName = RedisModule_StringPtrLen(argv[nextPos + 2], NULL);
+    const char *operation = RedisModule_StringPtrLen(argv[termsArgPos + 1], NULL);
+    const char *dictName = RedisModule_StringPtrLen(argv[termsArgPos + 2], NULL);
     if (strcasecmp(operation, "INCLUDE") == 0) {
       array_append(includeDict, (char *)dictName);
     } else if (strcasecmp(operation, "EXCLUDE") == 0) {
@@ -437,12 +450,13 @@ int SpellCheckCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
       RedisModule_ReplyWithError(ctx, "bad format, exclude/include operation was not given");
       goto end;
     }
+    ++termsArgPos;
   }
 
   SET_DIALECT(sctx->spec->used_dialects, dialect);
   SET_DIALECT(RSGlobalStats.totalStats.used_dialects, dialect);
 
-  if (RMUtil_ArgExists("FULLSCOREINFO", argv, argc, 0)) {
+  if (RMUtil_ArgExists("FULLSCOREINFO", argv, argc, argvOffset)) {
     fullScoreInfo = true;
   }
 
@@ -593,7 +607,8 @@ int TagValsCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   size_t len = 0;
   const char *field = RedisModule_StringPtrLen(argv[2], &len);
   const FieldSpec *fs = IndexSpec_GetFieldWithLength(sctx->spec, field, len);
-  TagIndex *idx = NULL;
+  const bool onDisk = sctx->spec->diskSpec != NULL;
+  TagIndex *idx;
 
   if (!fs) {
     ReplyWithQueryErrorNoDetail(ctx, QUERY_ERROR_CODE_BAD_ATTR, "No such field");
@@ -604,13 +619,19 @@ int TagValsCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     goto cleanup;
   }
 
+  if (onDisk) {
+    IndexSpec_LockRead(sctx->spec);
+  }
+
   idx = TagIndex_Open(fs);
   if (!idx) {
     RedisModule_ReplyWithSet(ctx, 0);
-    goto cleanup;
+  } else {
+    TagIndex_SerializeValues(idx, ctx);
   }
-
-  TagIndex_SerializeValues(idx, ctx);
+  if (onDisk) {
+    IndexSpec_Unlock(sctx->spec);
+  }
 
 cleanup:
   CurrentThread_ClearIndexSpec();
@@ -721,7 +742,9 @@ int DropIndexCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   }
 
   const char* spec_name = RedisModule_StringPtrLen(argv[1], NULL);
-  StrongRef global_ref = Indexes_LoadIndexSpecUnsafe(spec_name);
+  IndexLoadOptions loadOpts = {.nameR = argv[1],
+                               .flags = INDEXSPEC_LOAD_KEY_RSTRING | INDEXSPEC_LOAD_EXACT_NAME};
+  StrongRef global_ref = Indexes_LoadIndexSpecUnsafeEx(&loadOpts);
   IndexSpec *sp = StrongRef_Get(global_ref);
   if (!sp) {
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), spec_name);
@@ -809,7 +832,11 @@ int DropIfExistsIndexCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int 
     return RedisModule_WrongArity(ctx);
   }
 
-  StrongRef ref = Indexes_LoadIndexSpecUnsafe(RedisModule_StringPtrLen(argv[1], NULL));
+  // Exact, like DropIndexCommand: this is how a drop replicates, so a replica must remove the same
+  // index the primary did.
+  IndexLoadOptions loadOpts = {.nameR = argv[1],
+                               .flags = INDEXSPEC_LOAD_KEY_RSTRING | INDEXSPEC_LOAD_EXACT_NAME};
+  StrongRef ref = Indexes_LoadIndexSpecUnsafeEx(&loadOpts);
   IndexSpec *sp = StrongRef_Get(ref);
   if (!sp) {
     return RedisModule_ReplyWithSimpleString(ctx, "OK");
@@ -1063,6 +1090,14 @@ int AlterIndexCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
 
 static int aliasAddCommon(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
                           QueryError *error, bool skipIfExists) {
+  size_t length = 0;
+  const char *rawAlias = RedisModule_StringPtrLen(argv[1], &length);
+  // Alias lookups take the name as a C string, so an alias holding a NUL could never be reached.
+  // Older versions accepted such aliases, so a replay of their FT.ALIASADD must still succeed.
+  if (memchr(rawAlias, '\0', length) && !IsReplayedCommand(ctx)) {
+    QueryError_SetError(error, QUERY_ERROR_CODE_PARSE_ARGS, "Alias must not contain NUL bytes");
+    return REDISMODULE_ERR;
+  }
   ArgsCursor ac = {0};
   ArgsCursor_InitRString(&ac, argv + 1, argc - 1);
   IndexLoadOptions loadOpts = {
@@ -1082,8 +1117,6 @@ static int aliasAddCommon(RedisModuleCtx *ctx, RedisModuleString **argv, int arg
 
   CurrentThread_SetIndexSpec(ref);
 
-  size_t length = 0;
-  const char *rawAlias = RedisModule_StringPtrLen(argv[1], &length);
   HiddenString *alias = NewHiddenString(rawAlias, length, false);
   if (dictFetchValue(specDict_g, alias)) {
     HiddenString_Free(alias, false);
@@ -1129,7 +1162,7 @@ static int AliasDelCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int ar
     return RedisModule_WrongArity(ctx);
   }
   IndexLoadOptions lOpts = {.nameR = argv[1],
-                            .flags = INDEXSPEC_LOAD_KEY_RSTRING};
+                            .flags = INDEXSPEC_LOAD_KEY_RSTRING | INDEXSPEC_LOAD_EXACT_NAME};
   StrongRef ref = Indexes_LoadIndexSpecUnsafeEx(&lOpts);
   IndexSpec *sp = StrongRef_Get(ref);
   if (!sp) {
@@ -1164,7 +1197,7 @@ static int AliasDelIfExCommand(RedisModuleCtx *ctx, RedisModuleString **argv, in
     return RedisModule_WrongArity(ctx);
   }
   IndexLoadOptions lOpts = {.nameR = argv[1],
-                            .flags = INDEXSPEC_LOAD_KEY_RSTRING};
+                            .flags = INDEXSPEC_LOAD_KEY_RSTRING | INDEXSPEC_LOAD_EXACT_NAME};
   StrongRef ref = Indexes_LoadIndexSpecUnsafeEx(&lOpts);
   if (!StrongRef_Get(ref)) {
     return RedisModule_ReplyWithSimpleString(ctx, "OK");
@@ -1179,7 +1212,7 @@ static int AliasUpdateCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int
 
   QueryError status = QueryError_Default();
   IndexLoadOptions lOpts = {.nameR = argv[1],
-                            .flags = INDEXSPEC_LOAD_KEY_RSTRING};
+                            .flags = INDEXSPEC_LOAD_KEY_RSTRING | INDEXSPEC_LOAD_EXACT_NAME};
   StrongRef Orig_ref = Indexes_LoadIndexSpecUnsafeEx(&lOpts);
   IndexSpec *spOrig = StrongRef_Get(Orig_ref);
   size_t length = 0;
@@ -1897,7 +1930,7 @@ int RediSearch_InitModuleInternal(RedisModuleCtx *ctx) {
     DEFINE_COMMAND(RS_AGGREGATE_CMD, RSAggregateCommand,       "readonly"                , SetFtAggregateInfo,        SET_COMMAND_INFO,      "read",                 true,             indexOnlyCmdArgs, true),
     DEFINE_COMMAND(RS_PROFILE_CMD,   RSProfileCommand,         "readonly"                , SetFtProfileInfo,          SET_COMMAND_INFO,      "read",                 true,             indexOnlyCmdArgs, true),
     DEFINE_COMMAND(RS_MGET_CMD,      DiskDisabledCmd(GetDocumentsCommand),      "readonly"                , SetDontCacheInfo,          SET_COMMAND_INFO,      "read",                 true,             indexOnlyCmdArgs, true),
-    DEFINE_COMMAND(RS_TAGVALS_CMD,   DiskDisabledCmd(TagValsCommand),           "readonly"                , SetFtTagvalsInfo,          SET_COMMAND_INFO,      "read slow dangerous",  true,             indexOnlyCmdArgs, true),
+    DEFINE_COMMAND(RS_TAGVALS_CMD,   TagValsCommand,                            "readonly"                , SetFtTagvalsInfo,          SET_COMMAND_INFO,      "read slow dangerous",  true,             indexOnlyCmdArgs, true),
     DEFINE_COMMAND(RS_CURSOR_CMD,    NULL,                     "readonly"                , RegisterCursorCommands,    SUBSCRIBE_SUBCOMMANDS, "read",                 true,             indexOnlyCmdArgs, true),
     DEFINE_COMMAND(RS_DEBUG,         NULL,                     RS_READ_ONLY_FLAGS_DEFAULT, RegisterAllDebugCommands,  SUBSCRIBE_SUBCOMMANDS, "admin slow dangerous",                true,             indexOnlyCmdArgs, false),
     DEFINE_COMMAND(RS_SPELL_CHECK,   DiskDisabledCmd(SpellCheckCommand),        "readonly"                , SetFtSpellcheckInfo,       SET_COMMAND_INFO,      "",                     true,             indexOnlyCmdArgs, true),
@@ -2558,6 +2591,7 @@ static searchRequestCtx *initSearchRequestCtx(RedisModuleString **argv, int argc
   }
 
   req->base.async.requiresAggregateResultsSync = timeoutConfig.timeoutPolicy == TimeoutPolicy_ReturnStrict;
+  req->serializeInReplyCallback = timeoutConfig.timeoutPolicy == TimeoutPolicy_ReturnStrict;
   return req;
 }
 
@@ -2691,7 +2725,7 @@ int SpellCheckCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int 
 }
 
 static int MastersFanoutCommandHandler(RedisModuleCtx *ctx,
-  RedisModuleString **argv, int argc, int indexNamePos) {
+  RedisModuleString **argv, int argc, int indexNamePos, IndexLoadOptionsFlags lookupFlags) {
   if (argc < 2) {
     return RedisModule_WrongArity(ctx);
   } else if (!SearchCluster_Ready()) {
@@ -2705,7 +2739,7 @@ static int MastersFanoutCommandHandler(RedisModuleCtx *ctx,
     if (indexNamePos >= argc) {
       return RedisModule_WrongArity(ctx);
     }
-    VERIFY_ACL(ctx, argv[indexNamePos])
+    VERIFY_ACL_WITH_LOOKUP(ctx, argv[indexNamePos], lookupFlags)
   }
 
   if (NumShards == 1) {
@@ -2727,17 +2761,24 @@ static int MastersFanoutCommandHandler(RedisModuleCtx *ctx,
 
 static int FanoutCommandHandlerWithIndexAtFirstArg(RedisModuleCtx *ctx,
   RedisModuleString **argv, int argc) {
-  return MastersFanoutCommandHandler(ctx, argv, argc, 1);
+  return MastersFanoutCommandHandler(ctx, argv, argc, 1, 0);
+}
+
+// FT.DROPINDEX and FT.DROP: the shard's DropIndexCommand matches the name exactly, so the ACL
+// check here must resolve the same index.
+static int DropIndexFanoutCommandHandler(RedisModuleCtx *ctx,
+  RedisModuleString **argv, int argc) {
+  return MastersFanoutCommandHandler(ctx, argv, argc, 1, INDEXSPEC_LOAD_EXACT_NAME);
 }
 
 static int FanoutCommandHandlerWithIndexAtSecondArg(RedisModuleCtx *ctx,
   RedisModuleString **argv, int argc) {
-  return MastersFanoutCommandHandler(ctx, argv, argc, 2);
+  return MastersFanoutCommandHandler(ctx, argv, argc, 2, 0);
 }
 
 static int FanoutCommandHandlerIndexless(RedisModuleCtx *ctx,
   RedisModuleString **argv, int argc) {
-  return MastersFanoutCommandHandler(ctx, argv, argc, -1);
+  return MastersFanoutCommandHandler(ctx, argv, argc, -1, 0);
 }
 
 void RSExecDistAggregate(void *arg);
@@ -2879,7 +2920,8 @@ int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int a
 
   RSTimeoutPolicy policy = r->base.limits.timeout.config.timeoutPolicy;
   if (policy == TimeoutPolicy_Fail || policy == TimeoutPolicy_ReturnStrict) {
-    reply_cb = DistAggregateReplyCallback;
+    r->encodeReplyInBackground = policy == TimeoutPolicy_Fail;
+    reply_cb = policy == TimeoutPolicy_ReturnStrict ? DistAggregateReplyCallback : NULL;
     timeout_cb = (policy == TimeoutPolicy_Fail) ? DistAggregateTimeoutFailCallback
                                                 : DistAggregateTimeoutReturnStrictCallback;
     timeout_ms = queryTimeoutMS;
@@ -3005,7 +3047,7 @@ int DistHybridCommandInternal(RedisModuleCtx *ctx, RedisModuleString **argv, int
   hreq->profileClocks.coordStartTime = coordInitialTime;
 
   if (policy != TimeoutPolicy_Return) {
-    reply_cb = DistHybridReplyCallback;
+    reply_cb = policy == TimeoutPolicy_ReturnStrict ? DistHybridReplyCallback : NULL;
     timeout_cb = (policy == TimeoutPolicy_Fail) ? DistHybridTimeoutFailCallback
                                                 : DistHybridTimeoutReturnStrictCallback;
     timeout_ms = queryTimeoutMS;
@@ -3199,6 +3241,7 @@ static void bailOut(RedisModuleBlockedClient *bc, QueryError *status) {
   // RETURN-STRICT may own reduction on main; only the result owner can publish an error.
   if (QueryRequest_TryClaimResults(request)) {
     QueryError_CloneFrom(status, &request->reply.err);
+    CoordSearchReducer_ReplyFromBackground(QueryRequest_GetSearch(request));
     QueryRequest_SignalResultsComplete(request);
   }
   // Clear the original status after cloning (or if timeout owns reply) to avoid double-free or
@@ -3741,13 +3784,6 @@ static int RediSearch_InitModuleConfig(RedisModuleCtx *ctx, RedisModuleString **
     RedisModule_Log(ctx, "warning", "Could not run RedisModule_LoadConfigs(ctx)");
     return REDISMODULE_ERR;
   }
-  if (RSGlobalConfig.diskMinMemoryBudgetPercentage >
-      RSGlobalConfig.diskMaxMemoryPercentage) {
-    RedisModule_Log(ctx, "warning",
-                    "search-disk-write-buffer-min-percentage must not exceed "
-                    "search-disk-memory-limit-percentage");
-    return REDISMODULE_ERR;
-  }
   return REDISMODULE_OK;
 }
 
@@ -3783,7 +3819,7 @@ RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   // Disk-based indexes cannot be enabled after server startup
   if (SearchDisk_IsEnabled() &&
       !(RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_SERVER_STARTUP)) {
-    RedisModule_Log(ctx, "error", "Cannot load module with disk indexes after server startup");
+    RedisModule_Log(ctx, "warning", "Cannot load module with disk indexes after server startup");
     return REDISMODULE_ERR;
   }
 
@@ -3851,7 +3887,7 @@ RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
       DEFINE_COMMAND("FT._CREATEIFNX",    SafeCmd(FanoutCommandHandlerIndexless),                  "write deny-oom", SetFtCreateInfo,                SET_COMMAND_INFO,      "",                     true,                noKeyArgs, false),
       DEFINE_COMMAND("FT.ALTER",          SafeCmd(DiskDisabledCmd(FanoutCommandHandlerWithIndexAtFirstArg)),        "write deny-oom", SetFtAlterInfo,                 SET_COMMAND_INFO,      "",                     true,                noKeyArgs, false),
       DEFINE_COMMAND("FT._ALTERIFNX",     SafeCmd(DiskDisabledCmd(FanoutCommandHandlerWithIndexAtFirstArg)),        "write deny-oom", SetFtAlterInfo,                 SET_COMMAND_INFO,      "",                     true,                noKeyArgs, false),
-      DEFINE_COMMAND("FT.DROPINDEX",      SafeCmd(FanoutCommandHandlerWithIndexAtFirstArg),        "write",          SetFtDropindexInfo,             SET_COMMAND_INFO,      "write slow dangerous", true,                noKeyArgs, false),
+      DEFINE_COMMAND("FT.DROPINDEX",      SafeCmd(DropIndexFanoutCommandHandler),        "write",          SetFtDropindexInfo,             SET_COMMAND_INFO,      "write slow dangerous", true,                noKeyArgs, false),
       // TODO: Either make ALL replication commands internal (such that no need for ACL check), or add ACL check.true
       DEFINE_COMMAND("FT._DROPINDEXIFX",  SafeCmd(FanoutCommandHandlerIndexless),                  "write",          SetFtDropindexInfo,             SET_COMMAND_INFO,      "write slow dangerous", true,                noKeyArgs, false),
       DEFINE_COMMAND("FT.DICTADD",        SafeCmd(DiskDisabledCmd(FanoutCommandHandlerIndexless)),    "write deny-oom", SetFtDictaddInfo,               SET_COMMAND_INFO,      "",                     true,                noKeyArgs, false),
@@ -3865,7 +3901,7 @@ RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
       DEFINE_COMMAND("FT.CONFIG",         NULL,                                                    "readonly",       RegisterCoordConfigSubCommands, SUBSCRIBE_SUBCOMMANDS, "admin",                !isClusterEnabled,   noKeyArgs, false),
 
       // // Deprecated OSS commands
-      DEFINE_COMMAND("FT.DROP",      SafeCmd(FanoutCommandHandlerWithIndexAtFirstArg), "write", NULL, NONE,    "write slow dangerous", true,          noKeyArgs, false),
+      DEFINE_COMMAND("FT.DROP",      SafeCmd(DropIndexFanoutCommandHandler), "write", NULL, NONE,    "write slow dangerous", true,          noKeyArgs, false),
       DEFINE_COMMAND("FT._DROPIFX",  SafeCmd(FanoutCommandHandlerIndexless),           "write", NULL, NONE,    "write",                true,          noKeyArgs, false),
     };
     if (CreateSearchCommands(ctx, writeCommands, sizeof(writeCommands) / sizeof(SearchCommand)) != REDISMODULE_OK) {
@@ -3887,7 +3923,7 @@ RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   // Deprecated commands. Grouped here for easy tracking
   SearchCommand deprecatedCommands[] = {
     DEFINE_COMMAND("FT.MGET",           SafeCmd(DiskDisabledCmd(MGetCommandHandler)),    "readonly", SetDontCacheInfo, SET_COMMAND_INFO, "read",           true, noKeyArgs, false),
-    DEFINE_COMMAND("FT.TAGVALS",        SafeCmd(DiskDisabledCmd(TagValsCommandHandler)), "readonly", SetFtTagvalsInfo, SET_COMMAND_INFO, "read slow dangerous", true, noKeyArgs, false)
+    DEFINE_COMMAND("FT.TAGVALS",        SafeCmd(TagValsCommandHandler),                  "readonly", SetFtTagvalsInfo, SET_COMMAND_INFO, "read slow dangerous", true, noKeyArgs, false)
   };
   if (CreateSearchCommands(ctx, deprecatedCommands, sizeof(deprecatedCommands) / sizeof(SearchCommand)) != REDISMODULE_OK) {
     return REDISMODULE_ERR;

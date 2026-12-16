@@ -67,6 +67,24 @@ int testCArgs() {
   return 0;
 }
 
+static int testSdsDouble(void) {
+  char storage[] = {SDS_TYPE_5, '1', '.', '5', '\0', 'x', '\0'};
+  sds args[] = {storage + 1};
+  ArgsCursor ac;
+  ArgsCursor_InitSDS(&ac, args, 1);
+
+  sdssetlen(args[0], 3);
+  double value;
+  ASSERT(AC_OK == AC_GetDouble(&ac, &value, AC_F_NOADVANCE));
+  ASSERT(1.5 == value);
+  ASSERT(0 == ac.offset);
+
+  sdssetlen(args[0], 5);
+  ASSERT(AC_ERR_PARSE == AC_GetDouble(&ac, &value, 0));
+  ASSERT(0 == ac.offset);
+  return 0;
+}
+
 static int testTypeConversion() {
   const char *objs[] = {NULL};
   ArgsCursor ac;
@@ -143,6 +161,7 @@ static int testNumericConversionLimits() {
 
 TEST_MAIN({
   TESTFUNC(testCArgs);
+  TESTFUNC(testSdsDouble);
   TESTFUNC(testTypeConversion);
   TESTFUNC(testNumericConversionLimits);
 })
