@@ -390,9 +390,6 @@ static bool importOnKey(AsyncScanJob *job, RedisModuleCtx *ctx, RedisModuleKey *
 }
 
 static void rebuilt(RedisModuleCtx *ctx, DiskASMImport *imp) {
-  // Leave the rebuilding slots first: the gate release lets the live tail in, whose writes must be
-  // indexed and whose deletes must find the docIds the sweep wrote.
-  ASM_StateMachine_FinishImportRebuild(imp->slots);
   imp->phase = DISK_ASM_IMPORT_REBUILT;
   RedisModule_Log(ctx, "notice",
                   "ASM import %s: rebuilt the imported slots in %zu pass(es) (scanned=%zu, "
@@ -401,11 +398,14 @@ static void rebuilt(RedisModuleCtx *ctx, DiskASMImport *imp) {
                   imp->stats.keysSkipped);
   if (imp != activeImport) {
     // A replica's rebuild whose attempt already completed.
+    ASM_StateMachine_FinishImportRebuild(imp->slots);
     removeCompleted(imp);
     recordEnded(imp, DISK_ASM_IMPORT_COMPLETED);
     importFree(imp);
     return;
   }
+  // The slots stay rebuilding until the attempt ends, so the live tail's writes carry the tag too: a
+  // replica that loads them before IMPORT_COMPLETED rebuilds the slots again and must skip them.
   if (imp->stats.gateHeld) {
     imp->stats.gateHeld = false;
     if (RedisModule_ClusterReleaseImportGate(ctx, imp->taskId) != REDISMODULE_OK) {
@@ -545,9 +545,21 @@ static void freezeSpecs(DiskASMImport *imp) {
 }
 
 // Whether `imp` is the import a load restored for the attempt `taskId`, whose stages after the
-// load now reach this replica.
+// load now reach this replica. Its pass may already wait to own the slots.
 static bool isRestoredAttempt(const DiskASMImport *imp, const char *taskId) {
-  return imp && imp->phase == DISK_ASM_IMPORT_LOADED && strcmp(imp->taskId, taskId) == 0;
+  return imp && imp->stats.resumed && strcmp(imp->taskId, taskId) == 0 &&
+         (imp->phase == DISK_ASM_IMPORT_LOADED || imp->phase == DISK_ASM_IMPORT_AWAITING_SLOTS);
+}
+
+// The snapshot came before the stage now reaching this replica: the attempt's stages, not the
+// slots' ownership, start its pass.
+static void rejoinRestoredAttempt(DiskASMImport *imp) {
+  if (imp->slotsTimerArmed) {
+    RedisModule_StopTimer(RSDummyContext, imp->slotsTimer, NULL);
+    imp->slotsTimerArmed = false;
+  }
+  imp->phase = DISK_ASM_IMPORT_AWAITING_OVERLAY_END;
+  imp->needsOwnedSlots = false;
 }
 
 // The import this replica followed when a load started, which the load does not end: Flex keeps
@@ -596,8 +608,7 @@ void DiskASM_ImportRebuild_OnBaseReady(RedisModuleCtx *ctx,
                                        const RedisModuleClusterSlotMigrationInfo *info) {
   if (isRestoredAttempt(activeImport, info->task_id)) {
     // The load came before the base: the attempt's stages now reach this replica as usual.
-    activeImport->phase = DISK_ASM_IMPORT_AWAITING_OVERLAY_END;
-    activeImport->needsOwnedSlots = false;
+    rejoinRestoredAttempt(activeImport);
     return;
   }
   retireResumedAttemptOtherThan(info->task_id);
@@ -633,9 +644,8 @@ void DiskASM_ImportRebuild_OnOverlayEnd(RedisModuleCtx *ctx,
                     "start of the import", imp->taskId);
   }
   if (isRestoredAttempt(imp, info->task_id)) {
-    // The load came during the overlay: the import is now ready to scan.
-    imp->phase = DISK_ASM_IMPORT_AWAITING_OVERLAY_END;
-    imp->needsOwnedSlots = false;
+    // The load came before the overlay ended: the import is now ready to scan.
+    rejoinRestoredAttempt(imp);
   }
   RS_LOG_ASSERT(imp->phase == DISK_ASM_IMPORT_AWAITING_OVERLAY_END &&
                     strcmp(imp->taskId, info->task_id) == 0,
@@ -682,6 +692,7 @@ bool DiskASM_ImportRebuild_OnImportEnded(const char *taskId, bool completed) {
   // The gate is held until the rebuild completed, and Flex completes no import before.
   RS_LOG_ASSERT(imp->onReplica || imp->phase == DISK_ASM_IMPORT_REBUILT,
                 "ASM import: completed before search rebuilt its slots");
+  ASM_StateMachine_FinishImportRebuild(imp->slots);
   detach(DISK_ASM_IMPORT_COMPLETED);
   return false;
 }

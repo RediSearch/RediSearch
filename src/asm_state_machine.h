@@ -122,8 +122,8 @@ static inline void ASM_StateMachine_StartImportRebuild(const RedisModuleSlotRang
 }
 
 /**
- * Search rebuilt the slots of an SST import: they stop being rebuilt, so the source's writes that
- * the import gate held back find the docIds of the rebuild.
+ * The slots of an SST import stop being rebuilt: their attempt completed, or a replica rebuilt them
+ * after it did. Until then, the DocIdMeta that writes in them set carries the import's tag.
  */
 static inline void ASM_StateMachine_FinishImportRebuild(const RedisModuleSlotRangeArray *slots) {
   DiskASM_RebuildSlots_Clear(slots);
