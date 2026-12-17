@@ -54,6 +54,7 @@
 #include "query_error_ffi.h"
 #include "doc_id_meta.h"
 #include "disk_asm_import_window.h"
+#include "disk_asm_import_rebuild.h"
 #include "asm_state_machine.h"
 #include "coord/rmr/rmr.h"
 #include "vecsim/info_iterator.h"
@@ -3090,6 +3091,26 @@ DEBUG_COMMAND(ASMSSTMode) {
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 
+/**
+ * FT.DEBUG ASM_IMPORT_FAIL_REBUILD
+ *
+ * Makes the next SST import rebuild that finishes on this node fail, as if its sweep had, which
+ * aborts the import (disk_asm_import_rebuild.h).
+ */
+DEBUG_COMMAND(ASMImportFailRebuild) {
+  if (!debugCommandsEnabled(ctx)) {
+    return RedisModule_ReplyWithError(ctx, NODEBUG_ERR);
+  }
+  if (argc != 2) {
+    return RedisModule_WrongArity(ctx);
+  }
+  if (!SearchDisk_IsEnabled()) {
+    return RedisModule_ReplyWithError(ctx, "The ASM import rebuild only runs with search on disk");
+  }
+  DiskASM_ImportRebuild_FailNextRebuildForTests();
+  return RedisModule_ReplyWithSimpleString(ctx, "OK");
+}
+
 // Get the current sleep time before yielding (in microseconds)
 unsigned int GetIndexerSleepBeforeYieldMicros(void) {
   return g_yieldCallHandler.indexerSleepBeforeYieldMicros;
@@ -4374,6 +4395,7 @@ DebugCommandType commands[] = {{"DUMP_INVIDX", DumpInvertedIndex}, // Print all 
                                {"GC_TIMER_ARMS", GCTimerArms},
                                {"ASM_IMPORT_WINDOW", ASMImportWindow},
                                {"ASM_SST_MODE", ASMSSTMode},
+                               {"ASM_IMPORT_FAIL_REBUILD", ASMImportFailRebuild},
                                {"INDEXER_SLEEP_BEFORE_YIELD_MICROS", IndexerSleepBeforeYieldMicros},
                                {"QUERY_CONTROLLER", queryController},
                                {"DUMP_SCHEMA", DumpSchema},

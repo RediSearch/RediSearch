@@ -92,6 +92,8 @@ static DiskASMImport *activeImport = NULL;
 static DiskASMImportStats lastEnded;
 static DiskASMImportPhase lastEndedPhase;
 static bool anyEnded = false;
+// Set by FT.DEBUG ASM_IMPORT_FAIL_REBUILD.
+static bool failNextRebuild = false;
 
 static RedisModuleSlotRangeArray *copySlots(const RedisModuleSlotRangeArray *slots) {
   size_t size = sizeof(*slots) + slots->num_ranges * sizeof(slots->ranges[0]);
@@ -226,6 +228,11 @@ static void importFinish(AsyncScanJob *job, RedisModuleCtx *ctx, const AsyncScan
     fail(imp, imp->stats.lastError);
     return;
   }
+  if (failNextRebuild) {
+    failNextRebuild = false;
+    fail(imp, "failure injected by FT.DEBUG ASM_IMPORT_FAIL_REBUILD");
+    return;
+  }
   if (end->outcome != ASYNC_SCAN_OUTCOME_COMPLETED) {
     static const char *errors[] = {
         [ASYNC_SCAN_OUTCOME_CANCELLED] = "the rebuild scan was cancelled",
@@ -348,6 +355,10 @@ bool DiskASM_ImportRebuild_IsRebuildingKey(const RedisModuleString *key) {
   return slotsContain(activeImport->slots, RedisModule_ClusterKeySlotC(name, len));
 }
 #endif
+
+void DiskASM_ImportRebuild_FailNextRebuildForTests(void) {
+  failNextRebuild = true;
+}
 
 void DiskASM_ImportRebuild_AddInfo(RedisModuleInfoCtx *ctx) {
   RedisModule_InfoAddFieldULongLong(ctx, "disk_asm_imports_active", activeImport != NULL);
