@@ -16,6 +16,4 @@ namespace VecSimFactory {
 VecSimIndex *NewIndex(const VecSimParams *params);
 size_t EstimateInitialSize(const VecSimParams *params);
 size_t EstimateElementSize(const VecSimParams *params);
-size_t EstimateDiskBackendElementSize(const VecSimParams *params);
-size_t EstimateDiskResizeElementSize(const VecSimParams *params);
 }; // namespace VecSimFactory
