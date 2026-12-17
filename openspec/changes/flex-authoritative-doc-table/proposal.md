@@ -4,4 +4,4 @@ Flex can pay for a SpeedB metadata lookup for each matching document. Queries ca
 
 ## Surface
 
-Add a per-index Flex option, `DOCTABLE RAM_SLIM`, to retain those fields in Search memory. The existing disk layout remains the default. Only a compatible backend may create or restore an opted-in index.
+New Flex indexes use `RAM_SLIM` by default when the backend supports resident metadata. Callers can choose `DOCTABLE DISK` to keep the existing disk layout or request `DOCTABLE RAM_SLIM` explicitly. Existing indexes retain their saved placement.

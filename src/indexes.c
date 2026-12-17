@@ -103,8 +103,8 @@ static void quiesceSpecIfWindowOpen(IndexSpec *sp) {
 // Entry point for FT.CREATE: enforce the registry preconditions (name
 // uniqueness, index-count limit), build the spec via the IndexSpec core, publish
 // it into the global registry, and schedule its initial scan.
-IndexSpec *Indexes_CreateNewSpec(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
-                             QueryError *status) {
+IndexSpec *Indexes_CreateNewSpecEx(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
+                                   bool *defaultedToRamSlim, QueryError *status) {
   size_t rawSpecNameLen = 0;
   const char *rawSpecName = RedisModule_StringPtrLen(argv[1], &rawSpecNameLen);
   // Index lookups take the name as a C string, so a name holding a NUL could never be reached.
@@ -124,7 +124,7 @@ IndexSpec *Indexes_CreateNewSpec(RedisModuleCtx *ctx, RedisModuleString **argv, 
     return NULL;
   }
 
-  IndexSpec *sp = IndexSpec_CreateNew(ctx, argv, argc, status);
+  IndexSpec *sp = IndexSpec_CreateNew(ctx, argv, argc, defaultedToRamSlim, status);
   if (sp == NULL) {
     return NULL;
   }

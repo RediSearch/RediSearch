@@ -1,4 +1,5 @@
-- [ ] Add the option and mode encoding with capability checks.
+- [x] Add the option and mode encoding with capability checks.
+- [x] Default compatible Flex creates to `RAM_SLIM` and preserve placement on replay.
 - [ ] Pair the option with the Enterprise storage and SST lifecycle.
 - [ ] Route key-independent counts and scoring through resident metadata.
 - [ ] Qualify late key resolution with stable result identity.
