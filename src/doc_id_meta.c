@@ -60,8 +60,36 @@ static void docIdMetaEntryFree(void *privdata, void *entry) {
 // dictTypeUint64 keyed by specId, owning its DocIdMetaEntry values. Filled in by DocIdMeta_Init.
 static dictType docIdMetaDictType;
 
-static dict *docIdMetaDictCreate(void) {
-  return dictCreate(&docIdMetaDictType, NULL);
+// The dict's privdata holds the key's import tag (disk_asm_import_window.h), 0 for none. The
+// dict type's callbacks ignore privdata, so the tag costs no memory.
+static dict *docIdMetaDictCreate(uint64_t tag) {
+  return dictCreate(&docIdMetaDictType, (void *)(uintptr_t)tag);
+}
+
+static uint64_t docIdMetaTag(const dict *specIdToEntry) {
+  return (uint64_t)(uintptr_t)specIdToEntry->privdata;
+}
+
+// Whether `specIdToEntry`, on the key named `keyName`, is the source's metadata of an import
+// search is still rebuilding the key's slot for. Every DocIdMeta read treats it as absent, and
+// the unlink deletes nothing by it.
+static bool docIdMetaIsForeign(const dict *specIdToEntry, const RedisModuleString *keyName) {
+  uint64_t tag = DiskASM_RebuildTagOfKey(keyName);
+  return tag != 0 && docIdMetaTag(specIdToEntry) != tag;
+}
+
+// The key's dict, or NULL when it has none or it is foreign (docIdMetaIsForeign).
+static dict *docIdMetaLocalDict(RedisModuleKey *key) {
+  uint64_t meta = 0;
+  if (RedisModule_GetKeyMeta(docIdKeyMetaClassId, key, &meta) != REDISMODULE_OK || meta == 0) {
+    return NULL;
+  }
+  dict *specIdToEntry = (dict *)meta;
+  if (DiskASM_RebuildSlots_numSlots_g != 0 &&
+      docIdMetaIsForeign(specIdToEntry, RedisModule_GetKeyNameFromModuleKey(key))) {
+    return NULL;
+  }
+  return specIdToEntry;
 }
 
 // Insert or overwrite the entry for `specId`.
@@ -100,8 +128,9 @@ static inline bool isSpecValid(uint64_t specId) {
 
 // The meta value stored on a key is a `dict*` (specId -> DocIdMetaEntry*) cast to `uint64_t`.
 // Version 1 persisted (specId, docId) pairs; version 2 appends the document length so that
-// replace and delete need no doc-table read. docIdMetaRDBLoad accepts both.
-#define DOCID_META_VERSION 2
+// replace and delete need no doc-table read; version 3 leads with the import tag.
+// docIdMetaRDBLoad accepts all three.
+#define DOCID_META_VERSION 3
 #define KEY_OPEN_META_SET_FLAGS \
   (REDISMODULE_READ | REDISMODULE_WRITE | REDISMODULE_OPEN_KEY_NOEFFECTS)
 // ACCESS_TRIMMED: after a slot migration the source keeps serving the moved slots' docs to
@@ -145,10 +174,12 @@ static void docIdMetaUnlink(RedisModuleKeyOptCtx *ctx, uint64_t *meta) {
   // here, so it deletes none. Its metadata is freed with it, so nothing is left to invalidate.
   // See disk_asm_import_window.h.
   const RedisModuleString *keyName = ctx ? RedisModule_GetKeyNameFromOptCtx(ctx) : NULL;
-  if (SearchDisk_IsEnabled() && DiskASM_IsKeyBeingImported(keyName)) {
-    RS_LOG_ASSERT(!DiskASM_ImportRebuild_IsRebuildingKey(keyName),
-                  "ASM import: a delete reached a slot being rebuilt");
-    return;
+  if (SearchDisk_IsEnabled()) {
+    RS_LOG_ASSERT(!DiskASM_ImportRebuild_IsGatedKey(keyName),
+                  "ASM import: a delete reached a slot the import gate holds");
+    if (DiskASM_IsKeyBeingImported(keyName) || docIdMetaIsForeign(specIdToEntry, keyName)) {
+      return;
+    }
   }
 
   dictIterator *iter = dictGetIterator(specIdToEntry);
@@ -262,8 +293,17 @@ static int docIdMetaRDBLoad(RedisModuleIO *rdb, uint64_t *meta, int encver) {
   // marker right after this callback returns and expects the stream to be
   // positioned at it. Discarding the parsed entries is fine; skipping the
   // reads would desynchronize the stream and fail the EOF check.
-  dict *specIdToEntry = forgetDocIDMetadata ? NULL : docIdMetaDictCreate();
+  dict *specIdToEntry = NULL;
   size_t numEntries;
+
+  // Version 3 records the import tag first.
+  uint64_t tag = 0;
+  if (encver >= 3) {
+    tag = LoadUnsigned_IOError(rdb, goto cleanup);
+  }
+  if (!forgetDocIDMetadata) {
+    specIdToEntry = docIdMetaDictCreate(tag);
+  }
 
   // Load the number of entries
   numEntries = LoadUnsigned_IOError(rdb, goto cleanup);
@@ -341,7 +381,8 @@ static void docIdMetaRDBSave(RedisModuleIO *rdb, void *value, uint64_t *meta) {
   }
   dictReleaseIterator(iter);
 
-  // Save entry count. Version is handled by encver in the KeyMeta API.
+  // Version is handled by encver in the KeyMeta API.
+  RedisModule_SaveUnsigned(rdb, docIdMetaTag(specIdToEntry));
   RedisModule_SaveUnsigned(rdb, validEntries);
 
   if (validEntries == 0) {
@@ -412,11 +453,22 @@ int DocIdMeta_SetWithOpenKey(RedisModuleKey *key, uint64_t specId, uint64_t docI
                              uint32_t docLen) {
   RS_ASSERT(docId != DOCID_META_INVALID);
   uint64_t meta = 0;
+  if (RedisModule_GetKeyMeta(docIdKeyMetaClassId, key, &meta) != REDISMODULE_OK) {
+    meta = 0;
+  }
+  const RedisModuleString *keyName =
+      DiskASM_RebuildSlots_numSlots_g != 0 ? RedisModule_GetKeyNameFromModuleKey(key) : NULL;
+  if (meta != 0 && docIdMetaIsForeign((dict *)meta, keyName)) {
+    // The source's entries name no document here: drop them, without deleting anything by them.
+    int rc = DocIdMeta_ClearWithOpenKey(key);
+    if (rc != REDISMODULE_OK) {
+      return rc;
+    }
+    meta = 0;
+  }
 
-  if (RedisModule_GetKeyMeta(docIdKeyMetaClassId, key, &meta) != REDISMODULE_OK || meta == 0) {
-    // Create new dict for this key's metadata
-    dict *d = docIdMetaDictCreate();
-
+  if (meta == 0) {
+    dict *d = docIdMetaDictCreate(DiskASM_RebuildTagOfKey(keyName));
     int result = RedisModule_SetKeyMeta(docIdKeyMetaClassId, key, (uint64_t)d);
     if (result != REDISMODULE_OK) {
       RedisModule_Log(RSDummyContext, "warning",
@@ -432,13 +484,21 @@ int DocIdMeta_SetWithOpenKey(RedisModuleKey *key, uint64_t specId, uint64_t docI
   return docIdMetaMarkChanged(key, meta);
 }
 
-// The live entry for `specId` on an already-open key, or NULL when there is none.
-static const DocIdMetaEntry *docIdMetaFindWithOpenKey(RedisModuleKey *key, uint64_t specId) {
+bool DocIdMeta_HasTagWithOpenKey(RedisModuleKey *key, uint64_t tag) {
   uint64_t meta = 0;
   if (RedisModule_GetKeyMeta(docIdKeyMetaClassId, key, &meta) != REDISMODULE_OK || meta == 0) {
+    return false;
+  }
+  return docIdMetaTag((dict *)meta) == tag;
+}
+
+// The live entry for `specId` on an already-open key, or NULL when there is none.
+static const DocIdMetaEntry *docIdMetaFindWithOpenKey(RedisModuleKey *key, uint64_t specId) {
+  dict *specIdToEntry = docIdMetaLocalDict(key);
+  if (!specIdToEntry) {
     return NULL;
   }
-  const dictEntry *de = dictFind((dict *)meta, SPECID_TO_KEY(specId));
+  const dictEntry *de = dictFind(specIdToEntry, SPECID_TO_KEY(specId));
   if (!de) {
     return NULL;
   }
@@ -472,14 +532,11 @@ int DocIdMeta_GetEntryWithOpenKey(RedisModuleKey *key, uint64_t specId, uint64_t
 // must have opened it with read+write access. The name-based DocIdMeta_Delete
 // delegates here.
 int DocIdMeta_DeleteWithOpenKey(RedisModuleKey *key, uint64_t specId) {
-  uint64_t meta = 0;
-  if (RedisModule_GetKeyMeta(docIdKeyMetaClassId, key, &meta) != REDISMODULE_OK) {
+  dict *specIdToEntry = docIdMetaLocalDict(key);
+  if (!specIdToEntry) {
     return REDISMODULE_ERR;
   }
-  if (meta == 0) {
-    return REDISMODULE_ERR;
-  }
-  dict *specIdToEntry = (dict *)meta;
+  uint64_t meta = (uint64_t)specIdToEntry;
   static_assert(DICT_OK == REDISMODULE_OK);
   static_assert(DICT_ERR == REDISMODULE_ERR);
   int rc = dictDelete(specIdToEntry, SPECID_TO_KEY(specId));
