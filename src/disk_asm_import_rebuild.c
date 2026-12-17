@@ -115,15 +115,21 @@ static void importFree(DiskASMImport *imp) {
   rm_free(imp);
 }
 
-// Flex ends the attempt with IMPORT_FAILED and does not retry it.
+// Flex ends the attempt with IMPORT_FAILED and does not retry it. It can do so before the call
+// returns, and IMPORT_FAILED then frees `imp`: the request is recorded first, and `imp` is touched
+// again only when the call failed.
 static void abortAttempt(DiskASMImport *imp, const char *error) {
+  imp->stats.abortRequested = true;
   if (RedisModule_ClusterAbortSlotMigration(RSDummyContext, imp->taskId, error) == REDISMODULE_OK) {
-    imp->stats.abortRequested = true;
     return;
   }
-  // EALREADY: an abort is already scheduled. ENOENT: the attempt is gone, and its IMPORT_FAILED
-  // ends this import.
-  if (errno == EALREADY || errno == ENOENT) {
+  // EALREADY: an abort is already scheduled.
+  if (errno == EALREADY) {
+    return;
+  }
+  imp->stats.abortRequested = false;
+  // ENOENT: the attempt is gone, and its IMPORT_FAILED ends this import.
+  if (errno == ENOENT) {
     return;
   }
   RedisModule_Log(RSDummyContext, "warning", "ASM import %s: aborting the import failed: %s",
