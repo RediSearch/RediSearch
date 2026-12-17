@@ -46,6 +46,11 @@ extern "C" {
  * the attempt completes, the pass may miss keys, and a second one runs once it can. A replica
  * that full-synced after its master's base was ready starts the rebuild at the overlay's end.
  *
+ * The unfinished rebuilds and the import window are saved with the dataset (ft_asmimp auxiliary
+ * data). A node that loads them treats the source's DocIdMeta as foreign again, and resumes each
+ * rebuild once the load ended and it owns the slots, since Flex replays none of the import's
+ * stage events after a load.
+ *
  * Every function runs on the main thread or under the GIL.
  */
 
@@ -56,14 +61,19 @@ void DiskASM_ImportRebuild_OnBaseReady(RedisModuleCtx *ctx,
 void DiskASM_ImportRebuild_OnOverlayEnd(RedisModuleCtx *ctx,
                                         const RedisModuleClusterSlotMigrationInfo *info);
 // Returns whether the slots stay in the import window until their trim.
-bool DiskASM_ImportRebuild_OnImportEnded(bool completed);
+bool DiskASM_ImportRebuild_OnImportEnded(const char *taskId, bool completed);
 
 // The trim of `slots` starts: a rebuild of any of them is abandoned.
 void DiskASM_ImportRebuild_OnTrimStarted(const RedisModuleSlotRangeArray *slots);
 
 // A load replaces the dataset: every rebuild is abandoned, with a full sync this replica still
-// waits to request.
+// waits to request. The load may restore unfinished rebuilds, which resume once it ended.
 void DiskASM_ImportRebuild_OnLoadingStarted(void);
+void DiskASM_ImportRebuild_OnLoadingEnded(void);
+
+// Registers the module type that saves the unfinished rebuilds and the import window with the
+// dataset, in its auxiliary data. Disk only.
+int DiskASM_ImportRebuild_RegisterType(RedisModuleCtx *ctx);
 
 #ifdef ENABLE_ASSERT
 // Whether `key`'s slot is being rebuilt behind the import gate. Flex promises that no write and
@@ -74,6 +84,9 @@ bool DiskASM_ImportRebuild_IsGatedKey(const RedisModuleString *key);
 
 // Makes the next rebuild that finishes on this node fail, as if its pass had.
 void DiskASM_ImportRebuild_FailNextRebuildForTests(void);
+
+// While held, no rebuild pass starts; the rebuilds wait.
+void DiskASM_ImportRebuild_HoldPassesForTests(bool hold);
 
 // INFO fields of the latest rebuild, active or ended.
 void DiskASM_ImportRebuild_AddInfo(RedisModuleInfoCtx *ctx);

@@ -139,6 +139,7 @@ class TestDebugCommands(object):
             'ASM_IMPORT_WINDOW',
             'ASM_SST_MODE',
             'ASM_IMPORT_FAIL_REBUILD',
+            'ASM_IMPORT_HOLD_REBUILD',
             'INDEXER_SLEEP_BEFORE_YIELD_MICROS',
             'QUERY_CONTROLLER',
             'DUMP_SCHEMA',
