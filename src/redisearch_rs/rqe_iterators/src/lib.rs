@@ -29,13 +29,15 @@ use thiserror::Error;
 use ::inverted_index::{FieldMask, NumericFilter};
 use index_result::{RSIndexResult, RawIndexResult};
 pub use query_error::QueryError;
-use query_term::RSQueryTerm;
+use query_term::{RSQueryTerm, YieldTarget};
+use query_types::scorers::BuiltInScorer;
 
 pub mod boxed;
 pub mod c2rust;
 mod composite;
 pub mod config;
 pub mod deferred;
+pub mod disk_numeric_ranges;
 pub mod empty;
 pub mod expiration_checker;
 pub mod geo_shape;
@@ -57,6 +59,7 @@ pub mod optional_reducer;
 pub mod profile;
 pub mod profile_print;
 pub mod resume_outcome;
+pub mod score_batch;
 pub mod score_bound;
 pub mod union;
 mod union_flat;
@@ -83,6 +86,7 @@ pub use inverted_index::{
     Term, TermIndexReader, build_geo_numeric_filters, build_geo_range_iterator,
     build_numeric_filter_iterator, build_term_iterator, extract_geo_unit_factor,
     free_geo_numeric_filters, new_geo_range_iterator, open_numeric_or_geo_index,
+    validate_geo_radius,
 };
 pub use metric::Metric;
 pub use metric_lazy::MetricLazy;
@@ -301,7 +305,6 @@ pub trait RQEIterator<'index>: profile_print::ProfilePrint + 'index {
     /// it knows how to bound; a composite only when every child does, since a single unbounded
     /// child makes the composed bound infinite.
     fn reports_score_bounds(&self) -> bool {
-        // TODO(MOD-21193): disk leaves report bounds from their scoring context.
         false
     }
 
@@ -373,6 +376,39 @@ pub trait RQEIterator<'index>: profile_print::ProfilePrint + 'index {
     }
 }
 
+/// What a disk term iterator is told about how the query scores the term.
+///
+/// The term's own [`RSQueryTerm`] still carries both of its IDFs; this
+/// context names the one [`scorer`](Self::scorer) applies, together with the
+/// query- and index-level inputs the scorer combines it with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TermScoringContext {
+    /// The built-in scorer ranking the query's results, or [`None`] for a
+    /// custom (extension) scorer, whose formula the disk index cannot know.
+    pub scorer: Option<BuiltInScorer>,
+    /// The term's IDF as [`scorer`](Self::scorer) applies it: [`RSQueryTerm::bm25_idf`] when
+    /// [`BuiltInScorer::uses_bm25_idf`], [`RSQueryTerm::idf`] otherwise.
+    pub idf: f64,
+    /// The weight each document the iterator yields carries.
+    pub weight: f64,
+    /// The index's average document length when the iterator was created, as
+    /// the C scorers read it ([`ffi::RSIndexStats::avgDocLen`]).
+    pub avg_doc_len: f64,
+}
+
+impl TermScoringContext {
+    /// The context for an index without score skipping, whose term iterators read only the
+    /// weight, so the scoring inputs are left unset.
+    pub const fn weight_only(weight: f64) -> Self {
+        Self {
+            scorer: None,
+            idf: 0.0,
+            weight,
+            avg_doc_len: 0.0,
+        }
+    }
+}
+
 /// Global holder for APIs to get iterators for SearchEnterprise. This allows `rqe_iterators`
 /// to get access to iterators it does not know about.
 pub static SEARCH_ENTERPRISE_ITERATORS: OnceLock<Box<dyn SearchEnterpriseIterators>> =
@@ -407,8 +443,8 @@ pub trait SearchEnterpriseIterators: Send + Sync {
     /// Iterate over all the terms in the index, loading offset data for each document.
     ///
     /// Each document in the iterator will have the term inside the given `query_term` and will
-    /// have the given weight. The iterator will also filter the results according to the given
-    /// field mask. Use this variant for phrase queries, slop constraints, or any query that needs
+    /// have the weight in `scoring`. The iterator will also filter the results according to the
+    /// given field mask. Use this variant for phrase queries, slop constraints, or any query that needs
     /// term positions.
     ///
     /// `num_docs` is the term's document count from the terms trie, reported as the iterator's
@@ -418,7 +454,7 @@ pub trait SearchEnterpriseIterators: Send + Sync {
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
         query_term: Box<RSQueryTerm>,
         field_mask: FieldMask,
-        weight: f64,
+        scoring: TermScoringContext,
         num_docs: usize,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
     ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>>;
@@ -426,8 +462,8 @@ pub trait SearchEnterpriseIterators: Send + Sync {
     /// Iterate over all the terms in the index, skipping offset data for efficiency.
     ///
     /// Each document in the iterator will have the term inside the given `query_term` and will
-    /// have the given weight. The iterator will also filter the results according to the given
-    /// field mask. Use this variant for BM25_STD queries or any query that doesn't need term
+    /// have the weight in `scoring`. The iterator will also filter the results according to the
+    /// given field mask. Use this variant for BM25_STD queries or any query that doesn't need term
     /// positions.
     ///
     /// `num_docs` is the term's document count from the terms trie, reported as the iterator's
@@ -437,19 +473,26 @@ pub trait SearchEnterpriseIterators: Send + Sync {
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
         query_term: Box<RSQueryTerm>,
         field_mask: FieldMask,
-        weight: f64,
+        scoring: TermScoringContext,
         num_docs: usize,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
     ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>>;
 
     /// Iterate over documents matching one tag value at the given field index.
     ///
+    /// `yield_target` follows the contract of `yieldRequestIdx` / `yieldTagTermValueIdx` on
+    /// `IndexDiskAPI`'s `newTagIterator` (`search_disk_api.h`): with one, every hit is a term
+    /// record carrying a query term built from `token` with it, by
+    /// [`RSQueryTerm::new_bytes_with_yield_target`].
+    ///
     /// `num_docs` is the tag's document count from the TAG trie, reported as the iterator's
     /// estimate. Construction reads no postings from disk.
+    #[expect(clippy::too_many_arguments)]
     fn new_tag_on_disk<'index>(
         &self,
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
         token: &ffi::RSToken,
+        yield_target: Option<YieldTarget>,
         field_index: FieldIndex,
         weight: f64,
         num_docs: usize,
@@ -492,4 +535,26 @@ pub trait SearchEnterpriseIterators: Send + Sync {
         field_index: ffi::t_fieldIndex,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
     ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>>;
+
+    /// Value-ordered access to the numeric index at the given field index,
+    /// restricted to `filter`, for the numeric top-k optimizer.
+    ///
+    /// Called under the spec read lock, like the other iterator constructors;
+    /// see [`DiskNumericRanges`](disk_numeric_ranges::DiskNumericRanges) for
+    /// what the provider must capture before the lock is released.
+    ///
+    /// The default reports the optimizer as unsupported, which fails the query
+    /// rather than silently scanning the whole field.
+    fn numeric_ranges_on_disk<'index>(
+        &self,
+        _index: &'index mut ffi::RedisSearchDiskIndexSpec,
+        _field_index: FieldIndex,
+        _filter: &::inverted_index::NumericFilter,
+        _view: NonNull<ffi::RedisSearchDiskQueryView>,
+    ) -> Result<
+        Box<dyn disk_numeric_ranges::DiskNumericRanges<'index> + 'index>,
+        Box<dyn std::error::Error>,
+    > {
+        Err("the numeric top-k optimizer is not supported on disk".into())
+    }
 }

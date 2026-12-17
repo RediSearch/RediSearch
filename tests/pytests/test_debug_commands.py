@@ -459,6 +459,7 @@ def testDumpHNSW(env):
         .contains("The given key does not exist in index")
 
     # Test valid scenarios - with and without specifying a specific document (dump for all if doc is not provided).
+    drain_workers(env)
     env.expect(debug_cmd(), 'DUMP_HNSW', 'temp-idx', 'v_HNSW', '_doc1').\
         equal(['Doc id', 1, ['Neighbors in level 0', 2]])
 
@@ -670,6 +671,22 @@ def testPauseOnScannedDocs(env: Env):
     # Get count of indexed documents
     docs_in_index = env.cmd('FT.SEARCH', 'idx2', '*')[0]
     env.assertEqual(docs_in_index, num_docs)
+
+@skip(cluster=True)
+def testEnableDebugAfterScanQueued(env: Env):
+    """Enabling debug mode must not turn a queued normal scanner into a debug scanner."""
+    env.expect('HSET', 'doc', 'name', 'hello').equal(1)
+    # EXEC holds the GIL until debug mode is enabled, after the normal scanner is allocated.
+    env.expect('MULTI').ok()
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'name', 'TEXT').equal('QUEUED')
+    env.expect(bgScanCommand(), 'SET_PAUSE_BEFORE_SCAN', 'true').equal('QUEUED')
+    try:
+        env.expect('EXEC').equal(['OK', 'OK'])
+        waitForIndex(env, 'idx')
+        env.expect('FT.SEARCH', 'idx', 'hello', 'NOCONTENT').equal([1, 'doc'])
+    finally:
+        env.cmd(bgScanCommand(), 'SET_PAUSE_BEFORE_SCAN', 'false')
+
 
 @skip(cluster=True)
 def testPauseBeforeScan(env: Env):

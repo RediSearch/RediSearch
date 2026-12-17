@@ -116,6 +116,8 @@ def test_raw_ratio_reports_the_memory_api(env):
     memory_pressure(env, 'RATIO', '5')
     raw_ratio = memory_pressure(env, 'STATUS')[-1]
     memory_pressure(env, 'RESET')
+    if REQUIRE_MEMORY_API:
+        env.assertIsNotNone(raw_ratio, message='Redis does not export the memory API')
     if raw_ratio is None:
         return
     max_memory = env.cmd('CONFIG', 'GET', 'maxmemory')[1]

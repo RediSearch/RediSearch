@@ -13,6 +13,7 @@
 extern "C" {
 #include "indexes.h"
 #include "search_disk.h"
+#include "search_disk_api.h"
 extern RedisSearchDiskAPI *disk;
 extern RedisSearchDisk *disk_db;
 extern bool isFlex;
@@ -58,7 +59,6 @@ class SSTFinishReplicationTestBase : public ::testing::Test {
     activations.clear();
     trimRestores.clear();
     RSGlobalConfig.gcConfigParams.enableGC = false;
-    api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t, size_t) { return true; };
     api.basic.openIndexSpecWithRdbState =
         [](RedisModuleCtx *, RedisSearchDisk *, const HiddenString *, const char *, size_t,
            uint64_t, DocumentType, RedisSearchDiskRdbState *, IndexFlags, const SearchDiskField *, size_t,

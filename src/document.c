@@ -10,6 +10,7 @@
 #include <inttypes.h>
 #include <stdbool.h>
 
+#include "byte_offsets_ffi.h"
 #include "value_ffi.h"
 #include "document.h"
 #include "rlookup_ffi.h"
@@ -36,7 +37,6 @@
 #include "config.h"
 #include "doc_table.h"
 #include "geo_ffi.h"
-#include "geo_index.h"
 #include "geometry/geometry_types.h"
 #include "geometry_index.h"
 #include "info/index_error.h"
@@ -146,9 +146,8 @@ static int AddDocumentCtx_SetDocument(RSAddDocumentCtx *aCtx, IndexSpec *sp) {
       (sp->flags & Index_StoreByteOffsets)) {
     if (!aCtx->byteOffsets) {
       aCtx->byteOffsets = NewByteOffsets();
-      ByteOffsetWriter_Init(&aCtx->offsetsWriter);
+      aCtx->offsetsWriter = NewVarintVectorWriter(16);
     }
-    RSByteOffsets_ReserveFields(aCtx->byteOffsets, numTextIndexable);
   }
   return 0;
 }
@@ -180,6 +179,7 @@ RSAddDocumentCtx *NewAddDocumentCtx(IndexSpec *sp, Document *doc, QueryError *st
   aCtx->spec = sp;
   aCtx->disk.batch = NULL;
   aCtx->oldDocId = 0;
+  aCtx->preprocessFailedField = RS_INVALID_FIELD_INDEX;
   aCtx->disk.oldDocLen = 0;
   aCtx->disk.docLen = 0;
   aCtx->disk.openKey = NULL;
@@ -241,16 +241,6 @@ void AddDocumentCtx_Finish(RSAddDocumentCtx *aCtx) {
 // How many bytes in a document to warrant it being tokenized in a separate thread
 #define SELF_EXEC_THRESHOLD 1024
 
-void AddDocumentCtx_Submit(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx, uint32_t options) {
-  aCtx->options = options;
-
-  // We actually modify (!) the strings in the document, so we always require
-  // ownership
-  Document_MakeStringsOwner(aCtx->doc);
-  aCtx->sctx = sctx;
-  Document_AddToIndexes(aCtx, sctx);
-}
-
 void AddDocumentCtx_Free(RSAddDocumentCtx *aCtx) {
   // Free preprocessed data; this is the only reliable place to do it.
   for (size_t ii = 0; ii < aCtx->doc->numFields; ++ii) {
@@ -283,7 +273,7 @@ void AddDocumentCtx_Free(RSAddDocumentCtx *aCtx) {
   }
 
   if (aCtx->byteOffsets) {
-    RSByteOffsets_Free(aCtx->byteOffsets);
+    RSByteOffsetsBuilder_Free(aCtx->byteOffsets);
     aCtx->byteOffsets = NULL;
   }
 
@@ -293,7 +283,10 @@ void AddDocumentCtx_Free(RSAddDocumentCtx *aCtx) {
     aCtx->tokenizer = NULL;
   }
 
-  ByteOffsetWriter_Cleanup(&aCtx->offsetsWriter);
+  if (aCtx->offsetsWriter) {
+    VVW_Free(aCtx->offsetsWriter);
+    aCtx->offsetsWriter = NULL;
+  }
   QueryError_ClearError(&aCtx->status);
 
   // Disk-mode: the batch handle stays alive across commit/abort and is owned
@@ -311,8 +304,8 @@ void AddDocumentCtx_Free(RSAddDocumentCtx *aCtx) {
  * Write the byte offset of the token to the byte offset writer. This is used for highlighting.
  */
 static void writeByteOffsets(ForwardIndexTokenizerCtx *tokCtx, const Token *tokInfo) {
-  if (tokCtx->allOffsets && tokCtx->allOffsets->vw) {
-    VVW_Write(tokCtx->allOffsets->vw, tokInfo->raw - tokCtx->doc);
+  if (tokCtx->allOffsets) {
+    VVW_Write(tokCtx->allOffsets, tokInfo->raw - tokCtx->doc);
   }
 }
 
@@ -380,19 +373,10 @@ FIELD_PREPROCESSOR(fulltextPreprocessor) {
 
   if (FieldSpec_IsIndexable(fs)) {
     ForwardIndexTokenizerCtx tokCtx;
-    ByteOffsetWriter *curOffsetWriter = NULL;
-    RSByteOffsetField *curOffsetField = NULL;
-    uint32_t offsetsBefore = 0;
-    if (aCtx->byteOffsets) {
-      curOffsetField = RSByteOffsets_AddField(aCtx->byteOffsets, fs->ftId, aCtx->totalTokens + 1);
-      offsetsBefore = ByteOffsetWriter_Count(&aCtx->offsetsWriter);
-      // A multi-value field's byte offsets are relative to each value's own string, and its
-      // positions can have gaps (see multiTextOffsetDelta below) RSByteOffsetIterator cannot
-      // step over, so such a field stores no offsets even when MULTI_TEXT_SLOP is 0 or 1.
-      if (valueCount == 1) {
-        curOffsetWriter = &aCtx->offsetsWriter;
-      }
-    }
+    const uint32_t firstOffsetPos = aCtx->totalTokens + 1;
+    const uint32_t offsetsBefore = aCtx->byteOffsets ? VVW_GetCount(aCtx->offsetsWriter) : 0;
+    // Each value has its own byte offsets, and the cursor cannot step over token position gaps.
+    VarintVectorWriter *curOffsetWriter = valueCount == 1 ? aCtx->offsetsWriter : NULL;
 
     uint32_t options = TOKENIZE_DEFAULT_OPTIONS;
     if (FieldSpec_IsNoStem(fs)) {
@@ -435,21 +419,18 @@ FIELD_PREPROCESSOR(fulltextPreprocessor) {
           tok.allocatedTok = NULL;
         }
       }
-      uint32_t lastTokPos = aCtx->tokenizer->ctx.lastOffset;
-
-      if (curOffsetWriter) {
-        curOffsetField->lastTokPos = lastTokPos;
-      }
-      aCtx->totalTokens = lastTokPos;
+      aCtx->totalTokens = aCtx->tokenizer->ctx.lastOffset;
       Token_Destroy(&tok);
 
       aCtx->tokenizer->ctx.lastOffset += multiTextOffsetDelta;
     }
     // Decrease the last increment
     aCtx->tokenizer->ctx.lastOffset -= multiTextOffsetDelta;
-    // Enforce the RSByteOffsetField offset-range contract.
-    RS_ASSERT(!curOffsetField || ByteOffsetWriter_Count(&aCtx->offsetsWriter) - offsetsBefore ==
-                                     curOffsetField->lastTokPos - curOffsetField->firstTokPos + 1);
+    if (aCtx->byteOffsets) {
+      const uint32_t count = (uint32_t)VVW_GetCount(aCtx->offsetsWriter) - offsetsBefore;
+      RS_ASSERT(count == (curOffsetWriter ? aCtx->totalTokens - firstOffsetPos + 1 : 0));
+      RSByteOffsets_AddField(aCtx->byteOffsets, fs->ftId, firstOffsetPos, count);
+    }
   }
 
   return 0;
@@ -981,10 +962,19 @@ void IndexerBulkApply(RSAddDocumentCtx *aCtx, const DocumentField *field,
   }
 }
 
-int Document_AddToIndexes(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
-  Document *doc = aCtx->doc;
-  int ourRv = REDISMODULE_OK;
+void AddDocumentCtx_Preprocess(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx, uint32_t options) {
+#ifdef ENABLE_ASSERT
+  // Preprocessing exists to run outside the spec lock; see the declaration.
+  IndexSpec_AssertLockNotHeld();
+#endif
+  aCtx->options = options;
 
+  // We actually modify (!) the strings in the document, so we always require
+  // ownership
+  Document_MakeStringsOwner(aCtx->doc);
+  aCtx->sctx = sctx;
+
+  Document *doc = aCtx->doc;
   for (size_t i = 0; i < doc->numFields; i++) {
     const FieldSpec *fs = aCtx->fspecs + i;
     DocumentField *ff = doc->fields + i;
@@ -997,10 +987,9 @@ int Document_AddToIndexes(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
 
       PreprocessorFunc pp = preprocessorMap[ii];
       if (pp(aCtx, sctx, ff, fs, fdata, &aCtx->status) != 0) {
-        IndexError_AddQueryError(&aCtx->spec->stats.indexError, &aCtx->status, doc->docKey);
-        FieldSpec_AddQueryError(&aCtx->spec->fields[fs->index], &aCtx->status, doc->docKey);
-        ourRv = REDISMODULE_ERR;
-        goto cleanup;
+        // The error is recorded on the spec by AddDocumentCtx_Submit, under the write lock.
+        aCtx->preprocessFailedField = fs->index;
+        return;
       }
       if (!(fs->options & FieldSpec_Dynamic)) {
         // Non-dynamic fields are only indexed as a single type.
@@ -1009,24 +998,32 @@ int Document_AddToIndexes(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
       }
     }
   }
+}
 
-  if (IndexDocument(aCtx) != 0) {
-    ourRv = REDISMODULE_ERR;
-    goto cleanup;
+void AddDocumentCtx_Submit(RSAddDocumentCtx *aCtx) {
+#ifdef ENABLE_ASSERT
+  RS_LOG_ASSERT(aCtx->sctx, "AddDocumentCtx_Preprocess must run before AddDocumentCtx_Submit");
+  RS_LOG_ASSERT(IndexSpec_IsLocked(aCtx->spec) && !IndexSpec_IsReadLocked(aCtx->spec),
+                "AddDocumentCtx_Submit requires the spec write lock");
+#endif
+  Document *doc = aCtx->doc;
+
+  if (aCtx->preprocessFailedField != RS_INVALID_FIELD_INDEX) {
+    IndexError_AddQueryError(&aCtx->spec->stats.indexError, &aCtx->status, doc->docKey);
+    FieldSpec_AddQueryError(&aCtx->spec->fields[aCtx->preprocessFailedField], &aCtx->status,
+                            doc->docKey);
+  } else if (IndexDocument(aCtx) == 0) {
+    return;
   }
 
-cleanup:
-  if (ourRv != REDISMODULE_OK) {
-    // if a document did not load properly, it is deleted
-    // to prevent mismatch of index and hash. Reuse the caller's pinned handle
-    // (set by the async scan path) so cleanup does not reopen the key by name —
-    // inside the async scan the key is not addressable by name.
-    IndexSpec_DeleteDoc_Unsafe(aCtx->spec, RSDummyContext, doc->docKey, aCtx->disk.openKey);
+  // if a document did not load properly, it is deleted
+  // to prevent mismatch of index and hash. Reuse the caller's pinned handle
+  // (set by the async scan path) so cleanup does not reopen the key by name —
+  // inside the async scan the key is not addressable by name.
+  IndexSpec_DeleteDoc_Unsafe(aCtx->spec, RSDummyContext, doc->docKey, aCtx->disk.openKey);
 
-    QueryError_SetCode(&aCtx->status, QUERY_ERROR_CODE_GENERIC);
-    AddDocumentCtx_Finish(aCtx);
-  }
-  return ourRv;
+  QueryError_SetCode(&aCtx->status, QUERY_ERROR_CODE_GENERIC);
+  AddDocumentCtx_Finish(aCtx);
 }
 
 /* Evaluate an IF expression (e.g. IF "@foo == 'bar'") against a document, by getting the properties

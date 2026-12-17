@@ -11,6 +11,7 @@
  * Reviewer threads: what they are told, how a stage's reviewers run, and the proposals they reply
  * with, which {@link confirmProposals} then tries.
  */
+import type { CheckResult } from './checks.ts';
 import type { FileRef, Finding, Measurement, Repro } from './job.ts';
 import { describePlan, type Amendment, type Plan } from './plan.ts';
 import type { Host, Profile, Stage } from './ports.ts';
@@ -82,6 +83,8 @@ interface StageReview<X extends object> {
   stat: string;
   /** What the profile asks reviewers to look at in this diff. */
   notes?: string;
+  /** Checks that failed on a slowdown an operator waived, so reviewers are not told they passed. */
+  waived?: CheckResult[];
 }
 
 const at = (r: { path: string; line?: number }) => `${r.path}${r.line ? `:${r.line}` : ''}`;
@@ -142,9 +145,10 @@ ${o.stat}
 
 These checks passed: ${checks
     .flat()
+    .filter((c) => !o.waived?.some((w) => w.command === c.command))
     .map((c) => `\`${c.command}\``)
     .join(', ')}.
-${o.notes ? `\n${o.notes}\n` : ''}
+${(o.waived ?? []).map((w) => `\`${w.command}\` failed: ${w.problem} ${w.waived!.by} waived it: ${w.waived!.reason}\n`).join('')}${o.notes ? `\n${o.notes}\n` : ''}
 Repository rules are in ${o.profile.ruleFiles}.
 
 ## The plan

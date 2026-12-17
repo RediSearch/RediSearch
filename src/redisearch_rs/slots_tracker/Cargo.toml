@@ -11,4 +11,8 @@ workspace = true
 [dependencies]
 cheadergen.workspace = true
 workspace_hack.workspace = true
+zerocopy.workspace = true
 # Add dependencies as needed
+
+[dev-dependencies]
+proptest = { workspace = true, features = ["std"] }

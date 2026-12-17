@@ -14,8 +14,9 @@ mod common;
 
 use ffi::VecSimQueryReply_Order_BY_ID;
 use rqe_iterators::{RQEIterator, RQEIteratorError};
+use rqe_iterators_test_utils::FakeMemoryPressure;
 use std::sync::atomic::{AtomicBool, Ordering};
-use vector_score_source::test_utils::{ForcedMemoryRatio, TestIndex, collect_ids, uniform_blob};
+use vector_score_source::test_utils::{TestIndex, collect_ids, uniform_blob};
 
 // Link both Rust-provided and C-provided symbols
 extern crate redisearch_rs;
@@ -35,7 +36,7 @@ fn memory_stopped(index: &TestIndex) -> bool {
 fn range_query_under_memory_pressure_stops_for_oom_then_eof() {
     let index = TestIndex::flat(100, 4);
     let query = uniform_blob(50.0, 4);
-    let _pressure = ForcedMemoryRatio::set(1.0);
+    let _pressure = FakeMemoryPressure::forced_ratio(1.0);
 
     let mut it = common::range_iterator(&index, &query, 400.0, VecSimQueryReply_Order_BY_ID, true);
     assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
@@ -48,7 +49,7 @@ fn range_query_under_memory_pressure_stops_for_oom_then_eof() {
 fn range_query_below_the_memory_limit_runs() {
     let index = TestIndex::flat(100, 4);
     let query = uniform_blob(50.0, 4);
-    let _pressure = ForcedMemoryRatio::set(0.99);
+    let _pressure = FakeMemoryPressure::forced_ratio(0.99);
 
     // Doc `i` is `[i; 4]`, so a radius of 400 around `[50; 4]` matches the ids within 10 of 50.
     let ids = collect_ids(&mut *common::range_iterator(

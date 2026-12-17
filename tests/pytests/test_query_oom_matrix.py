@@ -552,9 +552,10 @@ class Cell:
                     env.assertEqual({len(r['list']), int(r['distinct']), len(r['rows'])},
                                     {int(r['c'])}, message=('reducer payload',) + msg)
         if self.shape.kind == 'hybrid':
-            for r in got.rows:
-                score = float(r.get('__score', 'nan'))
-                env.assertTrue(math.isfinite(score), message=('hybrid score',) + msg)
+            # RLTest formats the full reply in the assertion message even on success.
+            invalid_scores = [r for r in got.rows
+                              if not math.isfinite(float(r.get('__score', 'nan')))]
+            env.assertFalse(invalid_scores, message=('non-finite hybrid scores', invalid_scores) + msg)
         if self.shape.order:
             ns = [_n_of(r) for r in got.rows]
             env.assertEqual(ns, sorted(ns, reverse=self.shape.order == 'desc'), message=msg)

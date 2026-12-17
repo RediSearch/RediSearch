@@ -19,8 +19,8 @@ mod yielded_values;
 pub use query_term::RSQueryTerm;
 
 pub use self::core::{
-    RSIndexResult, RawIndexResult, RawIndexResultBuilder, RawTermResultBuilder,
-    SuspendedIndexResult,
+    OffsetIterator, PositionedTerm, RSIndexResult, RawIndexResult, RawIndexResultBuilder,
+    RawTermResultBuilder, SuspendedIndexResult,
 };
 pub use aggregate::{
     RSAggregateResult, RSAggregateResultIter, RSBorrowedAggregateResult, RSOwnedAggregateResult,

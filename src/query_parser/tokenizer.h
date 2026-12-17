@@ -11,7 +11,6 @@
 
 #include <stdlib.h>
 #include <stdbool.h>
-#include "../tokenize.h"
 #include "query_types.h"
 #include "vecsim/vec_sim_common.h"
 #include "spec.h"

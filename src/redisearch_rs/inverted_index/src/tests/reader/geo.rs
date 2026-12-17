@@ -7,64 +7,41 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-use std::ptr;
-
-use crate::{FilterGeoReader, IndexReader, NumericFilter};
-use ffi::{GeoDistance_GEO_DISTANCE_M, GeoFilter};
+use crate::{FilterGeoReader, IndexReader, InvertedIndex, numeric::Numeric};
+use ffi::IndexFlags_Index_StoreNumeric;
+use geo::hash::{GEO_STEP_MAX, WGS84Coordinates, align_52bits, encode_wgs84};
+use geo::{DistanceUnit, RadiusFilter};
 use index_result::RSIndexResult;
 use pretty_assertions::assert_eq;
-use rqe_core::RS_INVALID_FIELD_INDEX;
 
 #[test]
 fn reading_filter_based_on_geo_filter() {
-    /// Implement this FFI call for this test
-    #[unsafe(no_mangle)]
-    pub extern "C" fn isWithinRadius(gf: *const GeoFilter, d: f64, distance: *mut f64) -> bool {
-        if d > unsafe { (*gf).radius } {
-            return false;
-        }
-
-        // Tests changing the distance value
-        unsafe { *distance /= 5.0 };
-
-        true
+    // Put the rejected record between the two matches to exercise continued reading.
+    let mut index = InvertedIndex::<Numeric>::new(IndexFlags_Index_StoreNumeric);
+    for (id, lon) in [(10, 0.00005), (11, 0.00025), (12, 0.00013)] {
+        let point = WGS84Coordinates::from_f64(lon, 0.0).unwrap();
+        let score = align_52bits(encode_wgs84(point, GEO_STEP_MAX)) as f64;
+        index
+            .add_record(&RSIndexResult::build_numeric(score).doc_id(id).build())
+            .unwrap();
     }
 
-    // Make an iterator with three records having different geo distances. The last record will be
-    // filtered out based on the geo distance.
-    let iter = vec![
-        RSIndexResult::build_numeric(5.0).doc_id(10).build(),
-        RSIndexResult::build_numeric(15.0).doc_id(11).build(),
-        RSIndexResult::build_numeric(25.0).doc_id(12).build(),
-    ];
-
-    let geo_filter = GeoFilter {
-        fieldIndex: RS_INVALID_FIELD_INDEX,
-        lat: 0.0,
-        lon: 0.0,
-        radius: 20.0,
-        unitType: GeoDistance_GEO_DISTANCE_M,
-        numericFilters: ptr::null_mut(),
-    };
-
-    let filter = NumericFilter {
-        min: 0.0,
-        max: 0.0,
-        min_inclusive: false,
-        max_inclusive: false,
-        geo_filter: &geo_filter as *const _ as *const _,
-        ascending: true,
-        ..Default::default()
-    };
-
-    let mut reader = FilterGeoReader::new(filter, iter.into_iter());
+    let filter = RadiusFilter::new(0.0, 0.0, 20.0, Some(DistanceUnit::Metres)).unwrap();
+    let mut reader = FilterGeoReader::new(filter, index.reader());
     let mut result = RSIndexResult::build_numeric(0.0).build();
 
-    let found = reader.next_record(&mut result).unwrap();
-    assert!(found);
-    assert_eq!(result, RSIndexResult::build_numeric(1.0).doc_id(10).build());
-
-    let found = reader.next_record(&mut result).unwrap();
-    assert!(found);
-    assert_eq!(result, RSIndexResult::build_numeric(3.0).doc_id(11).build());
+    for (id, metres) in [(10, 5.6), (12, 14.5)] {
+        assert!(reader.next_record(&mut result).unwrap());
+        assert_eq!(result.doc_id, id);
+        let distance = result.as_numeric().unwrap();
+        assert!(
+            (distance - metres).abs() < 0.5,
+            "expected {metres} m, got {distance} m"
+        );
+    }
+    assert!(!reader.next_record(&mut result).unwrap());
+    reader.reset();
+    assert!(reader.seek_record(11, &mut result).unwrap());
+    assert_eq!(result.doc_id, 12, "seek must skip the out-of-radius hit");
+    assert!(!reader.seek_record(13, &mut result).unwrap());
 }

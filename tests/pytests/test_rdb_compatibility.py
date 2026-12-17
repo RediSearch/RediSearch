@@ -142,6 +142,7 @@ def testRDBCompatibility_vecsim():
           'M', 16,
           'ef_construction', 200,
           'ef_runtime', 10,
+          'alpha', '1',
         ], [
           'identifier', 'flat_vec',
           'attribute', 'flat_vec',

@@ -12,10 +12,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { git, gitVcs } from '../git.ts';
-import { engine } from '../engine.ts';
+import { engine, type Blocker } from '../engine.ts';
 import { evidenceFor, hash, isAdmitted, type State } from '../job.ts';
 import { measureSize } from '../size.ts';
 import type { Host, Profile } from '../ports.ts';
+import type { Plan } from '../plan.ts';
 import { fakeForge, fakeHost, plan, profile } from './fakes.ts';
 
 const WORKER = 'T-worker';
@@ -27,6 +28,8 @@ async function setup(
   planned: typeof plan = plan,
   reviewers: Profile['reviewers'] = profile.reviewers,
   stages = profile.stages,
+  checkPlan?: Profile['checkPlan'],
+  extra: Partial<Profile> = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), 'engine-'));
   const dir = await mkdtemp(join(tmpdir(), 'engine-state-'));
@@ -46,9 +49,15 @@ async function setup(
   await commit({ README: 'r\n', 'module.c': 'int x;', 'module.h': 'extern int x;' });
   // The work goes on a branch of its own, so `main` stays the base the first stage diffs against.
   await sh(['checkout', '-q', '-b', 'work']);
-  const { forge, published, linked, feedback, remotes } = fakeForge();
+  const { forge, published, linked, feedback, remotes, pulls } = fakeForge();
   const port = engine({
-    ...{ root, dir, profile: { ...profile, stages, judges, reviewers }, host, vcs: gitVcs(root) },
+    ...{
+      root,
+      dir,
+      profile: { ...profile, stages, judges, reviewers, checkPlan, ...extra },
+      host,
+      vcs: gitVcs(root),
+    },
     forge: () => forge,
     log: () => {},
     disposed: new AbortController().signal,
@@ -63,7 +72,23 @@ async function setup(
     await writeFile(file, JSON.stringify(saved));
   };
   await run('plan', { plan: planned });
-  return { port, run, commit, state, edit, published, linked, forge, feedback, remotes, root };
+  return {
+    ...{ port, run, commit, state, edit, published, linked, forge, feedback, remotes, pulls },
+    root,
+  };
+}
+
+type Port = Awaited<ReturnType<typeof setup>>['port'];
+
+/** The blockers of `kind` an operator may waive now. */
+const waivable = async (port: Port, kind: Blocker['kind']) =>
+  (await port.blockers()).filter((b) => b.kind === kind);
+
+/** Waives the blockers of `kind` an operator may waive now, matching `title` if given. */
+async function waive(port: Port, kind: Blocker['kind'], title = /./, reason = 'Accepted.') {
+  const chosen = (await waivable(port, kind)).filter((b) => title.test(b.title));
+  assert.ok(chosen.length, `no ${kind} blocker matches ${title}`);
+  await port.waive(chosen, reason, 'op@example.com');
 }
 
 test('size spans stages, cannot be reset by amendments, and never prevents admission', async () => {
@@ -98,6 +123,23 @@ test('size spans stages, cannot be reset by amendments, and never prevents admis
   assert.match(separate.published[0].body, /Over budget — human size review required/);
   assert.equal(notices.length, 1);
   assert.equal((await separate.state()).job.used, 1);
+});
+
+test('an operator size grant quiets pressure and lifts the over-budget mark', async () => {
+  const { port, run, commit, state, published } = await setup();
+  const far = await commit({ 'a/t.txt': `pins\n${'x\n'.repeat(2000)}` });
+  assert.match(await run('claim', { stage: 'a', revision: far }), /a human needs/);
+  assert.match(published.at(-1)!.body, /Over budget/);
+  assert.match((await port.sizeSummary())!, /grew the port by \d+ tokens: far/);
+  assert.equal(await port.grantSize(2000, 'op@example.com'), true);
+  assert.deepEqual(
+    (await state()).job.sizeGrants.map(({ tokens, by }) => ({ tokens, by })),
+    [{ tokens: 2000, by: 'op@example.com' }],
+  );
+  assert.match((await port.sizeSummary())!, /: quiet\..*2000 were granted in 1 grant\./s);
+  const result = await run('claim', { stage: 'a', revision: far });
+  assert.doesNotMatch(result, /getting pretty big|too much|a human needs/);
+  assert.doesNotMatch(published.at(-1)!.body, /Over budget/);
 });
 
 test('rebasing a reviewed port excludes upstream growth without resetting its allowance', async () => {
@@ -177,6 +219,473 @@ test('reviewed stages cannot grow tokens, even in tests or on the same physical 
   assert.equal((await state()).job.used, 2);
 });
 
+test('an operator waiver lets one refused revision past the floor, then bounds later fixes', async () => {
+  const { host, sent } = fakeHost();
+  const { port, run, commit, published } = await setup(host);
+  const a = await commit({ 'a/t.txt': 'pins', 'a/lib.rs': 'fn a() { 1 }' });
+  await run('claim', { stage: 'a', revision: a });
+  assert.deepEqual(await waivable(port, 'floor'), []);
+  const grows = await commit({ 'a/lib.rs': 'fn a() { 1 + 2 }' });
+  await assert.rejects(run('claim', { stage: 'a', revision: grows }), /this fix adds code/);
+  const [refusal] = await waivable(port, 'floor');
+  assert.deepEqual([refusal.stage, refusal.candidate], ['a', grows]);
+  assert.match(refusal.title, /grows the reviewed stage to \d+ tokens, past its floor of \d+/);
+
+  // Like every waiver, it needs a reason.
+  await assert.rejects(port.waive([refusal], ' ', 'op@example.com'), /needs the reason/);
+  await port.waive([refusal], 'The owner accepts it.', 'op@example.com');
+  assert.deepEqual(await waivable(port, 'floor'), []);
+  assert.deepEqual(sent.at(-1), {
+    thread: WORKER,
+    message: `[port] op@example.com waived (The owner accepts it.):\n- a at ${grows.slice(0, 10)}: the growth floor\n\nClaim each revision again. Every other gate, check and review still runs; each waiver covers only its revision.`,
+  });
+  assert.match(await run('claim', { stage: 'a', revision: grows }), /Stage a admitted/);
+  assert.match(published.at(-1)!.body, /Growth floor waived.*The owner accepts it/);
+  // The waived revision's size is the new floor, for every later revision.
+  const larger = await commit({ 'a/lib.rs': 'fn a() { 1 + 2 + 3 }' });
+  await assert.rejects(run('claim', { stage: 'a', revision: larger }), /this fix adds code/);
+  const same = await commit({ 'a/lib.rs': 'fn a() { 2 + 1 }' });
+  assert.match(await run('claim', { stage: 'a', revision: same }), /Stage a admitted/);
+});
+
+/**
+ * A port whose house rule refuses an added allocator and whose own gate refuses a Miri exclusion
+ * with no explanation beside it, as RediSearch's do.
+ */
+async function gated() {
+  const fake = fakeHost();
+  const extra: Partial<Profile> = {
+    rules: [
+      {
+        applies: (path) => path.endsWith('.rs'),
+        count: (text) => text.split('#[global_allocator]').length - 1,
+        message: 'adds an allocator',
+      },
+    ],
+    checkClaim: async ({ files }) =>
+      files
+        .filter((f) => f.added.some((l) => l.includes('cfg(miri)')))
+        .map((f) => `${f.path} excludes code under Miri with no explanation`),
+  };
+  const all = await setup(fake.host, {}, plan, profile.reviewers, profile.stages, undefined, extra);
+  return { ...fake, ...all };
+}
+
+test('an operator waives the gate problems a claim was refused for, at that revision only', async () => {
+  const { port, run, commit, state, published, started, sent } = await gated();
+  const refused = await commit({
+    'a/t.txt': 'pins\n',
+    'a/mock.rs': '#[global_allocator]\n',
+    'a/alloc.rs': '#[cfg(miri)]\n',
+  });
+  const error = await run('claim', { stage: 'a', revision: refused }).then(
+    () => assert.fail('the gates let it through'),
+    (e: Error) => e.message,
+  );
+  assert.match(error, /a\/mock.rs adds an allocator/);
+  assert.match(error, /report which, and who approved it, with port_blocked/);
+  assert.match(error, /Only an operator can waive a gate.*port: Waive a blocker/);
+  assert.equal((await state()).job.used, 0);
+  const refusal = await waivable(port, 'gate');
+  assert.deepEqual(
+    refusal.map((b) => b.kind === 'gate' && [b.candidate, b.problem]),
+    [
+      [refused, 'a/mock.rs adds an allocator'],
+      [refused, 'a/alloc.rs excludes code under Miri with no explanation'],
+    ],
+  );
+
+  // Nothing outside the refusal, and nothing without a reason, can be waived.
+  const invented = { ...refusal[0], problem: 'a/t.txt adds an allocator', title: 'a/t.txt' };
+  await assert.rejects(
+    port.waive([invented], 'ok', 'op@example.com'),
+    /Only a current blocker can be waived, not: a\/t.txt/,
+  );
+  await assert.rejects(port.waive([refusal[0]], ' ', 'op@example.com'), /needs the reason/);
+  assert.deepEqual((await state()).job.gateWaivers, []);
+
+  // Waiving one problem leaves the other blocking.
+  const reason = 'The owner approved the test allocator.';
+  await port.waive([refusal[0]], reason, 'op@example.com');
+  assert.match(
+    sent.at(-1)!.message,
+    /op@example.com waived \(The owner.*\n- a at .*adds an alloc/s,
+  );
+  await assert.rejects(
+    run('claim', { stage: 'a', revision: refused }),
+    (e: Error) => !/mock\.rs/.test(e.message) && /a\/alloc.rs excludes code/.test(e.message),
+  );
+  assert.deepEqual(await waivable(port, 'gate'), [refusal[1]]);
+  await port.waive([refusal[1]], reason, 'op@example.com');
+  assert.deepEqual(await port.blockers(), []);
+
+  // The checks and the reviewers still run, and the reviewers and the PR are told of the waiver.
+  assert.match(await run('claim', { stage: 'a', revision: refused }), /Stage a admitted/);
+  assert.equal((await state()).job.used, 1);
+  const brief = sent.find((m) => m.thread === started[0].id)!.message;
+  assert.match(brief, /These checks passed: `echo pins`/);
+  assert.match(brief, /An operator waived these gates.*\n- a\/mock.rs adds an allocator \(op@/s);
+  assert.match(published.at(-1)!.body, /\*\*Gate waived\.\*\* a\/alloc.rs excludes code/);
+  assert.match(published.at(-1)!.body, /gate waived by op@example.com .* The owner approved/);
+
+  // A new revision with the same problems needs new waivers.
+  const next = await commit({ 'a/t.txt': 'pins again\n' });
+  await assert.rejects(run('claim', { stage: 'a', revision: next }), /adds an allocator/);
+  assert.equal((await waivable(port, 'gate'))[0].candidate, next);
+});
+
+test('an ordinary claim records no gate refusal, even from a state saved before gate waivers', async () => {
+  const { port, run, commit, edit } = await gated();
+  await edit((saved) => delete (saved.job as Partial<State['job']>).gateWaivers);
+  const clean = await commit({ 'a/t.txt': 'pins\n' });
+  assert.match(await run('claim', { stage: 'a', revision: clean }), /Stage a admitted/);
+  assert.deepEqual(await port.blockers(), []);
+});
+
+test('a gate waiver covers any gate, such as the scope or a cited test', async () => {
+  for (const [files, refusal] of [
+    [{ 'a/t.txt': 'pins\n', 'b/x.txt': 'x\n' }, /outside a\/; revert/],
+    [{ 'a/t.txt': 'gone\n' }, /a\/t.txt.*pins/],
+  ] as const) {
+    const { port, run, commit, published } = await gated();
+    const revision = await commit(files);
+    await assert.rejects(run('claim', { stage: 'a', revision }), refusal);
+    assert.equal((await waivable(port, 'gate')).length, 1);
+    await waive(port, 'gate', /./, 'Agreed with the owner.');
+    assert.match(await run('claim', { stage: 'a', revision }), /Stage a admitted/);
+    assert.match(published.at(-1)!.body, /Gate waived.*Agreed with the owner/);
+  }
+});
+
+test('waiving the scope leaves every other gate refusing what it was not waived for', async () => {
+  const { port, run, commit } = await gated();
+  const revision = await commit({ 'a/t.txt': 'pins\n', 'b/mock.rs': '#[global_allocator]\n' });
+  await assert.rejects(run('claim', { stage: 'a', revision }), /outside a\/; revert/);
+  await waive(port, 'gate', /outside a\//);
+  await assert.rejects(
+    run('claim', { stage: 'a', revision }),
+    (e: Error) => !/outside a\//.test(e.message) && /b\/mock.rs adds an allocator/.test(e.message),
+  );
+  const left = await waivable(port, 'gate');
+  assert.deepEqual(
+    left.map((b) => b.kind === 'gate' && b.problem),
+    ['b/mock.rs adds an allocator'],
+  );
+});
+
+test('one waiver clears a claim refused by both the floor and a gate', async () => {
+  const { port, run, commit, sent, published } = await gated();
+  await run('claim', { stage: 'a', revision: await commit({ 'a/t.txt': 'pins\n' }) });
+  const both = await commit({ 'a/mock.rs': '#[global_allocator]\n' });
+  await assert.rejects(
+    run('claim', { stage: 'a', revision: both }),
+    /adds an allocator.*this fix adds code/s,
+  );
+  const blockers = await port.blockers();
+  assert.deepEqual(
+    blockers.map((b) => [b.kind, b.candidate]),
+    [
+      ['gate', both],
+      ['floor', both],
+    ],
+  );
+  await port.waive(blockers, 'The owner approved both.', 'op@example.com');
+  assert.equal(sent.filter((m) => m.thread === WORKER && /waived/.test(m.message)).length, 1);
+  assert.match(await run('claim', { stage: 'a', revision: both }), /Stage a admitted/);
+  assert.match(
+    published.at(-1)!.body,
+    /Growth floor waived.*\n\n\*\*Gate waived\.\*\* a\/mock.rs/s,
+  );
+});
+
+test('a gate problem reported twice is offered once and waived once', async () => {
+  const twice = 'a/t.txt does not exist';
+  const extra: Partial<Profile> = { checkClaim: async () => [twice, twice] };
+  const { host } = fakeHost();
+  const { reviewers, stages } = profile;
+  const { port, run, commit, state } = await setup(
+    host,
+    {},
+    plan,
+    reviewers,
+    stages,
+    undefined,
+    extra,
+  );
+  const revision = await commit({ 'a/t.txt': 'pins\n' });
+  await assert.rejects(run('claim', { stage: 'a', revision }), /does not exist/);
+  const [offered, ...rest] = await port.blockers();
+  assert.deepEqual(rest, []);
+  // Both copies, as an older listing offered them, still make one waiver.
+  await port.waive([offered, offered], 'Renamed upstream.', 'op@example.com');
+  assert.equal((await state()).job.gateWaivers.length, 1);
+  assert.match(await run('claim', { stage: 'a', revision }), /Stage a admitted/);
+});
+
+/** Stage `a` with bench checks that read `files`: a log saying `slow` measures Rust 1.12x C. */
+async function benching(files = ['a/speed.txt']) {
+  const benched = structuredClone(plan);
+  for (const file of files)
+    benched.stages.a.checks.push([{ kind: 'bench', command: `cat ${file}` }]);
+  const judges: Profile['judges'] = {
+    bench: ({ log }) =>
+      log.includes('slow')
+        ? {
+            measurements: { chinese: 1.12 },
+            problem: 'is too slow compared with C: chinese 1.12x.',
+          }
+        : { measurements: { chinese: 0.9 } },
+  };
+  const fake = fakeHost();
+  return { ...fake, ...(await setup(fake.host, judges, benched)) };
+}
+
+test('a benchmark slowdown holds admission until an operator waives that revision, then the claim goes on', async () => {
+  const { port, run, commit, state, published, started, sent } = await benching();
+  const slow = await commit({ 'a/t.txt': 'pins\n', 'a/speed.txt': 'slow\n' });
+  assert.match(await run('claim', { stage: 'a', revision: slow }), /was not admitted/);
+  let saved = await state();
+  const [finding] = Object.values(saved.findings).filter((f) => f.source === 'check');
+  assert.match(finding.body, /Waive a blocker/);
+  await assert.rejects(
+    run('close', { id: finding.id, resolution: 'no-change', reason: 'macro', evidence: [] }),
+    /closes itself once it passes/,
+  );
+  assert.equal(started.length, 0);
+  assert.equal(published.length, 0);
+  // Claiming the same revision again without a waiver fails the same way.
+  assert.match(await run('claim', { stage: 'a', revision: slow }), /was not admitted/);
+  assert.equal(isAdmitted((await state()).job, 'a'), false);
+
+  const refusal = await port.blockers();
+  assert.deepEqual(refusal, [
+    {
+      ...{ kind: 'bench', stage: 'a', candidate: slow, command: 'cat a/speed.txt' },
+      problem: 'is too slow compared with C: chinese 1.12x.',
+      title: `a at ${slow.slice(0, 10)}: \`cat a/speed.txt\` is too slow compared with C: chinese 1.12x.`,
+    },
+  ]);
+  await port.waive(refusal, 'Macro benchmarks will judge it.', 'op@example.com');
+  assert.deepEqual(await port.blockers(), []);
+  assert.match(sent.at(-1)!.message, /op@example.com waived \(Macro.*\n- a at .*cat a\/speed.txt/s);
+
+  assert.match(await run('claim', { stage: 'a', revision: slow }), /Stage a admitted/);
+  saved = await state();
+  const bench = saved.evidence.at(-1)!.checks.find((c) => c.kind === 'bench')!;
+  assert.equal(bench.problem, 'is too slow compared with C: chinese 1.12x.');
+  assert.deepEqual(
+    { ...bench.waived, at: undefined },
+    { by: 'op@example.com', reason: 'Macro benchmarks will judge it.', at: undefined },
+  );
+  const closed = Object.values(saved.findings)
+    .filter((f) => f.source === 'check')
+    .map((f) => f.closed);
+  assert.deepEqual(closed.at(-1), {
+    ...{ resolution: 'waived', reason: 'Macro benchmarks will judge it.' },
+    approvedBy: 'op@example.com',
+  });
+  assert.ok(!closed.some((c) => c?.resolution === 'passed'));
+  // The reviewers ran, told the bench failed and was waived rather than that it passed.
+  assert.equal(started.length, 1);
+  const brief = sent.find((m) => m.thread === started[0].id)!.message;
+  assert.match(brief, /These checks passed: `echo pins`\./);
+  assert.match(brief, /`cat a\/speed.txt` failed: is too slow .* op@example.com waived it/);
+  assert.match(published.at(-1)!.body, /Benchmark regression waived.*Macro benchmarks/);
+  assert.match(published.at(-1)!.body, /benchmark regression waived by op@example.com/);
+});
+
+test('a benchmark waiver covers one revision and one bench command, never a broken bench', async () => {
+  const { port, run, commit } = await benching(['a/speed.txt', 'a/other.txt']);
+  const broken = await commit({ 'a/t.txt': 'pins\n' });
+  assert.match(await run('claim', { stage: 'a', revision: broken }), /was not admitted/);
+  assert.deepEqual(await port.blockers(), []);
+
+  const slow = await commit({ 'a/speed.txt': 'slow\n', 'a/other.txt': 'slow\n' });
+  await run('claim', { stage: 'a', revision: slow });
+  await waive(port, 'bench');
+  // The second bench command now runs, and its slowdown is not waived.
+  assert.match(await run('claim', { stage: 'a', revision: slow }), /was not admitted/);
+  const [second] = await waivable(port, 'bench');
+  assert.deepEqual(
+    [second.candidate, second.kind === 'bench' && second.command],
+    [slow, 'cat a/other.txt'],
+  );
+
+  const fix = await commit({ 'a/t.txt': 'pins fixed\n' });
+  assert.match(await run('claim', { stage: 'a', revision: fix }), /was not admitted/);
+  const [next] = await waivable(port, 'bench');
+  assert.deepEqual(
+    [next.candidate, next.kind === 'bench' && next.command],
+    [fix, 'cat a/speed.txt'],
+  );
+});
+
+test('a refusal is no longer offered for waiving once a later revision passes the floor', async () => {
+  const { port, run, commit } = await setup();
+  const a = await commit({ 'a/t.txt': 'pins', 'a/lib.rs': 'fn a() { 1 }' });
+  await run('claim', { stage: 'a', revision: a });
+  const grows = await commit({ 'a/lib.rs': 'fn a() { 1 + 2 }' });
+  await assert.rejects(run('claim', { stage: 'a', revision: grows }), /this fix adds code/);
+  assert.equal((await waivable(port, 'floor'))[0].candidate, grows);
+  const trimmed = await commit({ 'a/lib.rs': 'fn a() { 2 }' });
+  assert.match(await run('claim', { stage: 'a', revision: trimmed }), /Stage a admitted/);
+  assert.deepEqual(await port.blockers(), []);
+});
+
+test('a refusal replaced while the operator decided is no longer waived, and the newer one stays', async () => {
+  const { port, run, commit, root } = await setup();
+  const a = await commit({ 'a/t.txt': 'pins', 'a/lib.rs': 'fn a() { 1 }' });
+  await run('claim', { stage: 'a', revision: a });
+  const first = await commit({ 'a/lib.rs': 'fn a() { 1 + 2 }' });
+  await assert.rejects(run('claim', { stage: 'a', revision: first }), /this fix adds code/);
+  const [offered] = await waivable(port, 'floor');
+  await git(root, ['checkout', '-q', a]);
+  const second = await commit({ 'a/lib.rs': 'fn a() { 1 + 3 }' });
+  await assert.rejects(run('claim', { stage: 'a', revision: second }), /this fix adds code/);
+  await assert.rejects(
+    port.waive([offered], 'Accepted.', 'op@example.com'),
+    /Only a current blocker can be waived/,
+  );
+  assert.equal((await waivable(port, 'floor'))[0].candidate, second);
+});
+
+test('a waived return to an earlier revision resets the floor, even reusing its evidence, once', async () => {
+  const { port, run, commit, state, root } = await setup();
+  const big = await commit({ 'a/t.txt': 'pins', 'a/lib.rs': 'fn a() { 1 + 2 + 3 }' });
+  await run('claim', { stage: 'a', revision: big });
+  await run('claim', { stage: 'a', revision: await commit({ 'a/lib.rs': 'fn a() { 1 }' }) });
+  await git(root, ['checkout', '-q', big]);
+  await assert.rejects(run('claim', { stage: 'a', revision: big }), /this fix adds code/);
+  await waive(port, 'floor');
+  assert.match(await run('claim', { stage: 'a', revision: big }), /Stage a admitted/);
+  assert.equal((await state()).job.used, 2);
+  // The operator accepted big's size: a fix between it and the trimmed revision passes.
+  assert.match(
+    await run('claim', { stage: 'a', revision: await commit({ 'a/lib.rs': 'fn a() { 1 + 2 }' }) }),
+    /Stage a admitted/,
+  );
+  // The waiver is spent: returning to big is refused again.
+  await git(root, ['checkout', '-q', big]);
+  await assert.rejects(run('claim', { stage: 'a', revision: big }), /this fix adds code/);
+});
+
+test('a reviewed stage is not refused for growth in the stage before it', async () => {
+  const { port, run, commit, root } = await setup();
+  const a = await commit({ 'a/t.txt': 'pins', 'a/lib.rs': 'fn a() { 1 }' });
+  await run('claim', { stage: 'a', revision: a });
+  await run('claim', { stage: 'b', revision: await commit({ 'b/x.rs': 'fn b() { 1 }' }) });
+  await git(root, ['checkout', '-q', a]);
+  const grown = await commit({ 'a/lib.rs': 'fn a() { 1 + 2 }' });
+  await assert.rejects(run('claim', { stage: 'a', revision: grown }), /this fix adds code/);
+  await waive(port, 'floor');
+  await run('claim', { stage: 'a', revision: grown });
+  const b = await commit({ 'b/x.rs': 'fn b() { 1 }' });
+  assert.match(await run('claim', { stage: 'b', revision: b }), /Stage b admitted/);
+});
+
+test('a state from before stage sizes measures each stage alone, or counts it whole until it can', async () => {
+  const { run, commit, edit, state } = await setup();
+  const a = await commit({ 'a/t.txt': 'pins', 'a/lib.rs': 'fn a() { 1 + 2 + 3 }' });
+  await run('claim', { stage: 'a', revision: a });
+  const b = await commit({ 'b/x.rs': 'fn b() { 1 }' });
+  await run('claim', { stage: 'b', revision: b });
+  const legacy = (gone: boolean) => (saved: any) => {
+    for (const key of ['sizeGrants', 'floorWaivers']) delete saved.job[key];
+    for (const e of saved.evidence) {
+      delete e.stageTokens;
+      if (gone && e.stage === 'b') e.base = '0'.repeat(40);
+    }
+  };
+  const reviewedB = async () => (await state()).evidence.filter((e) => e.stage === 'b')[0];
+  await edit(legacy(false));
+  // b alone is far smaller than the port up to it, so a 2-token fix crosses only b's own floor.
+  const grown = await commit({ 'b/x.rs': 'fn b() { 1 + 2 }' });
+  await assert.rejects(run('claim', { stage: 'b', revision: grown }), /this fix adds code/);
+  const measured = await reviewedB();
+  assert.equal(measured.stageTokens, 7);
+  assert.ok(measured.tokens > 9);
+  // Evidence whose base is gone counts with the port's size, and stays unmeasured for later.
+  await edit(legacy(true));
+  assert.match(await run('claim', { stage: 'b', revision: grown }), /Stage b admitted/);
+  assert.equal((await reviewedB()).stageTokens, undefined);
+});
+
+test('a reviewed stage keeps its own floor when the stage before it shrinks', async () => {
+  const { run, commit, root } = await setup();
+  const a = await commit({ 'a/t.txt': 'pins', 'a/lib.rs': 'fn a() { 1 + 2 + 3 }' });
+  await run('claim', { stage: 'a', revision: a });
+  await run('claim', { stage: 'b', revision: await commit({ 'b/x.rs': 'fn b() { 1 }' }) });
+  // a shrinks; b rebased onto it may not spend what a gave up.
+  await git(root, ['checkout', '-q', a]);
+  const smaller = await commit({ 'a/lib.rs': 'fn a() { 1 }' });
+  await run('claim', { stage: 'a', revision: smaller });
+  const grown = await commit({ 'b/x.rs': 'fn b() { 1 + 2 }' });
+  await assert.rejects(run('claim', { stage: 'b', revision: grown }), /this fix adds code/);
+});
+
+test('a stage rebased onto the squash merge of the admitted one before it keeps its size and reviews', async () => {
+  const { host, sent } = fakeHost();
+  const { port, run, commit, state, published, pulls, root } = await setup(host);
+  const sh = (args: string[]) => git(root, args);
+  const a = await commit({ 'a/t.txt': 'pins', 'a/lib.rs': 'fn a() { 1 }' });
+  await run('claim', { stage: 'a', revision: a });
+  const b = await commit({ 'b/lib.rs': 'fn b() {}' });
+  await run('claim', { stage: 'b', revision: b });
+  const reviewed = (await state()).evidence.at(-1)!;
+
+  // a's PR is squashed into main, which moves on; b is rebased onto it.
+  await sh(['checkout', '-q', 'main']);
+  await sh(['checkout', a, '--', 'a']);
+  await sh(['commit', '-qm', 'squash a']);
+  const squash = await sh(['rev-parse', 'HEAD']);
+  const upstream = await commit({ 'upstream.rs': 'fn upstream() {}' });
+  await sh(['checkout', '-q', '-b', 'rebased']);
+  await sh(['cherry-pick', b]);
+  const rebased = await sh(['rev-parse', 'HEAD']);
+
+  const unmerged = /does not descend from the admitted a revision.*nor from a merge of its PR/;
+  await assert.rejects(run('claim', { stage: 'b', revision: rebased }), unmerged);
+  // A PR that merged more than was admitted brought in unreviewed code.
+  pulls.set(1, { head: b, merged: squash });
+  await assert.rejects(run('claim', { stage: 'b', revision: rebased }), unmerged);
+  pulls.set(1, { head: a, merged: squash });
+  // Someone pushed the rebase to b's PR directly; an operator adopts it so the claim may replace it.
+  await assert.rejects(port.adopt('b', 'op@example.com'), /still at the published/);
+  pulls.set(2, { head: rebased });
+  assert.equal(await port.adopt('b', 'op@example.com'), rebased);
+  await assert.rejects(port.adopt('a', 'op@example.com'), /PR #1 merged/);
+  assert.equal((await state()).job.prs.b!.head, rebased);
+  assert.equal((await state()).job.admitted.b, undefined, 'the adopted head must be claimed');
+  assert.match(sent.at(-1)!.message, /adopted .* It is not admitted: claim b again/);
+  const asked = sent.length;
+  assert.match(await run('claim', { stage: 'b', revision: rebased }), /Stage b admitted/);
+
+  const saved = await state();
+  assert.deepEqual(saved.job.merged, { a: { number: 1, commit: squash, tokens: 8 } });
+  assert.equal(saved.job.admitted.b!.base, upstream);
+  assert.ok(isAdmitted(saved.job, 'b'));
+  const rebasedEvidence = saved.evidence.at(-1)!;
+  assert.equal(rebasedEvidence.tokens, reviewed.tokens);
+  assert.equal(rebasedEvidence.stageTokens, reviewed.stageTokens);
+  assert.deepEqual(rebasedEvidence.reviewers, reviewed.reviewers);
+  assert.equal(sent.length, asked, 'the unchanged patch is not reviewed again');
+  assert.equal(published.at(-1)!.base, 'main');
+  assert.match(published.at(-1)!.body, /`a` merged as #1/);
+  assert.match(published.at(-1)!.body, /`b` head .* pushed outside the plugin .* adopted by op@/);
+
+  // b's own floor holds on its new base.
+  await commit({ 'b/lib.rs': 'fn b() { 1 }' });
+  const grows = await sh(['rev-parse', 'HEAD']);
+  await assert.rejects(run('claim', { stage: 'b', revision: grows }), /this fix adds code/);
+  await assert.rejects(run('claim', { stage: 'a', revision: grows }), /a merged as PR #1/);
+
+  // An amendment invalidates b but cannot strand it behind the merged a.
+  const { stages: _, ...header } = plan;
+  await run('amend', { reason: 'Amend the structure', header: { ...header, structure: 'new' } });
+  await sh(['checkout', '-q', rebased]);
+  assert.match(await run('claim', { stage: 'b', revision: rebased }), /Stage b admitted/);
+});
+
 async function bothClaimed() {
   const ctx = await setup();
   const a = await ctx.commit({ 'a/t.txt': 'pins\n' });
@@ -227,6 +736,46 @@ test('a stage that changes nothing is skipped for free, and the next opens into 
     published.map((p) => [p.branch, p.base]),
     [['p-b', base]],
   );
+
+  // Once the base branch moves, the rebased stage stands on it; the skipped stage needs no claim.
+  await git(root, ['checkout', '-q', 'main']);
+  const moved = await commit({ 'upstream.txt': 'upstream\n' });
+  await git(root, ['checkout', '-q', 'work']);
+  await git(root, ['rebase', '-q', 'main']);
+  const rebased = await git(root, ['rev-parse', 'HEAD']);
+  assert.match(await run('claim', { stage: 'b', revision: rebased }), /Stage b admitted/);
+  const { job } = await state();
+  assert.equal(job.admitted.b!.base, moved);
+  assert.ok(isAdmitted(job, 'a') && isAdmitted(job, 'b'));
+});
+
+test('a stage after a skipped one stands on the last stage that changed something', async () => {
+  const planned = structuredClone(plan);
+  planned.stages.c = { ...planned.stages.b, paths: ['c/'], title: 't c', body: 'b c' };
+  const stages = [...profile.stages, { name: 'c', checks: { test: [] } }];
+  const { run, commit, state, published, root } = await setup(
+    undefined,
+    {},
+    planned,
+    undefined,
+    stages,
+  );
+  const a = await commit({ 'a/t.txt': 'pins x\n' });
+  assert.match(await run('claim', { stage: 'a', revision: a }), /Stage a admitted/);
+  assert.match(await run('claim', { stage: 'b', revision: a }), /changes nothing/);
+  const c = await commit({ 'c/x.txt': 'c\n' });
+  assert.match(await run('claim', { stage: 'c', revision: c }), /Stage c admitted/);
+  assert.equal((await state()).job.admitted.c!.base, a);
+  assert.deepEqual(published.at(-1)!.base, 'p-a');
+
+  // Changing the first stage and skipping the second on it again leaves the third on the old one.
+  await git(root, ['checkout', '-q', '--detach', a]);
+  const changed = await commit({ 'a/t.txt': 'pins y\n' });
+  assert.match(await run('claim', { stage: 'a', revision: changed }), /Stage a admitted/);
+  assert.match(await run('claim', { stage: 'b', revision: changed }), /changes nothing/);
+  const { job } = await state();
+  assert.ok(isAdmitted(job, 'b'));
+  assert.ok(!isAdmitted(job, 'c'));
 });
 
 test('the worker that plans the job claims every stage, each PR stacked on the one before', async () => {
@@ -397,6 +946,24 @@ for (const [part, survives] of [
     }
   });
 }
+
+test('the profile checks a new plan alone and an amendment against the plan it replaces', async () => {
+  const seen: (Plan | undefined)[] = [];
+  const { run } = await setup(
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (_, o) => {
+      seen.push(o.recorded);
+      return [];
+    },
+  );
+  const { stages: _, ...header } = plan;
+  await run('amend', { reason: 'Clarify', header: { ...header, structure: 'amended' } });
+  assert.deepEqual(seen, [undefined, plan]);
+});
 
 test('amend replaces whole parts, rejects malformed changes, and fixes publication identity', async () => {
   const { run, commit, state } = await setup();
@@ -580,6 +1147,27 @@ test('a moved PR head is acted on while another stage waits for CI', async () =>
   });
   await port.startTurn(WORKER);
   assert.deepEqual(await port.endTurn(WORKER), { continue: 'Continue the port job.' });
+});
+
+test('a conflict with the base keeps the worker going, holds no admission, and closes once gone', async () => {
+  const { port, run, commit, feedback, state, b } = await bothClaimed();
+  const conflict = {
+    ...{ source: 'ci' as const, key: 'conflict:b', stage: 'b', revision: b, blocking: true },
+    ...{ links: [], title: 'PR #2 conflicts with main', body: 'Rebase the stack.' },
+  };
+  const open = async () =>
+    Object.values((await state()).findings).filter((f) => f.key === 'conflict:b' && !f.closed);
+  feedback.set(2, { findings: [conflict], pending: false });
+  await port.startTurn(WORKER);
+  assert.equal((await open()).length, 1);
+  assert.deepEqual(await port.endTurn(WORKER), { continue: 'Continue the port job.' });
+  // Publishing the rebased stage is what resolves the conflict, so the conflict cannot hold it.
+  const rebased = await commit({ 'b/x.txt': 'new\n' });
+  assert.match(await run('claim', { stage: 'b', revision: rebased }), /Stage b admitted/);
+  // The new head's CI is still running, but the forge no longer reports the conflict.
+  feedback.set(2, { findings: [], pending: true });
+  await port.startTurn(WORKER);
+  assert.deepEqual(await open(), []);
 });
 
 test('a reply that failed to post keeps the worker going while CI is pending', async () => {

@@ -1142,6 +1142,26 @@ def testTagWildcardWithSuffixTrieNoMatch():
     res = env.cmd('FT.SEARCH', 'idx', "@tag:{w'xyznonexistent*'}", 'NOCONTENT')
     env.assertEqual(res, [0])
 
+def testTagWildcardEscapedStarWithAndWithoutSuffixTrie(env):
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'plain', 'SCHEMA', 't', 'TAG').ok()
+    env.expect('FT.CREATE', 'suffix', 'SCHEMA', 't', 'TAG', 'WITHSUFFIXTRIE').ok()
+    conn.execute_command('HSET', '{doc}:literal', 't', 'xfoo*bar')
+    conn.execute_command('HSET', '{doc}:control', 't', 'xfoobar')
+
+    for index in ['plain', 'suffix']:
+        total, *keys = env.cmd('FT.SEARCH', index, r"@t:{w'*foo\**'}", 'NOCONTENT', 'DIALECT', 2)
+        env.assertEqual(total, 2)
+        env.assertEqual(sorted(keys), ['{doc}:control', '{doc}:literal'])
+
+    conn.execute_command('HSET', '{doc}:backslash', 't', r'xfoo\bar')
+    conn.execute_command('HSET', '{doc}:both', 't', r'xfoobar-foo\bar')
+    # TAG normalization and wildcard unescaping each consume one level of escaping.
+    for index, expected in [('plain', ['{doc}:both', '{doc}:control']), ('suffix', ['{doc}:both'])]:
+        total, *keys = env.cmd('FT.SEARCH', index, r"@t:{w'*foo\\\\bar*'}", 'NOCONTENT', 'DIALECT', 2)
+        env.assertEqual(total, len(expected))
+        env.assertEqual(sorted(keys), expected)
+
 @skip(cluster=True)
 def testTagSuffixMaxExpansionsWithSuffixTrie():
     """Tag suffix query on WITHSUFFIXTRIE field hits max prefix expansion
@@ -1372,3 +1392,19 @@ def testDialect1TagQueryOnANonTagFieldMatchesNothing(env):
         env.expect('FT.SEARCH', 'idx', f'@{field}:{{red}}', 'DIALECT', 1).equal([0])
         env.expect('FT.SEARCH', 'idx', f'@{field}:{{red}} @t:{{red}}', 'DIALECT', 1).equal([0])
     env.expect('FT.SEARCH', 'idx', '@t:{red}', 'NOCONTENT', 'DIALECT', 1).equal([1, 'doc:1'])
+
+def testTagPhraseManyTerms(env):
+    """Tests that a tag phrase with many terms matches the tag value made of
+    those terms joined by spaces."""
+    # Keep the joined value under the 4096-byte tag length limit.
+    n_terms = 800
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TAG').ok()
+
+    words = [f'w{i}' for i in range(n_terms)]
+    conn.execute_command('HSET', 'doc1', 't', ' '.join(words))
+    conn.execute_command('HSET', 'doc2', 't', ' '.join(words[:-1]))
+
+    # Upper-case query terms are lower-cased on a non case-sensitive field before joining.
+    query = '@t:{' + ' '.join(w.upper() for w in words) + '}'
+    env.expect('FT.SEARCH', 'idx', query, 'NOCONTENT').equal([1, 'doc1'])

@@ -38,6 +38,7 @@
 #include "dictionary.h"
 #include "rmutil/rm_assert.h"
 #include "notifications.h"
+#include "disk_events.h"
 #include "search_disk.h"
 #include "rmalloc.h"
 #include "config.h"
@@ -67,7 +68,7 @@
 #include "rlookup_ffi.h"
 #include "rqe_core.h"
 #include "search_ctx.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "search_result_rs.h"
 #include "ttl_table.h"
 #include "ttl_table_rs.h"
@@ -107,6 +108,13 @@ IndexSpec *Indexes_CreateNewSpec(RedisModuleCtx *ctx, RedisModuleString **argv, 
                              QueryError *status) {
   size_t rawSpecNameLen = 0;
   const char *rawSpecName = RedisModule_StringPtrLen(argv[1], &rawSpecNameLen);
+  // Index lookups take the name as a C string, so a name holding a NUL could never be reached.
+  // Older versions accepted such names, so a replay of their FT.CREATE must still succeed.
+  if (memchr(rawSpecName, '\0', rawSpecNameLen) && !IsReplayedCommand(ctx)) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                        "Index name must not contain NUL bytes");
+    return NULL;
+  }
   if (checkIfSpecExists(rawSpecName, rawSpecNameLen)) {
     QueryError_SetCode(status, QUERY_ERROR_CODE_INDEX_EXISTS);
     return NULL;
@@ -192,13 +200,18 @@ void Indexes_RemoveSpecFromGlobals(StrongRef spec_ref, bool removeActive) {
 // StrongRef is a borrow; NULL payload if the index does not exist).
 StrongRef Indexes_LoadIndexSpecUnsafeEx(IndexLoadOptions *options) {
   const char *ixname = NULL;
+  size_t ixlen = 0;
   if (options->flags & INDEXSPEC_LOAD_KEY_RSTRING) {
-    ixname = RedisModule_StringPtrLen(options->nameR, NULL);
+    ixname = RedisModule_StringPtrLen(options->nameR, &ixlen);
+    if (!(options->flags & INDEXSPEC_LOAD_EXACT_NAME)) {
+      ixlen = strlen(ixname);
+    }
   } else {
     ixname = options->nameC;
+    ixlen = strlen(ixname);
   }
 
-  HiddenString *specNameOrAlias = NewHiddenString(ixname, strlen(ixname), false);
+  HiddenString *specNameOrAlias = NewHiddenString(ixname, ixlen, false);
   StrongRef spec_ref = {dictFetchValue(specDict_g, specNameOrAlias)};
   IndexSpec *sp = StrongRef_Get(spec_ref);
   if (!sp && !(options->flags & INDEXSPEC_LOAD_NOALIAS)) {
@@ -420,6 +433,65 @@ static void Indexes_RdbSave2(RedisModuleIO *rdb, int when) {
   }
 }
 
+static bool fieldIsMultiVector(const FieldSpec *fs) {
+  if (!FIELD_IS(fs, INDEXFLD_T_VECTOR)) {
+    return false;
+  }
+
+  // On disk a vector field is always tiered HNSW.
+  const VecSimParams *params = &fs->vectorOpts.vecSimParams;
+  if (params->algo == VecSimAlgo_TIERED) {
+    params = params->algoParams.tieredParams.primaryIndexParams;
+  }
+  return params->algo == VecSimAlgo_HNSWLIB && params->algoParams.hnswParams.multi;
+}
+
+static uint64_t requiredCaps(void) {
+  if (!SearchDisk_IsEnabled()) {
+    return 0;
+  }
+
+  uint64_t caps = 0;
+  dictIterator *iter = dictGetIterator(specDict_g);
+  dictEntry *entry = NULL;
+  while (caps != REQCAPS_KNOWN && (entry = dictNext(iter))) {
+    const IndexSpec *sp = StrongRef_Get(dictGetRef(entry));
+    for (uint16_t i = 0; i < sp->numFields; ++i) {
+      if (fieldIsMultiVector(&sp->fields[i])) {
+        caps |= REQCAP_DISK_MULTI_VECTOR;
+        break;
+      }
+    }
+  }
+  dictReleaseIterator(iter);
+  return caps;
+}
+
+void Indexes_ReqCapsAuxSave2(RedisModuleIO *rdb, int when __attribute__((unused))) {
+  const uint64_t caps = requiredCaps();
+  if (caps) {
+    RedisModule_SaveUnsigned(rdb, caps);
+  }
+}
+
+int Indexes_ReqCapsAuxLoad(RedisModuleIO *rdb, int encver, int when __attribute__((unused))) {
+  if (encver > REQCAPS_ENCVER) {
+    RedisModule_LogIOError(rdb, "warning",
+                           "RDB Load: snapshot needs a newer Search (ft_reqcap encver %d)", encver);
+    return REDISMODULE_ERR;
+  }
+
+  const uint64_t caps = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR);
+  if (caps & ~REQCAPS_KNOWN) {
+    // ~REQCAPS_KNOWN is unsigned long long, so the expression is too.
+    RedisModule_LogIOError(rdb, "warning", "RDB Load: snapshot needs unknown capabilities 0x%llx",
+                           caps & ~REQCAPS_KNOWN);
+    return REDISMODULE_ERR;
+  }
+
+  return REDISMODULE_OK;
+}
+
 // Per-key rdb_load callback for the IndexSpecType module type: load a single
 // spec (legacy or current) and resolve its registry-dependent state. Used for
 // serialization/deserialization and ASM migration; does not register the spec
@@ -450,6 +522,19 @@ static void *IndexSpecType_RdbLoad(RedisModuleIO *rdb, int encver) {
 // registry (Indexes_RdbLoad/Save), while its per-key callbacks serialize a single
 // spec (defined in spec.c); wiring them together is a registry-layer concern.
 int Indexes_RegisterType(RedisModuleCtx *ctx) {
+  // Before ft_index0: Redis saves AUX in registration order, so an older module
+  // refuses the snapshot before it loads any index schema.
+  RedisModuleTypeMethods reqcapTm = {
+      .version = REDISMODULE_TYPE_METHOD_VERSION,
+      .aux_load = Indexes_ReqCapsAuxLoad,
+      .aux_save2 = Indexes_ReqCapsAuxSave2,
+      .aux_save_triggers = REDISMODULE_AUX_BEFORE_RDB,
+  };
+  if (RedisModule_CreateDataType(ctx, "ft_reqcap", REQCAPS_ENCVER, &reqcapTm) == NULL) {
+    RedisModule_Log(ctx, "warning", "Could not create required capabilities type");
+    return REDISMODULE_ERR;
+  }
+
   RedisModuleTypeMethods tm = {
       .version = REDISMODULE_TYPE_METHOD_VERSION,
       .rdb_load = IndexSpecType_RdbLoad,       // We don't store the index spec in the key space,
