@@ -46,16 +46,19 @@ extern "C" {
  * the attempt completes, the pass may miss keys, and a second one runs once it can. A replica
  * that full-synced after its master's base was ready starts the rebuild at the overlay's end.
  *
- * The unfinished rebuilds and the import window are saved with the dataset (ft_asmimp auxiliary
- * data). A node that loads them treats the source's DocIdMeta as foreign again, and resumes each
- * rebuild once the load ended and it owns the slots, since Flex replays none of the import's
- * stage events after a load.
+ * A replica that loads its master's dataset during an import gets IMPORT_STARTED for it from
+ * Flex, and none of the stages the import already went through. It rebuilds the import's slots
+ * under the import's tag once the load ended and it serves them, or from the stages that still
+ * reach it. A node that hot-restarts after its master completed the import, with its own rebuild
+ * unfinished, loses the rebuild: nothing records it.
  *
  * Every function runs on the main thread or under the GIL.
  */
 
 // Handlers of the import's stage events. Flex runs at most one ASM task per node, so each applies
 // to the live attempt.
+void DiskASM_ImportRebuild_OnImportStarted(RedisModuleCtx *ctx,
+                                           const RedisModuleClusterSlotMigrationInfo *info);
 void DiskASM_ImportRebuild_OnBaseReady(RedisModuleCtx *ctx,
                                        const RedisModuleClusterSlotMigrationInfo *info);
 void DiskASM_ImportRebuild_OnOverlayEnd(RedisModuleCtx *ctx,
@@ -67,13 +70,9 @@ bool DiskASM_ImportRebuild_OnImportEnded(const char *taskId, bool completed);
 void DiskASM_ImportRebuild_OnTrimStarted(const RedisModuleSlotRangeArray *slots);
 
 // A load replaces the dataset: every rebuild is abandoned, with a full sync this replica still
-// waits to request. The load may restore unfinished rebuilds, which resume once it ended.
+// waits to request. The load may restore its master's import, rebuilt once it ended.
 void DiskASM_ImportRebuild_OnLoadingStarted(void);
 void DiskASM_ImportRebuild_OnLoadingEnded(void);
-
-// Registers the module type that saves the unfinished rebuilds and the import window with the
-// dataset, in its auxiliary data. Disk only.
-int DiskASM_ImportRebuild_RegisterType(RedisModuleCtx *ctx);
 
 #ifdef ENABLE_ASSERT
 // Whether `key`'s slot is being rebuilt behind the import gate. Flex promises that no write and

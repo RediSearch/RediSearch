@@ -568,6 +568,9 @@ void ClusterSlotMigrationEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64
     case REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_IMPORT_STARTED:
       RedisModule_Log(RSDummyContext, "notice", "Got ASM import started event.");
       ASM_StateMachine_StartImport(slots);
+      if (SearchDisk_IsEnabled()) {
+        DiskASM_ImportRebuild_OnImportStarted(ctx, info);
+      }
       workersThreadPool_OnEventStart();
       break;
     case REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_IMPORT_COMPLETED:
@@ -642,7 +645,6 @@ void ClusterSlotMigrationEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64
       RedisModule_Log(RSDummyContext, "notice", "Got ASM migrate module propagate event.");
       // We need to propagate all auxiliary data (schemas and dictionaries)
       // If a new type implement `aux_save` and `aux_load` (of any version) we MUST propagate it here too.
-      // ft_asmimp is exempt: it is the import state of this node.
 
       RedisModule_Log(RSDummyContext, "notice", "Propagating %zu schemas.", Indexes_Count());
       Indexes_Propagate(ctx);

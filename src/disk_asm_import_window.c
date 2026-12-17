@@ -68,26 +68,6 @@ void DiskASM_ImportWindow_Reset(void) {
   DiskASM_ImportWindow_numSlots_g = 0;
 }
 
-RedisModuleSlotRangeArray *DiskASM_ImportWindow_Ranges(void) {
-  if (DiskASM_ImportWindow_numSlots_g == 0) return NULL;
-  int32_t numRanges = 0;
-  for (unsigned int slot = 0; slot < ASM_IMPORT_WINDOW_NUM_SLOTS; slot++) {
-    if (testBit(slot) && (slot == 0 || !testBit(slot - 1))) numRanges++;
-  }
-  RedisModuleSlotRangeArray *ranges =
-      rm_malloc(sizeof(*ranges) + numRanges * sizeof(ranges->ranges[0]));
-  ranges->num_ranges = 0;
-  for (unsigned int slot = 0; slot < ASM_IMPORT_WINDOW_NUM_SLOTS; slot++) {
-    if (!testBit(slot)) continue;
-    if (slot == 0 || !testBit(slot - 1)) {
-      ranges->ranges[ranges->num_ranges++] = (RedisModuleSlotRange){slot, slot};
-    } else {
-      ranges->ranges[ranges->num_ranges - 1].end = slot;
-    }
-  }
-  return ranges;
-}
-
 bool DiskASM_IsSlotBeingImported(unsigned int slot) {
   RS_LOG_ASSERT(slot < ASM_IMPORT_WINDOW_NUM_SLOTS, "invalid slot");
   return slotBits && testBit(slot);

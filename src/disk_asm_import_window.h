@@ -61,9 +61,6 @@ void DiskASM_ImportWindow_Close(const RedisModuleSlotRangeArray *slots);
 // Every slot leaves the window.
 void DiskASM_ImportWindow_Reset(void);
 
-// The window's slots as ranges, allocated with rm_malloc, or NULL when the window is empty.
-RedisModuleSlotRangeArray *DiskASM_ImportWindow_Ranges(void);
-
 // Whether `slot` is in the window.
 bool DiskASM_IsSlotBeingImported(unsigned int slot);
 
