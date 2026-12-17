@@ -45,6 +45,9 @@ extern "C" {
  * replica's rebuild outlives a completed attempt. If the replica cannot yet scan every slot when
  * the attempt completes, the pass may miss keys, and a second one runs once it can. A replica
  * that full-synced after its master's base was ready starts the rebuild at the overlay's end.
+ * - The backfill of an index created after the overlay ended waits for the import to end
+ *   (DiskASM_ImportRebuild_DefersBackfill): the sweep never indexes into it, and the backfill
+ *   skips slots this node does not serve yet, so started earlier it would miss them for good.
  *
  * A replica that loads its master's dataset during an import gets IMPORT_STARTED for it from
  * Flex, and none of the stages the import already went through. It rebuilds the import's slots
@@ -80,6 +83,10 @@ void DiskASM_ImportRebuild_OnLoadingEnded(void);
 // be NULL.
 bool DiskASM_ImportRebuild_IsGatedKey(const RedisModuleString *key);
 #endif
+
+// Whether the backfill of the index `specId` must not start yet. Only meaningful on disk, the only
+// mode with SST imports. Lock-free, for reindex threads.
+bool DiskASM_ImportRebuild_DefersBackfill(uint64_t specId);
 
 // Makes the next rebuild that finishes on this node fail, as if its pass had.
 void DiskASM_ImportRebuild_FailNextRebuildForTests(void);

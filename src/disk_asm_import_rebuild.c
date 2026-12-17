@@ -95,8 +95,8 @@ typedef struct {
   DiskASMImportStats stats;
   // The participating indexes, frozen when the overlay ends. All have a specId of at most
   // frozenMaxSpecId: specIds only grow, so an index created later, even under a reused name, is
-  // never swept. TODO(MOD-20203): make FT.CREATE during an import wait for it to end, so such an
-  // index gets the imported keys.
+  // never swept; its backfill waits for the import to end instead
+  // (DiskASM_ImportRebuild_DefersBackfill).
   arrayof(WeakRef) specs;
   uint64_t frozenMaxSpecId;
   // A replica holds no gate: the master's live tail and its IMPORT_COMPLETED can reach it while its
@@ -125,6 +125,18 @@ static arrayof(DiskASMImport *) completedRebuilds = NULL;
 static DiskASMImportStats lastEnded;
 static DiskASMImportPhase lastEndedPhase;
 static bool anyEnded = false;
+
+// The active import's frozen specId once its overlay ended, or UINT64_MAX. Written under the GIL,
+// read by reindex threads without it.
+static uint64_t backfillDeferredAboveSpecId = UINT64_MAX;
+
+static void deferBackfillAbove(uint64_t specId) {
+  __atomic_store_n(&backfillDeferredAboveSpecId, specId, __ATOMIC_RELEASE);
+}
+
+bool DiskASM_ImportRebuild_DefersBackfill(uint64_t specId) {
+  return specId > __atomic_load_n(&backfillDeferredAboveSpecId, __ATOMIC_ACQUIRE);
+}
 // Set by FT.DEBUG ASM_IMPORT_FAIL_REBUILD.
 static bool failNextRebuild = false;
 // Set by FT.DEBUG ASM_IMPORT_HOLD_REBUILD: no pass starts.
@@ -217,6 +229,7 @@ static void release(DiskASMImport *imp) {
 static void detach(DiskASMImportPhase endPhase) {
   DiskASMImport *imp = activeImport;
   activeImport = NULL;
+  deferBackfillAbove(UINT64_MAX);
   recordEnded(imp, endPhase);
   release(imp);
 }
@@ -659,6 +672,7 @@ void DiskASM_ImportRebuild_OnOverlayEnd(RedisModuleCtx *ctx,
   // FT._RESTOREIFNX in the overlay starts no backfill, so these are all the indexes the imported
   // keys belong to.
   freezeSpecs(imp);
+  deferBackfillAbove(imp->frozenMaxSpecId);
 
   ASM_StateMachine_StartImportRebuild(imp->slots, imp->tag);
   RedisModule_Log(ctx, "notice",
@@ -688,6 +702,7 @@ bool DiskASM_ImportRebuild_OnImportEnded(const char *taskId, bool completed) {
     // The master rebuilt first. The slots stay rebuilding, so the live tail and the rest of this
     // rebuild index each key once.
     activeImport = NULL;
+    deferBackfillAbove(UINT64_MAX);
     if (imp->phase == DISK_ASM_IMPORT_SCANNING && !slotsScannable(imp->slots)) {
       imp->rescan = true;
     }
