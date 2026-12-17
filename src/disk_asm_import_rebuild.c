@@ -579,7 +579,7 @@ static void forgetFollowedImport(void) {
 // attempt's tag, once this replica serves them. The master's keys already rebuilt carry the tag
 // and are skipped. Nothing tells a logical import apart, or one the master completed before the
 // snapshot: their untagged keys are indexed again, and each previous document stays on disk,
-// hidden by the loader's DocIdMeta check.
+// shown by queries and counted in num_docs until the index is rebuilt.
 static void restoreAttempt(RedisModuleCtx *ctx, const char *taskId,
                            RedisModuleSlotRangeArray *slots) {
   retireResumedAttemptOtherThan(taskId);
