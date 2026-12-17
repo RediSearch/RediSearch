@@ -45,9 +45,12 @@ extern "C" {
  * replica's rebuild outlives a completed attempt. If the replica cannot yet scan every slot when
  * the attempt completes, the pass may miss keys, and a second one runs once it can. A replica
  * that full-synced after its master's base was ready starts the rebuild at the overlay's end.
- * - The backfill of an index created after the overlay ended waits for the import to end
- *   (DiskASM_ImportRebuild_DefersBackfill): the sweep never indexes into it, and the backfill
- *   skips slots this node does not serve yet, so started earlier it would miss them for good.
+ * - The backfill of an index created after a rebuild froze its indexes waits until every such
+ *   rebuild on this node ended (DiskASM_ImportRebuild_DefersBackfill): the sweep never indexes
+ *   into it, and the backfill skips slots this node does not serve yet, so started earlier it
+ *   would miss them for good. On a master that is the attempt's end. On a replica it is its own
+ *   rebuild's end, which can come after: a backfill that reached an imported key first would tag
+ *   it, and the rebuild would skip it for the indexes it froze.
  *
  * A replica that loads its master's dataset during an import gets IMPORT_STARTED for it from
  * Flex, and none of the stages the import already went through. It rebuilds the import's slots

@@ -126,12 +126,23 @@ static DiskASMImportStats lastEnded;
 static DiskASMImportPhase lastEndedPhase;
 static bool anyEnded = false;
 
-// The active import's frozen specId once its overlay ended, or UINT64_MAX. Written under the GIL,
-// read by reindex threads without it.
+// The lowest frozen specId of the rebuilds still running here, or UINT64_MAX. Written under the
+// GIL, read by reindex threads without it.
 static uint64_t backfillDeferredAboveSpecId = UINT64_MAX;
 
-static void deferBackfillAbove(uint64_t specId) {
-  __atomic_store_n(&backfillDeferredAboveSpecId, specId, __ATOMIC_RELEASE);
+// A backfill must not reach an imported key before every rebuild of its slots did: it would write
+// the key's DocIdMeta under the import's tag, and the rebuild would then skip the key for the
+// indexes it froze. A replica's rebuild can outlive its attempt, or start from a load, so this
+// follows every rebuild, not only the live attempt's. Call it whenever one freezes or ends.
+static void updateBackfillDeferral(void) {
+  uint64_t above = UINT64_MAX;
+  if (activeImport && activeImport->specs) above = activeImport->frozenMaxSpecId;
+  for (size_t i = 0; completedRebuilds && i < array_len(completedRebuilds); i++) {
+    if (completedRebuilds[i]->specs && completedRebuilds[i]->frozenMaxSpecId < above) {
+      above = completedRebuilds[i]->frozenMaxSpecId;
+    }
+  }
+  __atomic_store_n(&backfillDeferredAboveSpecId, above, __ATOMIC_RELEASE);
 }
 
 bool DiskASM_ImportRebuild_DefersBackfill(uint64_t specId) {
@@ -229,7 +240,7 @@ static void release(DiskASMImport *imp) {
 static void detach(DiskASMImportPhase endPhase) {
   DiskASMImport *imp = activeImport;
   activeImport = NULL;
-  deferBackfillAbove(UINT64_MAX);
+  updateBackfillDeferral();
   recordEnded(imp, endPhase);
   release(imp);
 }
@@ -239,6 +250,7 @@ static void abandonCompleted(DiskASMImport *imp, const char *why) {
   RedisModule_Log(RSDummyContext, "notice", "ASM import %s: abandoning the rebuild: %s",
                   imp->taskId, why);
   removeCompleted(imp);
+  updateBackfillDeferral();
   DiskASM_RebuildSlots_Clear(imp->slots);
   recordEnded(imp, DISK_ASM_IMPORT_COMPLETED);
   release(imp);
@@ -413,6 +425,7 @@ static void rebuilt(RedisModuleCtx *ctx, DiskASMImport *imp) {
     // A replica's rebuild whose attempt already completed.
     ASM_StateMachine_FinishImportRebuild(imp->slots);
     removeCompleted(imp);
+    updateBackfillDeferral();
     recordEnded(imp, DISK_ASM_IMPORT_COMPLETED);
     importFree(imp);
     return;
@@ -672,7 +685,7 @@ void DiskASM_ImportRebuild_OnOverlayEnd(RedisModuleCtx *ctx,
   // FT._RESTOREIFNX in the overlay starts no backfill, so these are all the indexes the imported
   // keys belong to.
   freezeSpecs(imp);
-  deferBackfillAbove(imp->frozenMaxSpecId);
+  updateBackfillDeferral();
 
   ASM_StateMachine_StartImportRebuild(imp->slots, imp->tag);
   RedisModule_Log(ctx, "notice",
@@ -702,7 +715,6 @@ bool DiskASM_ImportRebuild_OnImportEnded(const char *taskId, bool completed) {
     // The master rebuilt first. The slots stay rebuilding, so the live tail and the rest of this
     // rebuild index each key once.
     activeImport = NULL;
-    deferBackfillAbove(UINT64_MAX);
     if (imp->phase == DISK_ASM_IMPORT_SCANNING && !slotsScannable(imp->slots)) {
       imp->rescan = true;
     }
@@ -756,6 +768,7 @@ static void resume(DiskASMImport *imp) {
   // Every index that exists now: an index created after the import's overlay ended gets the keys
   // too, which its own backfill may already have indexed under the tag.
   freezeSpecs(imp);
+  updateBackfillDeferral();
   RedisModule_Log(RSDummyContext, "notice",
                   "ASM import %s: resuming the rebuild of the imported slots for %u indexes",
                   imp->taskId, array_len(imp->specs));
