@@ -4290,11 +4290,12 @@ static void AddDocumentCtx_MarkForRelabel(RSAddDocumentCtx *aCtx, const IndexSpe
 static int indexSpecUpdateDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleString *key,
                               DocumentType type, RedisModuleKey *openKey,
                               RedisModuleString **changedFields, size_t numChangedFields,
-                              t_fieldIndex alterAddedFieldsStart) {
+                              t_fieldIndex alterAddedFieldsStart, RedisModuleKey *readKey) {
   RedisSearchCtx sctx = SEARCH_CTX_STATIC(ctx, spec);
 
   if (!spec->rule) {
     RedisModule_Log(ctx, "warning", "Index spec '%s': no rule found", IndexSpec_FormatName(spec, RSGlobalConfig.hideUserDataFromLog));
+    if (readKey) RedisModule_CloseKey(readKey);
     return REDISMODULE_ERR;
   }
 
@@ -4304,6 +4305,7 @@ static int indexSpecUpdateDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleS
     QueryError_SetWithoutUserDataFmt(&status, QUERY_ERROR_CODE_INDEX_BG_OOM_FAIL, "Index background scan did not complete due to OOM. New documents will not be indexed.");
     IndexError_AddQueryError(&spec->stats.indexError, &status, key);
     QueryError_ClearError(&status);
+    if (readKey) RedisModule_CloseKey(readKey);
     return REDISMODULE_ERR;
   }
 
@@ -4317,7 +4319,7 @@ static int indexSpecUpdateDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleS
   int rv = REDISMODULE_ERR;
   switch (type) {
   case DocumentType_Hash:
-    rv = Document_LoadSchemaFieldHash(&doc, &sctx, openKey, &status);
+    rv = Document_LoadSchemaFieldHash(&doc, &sctx, readKey ? readKey : openKey, &status);
     break;
   case DocumentType_Json:
     rv = Document_LoadSchemaFieldJson(&doc, &sctx, openKey, &status);
@@ -4327,6 +4329,7 @@ static int indexSpecUpdateDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleS
     break;
   }
 
+  if (readKey) RedisModule_CloseKey(readKey);
   if (rv != REDISMODULE_OK) {
     // we already unlocked the spec but we can increase this value atomically
     IndexError_AddQueryError(&spec->stats.indexError, &status, doc.docKey);
@@ -4365,13 +4368,21 @@ int IndexSpec_UpdateDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleString 
                         DocumentType type, RedisModuleKey *openKey,
                         RedisModuleString **changedFields, size_t numChangedFields) {
   return indexSpecUpdateDoc(spec, ctx, key, type, openKey, changedFields, numChangedFields,
-                            RS_INVALID_FIELD_INDEX);
+                            RS_INVALID_FIELD_INDEX, NULL);
+}
+
+int IndexSpec_UpdateDocFromNotification(IndexSpec *spec, RedisModuleCtx *ctx,
+                                        RedisModuleString *key, DocumentType type,
+                                        RedisModuleKey *readKey, RedisModuleString **changedFields,
+                                        size_t numChangedFields) {
+  return indexSpecUpdateDoc(spec, ctx, key, type, NULL, changedFields, numChangedFields,
+                            RS_INVALID_FIELD_INDEX, readKey);
 }
 
 int IndexSpec_UpdateDocForAlter(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleString *key,
                                 DocumentType type, t_fieldIndex addedFieldsStart) {
   RS_LOG_ASSERT(addedFieldsStart < spec->numFields, "an ALTER adds at least one field");
-  return indexSpecUpdateDoc(spec, ctx, key, type, NULL, NULL, 0, addedFieldsStart);
+  return indexSpecUpdateDoc(spec, ctx, key, type, NULL, NULL, 0, addedFieldsStart, NULL);
 }
 
 // Shared helper: update stats and clean up auxiliary indexes after a document deletion.
