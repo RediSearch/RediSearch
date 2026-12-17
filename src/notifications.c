@@ -210,10 +210,12 @@ static bool ShouldDeferKeyspaceNotification(enum RedisCmd redisCommand) {
 int KeySpaceNotificationCallback(RedisModuleCtx *ctx, int type, const char *event,
                                  RedisModuleString *key) {
   REDISMODULE_NOT_USED(type);
-  if (SearchDisk_IsEnabled() && DiskASM_IsKeyBeingImported(key)) {
-    RS_LOG_ASSERT(GetRedisCmd(event) == _null_cmd || !DiskASM_ImportRebuild_IsRebuildingKey(key),
-                  "ASM import: a write reached a slot being rebuilt");
-    return REDISMODULE_OK;
+  if (SearchDisk_IsEnabled()) {
+    RS_LOG_ASSERT(GetRedisCmd(event) == _null_cmd || !DiskASM_ImportRebuild_IsGatedKey(key),
+                  "ASM import: a write reached a slot the import gate holds");
+    if (DiskASM_IsKeyBeingImported(key)) {
+      return REDISMODULE_OK;
+    }
   }
   enum RedisCmd redisCommand = GetRedisCmd(event);
   // Post-notification jobs run after the mutating command/module callback returns and any open
@@ -249,10 +251,12 @@ void KeySpaceNotificationWithSubkeysCallback(RedisModuleCtx *ctx, int type, cons
                                              RedisModuleString *key, RedisModuleString **subkeys,
                                              int count) {
   REDISMODULE_NOT_USED(type);
-  if (SearchDisk_IsEnabled() && DiskASM_IsKeyBeingImported(key)) {
-    RS_LOG_ASSERT(GetRedisCmd(event) == _null_cmd || !DiskASM_ImportRebuild_IsRebuildingKey(key),
-                  "ASM import: a write reached a slot being rebuilt");
-    return;
+  if (SearchDisk_IsEnabled()) {
+    RS_LOG_ASSERT(GetRedisCmd(event) == _null_cmd || !DiskASM_ImportRebuild_IsGatedKey(key),
+                  "ASM import: a write reached a slot the import gate holds");
+    if (DiskASM_IsKeyBeingImported(key)) {
+      return;
+    }
   }
   enum RedisCmd redisCommand = GetRedisCmd(event);
   if (redisCommand == _null_cmd) {
@@ -575,7 +579,7 @@ void ClusterSlotMigrationEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64
       RedisModule_Log(RSDummyContext, "notice", "Got ASM import RAM overlay end event, task %s.",
                       info->task_id);
       // The slots stay in the import window until the rebuild this starts completes.
-      DiskASM_ImportRebuild_OnOverlayEnd(ctx);
+      DiskASM_ImportRebuild_OnOverlayEnd(ctx, info);
       break;
 
     // case REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_MIGRATE_STARTED:
@@ -640,6 +644,7 @@ void ClusterSlotMigrationTrimEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, ui
 
     case REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_TRIM_STARTED:
       RedisModule_Log(RSDummyContext, "notice", "Got ASM trim started event.");
+      DiskASM_ImportRebuild_OnTrimStarted(slots);
       workersThreadPool_OnEventStart();
       ASM_StateMachine_StartTrim(slots);
       break;
@@ -652,6 +657,7 @@ void ClusterSlotMigrationTrimEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, ui
       break;
     case REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_TRIM_BACKGROUND:
       RedisModule_Log(RSDummyContext, "notice", "Got ASM background trim event.");
+      DiskASM_ImportRebuild_OnTrimStarted(slots);
       // Redis detaches the slots' keys at once and frees them without running the key-meta
       // `unlink` callback, and no completion event follows, so both trim transitions happen here.
       ASM_StateMachine_StartTrim(slots);
@@ -891,6 +897,7 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
   case REDISMODULE_SUBEVENT_LOADING_AOF_START:
   case REDISMODULE_SUBEVENT_LOADING_REPL_START: {
     DiskEvents_LoadingStarted(useSst);
+    DiskASM_ImportRebuild_OnLoadingStarted();
     // Two orthogonal dimensions here, logged separately:
     //  - source: where the data arrives from (chosen by rdbflags in the
     //    server's loadingFireEvent) — an RDB file, an AOF, or a replication

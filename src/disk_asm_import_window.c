@@ -82,8 +82,75 @@ bool DiskASM_IsAnyRangeSlotBeingImported(const RedisModuleSlotRangeArray *slots)
   return false;
 }
 
-bool DiskASM_IsKeySlotBeingImported(const RedisModuleString *key) {
+static unsigned int keySlot(const RedisModuleString *key) {
   size_t len;
   const char *name = RedisModule_StringPtrLen(key, &len);
-  return DiskASM_IsSlotBeingImported(RedisModule_ClusterKeySlotC(name, len));
+  return RedisModule_ClusterKeySlotC(name, len);
+}
+
+bool DiskASM_IsKeySlotBeingImported(const RedisModuleString *key) {
+  return DiskASM_IsSlotBeingImported(keySlot(key));
+}
+
+//---------------------------------------------------------------------------------------------
+// Rebuilding slots
+
+// Allocated while any slot is rebuilt. 0 is no tag.
+static uint64_t *slotTags = NULL;
+uint32_t DiskASM_RebuildSlots_numSlots_g = 0;
+
+static void setTag(unsigned int slot, uint64_t tag) {
+  if ((slotTags[slot] != 0) != (tag != 0)) {
+    RS_LOG_ASSERT(tag != 0 || DiskASM_RebuildSlots_numSlots_g > 0,
+                  "ASM rebuilding slots: slot count underflow");
+    if (tag != 0) {
+      DiskASM_RebuildSlots_numSlots_g++;
+    } else {
+      DiskASM_RebuildSlots_numSlots_g--;
+    }
+  }
+  slotTags[slot] = tag;
+}
+
+static void updateTags(const RedisModuleSlotRangeArray *slots, uint64_t tag) {
+  if (!slots) return;
+  if (!slotTags) {
+    if (tag == 0) return;
+    slotTags = rm_calloc(ASM_IMPORT_WINDOW_NUM_SLOTS, sizeof(*slotTags));
+  }
+  for (int32_t r = 0; r < slots->num_ranges; r++) {
+    const RedisModuleSlotRange *range = &slots->ranges[r];
+    RS_LOG_ASSERT(range->start <= range->end && range->end < ASM_IMPORT_WINDOW_NUM_SLOTS,
+                  "invalid slot range");
+    for (unsigned int slot = range->start; slot <= range->end; slot++) {
+      setTag(slot, tag);
+    }
+  }
+  if (DiskASM_RebuildSlots_numSlots_g == 0) {
+    DiskASM_RebuildSlots_Reset();
+  }
+}
+
+void DiskASM_RebuildSlots_Set(const RedisModuleSlotRangeArray *slots, uint64_t tag) {
+  RS_LOG_ASSERT(tag != 0, "ASM rebuilding slots: 0 is no tag");
+  updateTags(slots, tag);
+}
+
+void DiskASM_RebuildSlots_Clear(const RedisModuleSlotRangeArray *slots) {
+  updateTags(slots, 0);
+}
+
+void DiskASM_RebuildSlots_Reset(void) {
+  rm_free(slotTags);
+  slotTags = NULL;
+  DiskASM_RebuildSlots_numSlots_g = 0;
+}
+
+uint64_t DiskASM_RebuildTagOfSlot(unsigned int slot) {
+  RS_LOG_ASSERT(slot < ASM_IMPORT_WINDOW_NUM_SLOTS, "invalid slot");
+  return slotTags ? slotTags[slot] : 0;
+}
+
+uint64_t DiskASM_RebuildTagOfKeySlot(const RedisModuleString *key) {
+  return DiskASM_RebuildTagOfSlot(keySlot(key));
 }

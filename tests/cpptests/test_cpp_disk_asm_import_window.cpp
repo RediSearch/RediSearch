@@ -24,10 +24,12 @@ class DiskASMImportWindowTest : public ::testing::Test {
   void SetUp() override {
     ctx = RedisModule_GetThreadSafeContext(nullptr);
     DiskASM_ImportWindow_Reset();
+    DiskASM_RebuildSlots_Reset();
   }
 
   void TearDown() override {
     DiskASM_ImportWindow_Reset();
+    DiskASM_RebuildSlots_Reset();
     RedisModule_FreeThreadSafeContext(ctx);
   }
 
@@ -133,5 +135,58 @@ TEST_F(DiskASMImportWindowTest, StateMachineOpensTheWindowOnlyOnDisk) {
   apply(ASM_StateMachine_FailImport, {{0, 15}});
   EXPECT_EQ(DiskASM_ImportWindow_numSlots_g, 0);
 
+  isFlex = savedFlex;
+}
+
+TEST_F(DiskASMImportWindowTest, RebuildingSlotsCarryTheirImportsTag) {
+  RedisModuleString *first = keyInSlot(100);
+  RedisModuleString *second = keyInSlot(9000);
+  RedisModuleString *outside = keyInSlot(6000);
+  EXPECT_EQ(DiskASM_RebuildTagOfKey(first), 0);
+
+  RedisModuleSlotRangeArray *a = ranges({{0, 4999}});
+  RedisModuleSlotRangeArray *b = ranges({{7000, 16383}});
+  DiskASM_RebuildSlots_Set(a, 11);
+  DiskASM_RebuildSlots_Set(b, 22);
+  EXPECT_EQ(DiskASM_RebuildSlots_numSlots_g, 5000 + 9384);
+  EXPECT_EQ(DiskASM_RebuildTagOfKey(first), 11);
+  EXPECT_EQ(DiskASM_RebuildTagOfKey(second), 22);
+  EXPECT_EQ(DiskASM_RebuildTagOfKey(outside), 0);
+  EXPECT_EQ(DiskASM_RebuildTagOfKey(nullptr), 0);
+
+  // Retagging a rebuilding slot does not count it twice.
+  DiskASM_RebuildSlots_Set(a, 33);
+  EXPECT_EQ(DiskASM_RebuildSlots_numSlots_g, 5000 + 9384);
+  EXPECT_EQ(DiskASM_RebuildTagOfKey(first), 33);
+
+  DiskASM_RebuildSlots_Clear(a);
+  EXPECT_EQ(DiskASM_RebuildTagOfKey(first), 0);
+  EXPECT_EQ(DiskASM_RebuildTagOfKey(second), 22);
+  DiskASM_RebuildSlots_Clear(b);
+  EXPECT_EQ(DiskASM_RebuildSlots_numSlots_g, 0);
+
+  rm_free(a);
+  rm_free(b);
+  RedisModule_FreeString(ctx, first);
+  RedisModule_FreeString(ctx, second);
+  RedisModule_FreeString(ctx, outside);
+}
+
+TEST_F(DiskASMImportWindowTest, OverlayEndTurnsWindowSlotsIntoRebuildingSlots) {
+  const bool savedFlex = isFlex;
+  isFlex = true;
+  apply(ASM_StateMachine_StartImportOverlay, {{0, 15}});
+
+  RedisModuleSlotRangeArray *slots = ranges({{0, 15}});
+  ASM_StateMachine_StartImportRebuild(slots, 7);
+  EXPECT_EQ(DiskASM_ImportWindow_numSlots_g, 0);
+  EXPECT_EQ(DiskASM_RebuildTagOfSlot(5), 7);
+
+  // A failed import's slots stop being rebuilt and wait for their trim in the window.
+  ASM_StateMachine_AwaitFailedImportTrim(slots);
+  EXPECT_EQ(DiskASM_RebuildSlots_numSlots_g, 0);
+  EXPECT_TRUE(DiskASM_IsSlotBeingImported(5));
+
+  rm_free(slots);
   isFlex = savedFlex;
 }
