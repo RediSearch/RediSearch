@@ -10,16 +10,11 @@
 
 #include <math.h>
 #include <stdatomic.h>
-#include <time.h>
 
 #include "config.h"
 #include "query_error_ffi.h"
-#include "doc_types.h"
 #include "redismodule.h"
 #include "util/redis_mem_info.h"
-
-// The trip is logged for diagnosis only; a storm of failing queries must not flood the log.
-#define OOM_TRIP_LOG_INTERVAL_MS 10000
 
 RS_Atomic(uint32_t) QueryMemory_ratioReadInterval = QUERY_MEMORY_RATIO_READ_INTERVAL;
 RS_Atomic(uint32_t) QueryMemory_pressureArmed = 0;
@@ -75,38 +70,8 @@ static bool isPressureAtThisCall(void) {
   return atomic_fetch_add_explicit(&checkpointCalls, 1, memory_order_relaxed) + 1 == at;
 }
 
-float QueryMemory_OomThreshold(void) {
-  const uint32_t pct = __atomic_load_n(&RSGlobalConfig.queryOomHeadroomPct, __ATOMIC_RELAXED);
-  return REDIS_MEMORY_FULL_RATIO + (float)pct / 100.0f;
-}
-
 bool QueryMemory_RatioIsOom(float ratio) {
-  return ratio >= QueryMemory_OomThreshold();
-}
-
-static uint64_t nowMs(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
-}
-
-// Starts at 0, so the first trip logs unless the monotonic clock is under the interval.
-static _Atomic(uint64_t) lastTripLogMs = 0;
-
-// The divisor (the memory limit) is not exposed by the module API, only the ratio.
-static void logTrip(float ratio, const char *site) {
-  const uint64_t now = nowMs();
-  uint64_t last = atomic_load_explicit(&lastTripLogMs, memory_order_relaxed);
-  if ((last != 0 && now - last < OOM_TRIP_LOG_INTERVAL_MS) ||
-      !atomic_compare_exchange_strong_explicit(&lastTripLogMs, &last, now, memory_order_relaxed,
-                                               memory_order_relaxed)) {
-    return;
-  }
-  RedisModule_Log(RSDummyContext, "warning",
-                  "Query memory guard tripped at %s: used memory ratio %.3f >= threshold %.3f "
-                  "(limit 1.0 + search-_query-oom-headroom-pct %u%%)",
-                  site, ratio, QueryMemory_OomThreshold(),
-                  __atomic_load_n(&RSGlobalConfig.queryOomHeadroomPct, __ATOMIC_RELAXED));
+  return ratio >= REDIS_MEMORY_OOM_RATIO + (float)RSGlobalConfig.queryOomHeadroomPct / 100.0f;
 }
 
 static float readRatio(void) {
@@ -122,15 +87,10 @@ static bool oomPolicyIsIgnore(void) {
 }
 
 // The memory read of a checkpoint: requests the memory stop under pressure.
-static bool memoryStops(QueryRequestLimits *limits, bool forcedPressure, const char *site) {
-  if (oomPolicyIsIgnore()) {
+static bool memoryStops(QueryRequestLimits *limits, bool forcedPressure) {
+  if (oomPolicyIsIgnore() || !(forcedPressure || QueryMemory_RatioIsOom(readRatio()))) {
     return false;
   }
-  const float ratio = forcedPressure ? QueryMemory_OomThreshold() : readRatio();
-  if (!QueryMemory_RatioIsOom(ratio)) {
-    return false;
-  }
-  logTrip(ratio, site);
   if (limits) {
     QueryRequestLimits_RequestMemoryStop(limits);
   }
@@ -154,40 +114,27 @@ bool QueryMemory_CheckpointExtern(QueryRequestLimits *limits) {
 
 bool QueryMemory_ReadAndReset(QueryRequestLimits *limits, bool forcedPressure) {
   atomic_store_explicit(&limits->memory.counter, 0, memory_order_relaxed);
-  return memoryStops(limits, forcedPressure, "checkpoint");
-}
-
-static bool checkpointExact(QueryRequestLimits *limits, const char *site) {
-  if (limits && QueryRequestLimits_IsMemoryStopped(limits)) {
-    return true;
-  }
-  return memoryStops(limits, isPressureAtThisCall(), site);
+  return memoryStops(limits, forcedPressure);
 }
 
 bool QueryMemory_CheckpointExact(QueryRequestLimits *limits) {
-  return checkpointExact(limits, "exact checkpoint");
+  if (limits && QueryRequestLimits_IsMemoryStopped(limits)) {
+    return true;
+  }
+  return memoryStops(limits, isPressureAtThisCall());
 }
 
 bool QueryMemory_IsOverLimit(void) {
-  return memoryStops(NULL, false, "over-limit read");
+  return memoryStops(NULL, false);
 }
 
 int QueryMemory_CheckBeforeExecution(QueryRequestLimits *limits, RSOomPolicy oomPolicy,
                                      QueryError *err) {
   RS_ASSERT(limits);
-  if (!checkpointExact(limits, "after build") || oomPolicy != OomPolicy_Fail ||
+  if (!QueryMemory_CheckpointExact(limits) || oomPolicy != OomPolicy_Fail ||
       !QueryRequestLimits_IsMemoryStopped(limits)) {
     return REDISMODULE_OK;
   }
   QueryError_SetCode(err, QUERY_ERROR_CODE_OUT_OF_MEMORY);
   return REDISMODULE_ERR;
-}
-
-bool QueryMemory_EntryGuardTrips(void) {
-  const float ratio = readRatio();
-  if (!QueryMemory_RatioIsOom(ratio)) {
-    return false;
-  }
-  logTrip(ratio, "query start");
-  return true;
 }

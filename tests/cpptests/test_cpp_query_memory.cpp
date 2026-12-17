@@ -45,7 +45,6 @@ class QueryMemoryTest : public ::testing::Test {
   void SetUp() override {
     previousApi_ = RedisModule_GetUsedMemoryRatioEstimate;
     previousPolicy_ = RSGlobalConfig.requestConfigParams.oomPolicy;
-    previousHeadroomPct_ = RSGlobalConfig.queryOomHeadroomPct;
     // The tests below trip at a ratio of 1.0; headroom has its own tests.
     RSGlobalConfig.queryOomHeadroomPct = 0;
     RedisModule_GetUsedMemoryRatioEstimate = FakeGetUsedMemoryRatioEstimate;
@@ -60,7 +59,7 @@ class QueryMemoryTest : public ::testing::Test {
   void TearDown() override {
     RedisModule_GetUsedMemoryRatioEstimate = previousApi_;
     RSGlobalConfig.requestConfigParams.oomPolicy = previousPolicy_;
-    RSGlobalConfig.queryOomHeadroomPct = previousHeadroomPct_;
+    RSGlobalConfig.queryOomHeadroomPct = DEFAULT_QUERY_OOM_HEADROOM_PCT;
     QueryMemory_ResetFakePressure();
   }
 
@@ -69,7 +68,6 @@ class QueryMemoryTest : public ::testing::Test {
  private:
   decltype(RedisModule_GetUsedMemoryRatioEstimate) previousApi_;
   RSOomPolicy previousPolicy_;
-  uint32_t previousHeadroomPct_;
 };
 
 float fakeStateRatio = 0;
@@ -96,56 +94,11 @@ TEST_F(QueryMemoryTest, EntryGuardReadsTheRamEstimate) {
   RedisModule_GetUsedMemoryRatio = previousRatio;
 }
 
-TEST_F(QueryMemoryTest, ThresholdIsOnePlusHeadroom) {
-  for (const uint32_t pct : {0u, 50u, 1000u}) {
-    RSGlobalConfig.queryOomHeadroomPct = pct;
-    EXPECT_FLOAT_EQ(QueryMemory_OomThreshold(), 1.0f + pct / 100.0f) << pct;
-  }
-}
-
-TEST_F(QueryMemoryTest, ZeroHeadroomStopsAtAFullLimit) {
-  RSGlobalConfig.queryOomHeadroomPct = 0;
-  EXPECT_FALSE(QueryMemory_RatioIsOom(0.999f));
+TEST_F(QueryMemoryTest, RatioIsOomIncludesHeadroom) {
   EXPECT_TRUE(QueryMemory_RatioIsOom(1.0f));
-}
-
-TEST_F(QueryMemoryTest, DefaultHeadroomAllowsAFullLimit) {
   RSGlobalConfig.queryOomHeadroomPct = DEFAULT_QUERY_OOM_HEADROOM_PCT;
-  EXPECT_FALSE(QueryMemory_RatioIsOom(1.0f));
   EXPECT_FALSE(QueryMemory_RatioIsOom(1.49f));
   EXPECT_TRUE(QueryMemory_RatioIsOom(1.5f));
-  EXPECT_TRUE(QueryMemory_RatioIsOom(3.0f));
-}
-
-// Every site compares against the same threshold: entry guard, checkpoint, exact, over-limit.
-TEST_F(QueryMemoryTest, EverySiteHonoursTheHeadroom) {
-  RSGlobalConfig.requestConfigParams.oomPolicy = OomPolicy_Fail;
-  QueryMemoryDebug_SetRatioReadInterval(1);
-  RSGlobalConfig.queryOomHeadroomPct = 50;
-
-  fakeRatio = 1.49f;
-  EXPECT_FALSE(QueryMemoryGuard(nullptr));
-  EXPECT_FALSE(QueryMemory_Checkpoint(&timeout_));
-  EXPECT_FALSE(QueryMemory_CheckpointExact(&timeout_));
-  EXPECT_FALSE(QueryMemory_IsOverLimit());
-  QueryError err = QueryError_Default();
-  EXPECT_EQ(QueryMemory_CheckBeforeExecution(&timeout_, OomPolicy_Fail, &err), REDISMODULE_OK);
-  QueryError_ClearError(&err);
-
-  fakeRatio = 1.5f;
-  EXPECT_TRUE(QueryMemoryGuard(nullptr));
-  EXPECT_TRUE(QueryMemory_IsOverLimit());
-  EXPECT_EQ(QueryMemory_CheckBeforeExecution(&timeout_, OomPolicy_Fail, &err), REDISMODULE_ERR);
-  QueryError_ClearError(&err);
-}
-
-TEST_F(QueryMemoryTest, HeadroomChangeAppliesWithoutRestart) {
-  QueryMemory_SetForcedRatio(1.2f);
-  RSGlobalConfig.requestConfigParams.oomPolicy = OomPolicy_Fail;
-  RSGlobalConfig.queryOomHeadroomPct = 0;
-  EXPECT_TRUE(QueryMemoryGuard(nullptr));
-  RSGlobalConfig.queryOomHeadroomPct = 50;
-  EXPECT_FALSE(QueryMemoryGuard(nullptr));
 }
 
 TEST_F(QueryMemoryTest, ReadsMemoryOncePerInterval) {

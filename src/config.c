@@ -189,20 +189,6 @@ static int set_uint_numeric_config(const char *name, long long val,
   return REDISMODULE_OK;
 }
 
-// Atomic: query threads read it concurrently (QueryMemory_OomThreshold).
-static int set_query_oom_headroom_pct(const char *name, long long val, void *privdata,
-                                      RedisModuleString **err) {
-  REDISMODULE_NOT_USED(name);
-  REDISMODULE_NOT_USED(err);
-  __atomic_store_n((uint32_t *)privdata, (uint32_t)val, __ATOMIC_RELAXED);
-  return REDISMODULE_OK;
-}
-
-static long long get_query_oom_headroom_pct(const char *name, void *privdata) {
-  REDISMODULE_NOT_USED(name);
-  return __atomic_load_n((uint32_t *)privdata, __ATOMIC_RELAXED);
-}
-
 // Preserve the accepted range of settings whose storage narrowed from long long.
 static uint32_t clampUint32Config(const char *name, long long val) {
   if (val > UINT32_MAX) {
@@ -931,14 +917,13 @@ CONFIG_SETTER(setQueryOomHeadroomPct) {
       "_QUERY_OOM_HEADROOM_PCT must be between 0 and %d inclusive", MAX_QUERY_OOM_HEADROOM_PCT);
     return REDISMODULE_ERR;
   }
-  // Atomic: query threads read it concurrently (QueryMemory_OomThreshold).
-  __atomic_store_n(&config->queryOomHeadroomPct, pct, __ATOMIC_RELAXED);
+  config->queryOomHeadroomPct = pct;
   return REDISMODULE_OK;
 }
 
 CONFIG_GETTER(getQueryOomHeadroomPct) {
   sds ss = sdsempty();
-  return sdscatprintf(ss, "%u", __atomic_load_n(&config->queryOomHeadroomPct, __ATOMIC_RELAXED));
+  return sdscatprintf(ss, "%u", config->queryOomHeadroomPct);
 }
 
 /************************************ DEPRECATION CANDIDATES *************************************/
@@ -2668,7 +2653,7 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
     RedisModule_RegisterNumericConfig(
       ctx, "search-_query-oom-headroom-pct", DEFAULT_QUERY_OOM_HEADROOM_PCT,
       REDISMODULE_CONFIG_DEFAULT | REDISMODULE_CONFIG_UNPREFIXED, 0,
-      MAX_QUERY_OOM_HEADROOM_PCT, get_query_oom_headroom_pct, set_query_oom_headroom_pct, NULL,
+      MAX_QUERY_OOM_HEADROOM_PCT, get_uint_numeric_config, set_uint_numeric_config, NULL,
       (void *)&(RSGlobalConfig.queryOomHeadroomPct)
     )
   )

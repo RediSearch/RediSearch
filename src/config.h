@@ -244,8 +244,7 @@ typedef struct {
   // Set how much time after OOM is detected we should wait to enable the resource manager to
   // allocate more memory. In Flex, how much time after OOM is detected to enable some RAM to be recovered
   uint32_t bgIndexingOomPauseTimeBeforeRetry;
-  // Percent above a full memory limit at which queries are stopped for OOM. Read atomically from
-  // query threads, see QueryMemory_OomThreshold.
+  // Percent above a full memory limit at which queries are stopped for OOM.
   uint32_t queryOomHeadroomPct;
   // Minimum delay before checking trimming state after slot migration (in milliseconds)
   uint32_t minTrimDelayMS;
