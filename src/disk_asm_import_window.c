@@ -8,6 +8,8 @@
  */
 #include "disk_asm_import_window.h"
 
+#include <string.h>
+
 #include "rmalloc.h"
 #include "rmutil/rm_assert.h"
 
@@ -95,60 +97,93 @@ bool DiskASM_IsKeySlotBeingImported(const RedisModuleString *key) {
 //---------------------------------------------------------------------------------------------
 // Rebuilding slots
 
-// Allocated while any slot is rebuilt. 0 is no tag.
-static uint64_t *slotTags = NULL;
+// One entry per rebuild: its slots and the tag of the import they are rebuilt for. A replica runs
+// at most a rebuild that outlives its attempt next to the live one, and two rebuilds never share
+// a slot (a slot is trimmed away, which ends its rebuild, before it can be imported again), so a
+// short list replaces a per-slot table.
+typedef struct {
+  RedisModuleSlotRangeArray *slots;
+  uint64_t tag;
+} RebuildEntry;
+
+static RebuildEntry *entries = NULL;
+static size_t numEntries = 0;
 uint32_t DiskASM_RebuildSlots_numSlots_g = 0;
 
-static void setTag(unsigned int slot, uint64_t tag) {
-  if ((slotTags[slot] != 0) != (tag != 0)) {
-    RS_LOG_ASSERT(tag != 0 || DiskASM_RebuildSlots_numSlots_g > 0,
-                  "ASM rebuilding slots: slot count underflow");
-    if (tag != 0) {
-      DiskASM_RebuildSlots_numSlots_g++;
-    } else {
-      DiskASM_RebuildSlots_numSlots_g--;
-    }
-  }
-  slotTags[slot] = tag;
-}
-
-static void updateTags(const RedisModuleSlotRangeArray *slots, uint64_t tag) {
-  if (!slots) return;
-  if (!slotTags) {
-    if (tag == 0) return;
-    slotTags = rm_calloc(ASM_IMPORT_WINDOW_NUM_SLOTS, sizeof(*slotTags));
-  }
+static uint32_t countSlots(const RedisModuleSlotRangeArray *slots) {
+  uint32_t n = 0;
   for (int32_t r = 0; r < slots->num_ranges; r++) {
     const RedisModuleSlotRange *range = &slots->ranges[r];
     RS_LOG_ASSERT(range->start <= range->end && range->end < ASM_IMPORT_WINDOW_NUM_SLOTS,
                   "invalid slot range");
-    for (unsigned int slot = range->start; slot <= range->end; slot++) {
-      setTag(slot, tag);
+    n += range->end - range->start + 1;
+  }
+  return n;
+}
+
+static bool rangesContain(const RedisModuleSlotRangeArray *slots, unsigned int slot) {
+  for (int32_t r = 0; r < slots->num_ranges; r++) {
+    if (slots->ranges[r].start <= slot && slot <= slots->ranges[r].end) return true;
+  }
+  return false;
+}
+
+static bool rangesOverlap(const RedisModuleSlotRangeArray *a, const RedisModuleSlotRangeArray *b) {
+  for (int32_t i = 0; i < a->num_ranges; i++) {
+    for (int32_t j = 0; j < b->num_ranges; j++) {
+      if (a->ranges[i].start <= b->ranges[j].end && b->ranges[j].start <= a->ranges[i].end) {
+        return true;
+      }
     }
   }
-  if (DiskASM_RebuildSlots_numSlots_g == 0) {
+  return false;
+}
+
+// Removes every entry that shares a slot with `slots`.
+static void removeOverlapping(const RedisModuleSlotRangeArray *slots) {
+  for (size_t i = numEntries; i > 0; i--) {
+    RebuildEntry *e = &entries[i - 1];
+    if (!rangesOverlap(e->slots, slots)) continue;
+    DiskASM_RebuildSlots_numSlots_g -= countSlots(e->slots);
+    rm_free(e->slots);
+    entries[i - 1] = entries[--numEntries];
+  }
+  if (numEntries == 0) {
     DiskASM_RebuildSlots_Reset();
   }
 }
 
 void DiskASM_RebuildSlots_Set(const RedisModuleSlotRangeArray *slots, uint64_t tag) {
   RS_LOG_ASSERT(tag != 0, "ASM rebuilding slots: 0 is no tag");
-  updateTags(slots, tag);
+  if (!slots) return;
+  removeOverlapping(slots);
+  size_t size = sizeof(*slots) + slots->num_ranges * sizeof(slots->ranges[0]);
+  RedisModuleSlotRangeArray *copy = rm_malloc(size);
+  memcpy(copy, slots, size);
+  entries = rm_realloc(entries, (numEntries + 1) * sizeof(*entries));
+  entries[numEntries++] = (RebuildEntry){.slots = copy, .tag = tag};
+  DiskASM_RebuildSlots_numSlots_g += countSlots(copy);
 }
 
 void DiskASM_RebuildSlots_Clear(const RedisModuleSlotRangeArray *slots) {
-  updateTags(slots, 0);
+  if (!slots) return;
+  removeOverlapping(slots);
 }
 
 void DiskASM_RebuildSlots_Reset(void) {
-  rm_free(slotTags);
-  slotTags = NULL;
+  for (size_t i = 0; i < numEntries; i++) rm_free(entries[i].slots);
+  rm_free(entries);
+  entries = NULL;
+  numEntries = 0;
   DiskASM_RebuildSlots_numSlots_g = 0;
 }
 
 uint64_t DiskASM_RebuildTagOfSlot(unsigned int slot) {
   RS_LOG_ASSERT(slot < ASM_IMPORT_WINDOW_NUM_SLOTS, "invalid slot");
-  return slotTags ? slotTags[slot] : 0;
+  for (size_t i = 0; i < numEntries; i++) {
+    if (rangesContain(entries[i].slots, slot)) return entries[i].tag;
+  }
+  return 0;
 }
 
 uint64_t DiskASM_RebuildTagOfKeySlot(const RedisModuleString *key) {
