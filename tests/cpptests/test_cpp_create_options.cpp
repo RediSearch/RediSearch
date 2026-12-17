@@ -34,6 +34,7 @@ TEST_F(CreateOptionsTest, DefaultsAndSchemaBoundary) {
   for (bool flex : {false, true}) {
     ASSERT_EQ(REDISMODULE_OK, parse({"SCHEMA", "TEMPORARY", "TEXT"}, flex));
     EXPECT_EQ(INDEX_DEFAULT_FLAGS, options.flags);
+    EXPECT_FALSE(options.hasDocTable);
     EXPECT_EQ(-1000, options.timeout);
     EXPECT_FALSE(AC_IsInitialized(&options.prefixes));
     EXPECT_FALSE(AC_IsInitialized(&options.stopwords));
@@ -87,6 +88,7 @@ TEST_F(CreateOptionsTest, FlexDocTablePlacement) {
 
   ASSERT_EQ(REDISMODULE_OK, parse({"DOCTABLE", "DISK", "SCHEMA"}, true));
   EXPECT_EQ(INDEX_DEFAULT_FLAGS, options.flags);
+  EXPECT_TRUE(options.hasDocTable);
   EXPECT_EQ(REDISMODULE_OK, parse({"DOCTABLE", "DISK"}));
   EXPECT_STREQ("DOCTABLE", AC_GetStringNC(&cursor, nullptr));
   EXPECT_EQ(REDISMODULE_ERR, parse({"DOCTABLE"}, true));
