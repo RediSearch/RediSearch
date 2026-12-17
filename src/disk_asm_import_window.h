@@ -86,10 +86,11 @@ static inline bool DiskASM_IsAnySlotBeingImported(const RedisModuleSlotRangeArra
 // Number of rebuilding slots, exposed only for the inline fast path below.
 extern uint32_t DiskASM_RebuildSlots_numSlots_g;
 
-// Every slot of `slots` is rebuilt for the import tagged `tag`, which is never 0.
+// `slots` are rebuilt for the import tagged `tag`, which is never 0, in place of any rebuild that
+// shares a slot with them.
 void DiskASM_RebuildSlots_Set(const RedisModuleSlotRangeArray *slots, uint64_t tag);
 
-// Every slot of `slots` stops being rebuilt.
+// Every rebuild that shares a slot with `slots` stops: its slots are no longer rebuilt.
 void DiskASM_RebuildSlots_Clear(const RedisModuleSlotRangeArray *slots);
 
 // No slot is rebuilt.
