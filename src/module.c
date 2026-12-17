@@ -24,6 +24,7 @@
 #include "document.h"
 #include "tag_index.h"
 #include "doc_id_meta.h"
+#include "disk_asm_import_rebuild.h"
 #include "query.h"
 #include "redis_index.h"
 #include "redismodule.h"
@@ -1864,6 +1865,10 @@ int RediSearch_InitModuleInternal(RedisModuleCtx *ctx) {
   RM_TRY_F(Indexes_RegisterType, ctx);
 
   RM_TRY_F(RegisterLegacyTypes, ctx);
+
+  if (SearchDisk_IsEnabled()) {
+    RM_TRY_F(DiskASM_ImportRebuild_RegisterType, ctx);
+  }
 
   RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Loading, RDB_LoadingEvent);
   RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_LoadingProgress, LoadingProgressCallback);

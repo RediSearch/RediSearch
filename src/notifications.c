@@ -574,7 +574,7 @@ void ClusterSlotMigrationEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64
       ASM_StateMachine_CompleteImport(slots);
     case REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_IMPORT_FAILED:
       if (!DiskASM_ImportRebuild_OnImportEnded(
-              subevent == REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_IMPORT_COMPLETED)) {
+              info->task_id, subevent == REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_IMPORT_COMPLETED)) {
         ASM_StateMachine_FailImport(slots);
       }
       RedisModule_Log(RSDummyContext, "notice", "Got ASM import %s event.", subevent == REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_IMPORT_FAILED ? "failed" : "completed");
@@ -642,6 +642,7 @@ void ClusterSlotMigrationEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64
       RedisModule_Log(RSDummyContext, "notice", "Got ASM migrate module propagate event.");
       // We need to propagate all auxiliary data (schemas and dictionaries)
       // If a new type implement `aux_save` and `aux_load` (of any version) we MUST propagate it here too.
+      // ft_asmimp is exempt: it is the import state of this node.
 
       RedisModule_Log(RSDummyContext, "notice", "Propagating %zu schemas.", Indexes_Count());
       Indexes_Propagate(ctx);
@@ -987,6 +988,9 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     }
     workersThreadPool_OnEventEnd(true);
     Indexes_EndLoading();
+    if (SearchDisk_IsEnabled()) {
+      DiskASM_ImportRebuild_OnLoadingEnded();
+    }
     RedisModule_Log(RSDummyContext, "notice", "LOAD end disk=%s ok=true",
                     finishSst ? "reuse-from-SST" : "rebuild-from-keyspace");
     break;
@@ -999,6 +1003,7 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     g_sstLoadStaged = false;
     if (SearchDisk_IsEnabled()) {
       Indexes_AbortSSTReplicationLoading(ctx);
+      DiskASM_ImportRebuild_OnLoadingStarted();
     }
     workersThreadPool_OnEventEnd(true);
     Indexes_EndLoading();
