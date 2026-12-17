@@ -653,11 +653,16 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
 
     /// Collect results by intersecting score-ordered batches with the child filter.
     fn collect_batches(&mut self) -> Result<(), RQEIteratorError> {
+        if self.batch_filter.is_some() {
+            self.source.begin_filtered_batches();
+        }
         loop {
             let Some(mut batch) = self.source.next_batch()? else {
                 break;
             };
             self.metrics.num_batches += 1;
+            let prefiltered = self.source.filtered_batch_probes();
+            self.metrics.batch_filter_probes += prefiltered;
 
             // Borrow-checker split: we can't hold `&mut self.child` and call
             // `self.heap.push` at the same time.  Pass fields explicitly.
@@ -698,7 +703,9 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
                     }
                     // Keep len as the number consumed: even an entirely rejected
                     // chunk can have more matches later in this same batch.
-                    let kept = if let Some(filter) = &self.batch_filter {
+                    let kept = if prefiltered > 0 {
+                        len
+                    } else if let Some(filter) = &self.batch_filter {
                         self.source.check_timeout()?;
                         if let Some(kept) = filter(&self.source, &mut chunk[..len]) {
                             self.metrics.batch_filter_probes += len;
@@ -780,6 +787,13 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
     /// wrap the adhoc code. This allows [`ScoreSource::lookup_score`]
     /// to reuse expensive resources.
     fn collect_adhoc(&mut self) -> Result<(), RQEIteratorError> {
+        if self.can_trim_deep_results
+            && let Some(batch) = self.source.try_filtered_adhoc()
+        {
+            self.direct_batch = batch?;
+            self.phase = Phase::YieldingDirect;
+            return Ok(());
+        }
         let capture = self.child_capture();
         let child = self
             .child

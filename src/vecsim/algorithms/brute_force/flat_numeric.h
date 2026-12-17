@@ -98,6 +98,30 @@ public:
         return complete(filter.first.field) && (!filter.hasSecond || complete(filter.second.field));
     }
 
+    // Resolve field numbers once, while holding the owning tier's data guard.
+    struct Reader {
+        const Column *first, *second;
+        VecSimFlatFilter filter;
+
+        bool matches(idType slot) const {
+            auto inRange = [](const VecSimNumericRange &r, double value) {
+                return (value > r.min || (r.includeMin && value == r.min)) &&
+                       (value < r.max || (r.includeMax && value == r.max));
+            };
+            const double value = first->read(slot);
+            bool hit = inRange(filter.first, value);
+            if (second && hit != filter.isUnion) {
+                hit = inRange(filter.second, first == second ? value : second->read(slot));
+            }
+            return hit;
+        }
+    };
+
+    Reader reader(const VecSimFlatFilter &filter) const {
+        return {find(filter.first.field), filter.hasSecond ? find(filter.second.field) : nullptr,
+                filter};
+    }
+
     bool matches(const VecSimFlatFilter &filter, idType slot) const {
         auto test = [&](const VecSimNumericRange &r) {
             double v = find(r.field)->read(slot);

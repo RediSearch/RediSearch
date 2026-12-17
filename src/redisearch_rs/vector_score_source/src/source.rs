@@ -128,6 +128,10 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     unfiltered_consumed: bool,
     flat_filter: Option<ffi::VecSimFlatFilter>,
     pub(crate) used_flat_filter: bool,
+    pub(crate) hnsw_filter: Option<(ffi::VecSimFlatFilter, usize)>,
+    filter_in_traversal: bool,
+    pub(crate) fused_candidates: usize,
+    pub(crate) used_slot_scan: bool,
     /// Highest doc id a candidate may have to take a heap slot. Set by
     /// [`with_max_doc_id`](Self::with_max_doc_id).
     max_doc_id: DocId,
@@ -219,6 +223,10 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
             unfiltered_consumed: false,
             flat_filter: None,
             used_flat_filter: false,
+            hnsw_filter: None,
+            filter_in_traversal: false,
+            fused_candidates: 0,
+            used_slot_scan: false,
             probe_source: ProbeSource::Dense,
             max_doc_id: DocId::MAX,
             own_key: Box::new(ptr::null_mut()),
@@ -296,6 +304,45 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
 
 impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> {
     type Batch = VecSimScoreBatch;
+
+    fn begin_filtered_batches(&mut self) {
+        self.filter_in_traversal = self.hnsw_filter.is_some();
+    }
+
+    fn filtered_batch_probes(&self) -> usize {
+        if self.filter_in_traversal {
+            self.batch_iter.as_ref().map_or(0, |it| it.numeric_probes())
+        } else {
+            0
+        }
+    }
+
+    fn try_filtered_adhoc(&mut self) -> Option<Result<Option<Self::Batch>, RQEIteratorError>> {
+        let (filter, _) = self.hnsw_filter.as_ref()?;
+        // A batch iterator can pin the main guard. Drop it before taking the
+        // ad hoc locks in their normal order, including after an AUTO switch.
+        self.batch_iter = None;
+        // SAFETY: The installer guarantees the locked spec until suspension.
+        // The vector belongs to this live index. The request owns the stop
+        // context and serializes access through this mutable source.
+        let reply = unsafe {
+            self.index.hnsw_filtered_knn(
+                &self.query_vector,
+                self.k,
+                filter,
+                self.max_doc_id,
+                self.stop_ctx_ptr(),
+            )
+        };
+        match reply {
+            Ok(None) => None,
+            Ok(Some(reply)) => {
+                self.used_slot_scan = true;
+                Some(Ok(reply.into_results().map(VecSimScoreBatch::new)))
+            }
+            Err(QueryError::Stopped) => Some(Err(RQEIteratorError::Stopped)),
+        }
+    }
     fn try_filtered_top_k(&mut self) -> Option<Result<Option<Self::Batch>, RQEIteratorError>> {
         let filter = self.flat_filter.as_ref()?;
         // SAFETY:
@@ -377,6 +424,14 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
             if self.batch_iter.is_none() {
                 return Ok(None);
             }
+            if self.filter_in_traversal
+                && let Some((filter, bound)) = &self.hnsw_filter
+                && let Some(batch) = &mut self.batch_iter
+            {
+                // SAFETY: The spec lock and upper bound are guaranteed by
+                // set_hnsw_slot_filter. Suspension discards the iterator.
+                self.filter_in_traversal = unsafe { batch.enable_numeric(filter, *bound) };
+            }
             // Seed the largest-batch tracker. A user-pinned size is constant, so
             // it is also the maximum; a dynamic size starts at 0 and grows below.
             // Raise only, so a scan restarted mid-evaluation cannot lower it.
@@ -415,6 +470,7 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         let reply = batch_iter
             .next(batch_size, ReplyOrder::ById)
             .map_err(|QueryError::Stopped| RQEIteratorError::Stopped)?;
+        self.fused_candidates += self.filtered_batch_probes();
         Ok(reply
             .and_then(|r| r.into_results())
             .map(VecSimScoreBatch::new))
@@ -540,6 +596,7 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         self.k_remaining = self.k;
         self.child_num_estimated = self.initial_child_num_estimated;
         self.unfiltered_consumed = false;
+        self.filter_in_traversal = false;
     }
 
     fn build_result<'r>(&self, doc_id: DocId, score: f64) -> RSIndexResult<'r>
@@ -671,6 +728,8 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
     fn release_index_handles(&mut self) {
         // TTL and slot visibility may have changed before the next read.
         self.flat_filter = None;
+        self.hnsw_filter = None;
+        self.filter_in_traversal = false;
         // The batch iterator is the one thing here that outlives its guarantee:
         // it stores a raw VecSim index pointer and dereferences it on `next`
         // *and* on `Drop`, so carrying it across a lock release makes even

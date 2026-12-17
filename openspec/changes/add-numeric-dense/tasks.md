@@ -13,7 +13,9 @@
 - [x] Check HNSW batch candidates against complete document-ordered columns and report probe counts.
 - [x] Move eligible HNSW numeric rows with frontend migration, relabels and graph swaps.
 - [x] Check candidates in VecSim and retry incomplete groups through the original child.
-- [x] Retain the child for ad hoc execution and discard the batch predicate on lock release.
+- [x] Evaluate by slot without changing graph navigation, batch boundaries or the result label domain.
+- [x] Scan both tiers for exact matches on initial or switched ADHOC_BF execution.
+- [x] Retain the child for fallback and discard the predicate on lock release.
 - [x] Probe existing scalar HASH sort keys when they cover the entire HNSW filter.
 
 ## 3. Verification

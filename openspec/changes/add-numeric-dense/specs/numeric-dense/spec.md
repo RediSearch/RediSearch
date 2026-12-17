@@ -64,7 +64,7 @@ Each eligible single-value FLOAT32 FLAT or unquantized tiered HNSW field SHALL m
 
 ### Requirement: Numeric membership in HNSW batches
 
-An eligible HNSW batch search SHALL check only the returned document IDs against the complete numeric predicate. Its ordered result IDs and scores SHALL agree with the ordinary intersection on the same graph and policy. It SHALL preserve batch sizing and the existing hybrid policy.
+An eligible HNSW batch search SHALL evaluate the complete numeric predicate by slot when possible. Rejected nodes SHALL remain available for navigation and consume the ordinary candidate budget. Its ordered result IDs and scores SHALL agree with the ordinary intersection on the same graph and policy. It SHALL preserve batch sizing and the existing hybrid policy.
 
 #### Scenario: Tiered migration
 
@@ -92,7 +92,15 @@ An eligible HNSW batch search SHALL check only the returned document IDs against
 #### Scenario: The planner switches strategies
 
 - **WHEN** AUTO switches from BATCHES to ADHOC_BF
-- **THEN** collection restarts from the original filter child
+- **THEN** the iterator releases its batch guards and discards partial results
+- **AND** exact collection restarts using the same scan as an initial ADHOC_BF search
+
+#### Scenario: Exact numeric search across tiers
+
+- **WHEN** ADHOC_BF has complete coverage and can return direct scores
+- **THEN** VecSim SHALL score only visible matches and return each label at most once
+- **AND** the result SHALL agree with the ordinary exhaustive search including distance ties
+- **AND** the search SHALL fall back to the original child if coverage is unavailable
 
 #### Scenario: The query releases the read lock
 

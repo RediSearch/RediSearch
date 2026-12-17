@@ -164,6 +164,12 @@ impl<E: ExpirationChecker> TopKSourceProfile for VectorScoreSource<'_, E> {
             return;
         }
 
+        if self.used_slot_scan {
+            map.kv_long_long(c"VecSim numeric scans", 1);
+        }
+        if self.fused_candidates > 0 {
+            map.kv_long_long(c"VecSim fused candidates", self.fused_candidates as i64);
+        }
         let switches = metrics.strategy_switches;
         let mode_enum = top_k_mode_to_vecsim(mode, switches);
         // SAFETY: `mode_enum` is one of the four VecSearchMode values above, each

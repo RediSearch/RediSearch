@@ -149,6 +149,7 @@ pub unsafe fn set_hnsw_batch_filter(
 /// # Safety
 ///
 /// 1. Both conditions of [`set_hnsw_batch_filter`] must hold.
+/// 2. The locked index contains no label above `label_bound`.
 ///
 /// # Panics
 ///
@@ -156,12 +157,14 @@ pub unsafe fn set_hnsw_batch_filter(
 pub unsafe fn set_hnsw_slot_filter(
     header: NonNull<QueryIterator>,
     filter: ffi::VecSimFlatFilter,
+    label_bound: usize,
 ) -> bool {
     // SAFETY: The wrapper layout and lifetime are guaranteed by 1.
     let it = unsafe { wrapper_mut(header) }.inner_mut();
     if !it.source().is_ram_hnsw() || it.source().slot_mask(&filter, &[]).is_none() {
         return false;
     }
+    it.source_mut().hnsw_filter = Some((filter, label_bound));
     it.source_mut().probe_source = crate::source::ProbeSource::Slots;
     it.set_source_batch_filter(move |source, rows| {
         let mut labels = [0usize; u64::BITS as usize];

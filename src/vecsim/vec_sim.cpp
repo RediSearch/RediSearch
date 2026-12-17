@@ -298,6 +298,23 @@ using FlatFloatIndex = BruteForceIndex_Single<float, float>;
 
 using TieredFloatIndex = TieredHNSWIndex<float, float>;
 
+extern "C" bool VecSimBatchIterator_EnableNumeric(VecSimBatchIterator *iterator,
+                                                  const VecSimFlatFilter *filter, size_t maxLabel) {
+    return iterator && filter && iterator->enableNumeric(*filter, maxLabel);
+}
+
+extern "C" size_t VecSimBatchIterator_NumericProbes(const VecSimBatchIterator *iterator) {
+    return iterator->numericProbes();
+}
+
+extern "C" VecSimQueryReply *VecSimIndex_HNSWFilteredKnn(VecSimIndex *index, const void *query,
+                                                         size_t k, const VecSimFlatFilter *filter,
+                                                         size_t maxLabel, void *stopCtx) {
+    auto *tiered = dynamic_cast<TieredFloatIndex *>(index);
+    return tiered && query && filter ? tiered->numericScan(query, k, *filter, maxLabel, stopCtx)
+                                     : nullptr;
+}
+
 extern "C" bool VecSimIndex_HNSWNumericMask(VecSimIndex *index, const VecSimFlatFilter *filter,
                                             const size_t *labels, size_t count, uint64_t *mask) {
     auto *tiered = dynamic_cast<TieredFloatIndex *>(index);

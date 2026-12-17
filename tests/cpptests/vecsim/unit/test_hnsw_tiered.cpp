@@ -8154,15 +8154,58 @@ TEST_F(HNSWNumericSlotTest, NumericSlotsFollowBufferedAndCompactedLabels) {
         VecSimIndex_AddVector(index, v, labels[i]);
         VecSimIndex_SetSlotNumeric(index, labels[i], 7, i, 2, reserve, release);
     }
+    float query[] = {1, 0, 0, 1};
+    auto scan = [&](size_t limit, std::initializer_list<size_t> expected) {
+        auto *reply = VecSimIndex_HNSWFilteredKnn(index, query, 4, &filter, limit, nullptr);
+        ASSERT_NE(reply, nullptr);
+        EXPECT_EQ(VecSimQueryReply_GetCode(reply), VecSim_QueryReply_OK);
+        EXPECT_EQ(VecSimQueryReply_Len(reply), expected.size());
+        auto it = VecSimQueryReply_GetIterator(reply);
+        for (auto label : expected) {
+            auto *result = VecSimQueryReply_IteratorNext(it);
+            ASSERT_NE(result, nullptr);
+            EXPECT_EQ(VecSimQueryResult_GetId(result), label);
+        }
+        VecSimQueryReply_IteratorFree(it);
+        VecSimQueryReply_Free(reply);
+    };
     auto check = [&] {
         ASSERT_TRUE(VecSimIndex_HNSWNumericMask(index, &filter, labels, 4, &mask));
         EXPECT_EQ(mask, 0b0110);
+        scan(SIZE_MAX, {labels[1], labels[2]});
+        scan(labels[1], {labels[1]});
+        auto *batch = VecSimBatchIterator_New(index, query, nullptr);
+        ASSERT_NE(batch, nullptr);
+        EXPECT_FALSE(VecSimBatchIterator_EnableNumeric(batch, &filter, SIZE_MAX));
+        ASSERT_TRUE(VecSimBatchIterator_EnableNumeric(batch, &filter, labels[3]));
+        // Neither the first nor the last candidate matches. Both advance by one.
+        for (size_t i = 0; i < 4; ++i) {
+            ASSERT_TRUE(VecSimBatchIterator_HasNext(batch));
+            auto *reply = VecSimBatchIterator_Next(batch, 1, BY_ID);
+            ASSERT_NE(reply, nullptr);
+            EXPECT_EQ(VecSimBatchIterator_NumericProbes(batch), 1);
+            EXPECT_EQ(VecSimQueryReply_Len(reply), i == 1 || i == 2 ? 1 : 0);
+            if (VecSimQueryReply_Len(reply)) {
+                auto it = VecSimQueryReply_GetIterator(reply);
+                EXPECT_EQ(VecSimQueryResult_GetId(VecSimQueryReply_IteratorNext(it)), labels[i]);
+                VecSimQueryReply_IteratorFree(it);
+            }
+            VecSimQueryReply_Free(reply);
+        }
+        VecSimBatchIterator_Free(batch);
     };
     check();
     while (!pool.jobQ.empty()) {
         pool.thread_iteration();
         check();
     }
+    VecSim_SetStopCallbackFunction([](void *) { return 1; });
+    auto *stopped = VecSimIndex_HNSWFilteredKnn(index, query, 4, &filter, SIZE_MAX, nullptr);
+    VecSim_SetStopCallbackFunction([](void *) { return 0; });
+    ASSERT_NE(stopped, nullptr);
+    EXPECT_EQ(VecSimQueryReply_GetCode(stopped), VecSim_QueryReply_Stopped);
+    EXPECT_EQ(VecSimQueryReply_Len(stopped), 0);
+    VecSimQueryReply_Free(stopped);
     EXPECT_EQ(bytes, 4 * sizeof(double));
     VecSim_SetWriteMode(VecSim_WriteInPlace);
     VecSimIndex_DeleteVector(index, labels[1]);
@@ -8170,6 +8213,7 @@ TEST_F(HNSWNumericSlotTest, NumericSlotsFollowBufferedAndCompactedLabels) {
     const size_t remaining[] = {labels[3], labels[2], labels[0]};
     ASSERT_TRUE(VecSimIndex_HNSWNumericMask(index, &filter, remaining, 3, &mask));
     EXPECT_EQ(mask, 0b010);
+    scan(SIZE_MAX, {labels[2]});
     for (size_t label : remaining) {
         VecSimIndex_DeleteVector(index, label);
     }

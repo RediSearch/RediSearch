@@ -70,6 +70,23 @@ impl<'index, 'params> BatchIterator<'index, 'params> {
         unsafe { VecSimBatchIterator_HasNext(self.inner.as_ptr()) }
     }
 
+    /// Ask a new iterator to carry numeric decisions through its private heaps.
+    ///
+    /// # Safety
+    /// The caller holds the spec read lock until the iterator is dropped and
+    /// supplies an upper bound on every label in the index, including the buffer.
+    pub unsafe fn enable_numeric(&mut self, filter: &ffi::VecSimFlatFilter, bound: usize) -> bool {
+        // SAFETY: The iterator is live and exclusive. The filter is copied.
+        // The lock and bound are the caller's contract.
+        unsafe { ffi::VecSimBatchIterator_EnableNumeric(self.inner.as_ptr(), filter, bound) }
+    }
+
+    /// Original size of the last batch filtered in VecSim, or zero for fallback.
+    pub fn numeric_probes(&self) -> usize {
+        // SAFETY: The iterator is live and the call only reads its counter.
+        unsafe { ffi::VecSimBatchIterator_NumericProbes(self.inner.as_ptr()) }
+    }
+
     /// Fetch the next batch of at most `n` results.
     ///
     /// Returns `Ok(None)` if VecSim returned a null reply (depleted iterator

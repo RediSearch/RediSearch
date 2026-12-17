@@ -528,7 +528,20 @@ def _check_hnsw_dense_batch_membership(env, flag):
         result, profile = conn.execute_command("FT.PROFILE", "idx", "SEARCH", "QUERY", *args)
         env.assertEqual(result, expected)
         env.assertEqual("VecSim numeric probes" in repr(profile), dense, message=profile)
+        env.assertEqual("VecSim fused candidates" in repr(profile), dense, message=profile)
         env.assertFalse("Dense numeric probes" in repr(profile), message=profile)
+        return result
+
+    def scan(expr, *, dense=True):
+        args = (f"({expr})=>[KNN 4 @v $q HYBRID_POLICY ADHOC_BF AS dist]",
+                "SORTBY", "dist", "RETURN", 1, "dist", "PARAMS", 2, "q", blob, "DIALECT", 4)
+        env.expect("CONFIG", "SET", flag, "no").ok()
+        expected = conn.execute_command("FT.SEARCH", "idx", *args)
+        env.expect("CONFIG", "SET", flag, "yes").ok()
+        result, profile = conn.execute_command("FT.PROFILE", "idx", "SEARCH", "QUERY", *args)
+        env.assertEqual(result, expected)
+        env.assertEqual("VecSim numeric scans" in repr(profile), dense, message=profile)
+        env.assertFalse("VecSim fused candidates" in repr(profile), message=profile)
         return result
 
     with paused_workers(env):
@@ -543,6 +556,7 @@ def _check_hnsw_dense_batch_membership(env, flag):
         frontend = get_tiered_frontend_debug_info(env, "idx", "v")
         env.assertEqual(frontend["INDEX_SIZE"], 150, message=frontend)
         buffered = check("@a:[(100 108]")
+        env.assertEqual(scan("@a:[(100 108]"), buffered)
 
     env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
     frontend = get_tiered_frontend_debug_info(env, "idx", "v")
@@ -551,7 +565,13 @@ def _check_hnsw_dense_batch_membership(env, flag):
         stats = env.cmd("_FT.DEBUG", "NUMIDX_SUMMARY", "idx", name)
         env.assertFalse("denseBytes" in stats, message=stats)
     env.assertEqual(check("@a:[(100 108]"), buffered)
-    # The first 64 candidates all miss. A rejected chunk cannot end the batch.
+    # Several fully rejected batches must still advance the underlying iterator.
+    env.assertEqual(check("@a:[(100 108]", policy="HYBRID_POLICY BATCHES BATCH_SIZE 8"), buffered)
+    env.assertEqual(scan("@a:[(100 108]"), buffered)
+    scan("@a:[0 149] @b:[(0 120]")
+    scan("@a:[0 10] | @b:[(60 +inf]")
+    scan("@a:[0 10] | @plain:[11 20]", dense=False)
+    env.assertEqual(scan("@a:[999 999]"), [0])
     env.assertEqual(buffered[1::2], ["d:102", "d:104", "d:106", "d:108"])
     check("@a:[0 149] @b:[(0 120]", policy="HYBRID_POLICY BATCHES BATCH_SIZE 3")
     check("@a:[0 10] | @a:[(60 +inf]")
@@ -570,8 +590,22 @@ def _check_hnsw_dense_batch_membership(env, flag):
         conn.hset("d:1", "a", 10)
         conn.hset("d:101", mapping={"a": 103, "v": struct.pack("<2f", 0.25, 0)})
         env.assertEqual(check("@a:[(100 108]")[1::2], ["d:101", "d:108"])
+        env.assertEqual(scan("@a:[(100 108]")[1::2], ["d:101", "d:108"])
     env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
     env.assertEqual(check("@a:[(100 108]")[1::2], ["d:101", "d:108"])
+    env.assertEqual(scan("@a:[(100 108]")[1::2], ["d:101", "d:108"])
+
+    # Equal scores straddle K across buffer and graph. The first four inserted
+    # labels must remain the selected set even though the scan visits the buffer first.
+    for i in range(4):
+        conn.hset(f"tie:{i}", mapping={"v": blob, "a": 1000})
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    with paused_workers(env):
+        for i in range(4, 8):
+            conn.hset(f"tie:{i}", mapping={"v": blob, "a": 1000})
+        env.assertEqual(sorted(scan("@a:[1000 1000]")[1::2]), [f"tie:{i}" for i in range(4)])
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    scan("@a:[1000 1000]")
 
 
 @skip(cluster=True)

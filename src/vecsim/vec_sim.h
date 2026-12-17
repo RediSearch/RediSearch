@@ -30,6 +30,16 @@ typedef struct VecSimFlatFilter {
     bool hasSecond, isUnion;
 } VecSimFlatFilter;
 
+// Enable before the first batch under a stable label-domain bound. A false
+// return retains the standard iterator. The count is the previous unfiltered
+// batch length if the predicate ran, or zero if a caller must test membership.
+bool VecSimBatchIterator_EnableNumeric(VecSimBatchIterator *iterator,
+                                       const VecSimFlatFilter *filter, size_t maxLabel);
+size_t VecSimBatchIterator_NumericProbes(const VecSimBatchIterator *iterator);
+VecSimQueryReply *VecSimIndex_HNSWFilteredKnn(VecSimIndex *index, const void *query, size_t k,
+                                              const VecSimFlatFilter *filter, size_t maxLabel,
+                                              void *stopCtx);
+
 // Probe up to 64 labels in slot order internally. A false return means
 // coverage or synchronization was unavailable. Ignore the entire output mask.
 bool VecSimIndex_HNSWNumericMask(VecSimIndex *index, const VecSimFlatFilter *filter,

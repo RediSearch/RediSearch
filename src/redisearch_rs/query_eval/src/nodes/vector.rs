@@ -125,7 +125,10 @@ pub(crate) fn eval<'index>(
         // SAFETY: The hybrid header is live under the spec lock. The slot
         // predicate covers the whole child and suspension drops the callback.
         let installed = flat_filter.is_some_and(|filter| unsafe {
-            vector_score_source::interop::set_hnsw_slot_filter(it, filter)
+            // The current spec high-water mark includes every vector label,
+            // even when the query snapshot restricts which rows are visible.
+            let bound = usize::try_from(ctx.spec().docs.maxDocId).unwrap_or(usize::MAX);
+            vector_score_source::interop::set_hnsw_slot_filter(it, filter, bound)
         });
         if !installed
             && let Some(probe) =
