@@ -578,7 +578,8 @@ size_t IndexSpec_TotalBlockCount(const IndexSpec *sp);
  * The format currently is <field> <weight>, <field> <weight> ...
  */
 StrongRef IndexSpec_ParseRedisArgs(RedisModuleCtx *ctx, const HiddenString *name,
-                                   RedisModuleString **argv, int argc, QueryError *status);
+                                   RedisModuleString **argv, int argc, bool *defaultedToRamSlim,
+                                   QueryError *status);
 
 arrayof(FieldSpec *) getFieldsByType(IndexSpec *spec, FieldType type);
 int isRdbLoading(RedisModuleCtx *ctx);
@@ -594,8 +595,7 @@ bool IsReplayedCommand(RedisModuleCtx *ctx);
  * If an error occurred - we set an error string in err and return NULL.
  */
 IndexSpec *IndexSpec_CreateNew(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
-                               QueryError *status);
-
+                               bool *defaultedToRamSlim, QueryError *status);
 
 /**
  * Convert an IndexSpec to its RDB serialized form, by calling the `IndexSpecType` rdb_save function.
@@ -635,6 +635,7 @@ typedef struct {
   SchemaRuleArgs rule;
   ArgsCursor prefixes;
   ArgsCursor stopwords;
+  bool hasDocTable;
   bool unsupportedOption;  // The stopping token is a known option unsupported by Flex.
 } IndexSpecOptions;
 
