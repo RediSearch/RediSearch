@@ -562,8 +562,9 @@ static void rejoinRestoredAttempt(DiskASMImport *imp) {
   imp->needsOwnedSlots = false;
 }
 
-// The import this replica followed when a load started, which the load does not end: Flex keeps
-// following it, and fires IMPORT_STARTED again only for an import the load is the first to show.
+// The import this replica follows, from its IMPORT_STARTED until it ends. A load does not end it:
+// Flex keeps following it, and fires IMPORT_STARTED again only for an import the load is the first
+// to show, even when this replica's own install failed before its BASE_READY.
 static char *followedTaskId = NULL;
 static RedisModuleSlotRangeArray *followedSlots = NULL;
 
@@ -599,8 +600,13 @@ void DiskASM_ImportRebuild_OnImportStarted(RedisModuleCtx *ctx,
   // Flex fires IMPORT_STARTED while loading a dataset whose master was importing (its
   // cluster-asm-task aux), and replays none of the stages that attempt already went through.
   int flags = RedisModule_GetContextFlags(ctx);
-  if (!(flags & REDISMODULE_CTX_FLAGS_SLAVE) || !(flags & REDISMODULE_CTX_FLAGS_LOADING)) return;
+  if (!(flags & REDISMODULE_CTX_FLAGS_SLAVE)) return;
   forgetFollowedImport();
+  if (!(flags & REDISMODULE_CTX_FLAGS_LOADING)) {
+    followedTaskId = rm_strdup(info->task_id);
+    followedSlots = copySlots(info->slots);
+    return;
+  }
   restoreAttempt(ctx, info->task_id, info->slots);
 }
 
@@ -663,6 +669,8 @@ void DiskASM_ImportRebuild_OnOverlayEnd(RedisModuleCtx *ctx,
 
 bool DiskASM_ImportRebuild_OnImportEnded(const char *taskId, bool completed) {
   retireResumedAttemptOtherThan(taskId);
+  // Also when a load shows the attempt ended: its snapshot then has nothing to rebuild.
+  if (followedTaskId && strcmp(followedTaskId, taskId) == 0) forgetFollowedImport();
   // Only an SST import creates a DiskASMImport: a logical import, or one that failed before its
   // base was ready, ends with none.
   DiskASMImport *imp = activeImport;
