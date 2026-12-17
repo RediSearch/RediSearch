@@ -122,15 +122,23 @@ pub(crate) fn eval<'index>(
     // SAFETY: NewVectorIterator returned a live, exclusively owned header.
     let kind = unsafe { it.as_ref() }.type_;
     if config.dense_numeric_knn && kind == IteratorType::Hybrid && node.num_children() == 1 {
-        if let Some(probe) = crate::dense_numeric_knn::batch_filter(ctx, node.as_ref().child(0), vq)
+        // SAFETY: The hybrid header is live under the spec lock. The slot
+        // predicate covers the whole child and suspension drops the callback.
+        let installed = flat_filter.is_some_and(|filter| unsafe {
+            vector_score_source::interop::set_hnsw_slot_filter(it, filter)
+        });
+        if !installed
+            && let Some(probe) =
+                crate::dense_numeric_knn::batch_filter(ctx, node.as_ref().child(0), vq)
         {
             // SAFETY: 1. NewVectorIterator returned an exclusively owned, live
             // Hybrid wrapper with the default checker. Empty has a different tag.
             // 2. batch_filter covers the entire metric-free child under the spec
             // read lock. Suspension or revalidation clears the column handles.
             unsafe { vector_score_source::interop::set_hnsw_batch_filter(it, probe) };
-        } else if let Some(probe) =
-            crate::dense_numeric_knn::sortable_filter(ctx, node.as_ref().child(0), vq)
+        } else if !installed
+            && let Some(probe) =
+                crate::dense_numeric_knn::sortable_filter(ctx, node.as_ref().child(0), vq)
         {
             // SAFETY: 1. NewVectorIterator returned a live, exclusive, nonempty
             // Hybrid wrapper with the default checker. sortable_filter covers the

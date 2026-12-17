@@ -10,6 +10,7 @@
 #include <cmath>
 #include "vecsim/algorithms/brute_force/brute_force_single.h"
 #include "vecsim/query_results.h"
+#include "vecsim/algorithms/hnsw/hnsw_tiered.h"
 #include "vecsim/query_result_definitions.h"
 #include "vecsim/utils/vec_utils.h"
 #include "vecsim/spaces/spaces.h"
@@ -295,21 +296,38 @@ static VecSimResolveCode _ResolveParams_HybridPolicy(VecSimRawParam rparam,
 
 using FlatFloatIndex = BruteForceIndex_Single<float, float>;
 
-extern "C" bool VecSimIndex_FlatNeedsRow(VecSimIndex *index, size_t label) {
-    auto *flat = dynamic_cast<FlatFloatIndex *>(index);
-    return flat && !static_cast<BruteForceIndex<float, float> *>(flat)->isLabelExists(label);
+using TieredFloatIndex = TieredHNSWIndex<float, float>;
+
+extern "C" bool VecSimIndex_HNSWNumericMask(VecSimIndex *index, const VecSimFlatFilter *filter,
+                                            const size_t *labels, size_t count, uint64_t *mask) {
+    auto *tiered = dynamic_cast<TieredFloatIndex *>(index);
+    return tiered && filter && mask && (!count || labels) &&
+           tiered->numericMask(*filter, labels, count, *mask);
 }
 
-extern "C" void VecSimIndex_SetFlatNumeric(VecSimIndex *index, size_t label, size_t field,
+extern "C" bool VecSimIndex_VectorNeedsNumericRow(VecSimIndex *index, size_t label) {
+    auto *flat = dynamic_cast<FlatFloatIndex *>(index);
+    // Vector-only updates can move between tiers. Re-index all fields to
+    // refresh their values at the new physical slot.
+    auto *tiered = dynamic_cast<TieredFloatIndex *>(index);
+    return (tiered && tiered->supportsNumericSlots()) ||
+           (flat && !static_cast<BruteForceIndex<float, float> *>(flat)->isLabelExists(label));
+}
+
+extern "C" void VecSimIndex_SetSlotNumeric(VecSimIndex *index, size_t label, size_t field,
                                            double value, size_t width, bool (*reserve)(size_t),
                                            void (*release)(size_t)) {
     auto *flat = dynamic_cast<FlatFloatIndex *>(index);
+    if (auto *tiered = dynamic_cast<TieredFloatIndex *>(index)) {
+        tiered->setNumeric(label, field, value, width, reserve, release);
+        return;
+    }
     if (!flat || !static_cast<BruteForceIndex<float, float> *>(flat)->isLabelExists(label)) {
         return;
     }
     if (!flat->numericColumns) {
         auto alloc = flat->getAllocator();
-        flat->numericColumns.reset(new (alloc) FlatNumericColumns(alloc));
+        flat->numericColumns.reset(new (alloc) VectorNumericColumns(alloc));
     }
     flat->numericColumns->write(field, value, flat->getIdOfLabel(label), flat->indexSize(), width,
                                 reserve, release);

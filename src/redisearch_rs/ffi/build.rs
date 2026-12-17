@@ -65,6 +65,7 @@ const HEADERS: &[HeaderAllowlist] = &[
             "VecSimIndex_BasicInfo",
             "VecSimIndex_Free",
             "VecSimIndex_FlatFilteredKnn",
+            "VecSimIndex_HNSWNumericMask",
             "VecSimIndex_GetDistanceFrom_Unsafe",
             "VecSimIndex_IndexSize",
             "VecSimIndex_New",

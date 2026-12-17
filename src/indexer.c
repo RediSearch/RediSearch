@@ -425,13 +425,14 @@ static void revertPendingRelabels(RSAddDocumentCtx *aCtx, const IndexSpec *spec,
   }
 }
 
-static bool reserveFlatNumericBlock(size_t bytes) {
+static bool reserveVectorNumericBlock(size_t bytes) {
   return RSConfig_DenseNumericKnnCanCache() && NumericRangeTree_ReserveDenseBlock(bytes);
 }
 
 // Only after all fields have been applied do we know the posting representation,
 // irrespective of schema order. A relabel can also change every numeric value.
-static void indexFlatNumericFields(const RSAddDocumentCtx *aCtx, IndexSpec *spec, size_t applied) {
+static void indexVectorNumericFields(const RSAddDocumentCtx *aCtx, IndexSpec *spec,
+                                     size_t applied) {
   const Document *doc = aCtx->doc;
   for (size_t i = 0; i < spec->numFields; ++i) {
     const FieldSpec *numeric = spec->fields + i;
@@ -447,13 +448,14 @@ static void indexFlatNumericFields(const RSAddDocumentCtx *aCtx, IndexSpec *spec
     for (size_t j = 0; j < applied; ++j) {
       const FieldSpec *field = aCtx->fspecs + j;
       if (!FIELD_IS(field, INDEXFLD_T_VECTOR) || aCtx->fdatas[j].isNull ||
-          field->vectorOpts.vecSimParams.algo != VecSimAlgo_BF) {
+          (field->vectorOpts.vecSimParams.algo != VecSimAlgo_BF &&
+           field->vectorOpts.vecSimParams.algo != VecSimAlgo_TIERED)) {
         continue;
       }
       VecSimIndex *index = spec->fields[field->index].vectorOpts.vecSimIndex;
       if (index) {
-        VecSimIndex_SetFlatNumeric(index, doc->docId, i, value, RSConfig_DenseNumericChunkSize(),
-                                   reserveFlatNumericBlock, NumericRangeTree_ReleaseDenseBlock);
+        VecSimIndex_SetSlotNumeric(index, doc->docId, i, value, RSConfig_DenseNumericChunkSize(),
+                                   reserveVectorNumericBlock, NumericRangeTree_ReleaseDenseBlock);
       }
     }
   }
@@ -494,8 +496,8 @@ static void bulkIndexFields(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
     }
     IndexerBulkApply(aCtx, doc->fields + ii, fs, fdata);
   }
-  if (sctx->spec->hasDenseNumeric && sctx->spec->hasFlatNumericSlots) {
-    indexFlatNumericFields(aCtx, sctx->spec, ii);
+  if (sctx->spec->hasDenseNumeric && sctx->spec->hasVectorNumericSlots) {
+    indexVectorNumericFields(aCtx, sctx->spec, ii);
   }
 }
 

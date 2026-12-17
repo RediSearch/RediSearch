@@ -352,7 +352,7 @@ typedef struct IndexSpec {
   // A failed bulk add can publish sortables for fields whose postings were skipped.
   bool sortablePostingsIncomplete;
   bool hasDenseNumeric;  // Derived from committed field options, including after RDB load.
-  bool hasFlatNumericSlots;  // Eligible FLAT indexes own their columns in vector slot order.
+  bool hasVectorNumericSlots;  // Eligible vector indexes own their columns in slot order.
   bool monitorDocumentExpiration;
   bool monitorFieldExpiration;
   bool isDuplicate;               // Marks that this index is a duplicate of an existing one

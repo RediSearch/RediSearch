@@ -21,6 +21,7 @@
 #include "vecsim/quantization/sq8_training_state.h"
 #include "vecsim/vec_sim_tiered_index.h"
 #include "hnsw.h"
+#include "hnsw_single.h"
 
 /**
  * Definition of a job that inserts a new vector from flat into HNSW Index.
@@ -232,6 +233,90 @@ protected:
     }
 
 public:
+    bool supportsNumericSlots() const {
+        return !this->isQuantized && !this->frontendIndex->isMultiValue();
+    }
+
+    // The indexer's write lock excludes concurrent user writes. The flat and
+    // label guards exclude migration and swaps while we update both live copies.
+    void setNumeric(labelType label, size_t field, double value, size_t width,
+                    bool (*reserve)(size_t), void (*release)(size_t)) {
+        if (!supportsNumericSlots()) {
+            return;
+        }
+        std::unique_lock flatLock(this->flatIndexGuard);
+        std::unique_lock labelLock(labelGuard);
+        auto *front =
+            static_cast<BruteForceIndex_Single<DataType, DistType> *>(this->frontendIndex);
+        auto *back = static_cast<HNSWIndex_Single<DataType, DistType> *>(getHNSWIndex());
+        auto data = back->acquireNumericWriteGuard();
+        const bool buffered = this->frontendIndex->isLabelExists(label);
+        const auto id = back->numericSlot(label);
+        if (!buffered && id == INVALID_ID) {
+            return;
+        }
+        auto &a = front->numericColumns;
+        auto &b = back->numericColumns;
+        if (!a) {
+            auto alloc = this->getAllocator();
+            a.reset(new (alloc) VectorNumericColumns(alloc));
+            b.reset(new (alloc) VectorNumericColumns(alloc));
+        }
+        if (!a->find(field) || !b->find(field)) {
+            if (front->indexSize() != size_t(buffered) ||
+                back->indexSize() != size_t(id != INVALID_ID)) {
+                return;
+            }
+            a->registerField(field, width, reserve, release);
+            b->registerField(field, width, reserve, release);
+        }
+        if (buffered) {
+            a->write(field, value, front->getIdOfLabel(label), front->indexSize(), width, reserve,
+                     release);
+        }
+        if (id != INVALID_ID) {
+            b->write(field, value, id, back->indexSize(), width, reserve, release);
+        }
+    }
+
+    // An active batch may already pin the main guard. Never wait for the
+    // frontend in reverse lock order. Backend-only hits can still be served.
+    bool numericMask(const VecSimFlatFilter &filter, const size_t *labels, size_t count,
+                     uint64_t &mask) const {
+        if (!supportsNumericSlots() || count > 64) {
+            return false;
+        }
+        std::shared_lock flatLock(this->flatIndexGuard, std::try_to_lock);
+        std::shared_lock labelLock(labelGuard);
+        auto *back = static_cast<HNSWIndex_Single<DataType, DistType> *>(getHNSWIndex());
+        auto data = back->acquireSharedIndexDataGuard();
+        auto *front =
+            static_cast<BruteForceIndex_Single<DataType, DistType> *>(this->frontendIndex);
+        auto &b = back->numericColumns;
+        if (!b || !b->covers(filter, back->indexSize())) {
+            return false;
+        }
+        if (flatLock && (!front->numericColumns ||
+                         !front->numericColumns->covers(filter, front->indexSize()))) {
+            return false;
+        }
+        mask = 0;
+        for (size_t i = 0; i < count; ++i) {
+            auto slot = back->numericSlot(labels[i]);
+            bool hit;
+            if (slot != INVALID_ID) {
+                hit = b->matches(filter, slot);
+            } else {
+                if (!flatLock || !this->frontendIndex->isLabelExists(labels[i])) {
+                    return false;
+                }
+                hit = front->numericColumns->matches(filter, front->getIdOfLabel(labels[i]));
+            }
+            mask |= uint64_t(hit) << i;
+        }
+        return true;
+    }
+
     class TieredHNSW_BatchIterator : public TieredIndex_BatchIterator {
     private:
         const TieredHNSWIndex<DataType, DistType> *index;
@@ -592,6 +677,12 @@ void TieredHNSWIndex<DataType, DistType>::insertVectorToHNSW(
         // we hold the main index lock for exclusive access.
         auto state = hnsw_index->storeNewElement(label, processed_storage_blob);
         if constexpr (releaseFlatGuard) {
+            if (hnsw_index->numericColumns) {
+                auto *front =
+                    static_cast<BruteForceIndex_Single<DataType, DistType> *>(this->frontendIndex);
+                hnsw_index->numericColumns->copyFrom(
+                    *front->numericColumns, front->getIdOfLabel(label), state.newElementId);
+            }
             this->flatIndexGuard.unlock_shared();
         }
 
@@ -618,6 +709,12 @@ void TieredHNSWIndex<DataType, DistType>::insertVectorToHNSW(
         // this call will not resize the index.
         auto state = hnsw_index->storeNewElement(label, processed_storage_blob);
         if constexpr (releaseFlatGuard) {
+            if (hnsw_index->numericColumns) {
+                auto *front =
+                    static_cast<BruteForceIndex_Single<DataType, DistType> *>(this->frontendIndex);
+                hnsw_index->numericColumns->copyFrom(
+                    *front->numericColumns, front->getIdOfLabel(label), state.newElementId);
+            }
             this->flatIndexGuard.unlock_shared();
         }
 
@@ -931,7 +1028,13 @@ HNSWInsertJob *TieredHNSWIndex<DataType, DistType>::addVectorToFlat(const void *
         // increase index capacity.
     }
     // If this label already exists, this will do overwrite.
-    this->frontendIndex->addVector(blob, label);
+    if (this->frontendIndex->addVector(blob, label) && supportsNumericSlots()) {
+        auto *front =
+            static_cast<BruteForceIndex_Single<DataType, DistType> *>(this->frontendIndex);
+        if (front->numericColumns) {
+            front->numericColumns->appendMissing(new_flat_id);
+        }
+    }
 
     auto new_insert_job = new (this->allocator)
         HNSWInsertJob(this->allocator, label, new_flat_id, executeInsertJobWrapper, this);

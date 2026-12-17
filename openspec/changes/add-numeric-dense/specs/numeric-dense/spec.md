@@ -33,7 +33,7 @@ Queries SHALL use a dense column only if it covers all live indexed values. Quer
 
 ### Requirement: Independent coverage per vector field
 
-Each eligible single-value FLOAT32 FLAT field SHALL maintain its own slot-aligned scalar values. A filtered scan SHALL score only covered matches and return logical document IDs. It SHALL use the ordinary child when coverage is incomplete. Regular numeric filters SHALL continue to include matching documents without a vector.
+Each eligible single-value FLOAT32 FLAT or unquantized tiered HNSW field SHALL maintain its own slot-aligned scalar values. A filtered FLAT scan SHALL score only covered matches and return logical document IDs. It SHALL use the ordinary child when coverage is incomplete. Regular numeric filters SHALL continue to include matching documents without a vector.
 
 #### Scenario: Different vector populations
 
@@ -65,6 +65,19 @@ Each eligible single-value FLOAT32 FLAT field SHALL maintain its own slot-aligne
 ### Requirement: Numeric membership in HNSW batches
 
 An eligible HNSW batch search SHALL check only the returned document IDs against the complete numeric predicate. Its ordered result IDs and scores SHALL agree with the ordinary intersection on the same graph and policy. It SHALL preserve batch sizing and the existing hybrid policy.
+
+#### Scenario: Tiered migration
+
+- **WHEN** a buffered vector is migrated, relabeled or compacted in either tier
+- **THEN** its numeric values SHALL follow its physical location, including any interval when both copies are visible
+- **AND** storage requirements SHALL be independent of the highest document ID
+- **AND** a successful slot probe SHALL be counted in the VecSim numeric probe profile
+
+#### Scenario: Transient slot lookup failure
+
+- **WHEN** any candidate in a group cannot be resolved safely
+- **THEN** the ordinary filter SHALL evaluate the whole unmodified group
+- **AND** processing SHALL continue with subsequent groups
 
 #### Scenario: Candidate groups with no matches
 

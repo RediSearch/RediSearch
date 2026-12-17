@@ -1714,7 +1714,15 @@ static void IndexSpec_TrackFieldOptions(IndexSpec *sp, const FieldSpec *fs) {
     const VecSimParams *params = &fs->vectorOpts.vecSimParams;
     if (params->algo == VecSimAlgo_BF && !params->algoParams.bfParams.multi &&
         params->algoParams.bfParams.type == VecSimType_FLOAT32) {
-      sp->hasFlatNumericSlots = true;
+      sp->hasVectorNumericSlots = true;
+    } else if (params->algo == VecSimAlgo_TIERED) {
+      const VecSimParams *primary = params->algoParams.tieredParams.primaryIndexParams;
+      if (primary && primary->algo == VecSimAlgo_HNSWLIB) {
+        const HNSWParams *h = &primary->algoParams.hnswParams;
+        if (h->type == VecSimType_FLOAT32 && !h->multi && h->quantType == VecSimQuant_NONE) {
+          sp->hasVectorNumericSlots = true;
+        }
+      }
     }
   }
   if (FieldSpec_IsDense(fs)) {
@@ -1737,7 +1745,7 @@ static int IndexSpec_AddFieldsInternal(IndexSpec *sp, StrongRef spec_ref, ArgsCu
   }
 
   const size_t prevNumFields = sp->numFields;
-  const bool hadFlatSlots = sp->hasFlatNumericSlots;
+  const bool hadVectorSlots = sp->hasVectorNumericSlots;
   const size_t prevSortLen = sp->numSortableFields;
   const uint32_t prevFieldIdToIndexLen = array_len(sp->fieldIdToIndex);
   const IndexFlags prevFlags = sp->flags;
@@ -1884,9 +1892,9 @@ static int IndexSpec_AddFieldsInternal(IndexSpec *sp, StrongRef spec_ref, ArgsCu
     IndexSpec_TrackFieldOptions(sp, sp->fields + ii);
   }
 
-  // Only a committed ALTER can transfer ownership to the first eligible FLAT
+  // Only a committed ALTER can transfer ownership to the first eligible vector
   // field. A failed ALTER must leave the previous columns intact.
-  if (!hadFlatSlots && sp->hasFlatNumericSlots && sp->hasDenseNumeric) {
+  if (!hadVectorSlots && sp->hasVectorNumericSlots && sp->hasDenseNumeric) {
     for (size_t i = 0; i < prevNumFields; ++i) {
       FieldSpec *fs = sp->fields + i;
       if (FieldSpec_IsDense(fs) && fs->tree) {

@@ -1932,10 +1932,10 @@ TEST(FlatNumericTest, slotsFollowMovesAndRespectVisibility) {
     float v[4] = {};
     constexpr size_t large = 90000000;
     for (size_t label : {large, large + 5, large + 2}) {
-        EXPECT_TRUE(VecSimIndex_FlatNeedsRow(index, label));
+        EXPECT_TRUE(VecSimIndex_VectorNeedsNumericRow(index, label));
         VecSimIndex_AddVector(index, v, label);
-        EXPECT_FALSE(VecSimIndex_FlatNeedsRow(index, label));
-        VecSimIndex_SetFlatNumeric(index, label, 1, label == large ? NAN : 5, 2, reserve, release);
+        EXPECT_FALSE(VecSimIndex_VectorNeedsNumericRow(index, label));
+        VecSimIndex_SetSlotNumeric(index, label, 1, label == large ? NAN : 5, 2, reserve, release);
     }
     EXPECT_EQ(charged, 4 * sizeof(double));
     VecSimFlatFilter filter{};
@@ -1965,7 +1965,7 @@ TEST(FlatNumericTest, slotsFollowMovesAndRespectVisibility) {
     // Neither a missing row nor a failed reservation may produce partial results.
     VecSimIndex_AddVector(index, v, large + 10);
     EXPECT_EQ(VecSimIndex_FlatFilteredKnn(index, v, 2, &filter, SIZE_MAX, nullptr), nullptr);
-    VecSimIndex_SetFlatNumeric(index, large + 10, 1, 5, 2, [](size_t) { return false; }, release);
+    VecSimIndex_SetSlotNumeric(index, large + 10, 1, 5, 2, [](size_t) { return false; }, release);
     EXPECT_EQ(charged, 0);
     EXPECT_EQ(VecSimIndex_FlatFilteredKnn(index, v, 2, &filter, SIZE_MAX, nullptr), nullptr);
     VecSimIndex_Free(index);

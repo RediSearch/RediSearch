@@ -724,6 +724,23 @@ fn batch_filter_keeps_late_hits_after_an_empty_chunk() {
 }
 
 #[test]
+fn incomplete_probe_retries_the_whole_slice_and_keeps_later_hits() {
+    let batch = (1..=130).map(|id| (id, id as f64)).collect();
+    let source = MockScoreSource::new(vec![batch], vec![], |_, _| BatchStrategy::Stop);
+    let mut it = TopKIterator::new(
+        source,
+        make_child(vec![1, 65, 88, 128, 129]),
+        NonZeroUsize::new(5).unwrap(),
+        Ascending,
+    )
+    .with_trim_deep_results(true);
+    it.set_source_batch_filter(|_, rows| (rows[0].0 != 65).then_some(1));
+    let ids: Vec<_> = std::iter::from_fn(|| it.read().unwrap().map(|r| r.doc_id)).collect();
+    assert_eq!(ids, [1, 65, 88, 128, 129]);
+    assert_eq!(it.metrics().batch_filter_probes, 66);
+}
+
+#[test]
 fn rich_results_require_the_child_even_with_a_batch_filter() {
     let source = MockScoreSource::new(vec![vec![(1, 0.1), (2, 0.2)]], vec![], |_, _| {
         BatchStrategy::Stop

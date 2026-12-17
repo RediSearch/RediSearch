@@ -143,6 +143,46 @@ pub unsafe fn set_hnsw_batch_filter(
     }
 }
 
+/// Install a slot predicate only when both tiers have complete columns.
+/// Returns false if the caller should try an alternate plan.
+///
+/// # Safety
+///
+/// 1. Both conditions of [`set_hnsw_batch_filter`] must hold.
+///
+/// # Panics
+///
+/// Panics if the header's type tag is not [`IteratorType::Hybrid`].
+pub unsafe fn set_hnsw_slot_filter(
+    header: NonNull<QueryIterator>,
+    filter: ffi::VecSimFlatFilter,
+) -> bool {
+    // SAFETY: The wrapper layout and lifetime are guaranteed by 1.
+    let it = unsafe { wrapper_mut(header) }.inner_mut();
+    if !it.source().is_ram_hnsw() || it.source().slot_mask(&filter, &[]).is_none() {
+        return false;
+    }
+    it.source_mut().probe_source = crate::source::ProbeSource::Slots;
+    it.set_source_batch_filter(move |source, rows| {
+        let mut labels = [0usize; u64::BITS as usize];
+        if rows.len() > labels.len() {
+            return None;
+        }
+        for (out, &(id, _)) in labels.iter_mut().zip(rows.iter()) {
+            *out = usize::try_from(id).ok()?;
+        }
+        let mut mask = source.slot_mask(&filter, &labels[..rows.len()])?;
+        let mut kept = 0;
+        while mask != 0 {
+            rows[kept] = rows[mask.trailing_zeros() as usize];
+            mask &= mask - 1;
+            kept += 1;
+        }
+        Some(kept)
+    });
+    true
+}
+
 /// Check each candidate's [`sorting_vector::RSSortingVector`] after VecSim
 /// returns a batch. The callback owns the bounds and slot numbers only.
 ///
@@ -181,6 +221,6 @@ pub unsafe fn set_hnsw_sortable_filter(
                 kept += 1;
             }
         }
-        kept
+        Some(kept)
     });
 }

@@ -52,6 +52,7 @@ enum AdhocPathState<'index> {
 /// Source of the per-candidate numeric checks reported in a batch profile.
 pub(crate) enum ProbeSource {
     Dense,
+    Slots,
     Sortable,
 }
 
@@ -265,6 +266,10 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
     /// [`VecSearchMode_EMPTY_MODE`]: ffi::VecSearchMode_EMPTY_MODE
     pub fn requested_search_mode(&self) -> VecSearchMode {
         self.query_params.searchMode
+    }
+
+    pub(crate) fn slot_mask(&self, filter: &ffi::VecSimFlatFilter, ids: &[usize]) -> Option<u64> {
+        self.index.hnsw_numeric_mask(filter, ids)
     }
 
     pub(crate) fn is_ram_hnsw(&self) -> bool {

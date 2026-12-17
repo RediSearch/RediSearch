@@ -20,8 +20,8 @@ protected:
     vecsim_stl::unordered_map<labelType, idType> labelToIdLookup;
 
 public:
-    // Only standalone FLOAT32 indexes with opted-in fields allocate columns.
-    std::unique_ptr<FlatNumericColumns> numericColumns;
+    // Standalone FLAT and the tiered HNSW frontend share these slot operations.
+    std::unique_ptr<VectorNumericColumns> numericColumns;
 
     BruteForceIndex_Single(const BFParams *params,
                            const AbstractIndexInitParams &abstractInitParams,

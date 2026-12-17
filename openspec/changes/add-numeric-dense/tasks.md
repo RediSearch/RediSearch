@@ -11,6 +11,8 @@
 - [x] Score only matching slots in eligible FLAT scans and retain the regular iterator for fallback.
 
 - [x] Check HNSW batch candidates against complete document-ordered columns and report probe counts.
+- [x] Move eligible HNSW numeric rows with frontend migration, relabels and graph swaps.
+- [x] Check candidates in VecSim and retry incomplete groups through the original child.
 - [x] Retain the child for ad hoc execution and discard the batch predicate on lock release.
 - [x] Probe existing scalar HASH sort keys when they cover the entire HNSW filter.
 

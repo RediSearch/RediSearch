@@ -214,7 +214,7 @@ pub(crate) fn batch_filter(
     vq: &ffi::VectorQuery,
 ) -> Option<impl Fn(&mut [(DocId, f64)]) -> usize + Send + 'static + use<>> {
     let spec = ctx.spec();
-    if !spec.hasDenseNumeric || spec.hasFlatNumericSlots || !eligible(ctx, vq) {
+    if !spec.hasDenseNumeric || spec.hasVectorNumericSlots || !eligible(ctx, vq) {
         return None;
     }
     let predicate = PreparedPredicate::dense(spec, filter, false)?;
@@ -268,7 +268,7 @@ pub(crate) fn flat_filter(
     filter: QueryNodeRef,
     vq: &ffi::VectorQuery,
 ) -> Option<ffi::VecSimFlatFilter> {
-    if !ctx.spec().hasDenseNumeric || !ctx.spec().hasFlatNumericSlots || !eligible(ctx, vq) {
+    if !ctx.spec().hasDenseNumeric || !ctx.spec().hasVectorNumericSlots || !eligible(ctx, vq) {
         return None;
     }
     let range = |nf: NumericFilter| {
@@ -359,7 +359,7 @@ impl<Result, Child> RawDenseIterator<Result, Child> {
         // SAFETY: the guard holds the read lock for this live index spec.
         let state = unsafe { &*guard.as_ptr() };
         // A committed ALTER can detach document-ordered columns without a write.
-        !state.hasFlatNumericSlots
+        !state.hasVectorNumericSlots
             && state.docs.maxDocId == docs
             && state.stats.scoring.numDocuments == plan.live
             && state.docs.pendingSlotDeletions.is_null()

@@ -8129,3 +8129,49 @@ TYPED_TEST(HNSWTieredIndexTestSQ8, CosineDeleteAndReinsertAfterTransition) {
     VecSimQueryReply_IteratorFree(it);
     VecSimQueryReply_Free(results);
 }
+
+using HNSWNumericSlotTest = HNSWTieredIndexTest<IndexType<VecSimType_FLOAT32, float>>;
+
+TEST_F(HNSWNumericSlotTest, NumericSlotsFollowBufferedAndCompactedLabels) {
+    HNSWParams params = {.type = VecSimType_FLOAT32, .dim = 4, .metric = VecSimMetric_L2};
+    auto cfg = CreateParams(params);
+    auto pool = tieredIndexMock();
+    VecSim_SetWriteMode(VecSim_WriteAsync);
+    auto *index = this->CreateTieredHNSWIndex(cfg, pool);
+    static size_t bytes;
+    bytes = 0;
+    auto reserve = [](size_t n) {
+        bytes += n;
+        return true;
+    };
+    auto release = [](size_t n) { bytes -= n; };
+    const size_t labels[] = {90000000, 37, 80000001, 4000000000U};
+    VecSimFlatFilter filter{};
+    filter.first = {7, 1, 3, true, false};
+    uint64_t mask = 0;
+    for (int i = 0; i < 4; ++i) {
+        float v[] = {1, float(i), 0, 1};
+        VecSimIndex_AddVector(index, v, labels[i]);
+        VecSimIndex_SetSlotNumeric(index, labels[i], 7, i, 2, reserve, release);
+    }
+    auto check = [&] {
+        ASSERT_TRUE(VecSimIndex_HNSWNumericMask(index, &filter, labels, 4, &mask));
+        EXPECT_EQ(mask, 0b0110);
+    };
+    check();
+    while (!pool.jobQ.empty()) {
+        pool.thread_iteration();
+        check();
+    }
+    EXPECT_EQ(bytes, 4 * sizeof(double));
+    VecSim_SetWriteMode(VecSim_WriteInPlace);
+    VecSimIndex_DeleteVector(index, labels[1]);
+    EXPECT_FALSE(VecSimIndex_HNSWNumericMask(index, &filter, labels, 4, &mask));
+    const size_t remaining[] = {labels[3], labels[2], labels[0]};
+    ASSERT_TRUE(VecSimIndex_HNSWNumericMask(index, &filter, remaining, 3, &mask));
+    EXPECT_EQ(mask, 0b010);
+    for (size_t label : remaining) {
+        VecSimIndex_DeleteVector(index, label);
+    }
+    EXPECT_EQ(bytes, 0);
+}

@@ -177,6 +177,7 @@ impl<E: ExpirationChecker> TopKSourceProfile for VectorScoreSource<'_, E> {
             map.kv_long_long(c"Batches number", self.num_iterations as i64);
             if metrics.batch_filter_probes > 0 {
                 let label = match self.probe_source {
+                    source::ProbeSource::Slots => c"VecSim numeric probes",
                     source::ProbeSource::Dense => c"Dense numeric probes",
                     source::ProbeSource::Sortable => c"Sortable numeric probes",
                 };

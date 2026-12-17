@@ -116,7 +116,25 @@ pub struct TopKMetrics {
 
 /// Stable in-place compaction of a batch chunk. The return value is the
 /// length of the retained prefix. The predicate owns all its input handles.
-type BatchFilter<S> = dyn Fn(&S, &mut [(DocId, f64)]) -> usize + Send;
+type BatchFilter<S> = dyn Fn(&S, &mut [(DocId, f64)]) -> Option<usize> + Send;
+
+/// A probe can lose coverage while tiered vectors migrate. Reuse the normal
+/// postings intersection on the unmodified slice, including its first row.
+struct RetryBatch<'a>(&'a [(DocId, f64)]);
+
+impl ScoreBatch for RetryBatch<'_> {
+    fn next(&mut self) -> Result<Option<(DocId, f64)>, RQEIteratorError> {
+        Ok(self.0.split_first().map(|(first, tail)| {
+            self.0 = tail;
+            *first
+        }))
+    }
+
+    fn skip_to(&mut self, target: DocId) -> Result<Option<(DocId, f64)>, RQEIteratorError> {
+        self.0 = &self.0[self.0.partition_point(|&(id, _)| id < target)..];
+        self.next()
+    }
+}
 
 /// What collection keeps of each matching child record for the yield phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -527,14 +545,15 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
         &mut self,
         filter: impl Fn(&mut [(DocId, f64)]) -> usize + Send + 'static,
     ) {
-        self.set_source_batch_filter(move |_, rows| filter(rows));
+        self.set_source_batch_filter(move |_, rows| Some(filter(rows)));
     }
 
     /// Like [`Self::set_batch_filter`], with a borrow of the active source.
-    /// Source-backed data must stay within the callback.
+    /// Source-backed data must stay within the callback. Return
+    /// [`None`] with the input unchanged to retry through the child.
     pub fn set_source_batch_filter(
         &mut self,
-        filter: impl Fn(&S, &mut [(DocId, f64)]) -> usize + Send + 'static,
+        filter: impl Fn(&S, &mut [(DocId, f64)]) -> Option<usize> + Send + 'static,
     ) {
         if self.can_trim_deep_results
             && self.child.is_some()
@@ -681,8 +700,20 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
                     // chunk can have more matches later in this same batch.
                     let kept = if let Some(filter) = &self.batch_filter {
                         self.source.check_timeout()?;
-                        self.metrics.batch_filter_probes += len;
-                        filter(&self.source, &mut chunk[..len])
+                        if let Some(kept) = filter(&self.source, &mut chunk[..len]) {
+                            self.metrics.batch_filter_probes += len;
+                            kept
+                        } else {
+                            let child = self.child.as_mut().expect("batch filter requires a child");
+                            intersect_batch_with_child(
+                                child,
+                                &mut RetryBatch(&chunk[..len]),
+                                &mut self.source,
+                                &mut self.heap,
+                                capture,
+                            )?;
+                            0
+                        }
                     } else {
                         len
                     };

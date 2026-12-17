@@ -154,6 +154,25 @@ impl<'index> IndexRef<'index> {
         !info.isDisk && info.algo == ffi::VecSimAlgo_VecSimAlgo_HNSWLIB
     }
 
+    /// Compare labels against their current physical slots. [`None`] leaves
+    /// the caller free to retry through the regular filter. An empty slice
+    /// checks coverage without consuming any candidates.
+    pub fn hnsw_numeric_mask(&self, filter: &ffi::VecSimFlatFilter, ids: &[usize]) -> Option<u64> {
+        let mut mask = 0;
+        // SAFETY: The index handle is live. Both inputs and the output stay
+        // valid for this synchronous call. VecSim guards its slot lookups.
+        unsafe {
+            ffi::VecSimIndex_HNSWNumericMask(
+                self.inner.as_ptr(),
+                filter,
+                ids.as_ptr(),
+                ids.len(),
+                &mut mask,
+            )
+        }
+        .then_some(mask)
+    }
+
     /// Whether VecSim stores this index's vectors on disk.
     pub fn is_disk(&self) -> bool {
         // SAFETY: `self.inner` upholds its invariant.

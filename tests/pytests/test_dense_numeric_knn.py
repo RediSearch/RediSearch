@@ -16,6 +16,7 @@ from vecsim_utils import get_tiered_frontend_debug_info
 
 def test_dense_numeric_knn():
     """Dense numeric checks preserve ranked replies, including after a cursor yields."""
+    # FLOAT64 keeps the document-column path exercised alongside the FLOAT32 slot tests.
     # A single shard keeps DocIDs and the expected chunk boundaries deterministic.
     env = Env(env="oss", decodeResponses=True, moduleArgs="WORKERS 0 MIN_OPERATION_WORKERS 0")
     conn = env.getConnection()
@@ -30,7 +31,7 @@ def test_dense_numeric_knn():
     env.expect("CONFIG", "SET", "search-enable-unstable-features", "yes").ok()
     env.expect(
         "FT.CREATE", "idx", "ON", "HASH", "PREFIX", 1, "d:", "SCHEMA", "a", "NUMERIC", "DENSE",
-        "b", "NUMERIC", "SORTABLE", "DENSE", "plain", "NUMERIC", "v", "VECTOR", "HNSW", 10, "TYPE", "FLOAT32", "DIM", 4,
+        "b", "NUMERIC", "SORTABLE", "DENSE", "plain", "NUMERIC", "v", "VECTOR", "HNSW", 10, "TYPE", "FLOAT64", "DIM", 4,
         "DISTANCE_METRIC", "COSINE", "M", 8, "EF_CONSTRUCTION", 32,
     ).ok()
     rng = random.Random(20500)
@@ -38,7 +39,7 @@ def test_dense_numeric_knn():
         for i in range(60_000):
             pipeline.hset(f"d:{i}", mapping={
                 "a": i, "b": 59_999 - i, "plain": i,
-                "v": struct.pack("<4f", *(rng.random() for _ in range(4))),
+                "v": struct.pack("<4d", *(rng.random() for _ in range(4))),
             })
             if i % 512 == 511:
                 pipeline.execute()
@@ -46,7 +47,7 @@ def test_dense_numeric_knn():
 
     # Wait for vector ingestion before comparing ranked results on the same graph.
     env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
-    blob = struct.pack("<4f", .2, .3, .5, .7)
+    blob = struct.pack("<4d", .2, .3, .5, .7)
 
     def summary(field="a"):
         reply = conn.execute_command("_FT.DEBUG", "NUMIDX_SUMMARY", "idx", field)
@@ -88,6 +89,7 @@ def test_dense_numeric_knn():
                 env.assertContains("Dense numeric probes", repr(profile))
             elif "ADHOC_BF" in search_mode:
                 env.assertFalse("Dense numeric probes" in repr(profile), message=profile)
+            env.assertFalse("VecSim numeric probes" in repr(profile), message=profile)
 
     env.assertEqual(summary(), before_search)
     env.expect("CONFIG", "SET", "search-enable-unstable-features", "no").ok()
@@ -323,7 +325,7 @@ def _check_dense_budget(env):
     finally:
         env.expect("CONFIG", "SET", free, previous).ok()
     conn.hset("i:2", mapping={"price": 2, "cost": 2, "later": 2, "v": struct.pack("<2f", 1, 0)})
-    env.assertEqual(summary("later")["denseChunks"], 1)
+    env.assertFalse("denseBytes" in summary("later"))
     env.assertFalse("denseBytes" in summary("price"))
     env.expect("FT.SEARCH", "items", "@price:[1 2]", "NOCONTENT", "DIALECT", 2).equal([2, "i:1", "i:2"])
 
@@ -336,6 +338,7 @@ def _check_dense_budget(env):
                                                "q", origin, "DIALECT", 4)
         env.assertEqual(result, [2, "i:1", "i:2"])
         env.assertFalse("Dense numeric probes" in repr(profile), message=profile)
+        env.assertFalse("VecSim numeric probes" in repr(profile), message=profile)
         env.assertEqual("Sortable numeric probes" in repr(profile), field == "cost", message=profile)
         env.assertFalse("denseBytes" in summary(field))
 
@@ -524,7 +527,8 @@ def _check_hnsw_dense_batch_membership(env, flag):
         env.expect("CONFIG", "SET", flag, "yes").ok()
         result, profile = conn.execute_command("FT.PROFILE", "idx", "SEARCH", "QUERY", *args)
         env.assertEqual(result, expected)
-        env.assertEqual("Dense numeric probes" in repr(profile), dense, message=profile)
+        env.assertEqual("VecSim numeric probes" in repr(profile), dense, message=profile)
+        env.assertFalse("Dense numeric probes" in repr(profile), message=profile)
         return result
 
     with paused_workers(env):
@@ -543,6 +547,9 @@ def _check_hnsw_dense_batch_membership(env, flag):
     env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
     frontend = get_tiered_frontend_debug_info(env, "idx", "v")
     env.assertEqual(frontend["INDEX_SIZE"], 0, message=frontend)
+    for name in ("a", "b"):
+        stats = env.cmd("_FT.DEBUG", "NUMIDX_SUMMARY", "idx", name)
+        env.assertFalse("denseBytes" in stats, message=stats)
     env.assertEqual(check("@a:[(100 108]"), buffered)
     # The first 64 candidates all miss. A rejected chunk cannot end the batch.
     env.assertEqual(buffered[1::2], ["d:102", "d:104", "d:106", "d:108"])
@@ -557,6 +564,14 @@ def _check_hnsw_dense_batch_membership(env, flag):
     conn.hset("d:1", "a", 107)
     env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
     env.assertEqual(check("@a:[(100 108]")[1::2], ["d:1", "d:108"])
+    # The tiered vector-only update can move the label back to the buffer.
+    with paused_workers(env):
+        conn.hset("d:108", "v", struct.pack("<2f", 0.5, 0))
+        conn.hset("d:1", "a", 10)
+        conn.hset("d:101", mapping={"a": 103, "v": struct.pack("<2f", 0.25, 0)})
+        env.assertEqual(check("@a:[(100 108]")[1::2], ["d:101", "d:108"])
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    env.assertEqual(check("@a:[(100 108]")[1::2], ["d:101", "d:108"])
 
 
 @skip(cluster=True)
@@ -591,7 +606,8 @@ def _check_sortable_probes(env, flag):
         result, profile = conn.execute_command("FT.PROFILE", idx, "SEARCH", "QUERY", *args)
         env.assertEqual(result, expected, message=expr)
         env.assertEqual("Sortable numeric probes" in repr(profile), probe, message=profile)
-        env.assertEqual("Dense numeric probes" in repr(profile), dense, message=profile)
+        env.assertEqual("VecSim numeric probes" in repr(profile), dense, message=profile)
+        env.assertFalse("Dense numeric probes" in repr(profile), message=profile)
         return result[1::2]
 
     with paused_workers(env):

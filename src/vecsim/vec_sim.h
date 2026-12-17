@@ -30,12 +30,17 @@ typedef struct VecSimFlatFilter {
     bool hasSecond, isUnion;
 } VecSimFlatFilter;
 
+// Probe up to 64 labels in slot order internally. A false return means
+// coverage or synchronization was unavailable. Ignore the entire output mask.
+bool VecSimIndex_HNSWNumericMask(VecSimIndex *index, const VecSimFlatFilter *filter,
+                                 const size_t *labels, size_t count, uint64_t *mask);
+
 // Vector-only hash updates can overwrite an existing slot, but a new row needs its numeric fields.
-bool VecSimIndex_FlatNeedsRow(VecSimIndex *index, size_t label);
+bool VecSimIndex_VectorNeedsNumericRow(VecSimIndex *index, size_t label);
 
 // Called once per opted-in field after the row's vector and numeric postings are committed.
 // The allocator callbacks charge data blocks to the caller's common dense-column budget.
-void VecSimIndex_SetFlatNumeric(VecSimIndex *index, size_t label, size_t field, double value,
+void VecSimIndex_SetSlotNumeric(VecSimIndex *index, size_t label, size_t field, double value,
                                 size_t width, bool (*reserve)(size_t), void (*release)(size_t));
 
 // Returns NULL to decline the fast path. The caller retains the original filter iterator.

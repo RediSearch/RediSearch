@@ -12,16 +12,18 @@
 #include "vecsim/vec_sim.h"
 #include <cstring>
 #include <memory>
+#include <limits>
 
 // The owner serializes all mutations with the corresponding vector mutation.
 // No slot IDs or block addresses survive a query.
-class FlatNumericColumns : public VecsimBaseObject {
+class VectorNumericColumns : public VecsimBaseObject {
     struct Column : DataBlocksContainer {
         size_t field;
+        bool (*reserve)(size_t);
         void (*release)(size_t);
         Column(std::shared_ptr<VecSimAllocator> allocator, size_t field, size_t width,
-               void (*release)(size_t))
-            : DataBlocksContainer(width, sizeof(double), allocator), field(field),
+               bool (*reserve)(size_t), void (*release)(size_t))
+            : DataBlocksContainer(width, sizeof(double), allocator), field(field), reserve(reserve),
               release(release) {}
         ~Column() override { release(numBlocks() * blockBytes()); }
         size_t blockBytes() const { return blockSize() * sizeof(double); }
@@ -41,7 +43,7 @@ class FlatNumericColumns : public VecsimBaseObject {
     }
 
 public:
-    explicit FlatNumericColumns(std::shared_ptr<VecSimAllocator> alloc)
+    explicit VectorNumericColumns(std::shared_ptr<VecSimAllocator> alloc)
         : VecsimBaseObject(alloc), columns(alloc) {}
 
     Column *find(size_t field) const {
@@ -51,6 +53,61 @@ public:
             }
         }
         return nullptr;
+    }
+
+    // A freshly enqueued row may already be migrating before the indexer supplies
+    // its values. Keep both slot arrays aligned throughout that interval.
+    void appendMissing(idType slot) {
+        for (const auto &col : columns) {
+            if (col->size() != slot ||
+                (slot % col->blockSize() == 0 && !col->reserve(col->blockBytes()))) {
+                disable();
+                return;
+            }
+            const double missing = std::numeric_limits<double>::quiet_NaN();
+            col->addElement(&missing, slot);
+        }
+    }
+
+    void copyFrom(const VectorNumericColumns &src, idType from, idType to) {
+        for (const auto &col : columns) {
+            auto *other = src.find(col->field);
+            if (!other || from >= other->size() || to >= col->size()) {
+                disable();
+                return;
+            }
+            double value = other->read(from);
+            col->updateElement(to, &value);
+        }
+    }
+
+    // Register a field on both tiers, including an empty tier. Never infer
+    // coverage for earlier rows when ALTER adds a field to a populated index.
+    void registerField(size_t field, size_t width, bool (*reserve)(size_t),
+                       void (*release)(size_t)) {
+        if (!disabled && width && !find(field)) {
+            columns.emplace_back(new (allocator) Column(allocator, field, width, reserve, release));
+        }
+    }
+
+    bool covers(const VecSimFlatFilter &filter, size_t count) const {
+        auto complete = [&](size_t field) {
+            auto *col = find(field);
+            return col && col->size() == count;
+        };
+        return complete(filter.first.field) && (!filter.hasSecond || complete(filter.second.field));
+    }
+
+    bool matches(const VecSimFlatFilter &filter, idType slot) const {
+        auto test = [&](const VecSimNumericRange &r) {
+            double v = find(r.field)->read(slot);
+            return (v > r.min || (r.includeMin && v == r.min)) &&
+                   (v < r.max || (r.includeMax && v == r.max));
+        };
+        bool a = test(filter.first);
+        return !filter.hasSecond ? a
+               : filter.isUnion  ? a || test(filter.second)
+                                 : a && test(filter.second);
     }
 
     void write(size_t field, double value, idType slot, size_t count, size_t width,
@@ -64,7 +121,7 @@ public:
             if (count != 1 || !width) {
                 return;
             }
-            columns.emplace_back(new (allocator) Column(allocator, field, width, release));
+            columns.emplace_back(new (allocator) Column(allocator, field, width, reserve, release));
             col = columns.back().get();
         }
         if (col->size() == count) {
