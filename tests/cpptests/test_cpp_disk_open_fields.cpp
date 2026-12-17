@@ -26,6 +26,7 @@ extern RedisSearchDiskAPI *disk;
 extern bool isFlex;
 }
 
+#include <map>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -907,29 +908,40 @@ TEST_F(DiskSchemaOpenTest, TagValsEnumeratesDiskDictionary) {
   reply.clear();
 }
 
-TEST_F(DiskSchemaOpenTest, IndexInfoReportsTagDictionaryMemory) {
+TEST_F(DiskSchemaOpenTest, IndexInfoReportsTagDictionaryMemoryAndResourceTotals) {
   api.docTable.getMaxDocId = [](RedisSearchDiskIndexSpec *) -> t_docId { return 0; };
   api.metrics.getNumRecords = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
-  api.metrics.getInvertedIndexTotalBlocks = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.getInvertedIndexTotalBlocks = [](RedisSearchDiskIndexSpec *) -> uint64_t {
+    return 0;
+  };
   api.metrics.getInvertedIndexTotalMemory =
       [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
-  api.metrics.collectIndexMetrics =
-      [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.collectIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t {
+    return 0;
+  };
   api.metrics.collectInfoIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) {
-    return CachedIndexMetrics{};
+    CachedIndexMetrics result{};
+    result.ram_usage_bytes = 123;
+    result.disk_usage = 4567;
+    result.memory = 99999;
+    return result;
+  };
+  api.metrics.getTextFieldMetrics = [](const RedisSearchDiskIndexSpec *, t_fieldId) {
+    return PerFieldTextDiskMetrics{};
   };
   api.metrics.getCfFieldMetrics = [](const RedisSearchDiskIndexSpec *, t_fieldIndex) {
     return PerFieldCfDiskMetrics{};
   };
 
   QueryError err = QueryError_Default();
-  IndexSpec *withTags = create("info_with_tags", {"tag", "TAG"}, &err);
+  IndexSpec *withTags = create("info_with_tags", {"tag", "TAG", "title", "TEXT"}, &err);
   ASSERT_NE(withTags, nullptr) << QueryError_GetUserError(&err);
   ASSERT_NE(withTags->diskSpec, nullptr);
   IndexSpec *withoutTags = create("info_without_tags", {"price", "NUMERIC"}, &err);
   ASSERT_NE(withoutTags, nullptr) << QueryError_GetUserError(&err);
   ASSERT_NE(withoutTags->diskSpec, nullptr);
 
+  IndexSpec_AddTerm(withTags, "hello", 5);
   const char *values[] = {"blue", "green"};
   TagIndex *tag = TagIndex_Open(&withTags->fields[0]);
   ASSERT_NE(tag, nullptr);
@@ -937,10 +949,14 @@ TEST_F(DiskSchemaOpenTest, IndexInfoReportsTagDictionaryMemory) {
 
   Restore stringHook{RedisModule_ReplyWithSimpleString};
   Restore doubleHook{RedisModule_ReplyWithDouble};
+  Restore integerHook{RedisModule_ReplyWithLongLong};
   static bool isTagOverheadKey;
+  static std::string key;
+  static std::map<std::string, long long> totals;
   static std::optional<double> tagOverhead;
   RedisModule_ReplyWithSimpleString = [](RedisModuleCtx *, const char *value) {
-    isTagOverheadKey = strcmp(value, "tag_overhead_sz_mb") == 0;
+    key = value;
+    isTagOverheadKey = key == "tag_overhead_sz_mb";
     return REDISMODULE_OK;
   };
   RedisModule_ReplyWithDouble = [](RedisModuleCtx *, double value) {
@@ -950,15 +966,28 @@ TEST_F(DiskSchemaOpenTest, IndexInfoReportsTagDictionaryMemory) {
     return REDISMODULE_OK;
   };
 
+  RedisModule_ReplyWithLongLong = [](RedisModuleCtx *, long long value) {
+    if (key == "ram_usage_bytes" || key == "storage_bytes") totals.emplace(key, value);
+    return REDISMODULE_OK;
+  };
+
   const auto readTagOverhead = [](const char *index) {
     isTagOverheadKey = false;
     tagOverhead.reset();
+    totals.clear();
     RMCK::ArgvList args(RSDummyContext, "FT.INFO", index);
     EXPECT_EQ(IndexInfoCommand(RSDummyContext, args.data(), args.size()), REDISMODULE_OK);
     return tagOverhead;
   };
   EXPECT_GT(readTagOverhead("info_with_tags").value_or(-1.0), 0.0);
+  EXPECT_EQ(totals.at("ram_usage_bytes"), 123 + IndexSpec_collect_tags_overhead(withTags) +
+                                              IndexSpec_collect_text_overhead(withTags) +
+                                              VecSim_GetSharedMemory());
+  EXPECT_EQ(totals.at("storage_bytes"), 4567);
   EXPECT_EQ(readTagOverhead("info_without_tags"), 0.0);
+  EXPECT_EQ(totals.at("ram_usage_bytes"),
+            123 + IndexSpec_collect_text_overhead(withoutTags) + VecSim_GetSharedMemory());
+  EXPECT_EQ(totals.at("storage_bytes"), 4567);
 }
 
 class DiskTagPersistenceTest : public DiskSchemaOpenTest {

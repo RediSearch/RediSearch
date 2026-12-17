@@ -352,6 +352,9 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
   REPLY_KVNUM("text_overhead_sz_mb", text_overhead / (float)0x100000);
   if (isDisk) {
     CachedIndexMetrics resources = SearchDisk_CollectInfoIndexMetrics(sp->diskSpec);
+    REPLY_KVINT("ram_usage_bytes",
+                resources.ram_usage_bytes + text_overhead + tags_overhead + vector_indexes_size);
+    REPLY_KVINT("storage_bytes", resources.disk_usage);
     TextResourceMetrics text = resources.text;
     REPLY_KVMAP("column_families");
     REPLY_KVMAP("doc_table");

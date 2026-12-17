@@ -61,6 +61,8 @@ static InfoFieldSpec toplevelSpecs_g[] = {
     {.name = "tag_overhead_sz_mb", .type = InfoField_DoubleSum},
     {.name = "text_overhead_sz_mb", .type = InfoField_DoubleSum},
     {.name = "total_index_memory_sz_mb", .type = InfoField_DoubleSum},
+    {.name = "ram_usage_bytes", .type = InfoField_WholeSum},
+    {.name = "storage_bytes", .type = InfoField_WholeSum},
     {.name = "geoshapes_sz_mb", .type = InfoField_DoubleSum},
     {.name = "offsets_per_term_avg", .type = InfoField_DoubleAverage},
     {.name = "offset_bits_per_record_avg", .type = InfoField_DoubleAverage},
