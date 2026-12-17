@@ -373,10 +373,26 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     REPLY_KVMAP("numeric");
     REPLY_KVINT("memtable_bytes", resources.numeric.memtable_bytes);
     REPLY_KVINT("storage_bytes", resources.numeric.storage_bytes);
+    REPLY_KVINT("active_memtable_bytes", resources.numeric.active_memtable_bytes);
+    REPLY_KVINT("immutable_memtable_count", resources.numeric.immutable_memtable_count);
+    REPLY_KVINT("immutable_memtable_entry_count", resources.numeric.immutable_memtable_entry_count);
+    REPLY_KVINT("flush_pending_column_family_count",
+                resources.numeric.flush_pending_column_family_count);
+    REPLY_KVINT("live_version_count", resources.numeric.live_version_count);
+    REPLY_KVINT("compaction_cycles_total", resources.numeric.compaction_cycles_total);
+    REPLY_KVINT("compaction_duration_ms_total", resources.numeric.compaction_duration_ms_total);
     REPLY_MAP_END;
     REPLY_KVMAP("geo");
     REPLY_KVINT("memtable_bytes", resources.geo.memtable_bytes);
     REPLY_KVINT("storage_bytes", resources.geo.storage_bytes);
+    REPLY_KVINT("active_memtable_bytes", resources.geo.active_memtable_bytes);
+    REPLY_KVINT("immutable_memtable_count", resources.geo.immutable_memtable_count);
+    REPLY_KVINT("immutable_memtable_entry_count", resources.geo.immutable_memtable_entry_count);
+    REPLY_KVINT("flush_pending_column_family_count",
+                resources.geo.flush_pending_column_family_count);
+    REPLY_KVINT("live_version_count", resources.geo.live_version_count);
+    REPLY_KVINT("compaction_cycles_total", resources.geo.compaction_cycles_total);
+    REPLY_KVINT("compaction_duration_ms_total", resources.geo.compaction_duration_ms_total);
     REPLY_MAP_END;
     REPLY_KVMAP("vector");
     REPLY_KVINT("frontend_ram_bytes", vector_stats.ram.frontend_ram_bytes);
