@@ -961,6 +961,66 @@ TEST_F(DiskSchemaOpenTest, IndexInfoReportsTagDictionaryMemory) {
   EXPECT_EQ(readTagOverhead("info_without_tags"), 0.0);
 }
 
+// Every diagnostic carries its own value, so a reply that reads the wrong member or the wrong
+// group's struct fails.
+TEST_F(DiskSchemaOpenTest, IndexInfoReportsColumnFamilyDiagnostics) {
+  api.docTable.getMaxDocId = [](RedisSearchDiskIndexSpec *) -> t_docId { return 0; };
+  api.metrics.getNumRecords = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.getInvertedIndexTotalBlocks = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.getInvertedIndexTotalMemory =
+      [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.collectIndexMetrics =
+      [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.getCfFieldMetrics = [](const RedisSearchDiskIndexSpec *, t_fieldIndex) {
+    return PerFieldCfDiskMetrics{};
+  };
+  api.metrics.collectInfoIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) {
+    CachedIndexMetrics metrics{};
+    metrics.text = {0, 0, 11, 12, 13, 14, 15, 16, 17};
+    metrics.tag = {0, 0, 21, 22, 23, 24, 25, 26, 27};
+    metrics.vector = {0, 0, 31, 32, 33, 34, 35};
+    return metrics;
+  };
+
+  QueryError err = QueryError_Default();
+  ASSERT_NE(create("info_diagnostics", {"tag", "TAG"}, &err), nullptr)
+      << QueryError_GetUserError(&err);
+
+  Restore stringHook{RedisModule_ReplyWithSimpleString};
+  Restore integerHook{RedisModule_ReplyWithLongLong};
+  static std::vector<std::string> reply;
+  reply.clear();
+  RedisModule_ReplyWithSimpleString = [](RedisModuleCtx *, const char *value) {
+    reply.emplace_back(value);
+    return REDISMODULE_OK;
+  };
+  RedisModule_ReplyWithLongLong = [](RedisModuleCtx *, long long value) {
+    reply.push_back(std::to_string(value));
+    return REDISMODULE_OK;
+  };
+  RMCK::ArgvList args(RSDummyContext, "FT.INFO", "info_diagnostics");
+  ASSERT_EQ(IndexInfoCommand(RSDummyContext, args.data(), args.size()), REDISMODULE_OK);
+
+  auto contains = [](std::initializer_list<std::string> expected) {
+    return std::search(reply.begin(), reply.end(), expected.begin(), expected.end()) != reply.end();
+  };
+  EXPECT_TRUE(contains({"text", "memtable_bytes", "0", "storage_bytes", "0",
+                        "active_memtable_bytes", "11", "immutable_memtable_count", "12",
+                        "immutable_memtable_entry_count", "13",
+                        "flush_pending_column_family_count", "14", "live_version_count", "15",
+                        "compaction_cycles_total", "16", "compaction_duration_ms_total", "17"}));
+  EXPECT_TRUE(contains({"tag", "memtable_bytes", "0", "storage_bytes", "0",
+                        "active_memtable_bytes", "21", "immutable_memtable_count", "22",
+                        "immutable_memtable_entry_count", "23",
+                        "flush_pending_column_family_count", "24", "live_version_count", "25",
+                        "compaction_cycles_total", "26", "compaction_duration_ms_total", "27"}));
+  EXPECT_TRUE(contains({"vector", "frontend_ram_bytes", "0", "backend_ram_bytes", "0",
+                        "management_ram_bytes", "0", "memtable_bytes", "0", "storage_bytes", "0",
+                        "active_memtable_bytes", "31", "immutable_memtable_count", "32",
+                        "immutable_memtable_entry_count", "33",
+                        "flush_pending_column_family_count", "34", "live_version_count", "35"}));
+}
+
 class DiskTagPersistenceTest : public DiskSchemaOpenTest {
  protected:
   RedisModuleIO *io = nullptr;
