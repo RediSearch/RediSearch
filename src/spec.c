@@ -2049,10 +2049,13 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
       return REDISMODULE_ERR;
     }
     options->hasDocTable = true;
+    const char *usage = RSGlobalConfig.enableUnstableFeatures
+                            ? "DOCTABLE requires DISK, RAM_SLIM or RAM_FULL"
+                            : "DOCTABLE requires DISK or RAM_SLIM";
     const char *mode;
     size_t modeLen;
     if (AC_GetString(ac, &mode, &modeLen, 0) != AC_OK) {
-      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "DOCTABLE requires DISK, RAM_SLIM or RAM_FULL");
+      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, usage);
       return REDISMODULE_ERR;
     }
     if (modeLen == sizeof("RAM_SLIM") - 1 && !strncasecmp(mode, "RAM_SLIM", modeLen)) {
@@ -2060,7 +2063,7 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
     } else if (modeLen == sizeof("RAM_FULL") - 1 && !strncasecmp(mode, "RAM_FULL", modeLen)) {
       options->flags |= Index_DiskDocTableRamFull;
     } else if (modeLen != sizeof("DISK") - 1 || strncasecmp(mode, "DISK", modeLen)) {
-      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "DOCTABLE requires DISK, RAM_SLIM or RAM_FULL");
+      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, usage);
       return REDISMODULE_ERR;
     }
   }
@@ -2117,9 +2120,20 @@ static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenS
                         "DOCTABLE RAM_SLIM requires a compatible Flex backend");
     goto failure;
   }
-  if ((spec->flags & Index_DiskDocTableRamFull) && !supportsFullRamDocTable()) {
-    QueryError_SetError(status, QUERY_ERROR_CODE_INVAL, "DOCTABLE RAM_FULL requires a compatible Flex backend");
-    goto failure;
+  if (spec->flags & Index_DiskDocTableRamFull) {
+    // A replica or AOF can replay an accepted create after the runtime flag changes.
+    if (!RSGlobalConfig.enableUnstableFeatures && !(ctx && IsReplayedCommand(ctx))) {
+      QueryError_SetError(
+          status, QUERY_ERROR_CODE_PARSE_ARGS,
+          "DOCTABLE RAM_FULL is unavailable when `ENABLE_UNSTABLE_FEATURES` is off. "
+          "Enable it with `CONFIG SET search-enable-unstable-features yes`");
+      goto failure;
+    }
+    if (!supportsFullRamDocTable()) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
+                          "DOCTABLE RAM_FULL requires a compatible Flex backend");
+      goto failure;
+    }
   }
   if (spec->flags & Index_Temporary) {
     RS_ASSERT(!SearchDisk_IsEnabled());
