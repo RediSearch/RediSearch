@@ -56,6 +56,9 @@ bool DiskASM_ImportRebuild_OnImportEnded(bool completed);
 bool DiskASM_ImportRebuild_IsRebuildingKey(const RedisModuleString *key);
 #endif
 
+// Makes the next rebuild that finishes on this node fail, as if its sweep had.
+void DiskASM_ImportRebuild_FailNextRebuildForTests(void);
+
 // INFO fields of the latest import attempt, active or ended.
 void DiskASM_ImportRebuild_AddInfo(RedisModuleInfoCtx *ctx);
 

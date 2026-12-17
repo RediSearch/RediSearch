@@ -138,6 +138,7 @@ class TestDebugCommands(object):
             'GC_TIMER_ARMS',
             'ASM_IMPORT_WINDOW',
             'ASM_SST_MODE',
+            'ASM_IMPORT_FAIL_REBUILD',
             'INDEXER_SLEEP_BEFORE_YIELD_MICROS',
             'QUERY_CONTROLLER',
             'DUMP_SCHEMA',
