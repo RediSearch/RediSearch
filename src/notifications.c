@@ -545,6 +545,9 @@ void ClusterSlotMigrationEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64
     case REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_IMPORT_STARTED:
       RedisModule_Log(RSDummyContext, "notice", "Got ASM import started event.");
       ASM_StateMachine_StartImport(slots);
+      if (SearchDisk_IsEnabled()) {
+        DiskASM_ImportRebuild_OnImportStarted(ctx, info);
+      }
       workersThreadPool_OnEventStart();
       break;
     case REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_IMPORT_COMPLETED:
@@ -621,7 +624,6 @@ void ClusterSlotMigrationEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64
       // If a new type implement `aux_save` and `aux_load` (of any version) we MUST propagate it here too.
       // ft_reqcap is exempt: it is recomputed from the propagated schemas on the next save,
       // and disk mode (the only writer) has no ASM.
-      // ft_asmimp is exempt too: it is the import state of this node.
 
       RedisModule_Log(RSDummyContext, "notice", "Propagating %zu schemas.", Indexes_Count());
       Indexes_Propagate(ctx);

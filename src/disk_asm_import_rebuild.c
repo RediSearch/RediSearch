@@ -520,8 +520,80 @@ static void retireResumedAttemptOtherThan(const char *taskId) {
   }
 }
 
+static void freezeSpec(IndexSpec *sp, void *ud) {
+  DiskASMImport *imp = ud;
+  array_append(imp->specs, StrongRef_Demote(IndexSpec_GetStrongRefUnsafe(sp)));
+  if (sp->specId > imp->frozenMaxSpecId) imp->frozenMaxSpecId = sp->specId;
+}
+
+// Every index that exists now.
+static void freezeSpecs(DiskASMImport *imp) {
+  if (imp->specs) {
+    for (size_t i = 0; i < array_len(imp->specs); i++) WeakRef_Release(imp->specs[i]);
+    array_clear(imp->specs);
+  } else {
+    imp->specs = array_new(WeakRef, 1);
+  }
+  imp->frozenMaxSpecId = 0;
+  Indexes_ForEachSpec(freezeSpec, imp);
+}
+
+// Whether `imp` is the import a load restored for the attempt `taskId`, whose stages after the
+// load now reach this replica.
+static bool isRestoredAttempt(const DiskASMImport *imp, const char *taskId) {
+  return imp && imp->phase == DISK_ASM_IMPORT_LOADED && strcmp(imp->taskId, taskId) == 0;
+}
+
+// The import this replica followed when a load started, which the load does not end: Flex keeps
+// following it, and fires IMPORT_STARTED again only for an import the load is the first to show.
+static char *followedTaskId = NULL;
+static RedisModuleSlotRangeArray *followedSlots = NULL;
+
+static void forgetFollowedImport(void) {
+  rm_free(followedTaskId);
+  rm_free(followedSlots);
+  followedTaskId = NULL;
+  followedSlots = NULL;
+}
+
+// The loaded keys may still carry the source's DocIdMeta, so the slots rebuild under the
+// attempt's tag, once this replica serves them. The master's keys already rebuilt carry the tag
+// and are skipped. Nothing tells a logical import apart, or one the master completed before the
+// snapshot: their untagged keys are indexed again, and each previous document stays on disk,
+// hidden by the loader's DocIdMeta check.
+static void restoreAttempt(RedisModuleCtx *ctx, const char *taskId,
+                           RedisModuleSlotRangeArray *slots) {
+  retireResumedAttemptOtherThan(taskId);
+  if (activeImport) return;
+  RedisModuleClusterSlotMigrationInfo info = {.task_id = taskId, .slots = slots};
+  DiskASMImport *imp = importCreate(ctx, &info);
+  imp->phase = DISK_ASM_IMPORT_LOADED;
+  imp->needsOwnedSlots = true;
+  imp->stats.resumed = true;
+  activeImport = imp;
+  DiskASM_RebuildSlots_Set(imp->slots, imp->tag);
+  RedisModule_Log(ctx, "notice", "ASM import %s: restored by a load, rebuilding its slots",
+                  imp->taskId);
+}
+
+void DiskASM_ImportRebuild_OnImportStarted(RedisModuleCtx *ctx,
+                                           const RedisModuleClusterSlotMigrationInfo *info) {
+  // Flex fires IMPORT_STARTED while loading a dataset whose master was importing (its
+  // cluster-asm-task aux), and replays none of the stages that attempt already went through.
+  int flags = RedisModule_GetContextFlags(ctx);
+  if (!(flags & REDISMODULE_CTX_FLAGS_SLAVE) || !(flags & REDISMODULE_CTX_FLAGS_LOADING)) return;
+  forgetFollowedImport();
+  restoreAttempt(ctx, info->task_id, info->slots);
+}
+
 void DiskASM_ImportRebuild_OnBaseReady(RedisModuleCtx *ctx,
                                        const RedisModuleClusterSlotMigrationInfo *info) {
+  if (isRestoredAttempt(activeImport, info->task_id)) {
+    // The load came before the base: the attempt's stages now reach this replica as usual.
+    activeImport->phase = DISK_ASM_IMPORT_AWAITING_OVERLAY_END;
+    activeImport->needsOwnedSlots = false;
+    return;
+  }
   retireResumedAttemptOtherThan(info->task_id);
   RS_LOG_ASSERT(!activeImport, "ASM import: IMPORT_SST_BASE_READY while another attempt is live");
 
@@ -541,12 +613,6 @@ void DiskASM_ImportRebuild_OnBaseReady(RedisModuleCtx *ctx,
   RedisModule_Log(ctx, "notice", "ASM import %s: holding the import gate", imp->taskId);
 }
 
-static void freezeSpec(IndexSpec *sp, void *ud) {
-  DiskASMImport *imp = ud;
-  array_append(imp->specs, StrongRef_Demote(IndexSpec_GetStrongRefUnsafe(sp)));
-  if (sp->specId > imp->frozenMaxSpecId) imp->frozenMaxSpecId = sp->specId;
-}
-
 void DiskASM_ImportRebuild_OnOverlayEnd(RedisModuleCtx *ctx,
                                         const RedisModuleClusterSlotMigrationInfo *info) {
   retireResumedAttemptOtherThan(info->task_id);
@@ -560,13 +626,17 @@ void DiskASM_ImportRebuild_OnOverlayEnd(RedisModuleCtx *ctx,
     RedisModule_Log(ctx, "notice", "ASM import %s: the overlay ended on a replica that missed the "
                     "start of the import", imp->taskId);
   }
+  if (isRestoredAttempt(imp, info->task_id)) {
+    // The load came during the overlay: the import is now ready to scan.
+    imp->phase = DISK_ASM_IMPORT_AWAITING_OVERLAY_END;
+    imp->needsOwnedSlots = false;
+  }
   RS_LOG_ASSERT(imp->phase == DISK_ASM_IMPORT_AWAITING_OVERLAY_END &&
                     strcmp(imp->taskId, info->task_id) == 0,
                 "ASM import: the overlay ended twice, or for another attempt");
   // FT._RESTOREIFNX in the overlay starts no backfill, so these are all the indexes the imported
   // keys belong to.
-  imp->specs = array_new(WeakRef, 1);
-  Indexes_ForEachSpec(freezeSpec, imp);
+  freezeSpecs(imp);
 
   ASM_StateMachine_StartImportRebuild(imp->slots, imp->tag);
   RedisModule_Log(ctx, "notice",
@@ -621,6 +691,10 @@ void DiskASM_ImportRebuild_OnTrimStarted(const RedisModuleSlotRangeArray *slots)
 }
 
 void DiskASM_ImportRebuild_OnLoadingStarted(void) {
+  if (activeImport && activeImport->onReplica && !followedTaskId) {
+    followedTaskId = rm_strdup(activeImport->taskId);
+    followedSlots = copySlots(activeImport->slots);
+  }
   pendingFullSyncReason = NULL;
   if (fullSyncRetryArmed) {
     RedisModule_StopTimer(RSDummyContext, fullSyncRetryTimer, NULL);
@@ -637,162 +711,11 @@ void DiskASM_ImportRebuild_OnLoadingStarted(void) {
   DiskASM_ImportWindow_Reset();
 }
 
-//---------------------------------------------------------------------------------------------
-// Persistence
-//
-// The rebuilds that have not completed, and the import window, are saved with the dataset, so a
-// node that loads it - a replica that full-syncs from its master, or one that restarts - keeps
-// treating the source's DocIdMeta as foreign and resumes the rebuilds. Flex replays no stage
-// event of an import that a load interrupts, and none at all once the import completed.
-//
-// The state is saved whether the keys keep their DocIdMeta or not. A load that rebuilds the
-// indexes from the keyspace indexes the owned slots' keys under their rebuilding tags, which the
-// resumed rebuilds then skip, and leaves the others to them.
-
-#define DISK_ASM_IMPORT_AUX_ENCVER 1
-
-static bool rebuildPending(const DiskASMImport *imp) {
-  return imp->phase == DISK_ASM_IMPORT_SCANNING || imp->phase == DISK_ASM_IMPORT_AWAITING_SLOTS ||
-         imp->phase == DISK_ASM_IMPORT_LOADED || imp->phase == DISK_ASM_IMPORT_REBUILD_FAILED;
-}
-
-static void saveSlots(RedisModuleIO *rdb, const RedisModuleSlotRangeArray *slots) {
-  RedisModule_SaveUnsigned(rdb, slots ? slots->num_ranges : 0);
-  for (int32_t i = 0; slots && i < slots->num_ranges; i++) {
-    RedisModule_SaveUnsigned(rdb, slots->ranges[i].start);
-    RedisModule_SaveUnsigned(rdb, slots->ranges[i].end);
-  }
-}
-
-static void saveRebuild(RedisModuleIO *rdb, const DiskASMImport *imp) {
-  RedisModule_SaveStringBuffer(rdb, imp->taskId, strlen(imp->taskId));
-  RedisModule_SaveUnsigned(rdb, imp->tag);
-  RedisModule_SaveUnsigned(rdb, imp != activeImport);
-  saveSlots(rdb, imp->slots);
-}
-
-static void importAuxSave(RedisModuleIO *rdb, int when) {
-  REDISMODULE_NOT_USED(when);
-  RedisModuleSlotRangeArray *window = DiskASM_ImportWindow_Ranges();
-  size_t numRebuilds = activeImport && rebuildPending(activeImport);
-  for (size_t i = 0; completedRebuilds && i < array_len(completedRebuilds); i++) {
-    numRebuilds += rebuildPending(completedRebuilds[i]);
-  }
-  // Nothing is saved without an import, so an older search loads the snapshot.
-  if (!window && numRebuilds == 0) return;
-
-  saveSlots(rdb, window);
-  rm_free(window);
-  RedisModule_SaveUnsigned(rdb, numRebuilds);
-  if (activeImport && rebuildPending(activeImport)) {
-    saveRebuild(rdb, activeImport);
-  }
-  for (size_t i = 0; completedRebuilds && i < array_len(completedRebuilds); i++) {
-    if (rebuildPending(completedRebuilds[i])) saveRebuild(rdb, completedRebuilds[i]);
-  }
-}
-
-// NULL on a load error.
-static RedisModuleSlotRangeArray *loadSlots(RedisModuleIO *rdb) {
-  uint64_t numRanges = LoadUnsigned_IOError(rdb, return NULL);
-  if (numRanges > 16384) return NULL;
-  RedisModuleSlotRangeArray *slots =
-      rm_malloc(sizeof(*slots) + numRanges * sizeof(slots->ranges[0]));
-  slots->num_ranges = (int32_t)numRanges;
-  for (uint64_t i = 0; i < numRanges; i++) {
-    uint64_t start = LoadUnsigned_IOError(rdb, goto error);
-    uint64_t end = LoadUnsigned_IOError(rdb, goto error);
-    if (start > end || end > 16383) goto error;
-    slots->ranges[i] = (RedisModuleSlotRange){(uint16_t)start, (uint16_t)end};
-  }
-  return slots;
-error:
-  rm_free(slots);
-  return NULL;
-}
-
-static DiskASMImport *importRestore(char *taskId, uint64_t tag, RedisModuleSlotRangeArray *slots) {
-  RedisModuleClusterSlotMigrationInfo info = {.task_id = taskId, .slots = slots};
-  DiskASMImport *imp = importCreate(RSDummyContext, &info);
-  // The saved tag, which may be another node's: the keys carry it.
-  imp->tag = tag;
-  imp->phase = DISK_ASM_IMPORT_LOADED;
-  imp->needsOwnedSlots = true;
-  imp->stats.resumed = true;
-  return imp;
-}
-
-static bool loadRebuild(RedisModuleIO *rdb) {
-  size_t len;
-  char *buf = LoadStringBuffer_IOError(rdb, &len, return false);
-  char *taskId = rm_strndup(buf, len);
-  RedisModule_Free(buf);
-  uint64_t tag, completed;
-  RedisModuleSlotRangeArray *slots = NULL;
-  DiskASMImport *imp;
-  tag = LoadUnsigned_IOError(rdb, goto error);
-  completed = LoadUnsigned_IOError(rdb, goto error);
-  slots = loadSlots(rdb);
-  if (!slots || tag == 0) goto error;
-
-  imp = importRestore(taskId, tag, slots);
-  rm_free(slots);
-  rm_free(taskId);
-  DiskASM_RebuildSlots_Set(imp->slots, imp->tag);
-  if (completed || activeImport) {
-    addCompleted(imp);
-  } else {
-    activeImport = imp;
-  }
-  RedisModule_Log(RSDummyContext, "notice", "ASM import %s: restored an unfinished rebuild",
-                  imp->taskId);
-  return true;
-
-error:
-  rm_free(slots);
-  rm_free(taskId);
-  return false;
-}
-
-static int importAuxLoad(RedisModuleIO *rdb, int encver, int when) {
-  REDISMODULE_NOT_USED(when);
-  if (encver != DISK_ASM_IMPORT_AUX_ENCVER) {
-    RedisModule_LogIOError(rdb, "warning", "ASM import: cannot load rebuild state version %d",
-                           encver);
-    return REDISMODULE_ERR;
-  }
-  RedisModuleSlotRangeArray *window = loadSlots(rdb);
-  if (!window) return REDISMODULE_ERR;
-  DiskASM_ImportWindow_Open(window);
-  rm_free(window);
-
-  uint64_t numRebuilds = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR);
-  for (uint64_t i = 0; i < numRebuilds; i++) {
-    if (!loadRebuild(rdb)) return REDISMODULE_ERR;
-  }
-  return REDISMODULE_OK;
-}
-
-int DiskASM_ImportRebuild_RegisterType(RedisModuleCtx *ctx) {
-  RedisModuleTypeMethods tm = {
-      .version = REDISMODULE_TYPE_METHOD_VERSION,
-      .aux_load = importAuxLoad,
-      .aux_save2 = importAuxSave,
-      .aux_save_triggers = REDISMODULE_AUX_BEFORE_RDB,
-  };
-  if (RedisModule_CreateDataType(ctx, "ft_asmimp", DISK_ASM_IMPORT_AUX_ENCVER, &tm) == NULL) {
-    RedisModule_Log(ctx, "warning", "Could not create the ASM import rebuild type");
-    return REDISMODULE_ERR;
-  }
-  return REDISMODULE_OK;
-}
-
 static void resume(DiskASMImport *imp) {
   if (imp->phase != DISK_ASM_IMPORT_LOADED) return;
   // Every index that exists now: an index created after the import's overlay ended gets the keys
   // too, which its own backfill may already have indexed under the tag.
-  imp->specs = array_new(WeakRef, 1);
-  Indexes_ForEachSpec(freezeSpec, imp);
+  freezeSpecs(imp);
   RedisModule_Log(RSDummyContext, "notice",
                   "ASM import %s: resuming the rebuild of the imported slots for %u indexes",
                   imp->taskId, array_len(imp->specs));
@@ -800,6 +723,10 @@ static void resume(DiskASMImport *imp) {
 }
 
 void DiskASM_ImportRebuild_OnLoadingEnded(void) {
+  if (followedTaskId) {
+    restoreAttempt(RSDummyContext, followedTaskId, followedSlots);
+    forgetFollowedImport();
+  }
   if (activeImport) resume(activeImport);
   for (size_t i = 0; completedRebuilds && i < array_len(completedRebuilds); i++) {
     resume(completedRebuilds[i]);
