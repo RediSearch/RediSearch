@@ -90,7 +90,7 @@ typedef struct DocumentField {
   RSValue *multisv; // sortable value for multi value (pre-calculated during ingestion)
   FieldVarType unionType;
   FieldType indexAs;
-  t_fieldIndex schemaIndex;  // Set by the schema loaders for indexing.
+  t_fieldIndex schemaIndex;  // Position of this field in IndexSpec.fields.
 } DocumentField;
 
 typedef struct Document {

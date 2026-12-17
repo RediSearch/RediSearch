@@ -79,8 +79,8 @@ static void freeDocumentContext(void *p) {
 
 static void AddDocumentCtx_SetDocument(RSAddDocumentCtx *aCtx, IndexSpec *sp) {
   Document *doc = aCtx->doc;
-  aCtx->fdatas = rm_realloc(aCtx->fdatas, sizeof(*aCtx->fdatas) * doc->numFields);
-  if (doc->numFields) {
+  if (doc->numFields > 0) {
+    aCtx->fdatas = rm_realloc(aCtx->fdatas, sizeof(*aCtx->fdatas) * doc->numFields);
     // Cleanup also visits fields that preprocessing did not reach.
     memset(aCtx->fdatas, 0, sizeof(*aCtx->fdatas) * doc->numFields);
   }
