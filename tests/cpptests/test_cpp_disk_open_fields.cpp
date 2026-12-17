@@ -10,21 +10,24 @@
 #include "gtest/gtest.h"
 #include "common.h"
 #include "concurrent_ctx.h"
-#include "query_test_utils.h"
-#include "query_eval_ffi.h"
 
 extern "C" {
 #include "info/info_command.h"
+#include "info/field_spec_info.h"
 #include "rules.h"
 #include "search_disk.h"
 #include "search_disk_api.h"
 #include "tag_index.h"
+#include "vector_index.h"
 #include "triemap_ffi.h"
 int RegisterDebugCommands(RedisModuleCommand *debugCommand);
 int TagValsCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 extern RedisSearchDiskAPI *disk;
 extern bool isFlex;
 }
+
+#include "query_eval_ffi.h"
+#include "query_test_utils.h"
 
 #include <map>
 #include <optional>
@@ -934,13 +937,20 @@ TEST_F(DiskSchemaOpenTest, IndexInfoReportsTagDictionaryMemoryAndResourceTotals)
   };
 
   QueryError err = QueryError_Default();
-  IndexSpec *withTags = create("info_with_tags", {"tag", "TAG", "title", "TEXT"}, &err);
+  IndexSpec *withTags =
+      create("info_with_tags", withVector({"tag", "TAG", "title", "TEXT"}, "embedding"), &err);
   ASSERT_NE(withTags, nullptr) << QueryError_GetUserError(&err);
   ASSERT_NE(withTags->diskSpec, nullptr);
   IndexSpec *withoutTags = create("info_without_tags", {"price", "NUMERIC"}, &err);
   ASSERT_NE(withoutTags, nullptr) << QueryError_GetUserError(&err);
   ASSERT_NE(withoutTags->diskSpec, nullptr);
 
+  VecSimIndex *vectorIndex = openVectorIndex(RSDummyContext, &withTags->fields[2], CREATE_INDEX);
+  ASSERT_NE(vectorIndex, nullptr);
+  float vector[] = {1, 2, 3, 4};
+  ASSERT_EQ(VecSimIndex_AddVector(vectorIndex, vector, 1), 1);
+  size_t vectorRam = IndexSpec_VectorIndexesSize(withTags);
+  ASSERT_GT(vectorRam, 0u);
   IndexSpec_AddTerm(withTags, "hello", 5);
   const char *values[] = {"blue", "green"};
   TagIndex *tag = TagIndex_Open(&withTags->fields[0]);
@@ -982,11 +992,10 @@ TEST_F(DiskSchemaOpenTest, IndexInfoReportsTagDictionaryMemoryAndResourceTotals)
   EXPECT_GT(readTagOverhead("info_with_tags").value_or(-1.0), 0.0);
   EXPECT_EQ(totals.at("ram_usage_bytes"), 123 + IndexSpec_collect_tags_overhead(withTags) +
                                               IndexSpec_collect_text_overhead(withTags) +
-                                              VecSim_GetSharedMemory());
+                                              vectorRam);
   EXPECT_EQ(totals.at("storage_bytes"), 4567);
   EXPECT_EQ(readTagOverhead("info_without_tags"), 0.0);
-  EXPECT_EQ(totals.at("ram_usage_bytes"),
-            123 + IndexSpec_collect_text_overhead(withoutTags) + VecSim_GetSharedMemory());
+  EXPECT_EQ(totals.at("ram_usage_bytes"), 123 + IndexSpec_collect_text_overhead(withoutTags));
   EXPECT_EQ(totals.at("storage_bytes"), 4567);
 }
 
