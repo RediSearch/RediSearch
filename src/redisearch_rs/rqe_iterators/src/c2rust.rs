@@ -64,8 +64,8 @@ pub struct CRQEIterator {
     /// 2. [`Self::header`] is an owning pointer, in the same way `Box` owns the
     ///    allocated heap data.
     /// 3. All callbacks are defined (i.e. the function pointers are not NULL),
-    ///    with the exception of `SkipTo`, `ProfileChildren` and
-    ///    `IntersectionSortWeight`, which are optional.
+    ///    with the exception of `SkipTo`, `ProfileChildren`,
+    ///    `IntersectionSortWeight` and `MaxScore`, which are optional.
     /// 4. All callbacks can be safely called, when the right aliasing conditions are
     ///    in place
     header: NonNull<QueryIterator>,
@@ -149,8 +149,8 @@ impl CRQEIterator {
     /// 2. `header` is an owning pointer, in the same way `Box` owns the
     ///    allocated heap data.
     /// 3. All callbacks are defined (i.e. the function pointers are not NULL),
-    ///    with the exception of `SkipTo`, `ProfileChildren` and
-    ///    `IntersectionSortWeight`, which are optional.
+    ///    with the exception of `SkipTo`, `ProfileChildren`,
+    ///    `IntersectionSortWeight` and `MaxScore`, which are optional.
     /// 4. All callbacks can be safely called, when the right aliasing conditions are
     ///    in place
     pub unsafe fn new(header: NonNull<QueryIterator>) -> Self {
@@ -413,6 +413,14 @@ impl<'index> RQEIterator<'index> for CRQEIterator {
             )
         };
         reported.then_some(block)
+    }
+
+    fn max_score(&self) -> f64 {
+        let Some(callback) = self.MaxScore else {
+            return f64::INFINITY;
+        };
+        // SAFETY: As in `reports_score_bounds`.
+        unsafe { callback(self.header.as_ptr()) }
     }
 
     fn read_with_threshold(

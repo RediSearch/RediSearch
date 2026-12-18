@@ -353,6 +353,20 @@ pub trait RQEIterator<'index>: profile_print::ProfilePrint + 'index {
         None
     }
 
+    /// Upper bound on the final score, under the query's scorer, of the document the iterator
+    /// stands on and of every one it can still yield, or [`f64::INFINITY`] when unknown.
+    ///
+    /// Unlike [`current_max_score`](Self::current_max_score) and
+    /// [`current_block_bound`](Self::current_block_bound), it holds whether or not the iterator
+    /// is positioned, and never rises until the iterator is rewound. It must not cost I/O.
+    ///
+    /// Composites build theirs from their children's as their
+    /// [`BoundComposition`](score_bound::BoundComposition) combines them: [`Intersection`] from
+    /// all of them, [`Union`] from those that can still yield.
+    fn max_score(&self) -> f64 {
+        f64::INFINITY
+    }
+
     /// [`read`](Self::read), except that the iterator may move past documents whose
     /// [`current_max_score`](Self::current_max_score) is below `min_competitive_score` without
     /// yielding them. It never moves past a document that could reach `min_competitive_score`,

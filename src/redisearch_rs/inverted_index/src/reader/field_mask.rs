@@ -172,6 +172,10 @@ impl<'index, IR: IndexReader<'index>> IndexReader<'index> for FilterMaskReader<I
         self.inner.current_block_bound()
     }
 
+    fn max_score(&self) -> f64 {
+        self.inner.max_score()
+    }
+
     #[inline(always)]
     fn next_record_with_threshold(
         &mut self,
