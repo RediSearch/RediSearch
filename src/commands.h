@@ -121,6 +121,8 @@ bool RS_UsesProxyCoordination(void);
 
 // Asked by an SST import's destination master of each replica (disk_asm_replica_wait.h).
 #define RS_ASM_REBUILD_STATUS_CMD "_FT.ASM_REBUILD_STATUS"
+// Replicated by an SST import's destination master as it releases the import gate.
+#define RS_ASM_GATE_RELEASED_CMD "_FT.ASM_GATE_RELEASED"
 
 // Read commands always use the internal "_FT" prefix
 #define RS_CMD_READ_PREFIX "_FT"
