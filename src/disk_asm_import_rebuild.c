@@ -90,8 +90,8 @@ typedef struct {
   DiskASMImportStats stats;
   // The participating indexes, frozen when the overlay ends. All have a specId of at most
   // frozenMaxSpecId: specIds only grow, so an index created later, even under a reused name, is
-  // never swept. TODO(MOD-20203): make FT.CREATE during an import wait for it to end, so such an
-  // index gets the imported keys.
+  // never swept; its backfill waits for the import to end instead
+  // (DiskASM_ImportRebuild_DefersBackfill).
   arrayof(WeakRef) specs;
   uint64_t frozenMaxSpecId;
   // The attempt ended while the sweep ran: the sweep stops and frees the import. Read by the sweep
@@ -116,6 +116,23 @@ static bool anyEnded = false;
 static bool lastEndedOnReplica = false;
 // Set by FT.DEBUG ASM_IMPORT_FAIL_REBUILD.
 static bool failNextRebuild = false;
+// The active import's frozen specId once its overlay ended, or UINT64_MAX. Written under the GIL,
+// read by reindex threads without it.
+static uint64_t backfillDeferredAboveSpecId = UINT64_MAX;
+
+static void deferBackfillAbove(uint64_t specId) {
+  __atomic_store_n(&backfillDeferredAboveSpecId, specId, __ATOMIC_RELEASE);
+}
+
+// The deferral the live attempt needs, once a loaded snapshot's no longer applies.
+static void resetBackfillDeferral(void) {
+  bool frozen = activeImport && activeImport->phase != DISK_ASM_IMPORT_AWAITING_OVERLAY_END;
+  deferBackfillAbove(frozen ? activeImport->frozenMaxSpecId : UINT64_MAX);
+}
+
+bool DiskASM_ImportRebuild_DefersBackfill(uint64_t specId) {
+  return specId > __atomic_load_n(&backfillDeferredAboveSpecId, __ATOMIC_ACQUIRE);
+}
 
 static RedisModuleSlotRangeArray *copySlots(const RedisModuleSlotRangeArray *slots) {
   size_t size = sizeof(*slots) + slots->num_ranges * sizeof(slots->ranges[0]);
@@ -178,6 +195,7 @@ static void fail(DiskASMImport *imp, const char *error) {
 static void detach(DiskASMImportPhase endPhase) {
   DiskASMImport *imp = activeImport;
   activeImport = NULL;
+  deferBackfillAbove(UINT64_MAX);
   lastEnded = imp->stats;
   lastEndedPhase = endPhase;
   lastEndedOnReplica = imp->replica;
@@ -404,6 +422,7 @@ static void startSweep(RedisModuleCtx *ctx, DiskASMImport *imp, uint64_t maxSpec
   imp->frozenMaxSpecId = 0;
   FreezeCtx fc = {.imp = imp, .maxSpecId = maxSpecId};
   Indexes_ForEachSpec(freezeSpec, &fc);
+  deferBackfillAbove(imp->frozenMaxSpecId);
   imp->phase = DISK_ASM_IMPORT_SCANNING;
   RedisModule_Log(ctx, "notice",
                   "ASM import %s: rebuilding the imported slots for %u indexes (max specId %lu)",
@@ -542,6 +561,9 @@ static int auxLoad(RedisModuleIO *rdb, int encver, int when) {
   RedisModule_Free(taskId);
   savedAttemptFree(loadedAttempt);
   loadedAttempt = sa;
+  // Read before the indexes: the backfills the load starts for indexes the attempt does not sweep
+  // wait for it.
+  if (sa->stage != SAVED_AWAITING_OVERLAY_END) deferBackfillAbove(sa->frozenMaxSpecId);
   return REDISMODULE_OK;
 err:
   if (taskId) RedisModule_Free(taskId);
@@ -587,6 +609,7 @@ void DiskASM_ImportRebuild_OnLoadingStarted(void) {
 void DiskASM_ImportRebuild_OnLoadingFailed(void) {
   savedAttemptFree(loadedAttempt);
   loadedAttempt = NULL;
+  resetBackfillDeferral();
 }
 
 // The master's snapshot showed its attempt live: this replica resumes it from that stage. The
@@ -630,6 +653,7 @@ static void restore(RedisModuleCtx *ctx, SavedAttempt *sa, bool fromSst) {
     case SAVED_REBUILD_FAILED:
       // Its IMPORT_FAILED follows; the keys keep stale docIds until the trim.
       ASM_StateMachine_AwaitFailedImportTrim(imp->slots);
+      imp->frozenMaxSpecId = sa->frozenMaxSpecId;
       imp->phase = DISK_ASM_IMPORT_REBUILD_FAILED;
       break;
   }
@@ -651,7 +675,10 @@ void DiskASM_ImportRebuild_OnLoadingEnded(RedisModuleCtx *ctx, bool fromSst) {
                     sa->taskId, activeImport->taskId);
   } else {
     restore(ctx, sa, fromSst);
+    savedAttemptFree(sa);
+    return;
   }
+  resetBackfillDeferral();
   savedAttemptFree(sa);
 }
 
