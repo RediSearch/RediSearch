@@ -177,6 +177,8 @@ pub trait RQEDynIterator<'index>: ProfilePrint + 'index {
     fn current_block_bound(&self) -> Option<crate::score_bound::BlockBound>;
     /// Object-safe counterpart of [`RQEIterator::max_score`].
     fn max_score(&self) -> f64;
+    /// Object-safe counterpart of [`RQEIterator::bound_is_constant`].
+    fn bound_is_constant(&self) -> bool;
     /// Object-safe counterpart of [`RQEIterator::read_with_threshold`].
     fn read_with_threshold(
         &mut self,
@@ -776,6 +778,11 @@ impl<'index, T: RQEIterator<'index> + 'index> RQEDynIterator<'index> for T {
     }
 
     #[inline(always)]
+    fn bound_is_constant(&self) -> bool {
+        <T as RQEIterator<'index>>::bound_is_constant(self)
+    }
+
+    #[inline(always)]
     fn read_with_threshold(
         &mut self,
         min_competitive_score: crate::score_bound::MinCompetitiveScore,
@@ -910,6 +917,11 @@ impl<'index> RQEIterator<'index> for TypeErasedRQEIterator<'index> {
     #[inline(always)]
     fn max_score(&self) -> f64 {
         self.0.max_score()
+    }
+
+    #[inline(always)]
+    fn bound_is_constant(&self) -> bool {
+        self.0.bound_is_constant()
     }
 
     #[inline(always)]

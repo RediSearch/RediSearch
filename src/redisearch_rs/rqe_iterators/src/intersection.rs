@@ -937,12 +937,24 @@ where
         )
     }
 
+    fn bound_is_constant(&self) -> bool {
+        self.children.iter().all(|child| child.bound_is_constant())
+    }
+
     fn read_with_threshold(
         &mut self,
         min_competitive_score: MinCompetitiveScore,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         if self.is_eof {
             return Ok(None);
+        }
+        if self.bound_is_constant() {
+            // Every bound below is this sum of constants, which the check here clears.
+            if score_bound::can_drop(self.max_score(), min_competitive_score) {
+                self.is_eof = true;
+                return Ok(None);
+            }
+            return self.read();
         }
         Ok(self
             .read_above_threshold(min_competitive_score)?
@@ -956,6 +968,13 @@ where
     ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
         if self.is_eof {
             return Ok(None);
+        }
+        if self.bound_is_constant() {
+            if score_bound::can_drop(self.max_score(), min_competitive_score) {
+                self.is_eof = true;
+                return Ok(None);
+            }
+            return self.skip_to(doc_id);
         }
         Ok(self
             .skip_above_threshold(doc_id, min_competitive_score)?

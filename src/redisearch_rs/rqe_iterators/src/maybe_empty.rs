@@ -241,6 +241,13 @@ where
         }
     }
 
+    fn bound_is_constant(&self) -> bool {
+        match &self.0 {
+            MaybeEmptyOption::None(empty) => empty.bound_is_constant(),
+            MaybeEmptyOption::Some(it) => it.bound_is_constant(),
+        }
+    }
+
     fn read_with_threshold(
         &mut self,
         min_competitive_score: crate::score_bound::MinCompetitiveScore,

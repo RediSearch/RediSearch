@@ -176,6 +176,10 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for ConstantBound<I> {
         self.max_score
     }
 
+    fn bound_is_constant(&self) -> bool {
+        true
+    }
+
     fn read_with_threshold(
         &mut self,
         min_competitive_score: MinCompetitiveScore,
@@ -185,6 +189,20 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for ConstantBound<I> {
             return Ok(None);
         }
         self.read()
+    }
+
+    fn skip_to_with_threshold(
+        &mut self,
+        doc_id: DocId,
+        min_competitive_score: MinCompetitiveScore,
+    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
+        // Every document the child yields has the same bound, so one that passes the threshold
+        // check here needs no second look after the skip, as the default gives it.
+        if can_drop(self.max_score, min_competitive_score) {
+            self.dropped_rest = true;
+            return Ok(None);
+        }
+        self.skip_to(doc_id)
     }
 }
 
