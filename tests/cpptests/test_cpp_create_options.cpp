@@ -33,7 +33,7 @@ class CreateOptionsTest : public ::testing::Test {
 TEST_F(CreateOptionsTest, DefaultsAndSchemaBoundary) {
   for (bool flex : {false, true}) {
     ASSERT_EQ(REDISMODULE_OK, parse({"SCHEMA", "TEMPORARY", "TEXT"}, flex));
-    EXPECT_EQ(INDEX_DEFAULT_FLAGS, options.flags);
+    EXPECT_EQ(INDEX_DEFAULT_FLAGS | (flex ? 0 : Index_DiskScoreSkipping), options.flags);
     EXPECT_EQ(-1000, options.timeout);
     EXPECT_FALSE(AC_IsInitialized(&options.prefixes));
     EXPECT_FALSE(AC_IsInitialized(&options.stopwords));
@@ -84,11 +84,10 @@ TEST_F(CreateOptionsTest, ScoreSkippingTakesYesOrNoOnDiskAndRamIndexes) {
     EXPECT_TRUE(options.flags & Index_DiskScoreSkipping);
     ASSERT_EQ(REDISMODULE_OK, parse({"SCORE_SKIPPING", "yes", "SCHEMA"}, flex));
     EXPECT_TRUE(options.flags & Index_DiskScoreSkipping);
-    for (auto input : {std::initializer_list<const char *>{"SCORE_SKIPPING", "NO", "SCHEMA"},
-                       std::initializer_list<const char *>{"SCHEMA"}}) {
-      ASSERT_EQ(REDISMODULE_OK, parse(input, flex));
-      EXPECT_FALSE(options.flags & Index_DiskScoreSkipping);
-    }
+    ASSERT_EQ(REDISMODULE_OK, parse({"SCORE_SKIPPING", "NO", "SCHEMA"}, flex));
+    EXPECT_FALSE(options.flags & Index_DiskScoreSkipping);
+    ASSERT_EQ(REDISMODULE_OK, parse({"SCHEMA"}, flex));
+    EXPECT_EQ(!flex, !!(options.flags & Index_DiskScoreSkipping)) << "flex=" << flex;
     for (auto input : {std::initializer_list<const char *>{"SCORE_SKIPPING", "MAYBE", "SCHEMA"},
                        std::initializer_list<const char *>{"SCORE_SKIPPING"}}) {
       ASSERT_EQ(REDISMODULE_ERR, parse(input, flex));

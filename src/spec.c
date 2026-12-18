@@ -2101,6 +2101,10 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
                                     scoreSkipping);
       return REDISMODULE_ERR;
     }
+  } else if (!flex) {
+    // Opt-out on RAM, where the flag changes nothing that is stored. Disk stays opt-in because
+    // the flag fixes the index's block format.
+    options->flags |= Index_DiskScoreSkipping;
   }
   if ((options->flags & Index_WideSchema) && !(options->flags & Index_StoreFieldFlags)) {
     QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,

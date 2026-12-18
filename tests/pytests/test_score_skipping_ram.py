@@ -6,8 +6,8 @@
 # GNU Affero General Public License v3 (AGPLv3).
 
 
-# Score skipping on in-memory indexes: a top-K query on an index created with
-# `SCORE_SKIPPING YES` returns the same top results as one without, and may count fewer matches.
+# Score skipping on in-memory indexes, on unless `SCORE_SKIPPING NO`: a top-K query returns the
+# same top results as on an index without it, and may count fewer matches.
 
 from includes import *
 from common import *
@@ -19,7 +19,7 @@ TOP = 10
 
 def create_indexes(env):
     """`skip` and `ref` index the same documents; only `skip` lets queries skip."""
-    for name, args in (('skip', ['SCORE_SKIPPING', 'YES']), ('ref', [])):
+    for name, args in (('skip', []), ('ref', ['SCORE_SKIPPING', 'NO'])):
         env.expect('FT.CREATE', name, 'ON', 'HASH', 'PREFIX', 1, 'doc:', 'SCORE_FIELD', '__score',
                    *args, 'SCHEMA', 'body', 'TEXT', 'n', 'NUMERIC', 't', 'TAG').ok()
     conn = getConnectionByEnv(env)
