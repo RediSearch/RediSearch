@@ -31,9 +31,11 @@ extern "C" {
  * - with DISK_ASM_REPLICAS_REBUILT after a round in which every replica answered done, no
  *   replica joined the config, the master links no more replicas than the round asked, and the
  *   server forked no child (a link or a fork may be a replica the config does not list yet);
- * - with DISK_ASM_REPLICA_FAILED as soon as a replica answers failed.
- * It has no time bound: a replica that cannot answer holds the gate until it can, or until the
- * config stops listing it.
+ * - with DISK_ASM_REPLICA_FAILED as soon as a replica answers failed;
+ * - with DISK_ASM_REPLICA_UNREACHABLE as soon as a replica cannot be asked: connecting, TLS,
+ *   AUTH or the request fails, or another node answers at its address.
+ * A replica that answers pending, as it does while it full-syncs, holds the gate: the wait has no
+ * time bound.
  *
  * Every function runs on the main thread or under the GIL.
  */
@@ -41,6 +43,7 @@ extern "C" {
 typedef enum {
   DISK_ASM_REPLICAS_REBUILT,
   DISK_ASM_REPLICA_FAILED,
+  DISK_ASM_REPLICA_UNREACHABLE,
 } DiskASMReplicaWaitOutcome;
 
 typedef struct {
