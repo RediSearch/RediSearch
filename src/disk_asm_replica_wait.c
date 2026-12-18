@@ -10,6 +10,7 @@
 
 #include <arpa/inet.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/time.h>
 
@@ -20,6 +21,7 @@
 #include "module.h"
 #include "rmalloc.h"
 #include "rmutil/rm_assert.h"
+#include "tls_client.h"
 
 #define ROUND_PERIOD_MS 100
 #define REPLICA_IO_TIMEOUT_MS 1000
@@ -28,6 +30,7 @@ typedef enum {
   REPLICA_PENDING,
   REPLICA_DONE,
   REPLICA_FAILED,
+  REPLICA_UNREACHABLE,
 } ReplicaAnswer;
 
 typedef struct {
@@ -35,6 +38,8 @@ typedef struct {
   char ip[INET6_ADDRSTRLEN];
   int port;
   ReplicaAnswer answer;
+  // Why the replica is unreachable.
+  char error[128];
 } ReplicaTarget;
 
 // Shared by the wait and its poll thread; whichever lets go last frees it, under the GIL.
@@ -43,6 +48,7 @@ typedef struct {
   char *secret;
   size_t secretLen;
   bool tls;
+  TLSClientConfig *tlsConfig;
   ReplicaTarget *targets;
   size_t numTargets;
   uint64_t forksAtStart;
@@ -72,6 +78,7 @@ void DiskASMReplicaWait_OnForkChild(RedisModuleCtx *ctx, RedisModuleEvent eid, u
 static void roundFree(PollRound *round) {
   rm_free(round->taskId);
   rm_free(round->secret);
+  TLSClientConfig_Free(round->tlsConfig);
   rm_free(round->targets);
   rm_free(round);
 }
@@ -104,32 +111,53 @@ static ReplicaTarget *listReplicas(RedisModuleCtx *ctx, size_t *count) {
   return targets;
 }
 
-static ReplicaAnswer askReplica(const PollRound *round, const ReplicaTarget *t) {
+static ReplicaAnswer unreachable(ReplicaTarget *t, const char *what, const char *why) {
+  snprintf(t->error, sizeof(t->error), "%s: %s", what, why ? why : "unknown error");
+  return REPLICA_UNREACHABLE;
+}
+
+static ReplicaAnswer askReplica(const PollRound *round, ReplicaTarget *t) {
   const struct timeval timeout = {.tv_sec = REPLICA_IO_TIMEOUT_MS / 1000,
                                   .tv_usec = (REPLICA_IO_TIMEOUT_MS % 1000) * 1000};
   redisContext *c = redisConnectWithTimeout(t->ip, t->port, timeout);
   if (!c || c->err) {
+    ReplicaAnswer answer = unreachable(t, "connect", c ? c->errstr : "out of memory");
     if (c) redisFree(c);
-    return REPLICA_PENDING;
+    return answer;
   }
   redisSetTimeout(c, timeout);
-  if (round->tls && MRConn_InitSyncTLS(c) != REDIS_OK) {
-    redisFree(c);
-    return REPLICA_PENDING;
-  }
   ReplicaAnswer answer = REPLICA_PENDING;
   redisReply *reply = NULL;
+  if (round->tls) {
+    const char *error = "the TLS key, certificate or CA file is not set";
+    if (!round->tlsConfig || TLSClient_Bind(c, round->tlsConfig, &error) != REDIS_OK) {
+      answer = unreachable(t, "TLS", error);
+      goto done;
+    }
+  }
   if (round->secret) {
     reply = redisCommand(c, "AUTH %s %b", INTERNALAUTH_USERNAME, round->secret, round->secretLen);
-    if (!reply || reply->type == REDIS_REPLY_ERROR) goto done;
+    if (!reply || reply->type == REDIS_REPLY_ERROR) {
+      answer = unreachable(t, "AUTH", reply ? reply->str : c->errstr);
+      goto done;
+    }
     freeReplyObject(reply);
   }
   reply = redisCommand(c, RS_ASM_REBUILD_STATUS_CMD " %s", round->taskId);
-  // A node now at this address that is not the replica answers for itself, not for it.
-  if (!reply || reply->type != REDIS_REPLY_ARRAY || reply->elements != 2 ||
+  if (!reply) {
+    answer = unreachable(t, RS_ASM_REBUILD_STATUS_CMD, c->errstr);
+    goto done;
+  }
+  if (reply->type != REDIS_REPLY_ARRAY || reply->elements != 2 ||
       reply->element[0]->type != REDIS_REPLY_STRING ||
-      reply->element[1]->type != REDIS_REPLY_STRING ||
-      strcmp(reply->element[0]->str, t->id) != 0) {
+      reply->element[1]->type != REDIS_REPLY_STRING) {
+    answer = unreachable(t, RS_ASM_REBUILD_STATUS_CMD,
+                         reply->type == REDIS_REPLY_ERROR ? reply->str : "unexpected reply");
+    goto done;
+  }
+  // A node now at this address that is not the replica answers for itself, not for it.
+  if (strcmp(reply->element[0]->str, t->id) != 0) {
+    answer = unreachable(t, RS_ASM_REBUILD_STATUS_CMD, "another node answers at its address");
     goto done;
   }
   if (!strcmp(reply->element[1]->str, "done")) {
@@ -162,6 +190,7 @@ static PollRound *startRound(RedisModuleCtx *ctx, DiskASMReplicaWait *wait) {
   round->forksAtStart = forkCount;
   // The cluster config gives each node's TLS port when the cluster bus and its ports use TLS.
   round->tls = getRedisConfigBool(ctx, "tls-cluster", false);
+  if (round->tls) round->tlsConfig = TLSClientConfig_Read(ctx);
   round->targets = listReplicas(ctx, &round->numTargets);
   size_t len = 0;
   const char *secret = RedisModule_GetInternalSecret(ctx, &len);
@@ -207,13 +236,20 @@ static bool evaluateRound(RedisModuleCtx *ctx, DiskASMReplicaWait *wait,
   PollRound *round = wait->round;
   size_t done = 0;
   for (size_t i = 0; i < round->numTargets; i++) {
-    if (round->targets[i].answer == REPLICA_FAILED) {
+    const ReplicaTarget *t = &round->targets[i];
+    if (t->answer == REPLICA_FAILED) {
       RedisModule_Log(ctx, "warning", "ASM import %s: replica %s failed to rebuild the slots",
-                      wait->taskId, round->targets[i].id);
+                      wait->taskId, t->id);
       *outcome = DISK_ASM_REPLICA_FAILED;
       return true;
     }
-    done += round->targets[i].answer == REPLICA_DONE;
+    if (t->answer == REPLICA_UNREACHABLE) {
+      RedisModule_Log(ctx, "warning", "ASM import %s: cannot ask replica %s (%s:%d): %s",
+                      wait->taskId, t->id, t->ip, t->port, t->error);
+      *outcome = DISK_ASM_REPLICA_UNREACHABLE;
+      return true;
+    }
+    done += t->answer == REPLICA_DONE;
   }
   wait->stats.replicas = round->numTargets;
   wait->stats.done = done;
