@@ -25,6 +25,14 @@ static inline T load_unaligned(const void *ptr) {
     return value;
 }
 
+// Alignment-safe store, the counterpart of load_unaligned.
+template <typename T>
+static inline void store_unaligned(void *ptr, const T &value) {
+    static_assert(std::is_trivially_copyable_v<T>,
+                  "store_unaligned requires a trivially-copyable T");
+    std::memcpy(ptr, &value, sizeof(T));
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 #define PORTABLE_ALIGN16 __attribute__((aligned(16)))
 #define PORTABLE_ALIGN32 __attribute__((aligned(32)))

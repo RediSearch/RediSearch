@@ -742,6 +742,16 @@ bool SearchDisk_IsVectorWriteThrottling(void);
 // Vector API wrappers
 
 /**
+ * @brief Report whether the disk engine can create vector fields with this quantization.
+ *
+ * True when no engine is loaded, since validation-only mode creates no disk index.
+ *
+ * @param quantType Requested HNSW quantization
+ * @return true if a new disk vector field may use quantType
+ */
+bool SearchDisk_SupportsVectorQuantization(VecSimQuantType quantType);
+
+/**
  * @brief Create a disk-based vector index
  *
  * Creates an HNSW index that stores vectors on disk. The returned handle
