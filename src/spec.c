@@ -2069,6 +2069,7 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
     {AC_MKBITFLAG(SPEC_SCHEMA_EXPANDABLE_STR, &options->flags, Index_WideSchema)},
     {AC_MKBITFLAG(SPEC_ASYNC_STR, &options->flags, Index_Async)},
     {AC_MKBITFLAG(SPEC_SKIPINITIALSCAN_STR, &options->flags, Index_SkipInitialScan)},
+    {.name = SPEC_SCORE_SKIPPING_STR, .target = &scoreSkipping, .len = &dummy2, .type = AC_ARGTYPE_STRING},
 
     // For compatibility
     {.name = "NOSCOREIDX", .target = &dummy, .type = AC_ARGTYPE_BOOLFLAG},
@@ -2100,6 +2101,10 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
                                     scoreSkipping);
       return REDISMODULE_ERR;
     }
+  } else if (!flex) {
+    // Opt-out on RAM, where the flag changes nothing that is stored. Disk stays opt-in because
+    // the flag fixes the index's block format.
+    options->flags |= Index_DiskScoreSkipping;
   }
   if ((options->flags & Index_WideSchema) && !(options->flags & Index_StoreFieldFlags)) {
     QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,

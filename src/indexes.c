@@ -867,6 +867,7 @@ static bool updateHashMetadata(IndexSpec *spec, RedisModuleCtx *ctx, RedisModule
   }
   if (success && (action & IndexUpdate_Score)) {
     dmd->score = score;
+    DocTable_IncludeScore(&spec->docs, dmd->score);
   }
   IndexSpec_DecrActiveWrites(spec);
 

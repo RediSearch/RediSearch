@@ -8,6 +8,7 @@
 */
 #ifndef __DOC_TABLE_H__
 #define __DOC_TABLE_H__
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include "redismodule.h"
@@ -75,6 +76,11 @@ typedef struct {
   size_t cap;               // current capacity of buckets
   size_t memsize;           // total memory size occupied by the table
   size_t sortablesSize;     // total memory size occupied by the sortables
+  // At least the score of every document the table holds: the largest score it has been given,
+  // never lowered when a document is removed, and `+INFINITY` once a NaN score was given. Query
+  // score bounds rely on it, so every score written to a document must go through
+  // `DocTable_IncludeScore`.
+  double maxDocScore;
 
   DMDChain *buckets;
   // Allocated on first INKEYS use; disk indexes never activate it.
@@ -153,6 +159,15 @@ size_t DocTable_DeletedDocsMemoryUsage(const DocTable *t);
 /* The bucket holding `docId`: ids from maxSize on share buckets, chained by `docId % maxSize`. */
 static inline uint32_t DocTable_GetBucket(const DocTable *t, t_docId docId) {
   return docId < t->maxSize ? docId : docId % t->maxSize;
+}
+
+/* Raises `t->maxDocScore` to cover a document given `score`. */
+static inline void DocTable_IncludeScore(DocTable *t, double score) {
+  if (isnan(score)) {
+    t->maxDocScore = INFINITY;
+  } else if (score > t->maxDocScore) {
+    t->maxDocScore = score;
+  }
 }
 
 /* Whether `docId` is an id this table has assigned; says nothing about whether it is still live. */

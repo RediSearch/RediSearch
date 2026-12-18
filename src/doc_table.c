@@ -37,6 +37,7 @@ DocTable NewDocTable(size_t cap, size_t max_size, bool track_deleted) {
       .maxDocId = 0,
       .memsize = 0,
       .sortablesSize = 0,
+      .maxDocScore = 0,
       .maxSize = max_size,
       .deletedDocs = track_deleted ? DeletedDocs_New() : NULL,
   };
@@ -397,6 +398,7 @@ RSDocumentMetadata *DocTable_Put(DocTable *t, const char *s, size_t n, double sc
   dmd->keyPtr = keyPtr;
   dmd->slot = keySlot(s, n);
   dmd->score = score;
+  DocTable_IncludeScore(t, dmd->score);
   dmd->flags = flags;
   dmd->maxTermFreq = 1;
   dmd->id = docId;
@@ -630,6 +632,7 @@ int DocTable_LegacyRdbLoad(DocTable *t, RedisModuleIO *rdb, int encver) {
     }
 
     dmd->score = RedisModule_LoadFloat(rdb);
+    DocTable_IncludeScore(t, dmd->score);
     // read payload if set
     if (hasPayload(dmd->flags)) {
       dmd->payload = NULL;
