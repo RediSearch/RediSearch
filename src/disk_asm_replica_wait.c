@@ -14,6 +14,7 @@
 #include <sys/time.h>
 
 #include "commands.h"
+#include "config.h"
 #include "coord/rmr/conn.h"
 #include "hiredis/hiredis.h"
 #include "module.h"
@@ -41,6 +42,7 @@ typedef struct {
   char *taskId;
   char *secret;
   size_t secretLen;
+  bool tls;
   ReplicaTarget *targets;
   size_t numTargets;
   uint64_t forksAtStart;
@@ -111,6 +113,10 @@ static ReplicaAnswer askReplica(const PollRound *round, const ReplicaTarget *t) 
     return REPLICA_PENDING;
   }
   redisSetTimeout(c, timeout);
+  if (round->tls && MRConn_InitSyncTLS(c) != REDIS_OK) {
+    redisFree(c);
+    return REPLICA_PENDING;
+  }
   ReplicaAnswer answer = REPLICA_PENDING;
   redisReply *reply = NULL;
   if (round->secret) {
@@ -154,6 +160,8 @@ static PollRound *startRound(RedisModuleCtx *ctx, DiskASMReplicaWait *wait) {
   PollRound *round = rm_calloc(1, sizeof(*round));
   round->taskId = rm_strdup(wait->taskId);
   round->forksAtStart = forkCount;
+  // The cluster config gives each node's TLS port when the cluster bus and its ports use TLS.
+  round->tls = getRedisConfigBool(ctx, "tls-cluster", false);
   round->targets = listReplicas(ctx, &round->numTargets);
   size_t len = 0;
   const char *secret = RedisModule_GetInternalSecret(ctx, &len);
