@@ -1217,3 +1217,133 @@ TEST(DiskMultiValueSupport, OnlySupportedFieldTypes) {
   EXPECT_TRUE(SearchDisk_SupportsMultiValue(INDEXFLD_T_VECTOR));
   EXPECT_FALSE(SearchDisk_SupportsMultiValue(INDEXFLD_T_GEOMETRY));
 }
+
+TEST_F(DiskSchemaOpenTest, IndexInfoReportsNumericDiagnostics) {
+  api.docTable.getMaxDocId = [](RedisSearchDiskIndexSpec *) -> t_docId { return 0; };
+  api.metrics.getNumRecords = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.getInvertedIndexTotalBlocks = [](RedisSearchDiskIndexSpec *) -> uint64_t {
+    return 0;
+  };
+  api.metrics.getInvertedIndexTotalMemory =
+      [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.collectIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t {
+    return 0;
+  };
+  api.metrics.getCfFieldMetrics = [](const RedisSearchDiskIndexSpec *, t_fieldIndex) {
+    return PerFieldCfDiskMetrics{};
+  };
+  api.metrics.collectInfoIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) {
+    CachedIndexMetrics metrics{};
+    metrics.numeric = {41, 42, 43, 44, 45, 46, 47, 48, 49};
+    return metrics;
+  };
+
+  QueryError err = QueryError_Default();
+  ASSERT_NE(create("info_numeric_diagnostics", {"tag", "TAG"}, &err), nullptr)
+      << QueryError_GetUserError(&err);
+
+  Restore stringHook{RedisModule_ReplyWithSimpleString};
+  Restore integerHook{RedisModule_ReplyWithLongLong};
+  RedisModule_ReplyWithSimpleString = [](RedisModuleCtx *ctx, const char *value) {
+    RMCK_GetReplyLog(ctx).emplace_back(value);
+    return REDISMODULE_OK;
+  };
+  RedisModule_ReplyWithLongLong = [](RedisModuleCtx *ctx, long long value) {
+    RMCK_GetReplyLog(ctx).push_back(std::to_string(value));
+    return REDISMODULE_OK;
+  };
+
+  auto &reply = RMCK_GetReplyLog(RSDummyContext);
+  reply.clear();
+  RMCK::ArgvList args(RSDummyContext, "FT.INFO", "info_numeric_diagnostics");
+  ASSERT_EQ(IndexInfoCommand(RSDummyContext, args.data(), args.size()), REDISMODULE_OK);
+  const std::vector<std::string> expected = {"numeric",
+                                             "map:postponed",
+                                             "memtable_bytes",
+                                             "41",
+                                             "storage_bytes",
+                                             "42",
+                                             "active_memtable_bytes",
+                                             "43",
+                                             "immutable_memtable_count",
+                                             "44",
+                                             "immutable_memtable_entry_count",
+                                             "45",
+                                             "flush_pending_column_family_count",
+                                             "46",
+                                             "live_version_count",
+                                             "47",
+                                             "compaction_cycles_total",
+                                             "48",
+                                             "compaction_duration_ms_total",
+                                             "49",
+                                             "setmap:9"};
+  EXPECT_NE(std::search(reply.begin(), reply.end(), expected.begin(), expected.end()), reply.end())
+      << ::testing::PrintToString(reply);
+  reply.clear();
+}
+
+TEST_F(DiskSchemaOpenTest, IndexInfoReportsGeoDiagnostics) {
+  api.docTable.getMaxDocId = [](RedisSearchDiskIndexSpec *) -> t_docId { return 0; };
+  api.metrics.getNumRecords = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.getInvertedIndexTotalBlocks = [](RedisSearchDiskIndexSpec *) -> uint64_t {
+    return 0;
+  };
+  api.metrics.getInvertedIndexTotalMemory =
+      [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.collectIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t {
+    return 0;
+  };
+  api.metrics.getCfFieldMetrics = [](const RedisSearchDiskIndexSpec *, t_fieldIndex) {
+    return PerFieldCfDiskMetrics{};
+  };
+  api.metrics.collectInfoIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) {
+    CachedIndexMetrics metrics{};
+    metrics.geo = {41, 42, 43, 44, 45, 46, 47, 48, 49};
+    return metrics;
+  };
+
+  QueryError err = QueryError_Default();
+  ASSERT_NE(create("info_geo_diagnostics", {"tag", "TAG"}, &err), nullptr)
+      << QueryError_GetUserError(&err);
+
+  Restore stringHook{RedisModule_ReplyWithSimpleString};
+  Restore integerHook{RedisModule_ReplyWithLongLong};
+  RedisModule_ReplyWithSimpleString = [](RedisModuleCtx *ctx, const char *value) {
+    RMCK_GetReplyLog(ctx).emplace_back(value);
+    return REDISMODULE_OK;
+  };
+  RedisModule_ReplyWithLongLong = [](RedisModuleCtx *ctx, long long value) {
+    RMCK_GetReplyLog(ctx).push_back(std::to_string(value));
+    return REDISMODULE_OK;
+  };
+
+  auto &reply = RMCK_GetReplyLog(RSDummyContext);
+  reply.clear();
+  RMCK::ArgvList args(RSDummyContext, "FT.INFO", "info_geo_diagnostics");
+  ASSERT_EQ(IndexInfoCommand(RSDummyContext, args.data(), args.size()), REDISMODULE_OK);
+  const std::vector<std::string> expected = {"geo",
+                                             "map:postponed",
+                                             "memtable_bytes",
+                                             "41",
+                                             "storage_bytes",
+                                             "42",
+                                             "active_memtable_bytes",
+                                             "43",
+                                             "immutable_memtable_count",
+                                             "44",
+                                             "immutable_memtable_entry_count",
+                                             "45",
+                                             "flush_pending_column_family_count",
+                                             "46",
+                                             "live_version_count",
+                                             "47",
+                                             "compaction_cycles_total",
+                                             "48",
+                                             "compaction_duration_ms_total",
+                                             "49",
+                                             "setmap:9"};
+  EXPECT_NE(std::search(reply.begin(), reply.end(), expected.begin(), expected.end()), reply.end())
+      << ::testing::PrintToString(reply);
+  reply.clear();
+}

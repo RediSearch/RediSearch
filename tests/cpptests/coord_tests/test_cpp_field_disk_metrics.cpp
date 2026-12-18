@@ -344,7 +344,7 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsTagColumnFamilyResources) {
 }
 
 TEST_F(FieldDiskMetricsTest, InfoReducerSumsStorageColumnFamilyResources) {
-  for (const char *group : {"numeric", "geo"}) {
+  for (const char *group : {"missing", "numeric", "geo"}) {
     SCOPED_TRACE(group);
     auto shardReply = [group](long long memtable, long long storage) {
       Resp r;
@@ -578,6 +578,110 @@ TEST_F(FieldDiskMetricsTest, InfoReducerAggregatesTopLevelDocStatsAndColumnFamil
                                               "setmap:1"};
   EXPECT_NE(std::search(output.begin(), output.end(), resources.begin(), resources.end()),
             output.end());
+}
+
+TEST_F(FieldDiskMetricsTest, InfoReducerSumsNumericColumnFamilyResources) {
+  static const char *const names[] = {"memtable_bytes",
+                                      "storage_bytes",
+                                      "active_memtable_bytes",
+                                      "immutable_memtable_count",
+                                      "immutable_memtable_entry_count",
+                                      "flush_pending_column_family_count",
+                                      "live_version_count",
+                                      "compaction_cycles_total",
+                                      "compaction_duration_ms_total"};
+  // Field k carries k * scale, so each sum is unique to its row and needs both replies.
+  auto shardReply = [](bool resp3, long long scale) {
+    Resp r;
+    r.map(1, resp3)
+        .str("column_families")
+        .map(1, resp3)
+        .str("numeric")
+        .map(std::size(names), resp3);
+    for (size_t k = 0; k < std::size(names); ++k) {
+      r.str(names[k]).integer((k + 1) * scale);
+    }
+    return parseReply(r.s);
+  };
+  const auto output = reduceInfoReplies({shardReply(false, 1), shardReply(true, 100)});
+
+  const std::vector<std::string> expected = {"string:column_families",
+                                             "map:postponed",
+                                             "string:numeric",
+                                             "map:postponed",
+                                             "string:memtable_bytes",
+                                             "integer:101",
+                                             "string:storage_bytes",
+                                             "integer:202",
+                                             "string:active_memtable_bytes",
+                                             "integer:303",
+                                             "string:immutable_memtable_count",
+                                             "integer:404",
+                                             "string:immutable_memtable_entry_count",
+                                             "integer:505",
+                                             "string:flush_pending_column_family_count",
+                                             "integer:606",
+                                             "string:live_version_count",
+                                             "integer:707",
+                                             "string:compaction_cycles_total",
+                                             "integer:808",
+                                             "string:compaction_duration_ms_total",
+                                             "integer:909",
+                                             "setmap:9",
+                                             "setmap:1"};
+  EXPECT_NE(std::search(output.begin(), output.end(), expected.begin(), expected.end()),
+            output.end())
+      << ::testing::PrintToString(output);
+}
+
+TEST_F(FieldDiskMetricsTest, InfoReducerSumsGeoColumnFamilyResources) {
+  static const char *const names[] = {"memtable_bytes",
+                                      "storage_bytes",
+                                      "active_memtable_bytes",
+                                      "immutable_memtable_count",
+                                      "immutable_memtable_entry_count",
+                                      "flush_pending_column_family_count",
+                                      "live_version_count",
+                                      "compaction_cycles_total",
+                                      "compaction_duration_ms_total"};
+  // Field k carries k * scale, so each sum is unique to its row and needs both replies.
+  auto shardReply = [](bool resp3, long long scale) {
+    Resp r;
+    r.map(1, resp3).str("column_families").map(1, resp3).str("geo").map(std::size(names), resp3);
+    for (size_t k = 0; k < std::size(names); ++k) {
+      r.str(names[k]).integer((k + 1) * scale);
+    }
+    return parseReply(r.s);
+  };
+  const auto output = reduceInfoReplies({shardReply(false, 1), shardReply(true, 100)});
+
+  const std::vector<std::string> expected = {"string:column_families",
+                                             "map:postponed",
+                                             "string:geo",
+                                             "map:postponed",
+                                             "string:memtable_bytes",
+                                             "integer:101",
+                                             "string:storage_bytes",
+                                             "integer:202",
+                                             "string:active_memtable_bytes",
+                                             "integer:303",
+                                             "string:immutable_memtable_count",
+                                             "integer:404",
+                                             "string:immutable_memtable_entry_count",
+                                             "integer:505",
+                                             "string:flush_pending_column_family_count",
+                                             "integer:606",
+                                             "string:live_version_count",
+                                             "integer:707",
+                                             "string:compaction_cycles_total",
+                                             "integer:808",
+                                             "string:compaction_duration_ms_total",
+                                             "integer:909",
+                                             "setmap:9",
+                                             "setmap:1"};
+  EXPECT_NE(std::search(output.begin(), output.end(), expected.begin(), expected.end()),
+            output.end())
+      << ::testing::PrintToString(output);
 }
 
 namespace {
