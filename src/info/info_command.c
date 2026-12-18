@@ -440,6 +440,7 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     REPLY_KVMAP("doc_table");
     REPLY_KVINT("memtable_bytes", resources.doc_table.memtable_bytes);
     REPLY_KVINT("storage_bytes", resources.doc_table.storage_bytes);
+    REPLY_KVINT("deleted_ids_count", resources.doc_table.deleted_ids_count);
     REPLY_MAP_END;
     REPLY_KVMAP("missing");
     REPLY_KVINT("memtable_bytes", resources.missing.memtable_bytes);
