@@ -329,9 +329,9 @@ pub trait RQEIterator<'index>: profile_print::ProfilePrint + 'index {
     ///
     /// Only meaningful while the iterator is positioned on a result.
     ///
-    /// Composites build theirs from their children's: [`Intersection`] sums all of them,
-    /// [`Union`] sums those positioned on the current document, both scaled by
-    /// `max(weight, 1)`.
+    /// Composites build theirs from their children's, as their
+    /// [`BoundComposition`](score_bound::BoundComposition) combines them: [`Intersection`] from
+    /// all of them, [`Union`] from those positioned on the current document.
     fn current_max_score(&self) -> f64 {
         f64::INFINITY
     }
@@ -347,8 +347,8 @@ pub trait RQEIterator<'index>: profile_print::ProfilePrint + 'index {
     /// Composites build theirs from their children's, and only when every child they consult
     /// reports one: the block ends at the earliest
     /// [`last_doc_id`](score_bound::BlockBound::last_doc_id) among them and its
-    /// [`max_score`](score_bound::BlockBound::max_score) is the sum of theirs, scaled as in
-    /// [`current_max_score`](Self::current_max_score).
+    /// [`max_score`](score_bound::BlockBound::max_score) combines theirs as their
+    /// [`BoundComposition`](score_bound::BoundComposition) does.
     fn current_block_bound(&self) -> Option<score_bound::BlockBound> {
         None
     }

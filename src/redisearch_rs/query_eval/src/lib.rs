@@ -424,6 +424,15 @@ fn expansion_needs_offsets(
         || effective_scorer(ctx, config).is_none_or(BuiltInScorer::needs_offsets)
 }
 
+/// How the query's composites combine their children's bounds: as the scorer ranking it,
+/// [`effective_scorer`], combines their scores.
+pub(crate) fn bound_composition(
+    ctx: &QueryEvalContext,
+    config: Config,
+) -> rqe_iterators::score_bound::BoundComposition {
+    rqe_iterators::score_bound::BoundComposition::for_scorer(effective_scorer(ctx, config))
+}
+
 /// The built-in scorer ranking the query's results, or [`None`] for a custom
 /// one: the query's own scorer wins, and a query that sets none falls back to
 /// the configured [`default_scorer`](Config::default_scorer).
