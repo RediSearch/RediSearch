@@ -917,6 +917,40 @@ where
         self.num_active = self.heap.len();
     }
 
+    const TRACKS_MOVES: bool = true;
+
+    fn ordered_entries(&self) -> Option<&[HeapEntry]> {
+        (self.heap.len() == self.num_active).then(|| self.heap.as_slice())
+    }
+
+    /// Moves the child's heap entry, or drops it once the child runs out. Before the heap is
+    /// first populated it holds fewer entries than [`num_active`](Self::num_children_active)
+    /// counts, and [`children_settled`](crate::composite::PivotingUnion::children_settled)
+    /// rebuilds it instead.
+    fn child_moved(&mut self, slot: usize) {
+        if self.heap.len() != self.num_active {
+            return;
+        }
+        let child = &self.children[slot];
+        let at = (!child.at_eof()).then(|| child.last_doc_id());
+        if self.heap.update_child(slot, at) && at.is_none() {
+            self.num_active -= 1;
+        }
+    }
+
+    fn children_settled(&mut self) {
+        if self.heap.len() != self.num_active {
+            crate::composite::PivotingUnion::children_moved(self);
+        }
+        debug_assert!(
+            self.heap.as_slice().iter().all(|entry| {
+                let child = &self.children[entry.child_idx];
+                !child.at_eof() && child.last_doc_id() == entry.doc_id
+            }) && self.heap.len() == self.children.iter().filter(|c| !c.at_eof()).count(),
+            "the heap took in every move of the walk",
+        );
+    }
+
     fn mark_children_ahead(&mut self) {
         self.children_ahead = true;
     }

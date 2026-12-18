@@ -351,6 +351,33 @@ pub(crate) trait PivotingUnion<'index>: RQEIterator<'index> {
     /// they ran to their end, after which a slot may hold another child.
     fn children_moved(&mut self);
 
+    /// Whether the union keeps the order [`visit_live_children_in_order`] walks exact through
+    /// every move [`child_moved`] tells it of, so a MaxScore walk needs no order of its own.
+    ///
+    /// [`visit_live_children_in_order`]: Self::visit_live_children_in_order
+    /// [`child_moved`]: Self::child_moved
+    const TRACKS_MOVES: bool = false;
+
+    /// Takes in one move of the child in `slot` made through [`child_mut`](Self::child_mut),
+    /// right after it is made. Slots stay as they are until
+    /// [`children_settled`](Self::children_settled). Only a union that
+    /// [tracks moves](Self::TRACKS_MOVES) does anything here.
+    fn child_moved(&mut self, _slot: usize) {}
+
+    /// The union's children as a min-heap over their positions, whose `child_idx` is the
+    /// [`child`](Self::child) slot, when it holds exactly the live children: a union that
+    /// [tracks moves](Self::TRACKS_MOVES) keeps it exact through every move it is told of.
+    fn ordered_entries(&self) -> Option<&[crate::utils::HeapEntry]> {
+        None
+    }
+
+    /// [`children_moved`](Self::children_moved), after a walk that told
+    /// [`child_moved`](Self::child_moved) of every move it made. A union that
+    /// [tracks moves](Self::TRACKS_MOVES) has taken them in already.
+    fn children_settled(&mut self) {
+        self.children_moved();
+    }
+
     /// Records that a MaxScore walk stopped after moving children on their own, so the
     /// children backing the document the union still stands on may have moved past it. A
     /// resume then settles the union forward, onto where its children stand, instead of
@@ -647,6 +674,11 @@ pub(crate) struct MaxScoreLanes {
     slotted_live: usize,
     /// Scratch for pointing the lanes at their children's new slots: the slot of each rank.
     slot_of_rank: Vec<usize>,
+    /// Buffers every MaxScore walk reuses, kept here so that a thresholded read allocates none.
+    scratch: MaxScoreScratch,
+    /// `lane_of_slot[slot]`: the lane of the child in `slot` when the lanes were built, or
+    /// [`Lane::GONE`]. Only read for a union with [`STABLE_SLOTS`](PivotingUnion::STABLE_SLOTS).
+    lane_of_slot: Vec<usize>,
 }
 
 impl MaxScoreLanes {
@@ -711,8 +743,22 @@ impl MaxScoreLanes {
             self.others[i][1] = after;
             after += self.lanes[i].list_bound;
         }
+        self.lane_of_slot.clear();
+        self.lane_of_slot.resize(union.child_slots(), Lane::GONE);
+        for (i, lane) in self.lanes.iter().enumerate() {
+            self.lane_of_slot[lane.slot] = i;
+        }
         self.built_live = Some(live);
         self.slotted_live = live;
+    }
+
+    /// The lane of the essential child in `slot`, with the first `weak` lanes weak, for a union
+    /// with [`STABLE_SLOTS`](PivotingUnion::STABLE_SLOTS).
+    fn essential_lane(&self, slot: usize, weak: usize) -> Option<usize> {
+        self.lane_of_slot
+            .get(slot)
+            .copied()
+            .filter(|&i| i != Lane::GONE && i >= weak)
     }
 
     /// Points every lane at the slot its child holds now, or at [`Lane::GONE`] once it holds
@@ -778,7 +824,22 @@ fn max_score_read<'index, U>(
 where
     U: PivotingUnion<'index>,
 {
-    let mut scratch = MaxScoreScratch::default();
+    let mut scratch = std::mem::take(&mut lanes.scratch);
+    let read = max_score_steps(union, lanes, &mut scratch, min_competitive_score);
+    lanes.scratch = scratch;
+    read
+}
+
+/// The loop of [`max_score_read`], with the walk buffers taken out of `lanes`.
+fn max_score_steps<'index, U>(
+    union: &mut U,
+    lanes: &mut MaxScoreLanes,
+    scratch: &mut MaxScoreScratch,
+    min_competitive_score: MinCompetitiveScore,
+) -> Result<MaxScoreRead, RQEIteratorError>
+where
+    U: PivotingUnion<'index>,
+{
     loop {
         if union.at_eof() {
             return Ok(MaxScoreRead::Ended);
@@ -788,10 +849,13 @@ where
         if weak == 0 {
             return Ok(MaxScoreRead::NoWeakChild);
         }
-        let walked = max_score_walk(union, lanes, weak, &mut scratch, min_competitive_score);
-        union.children_moved();
+        let walked = max_score_walk(union, lanes, weak, scratch, min_competitive_score);
         if walked.is_err() {
+            // A move that failed was not taken in, so the union resyncs from its children.
+            union.children_moved();
             union.mark_children_ahead();
+        } else {
+            union.children_settled();
         }
         let Some(candidate) = walked? else {
             union.finish();
@@ -807,7 +871,7 @@ where
 }
 
 /// Buffers a [`max_score_walk`] reuses across candidates.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct MaxScoreScratch {
     /// The [lanes](MaxScoreLanes) of the weak children standing behind the candidate, strongest
     /// first.
@@ -816,6 +880,9 @@ struct MaxScoreScratch {
     unprobed: Vec<BoundFold>,
     /// Where the live children stand, in order, for [`essential_candidate`]'s pivot.
     positions: Positions,
+    /// The slots of the essential children [`essential_candidate`] moves, read off the union's
+    /// [`ordered_entries`](PivotingUnion::ordered_entries).
+    slots: Vec<usize>,
 }
 
 /// The positions of a union's live children while a [`max_score_walk`] moves them on their own,
@@ -824,7 +891,7 @@ struct MaxScoreScratch {
 /// The union's own order, if it keeps one, is stale until
 /// [`children_moved`](PivotingUnion::children_moved). This one takes in each move as it happens,
 /// by a fresh entry for the child; the entry it had is dropped once it comes up stale.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Positions {
     /// `(position, slot)`, including stale entries of children that moved since.
     heap: BinaryHeap<Reverse<(DocId, usize)>>,
@@ -879,6 +946,71 @@ impl Positions {
     }
 }
 
+/// The fewest live children for which a MaxScore walk finds the children it moves and the ones
+/// on its candidate through the union's [`ordered_entries`](PivotingUnion::ordered_entries)
+/// rather than by a pass over every essential lane, which is cheaper for a few children.
+const HEAP_WALK_MIN_CHILDREN: usize = 16;
+
+/// Calls `f` on every entry of the min-heap `entries` that `descend` accepts, skipping the
+/// subtree under any entry it rejects. `descend` must reject an entry whenever it rejects every
+/// entry at or past its position, as `doc_id < target` does.
+fn heap_dfs(
+    entries: &[crate::utils::HeapEntry],
+    descend: impl Fn(crate::utils::HeapEntry) -> bool,
+    mut f: impl FnMut(crate::utils::HeapEntry),
+) {
+    // A 64-element stack is enough for a binary heap of up to 2^64 entries.
+    let mut stack = [0usize; 64];
+    let mut len = usize::from(!entries.is_empty());
+    while len > 0 {
+        len -= 1;
+        let at = stack[len];
+        let entry = entries[at];
+        if !descend(entry) {
+            continue;
+        }
+        f(entry);
+        for next in [2 * at + 1, 2 * at + 2] {
+            if next < entries.len() {
+                stack[len] = next;
+                len += 1;
+            }
+        }
+    }
+}
+
+/// The smallest position among the entries of the min-heap `entries` that `wanted` accepts.
+fn heap_min_where(
+    entries: &[crate::utils::HeapEntry],
+    wanted: impl Fn(usize) -> bool,
+) -> Option<DocId> {
+    let best = std::cell::Cell::new(None::<DocId>);
+    heap_dfs(
+        entries,
+        |entry| best.get().is_none_or(|best| entry.doc_id < best),
+        |entry| {
+            if wanted(entry.child_idx) {
+                best.set(Some(entry.doc_id));
+            }
+        },
+    );
+    best.get()
+}
+
+/// Takes in a move of the child of `union` in `slot`: in the union's own order when it
+/// [tracks moves](PivotingUnion::TRACKS_MOVES), else in `positions`.
+fn note_move<'index, U: PivotingUnion<'index>>(
+    union: &mut U,
+    positions: &mut Positions,
+    slot: usize,
+) {
+    if U::TRACKS_MOVES {
+        union.child_moved(slot);
+    } else {
+        positions.moved(union, slot);
+    }
+}
+
 /// Finds the next document after where `union` stands that may reach `min_competitive_score`,
 /// MaxScore style, with the first `weak` of `lanes` weak, and returns it with every live child
 /// standing at or past it, or `None` when no document left can reach the threshold. Moves the
@@ -913,12 +1045,15 @@ where
     let Some(start) = union.last_doc_id().checked_add(1) else {
         return Ok(None);
     };
-    scratch.positions.build(union);
+    if !U::TRACKS_MOVES {
+        scratch.positions.build(union);
+    }
     let mut next = essential_candidate(
         union,
         lanes,
         weak,
         &mut scratch.positions,
+        &mut scratch.slots,
         start,
         min_competitive_score,
     )?;
@@ -928,11 +1063,30 @@ where
         };
 
         let mut known = BoundFold::new(composition, Matching::Some);
-        for lane in &lanes.lanes[weak..] {
-            if let Some(child) = lane.child(union)
-                && child.last_doc_id() == candidate
-            {
-                known.add(child.current_max_score());
+        if U::STABLE_SLOTS
+            && union.live_count() >= HEAP_WALK_MIN_CHILDREN
+            && let Some(entries) = union.ordered_entries()
+        {
+            // The essential children on the candidate, found by the heap without visiting the
+            // ones past it.
+            heap_dfs(
+                entries,
+                |entry| entry.doc_id <= candidate,
+                |entry| {
+                    if entry.doc_id == candidate
+                        && lanes.essential_lane(entry.child_idx, weak).is_some()
+                    {
+                        known.add(union.child(entry.child_idx).current_max_score());
+                    }
+                },
+            );
+        } else {
+            for lane in &lanes.lanes[weak..] {
+                if let Some(child) = lane.child(union)
+                    && child.last_doc_id() == candidate
+                {
+                    known.add(child.current_max_score());
+                }
             }
         }
         scratch.behind.clear();
@@ -980,7 +1134,7 @@ where
             if move_child(child, candidate, threshold)? == Some(candidate) {
                 known.add(child.current_max_score());
             }
-            scratch.positions.moved(union, slot);
+            note_move(union, &mut scratch.positions, slot);
             k += 1;
             kept = reaches(known, scratch.unprobed[k]);
         }
@@ -993,6 +1147,7 @@ where
                 lanes,
                 weak,
                 &mut scratch.positions,
+                &mut scratch.slots,
                 past,
                 min_competitive_score,
             )?,
@@ -1013,6 +1168,7 @@ fn essential_candidate<'index, U>(
     lanes: &MaxScoreLanes,
     weak: usize,
     positions: &mut Positions,
+    slots: &mut Vec<usize>,
     start: DocId,
     min_competitive_score: MinCompetitiveScore,
 ) -> Result<Option<DocId>, RQEIteratorError>
@@ -1021,7 +1177,11 @@ where
 {
     let composition = union.bound_composition();
     let weight = union.score_weight();
-    let step = {
+    let step = if U::TRACKS_MOVES {
+        pivot_over(composition, weight, start, min_competitive_score, |visit| {
+            union.visit_live_children_in_order(visit);
+        })
+    } else {
         let union = &*union;
         pivot_over(composition, weight, start, min_competitive_score, |visit| {
             positions.visit_in_order(union, visit);
@@ -1032,6 +1192,37 @@ where
         PivotStep::SkipTo(pivot) => pivot,
         PivotStep::Read => start,
     };
+    if U::STABLE_SLOTS
+        && union.live_count() >= HEAP_WALK_MIN_CHILDREN
+        && let Some(entries) = union.ordered_entries()
+    {
+        // Only the essential children behind the target move, and the heap finds them, and then
+        // the first essential child, without visiting the others.
+        slots.clear();
+        heap_dfs(
+            entries,
+            |entry| entry.doc_id < target,
+            |entry| {
+                if lanes.essential_lane(entry.child_idx, weak).is_some() {
+                    slots.push(entry.child_idx);
+                }
+            },
+        );
+        for &slot in slots.iter() {
+            let i = lanes
+                .essential_lane(slot, weak)
+                .expect("an essential child's slot");
+            let threshold = lanes.threshold(i, composition, weight, min_competitive_score);
+            move_child(union.child_mut(slot), target, threshold)?;
+            note_move(union, positions, slot);
+        }
+        let entries = union
+            .ordered_entries()
+            .expect("a union that tracks moves keeps its order exact");
+        return Ok(heap_min_where(entries, |slot| {
+            lanes.essential_lane(slot, weak).is_some()
+        }));
+    }
     let mut candidate: Option<DocId> = None;
     for i in weak..lanes.lanes.len() {
         if lanes.lanes[i].child(union).is_none() {
@@ -1042,7 +1233,7 @@ where
         let child = union.child_mut(slot);
         let at = if child.last_doc_id() < target {
             let moved = move_child(child, target, threshold)?;
-            positions.moved(union, slot);
+            note_move(union, positions, slot);
             match moved {
                 Some(at) => at,
                 None => continue,
