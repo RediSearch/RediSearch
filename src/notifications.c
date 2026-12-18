@@ -570,13 +570,14 @@ void ClusterSlotMigrationEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64
       RedisModule_Log(RSDummyContext, "notice", "Got ASM import RAM overlay start event, task %s.",
                       info->task_id);
       ASM_StateMachine_StartImportOverlay(slots);
+      DiskASM_ImportRebuild_OnOverlayStart();
       break;
     case REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_IMPORT_RAM_OVERLAY_RESTORE_END:
       RS_ASSERT(SearchDisk_IsEnabled());
       RedisModule_Log(RSDummyContext, "notice", "Got ASM import RAM overlay end event, task %s.",
                       info->task_id);
       // The slots stay in the import window until the rebuild this starts completes.
-      DiskASM_ImportRebuild_OnOverlayEnd(ctx);
+      DiskASM_ImportRebuild_OnOverlayEnd(ctx, info->task_id);
       break;
 
     // case REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_MIGRATE_STARTED:
@@ -911,6 +912,9 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
                          : subevent == REDISMODULE_SUBEVENT_LOADING_REPL_START ? "REPLICATION"
                                                                                : "RDB_FILE";
     Indexes_StartRDBLoadingEvent(ctx);
+    if (SearchDisk_IsEnabled()) {
+      DiskASM_ImportRebuild_OnLoadingStarted();
+    }
     workersThreadPool_OnEventStart();
     RedisModule_Log(RSDummyContext, "notice", "LOAD start source=%s sst=%s disk=%s", source,
                     useSst ? "true" : "false", useSst ? "reuse-from-SST" : "rebuild-from-keyspace");
@@ -933,12 +937,18 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     }
     workersThreadPool_OnEventEnd(true);
     Indexes_EndLoading();
+    if (SearchDisk_IsEnabled()) {
+      DiskASM_ImportRebuild_OnLoadingEnded(ctx, finishSst);
+    }
     RedisModule_Log(RSDummyContext, "notice", "LOAD end disk=%s ok=true",
                     finishSst ? "reuse-from-SST" : "rebuild-from-keyspace");
     break;
   }
   case REDISMODULE_SUBEVENT_LOADING_FAILED:
     DiskEvents_LoadingFailed(ctx);
+    if (SearchDisk_IsEnabled()) {
+      DiskASM_ImportRebuild_OnLoadingFailed();
+    }
     workersThreadPool_OnEventEnd(true);
     Indexes_EndLoading();
     RedisModule_Log(RSDummyContext, "notice", "LOAD end ok=false");
