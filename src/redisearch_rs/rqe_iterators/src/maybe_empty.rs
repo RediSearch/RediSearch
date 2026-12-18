@@ -250,6 +250,19 @@ where
             MaybeEmptyOption::Some(it) => it.read_with_threshold(min_competitive_score),
         }
     }
+
+    fn skip_to_with_threshold(
+        &mut self,
+        doc_id: DocId,
+        min_competitive_score: crate::score_bound::MinCompetitiveScore,
+    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
+        match &mut self.0 {
+            MaybeEmptyOption::None(empty) => {
+                empty.skip_to_with_threshold(doc_id, min_competitive_score)
+            }
+            MaybeEmptyOption::Some(it) => it.skip_to_with_threshold(doc_id, min_competitive_score),
+        }
+    }
 }
 
 impl<'query, S> RQESuspendedIterator<'query> for MaybeEmpty<S>

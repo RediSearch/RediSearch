@@ -377,18 +377,57 @@ pub trait RQEIterator<'index>: profile_print::ProfilePrint + 'index {
     /// [report bounds](Self::reports_score_bounds), which is never given a threshold; one that
     /// does must override this.
     ///
-    /// The caller passes the threshold its own score is measured against, so a composite must not
-    /// hand it to its children, whose scores are only part of its own: [`Intersection`] and
-    /// [`Union`] read their children with plain [`read`](Self::read) and
-    /// [`skip_to`](Self::skip_to), and skip documents their children's
-    /// [`current_block_bound`](Self::current_block_bound)s show cannot reach the threshold: the
-    /// intersection whole windows, the union up to a Block-Max WAND pivot.
-    /// [`skip_to`](Self::skip_to) has no thresholded form.
+    /// The caller passes the threshold its own score is measured against. [`Intersection`] hands
+    /// each child the residual: the score that child must reach for the intersection to reach the
+    /// threshold, whatever its other children add. It also skips whole windows of blocks its
+    /// children's bounds show cannot reach the threshold. [`Union`] reads its children with plain
+    /// [`read`](Self::read) and [`skip_to`](Self::skip_to), and skips documents their bounds show
+    /// cannot reach the threshold up to a Block-Max WAND pivot.
+    ///
+    /// Every document passed over stays dropped for the rest of the query: a later move,
+    /// thresholded or not, may resume past it, since the query's threshold only rises.
     fn read_with_threshold(
         &mut self,
         _min_competitive_score: score_bound::MinCompetitiveScore,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         self.read()
+    }
+
+    /// [`skip_to`](Self::skip_to), except that the iterator may move past documents whose
+    /// [`current_max_score`](Self::current_max_score) is below `min_competitive_score`, as
+    /// [`read_with_threshold`](Self::read_with_threshold) does, `doc_id` included. Reports
+    /// [`SkipToOutcome::Found`] only when it lands on `doc_id`.
+    ///
+    /// The default skips to `doc_id` and, when the document it lands on cannot reach the
+    /// threshold, reads on with [`read_with_threshold`](Self::read_with_threshold): correct for
+    /// every iterator, and as cheap as a dedicated form for one that cannot skip by bound
+    /// further than a thresholded read does.
+    ///
+    /// Unlike [`skip_to`](Self::skip_to), a call that carries no result may leave
+    /// [`last_doc_id`](Self::last_doc_id) on `doc_id`: the default lands there and then reads
+    /// past the end, or stops. After `Ok(None)` only [`at_eof`](Self::at_eof) is promised, so a
+    /// caller that pairs a child's position with its result checks `at_eof` first.
+    fn skip_to_with_threshold(
+        &mut self,
+        doc_id: DocId,
+        min_competitive_score: score_bound::MinCompetitiveScore,
+    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
+        let found = match self.skip_to(doc_id)? {
+            None => return Ok(None),
+            Some(outcome) => matches!(outcome, SkipToOutcome::Found(_)),
+        };
+        if score_bound::can_drop(self.current_max_score(), min_competitive_score) {
+            return Ok(self
+                .read_with_threshold(min_competitive_score)?
+                .map(SkipToOutcome::NotFound));
+        }
+        Ok(self.current().map(|result| {
+            if found {
+                SkipToOutcome::Found(result)
+            } else {
+                SkipToOutcome::NotFound(result)
+            }
+        }))
     }
 }
 
