@@ -824,16 +824,12 @@ TEST(CleanPoolAddWork, RejectsWorkWithoutAPoolAndAcceptsItOnceStarted) {
   EXPECT_EQ(ran.load(), 1);
 }
 
-TEST(CleanPoolAddWork, RejectsWorkWithRedisChildFlag) {
+TEST(CleanPoolAddWork, RejectsWorkInAForkChild) {
   CleanPool_ThreadPoolStart();
   std::atomic<int> ran{0};
 
-  auto savedFlags = RedisModule_GetContextFlags;
-  RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_IS_CHILD; };
-  int result = CleanPool_AddWork(markRan, &ran);
-  RedisModule_GetContextFlags = savedFlags;
-
-  EXPECT_NE(result, 0);
-  CleanPool_Wait();
-  EXPECT_EQ(ran.load(), 0);
+  // Fork without re-executing the binary so the child inherits the parent's pool.
+  GTEST_FLAG_SET(death_test_style, "fast");
+  EXPECT_EXIT(RedisModule_ExitFromChild(CleanPool_AddWork(markRan, &ran) != 0 ? 0 : 1),
+              ::testing::ExitedWithCode(0), "");
 }
