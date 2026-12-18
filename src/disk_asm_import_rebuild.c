@@ -26,6 +26,8 @@
 #include "util/arr/arr.h"
 #include "util/references.h"
 
+#define NUM_SLOTS 16384
+
 typedef enum {
   // The gate is held; waiting for the overlay to end.
   DISK_ASM_IMPORT_AWAITING_OVERLAY_END,
@@ -524,13 +526,16 @@ static int auxLoad(RedisModuleIO *rdb, int encver, int when) {
   size_t len;
   char *taskId = RedisModule_LoadStringBuffer(rdb, &len);
   uint64_t numRanges = RedisModule_LoadUnsigned(rdb);
-  if (RedisModule_IsIOError(rdb) || numRanges == 0 || numRanges > 16384) goto err;
+  if (RedisModule_IsIOError(rdb) || numRanges == 0 || numRanges > NUM_SLOTS) goto err;
   sa->taskId = rm_strndup(taskId, len);
   sa->slots = rm_malloc(sizeof(*sa->slots) + numRanges * sizeof(sa->slots->ranges[0]));
   sa->slots->num_ranges = numRanges;
   for (uint64_t i = 0; i < numRanges; i++) {
-    sa->slots->ranges[i].start = RedisModule_LoadUnsigned(rdb);
-    sa->slots->ranges[i].end = RedisModule_LoadUnsigned(rdb);
+    uint64_t start = RedisModule_LoadUnsigned(rdb);
+    uint64_t end = RedisModule_LoadUnsigned(rdb);
+    if (start > end || end >= NUM_SLOTS) goto err;
+    sa->slots->ranges[i].start = start;
+    sa->slots->ranges[i].end = end;
   }
   sa->stage = RedisModule_LoadUnsigned(rdb);
   sa->overlayStarted = RedisModule_LoadUnsigned(rdb);
@@ -606,10 +611,11 @@ static void restore(RedisModuleCtx *ctx, SavedAttempt *sa, bool fromSst) {
       break;
     case SAVED_REBUILDING:
       // The snapshot caught the sweep part way: its documents in the slots go, and the slots are
-      // swept again into the indexes the master froze.
+      // swept again into the indexes the master froze. A keyspace load gives the indexes it loads
+      // new specIds, so it freezes them all: they are the master's, its late indexes included.
       ASM_StateMachine_StartImportOverlay(imp->slots);
       Indexes_DeleteSlots(imp->slots);
-      startSweep(ctx, imp, sa->frozenMaxSpecId);
+      startSweep(ctx, imp, fromSst ? sa->frozenMaxSpecId : UINT64_MAX);
       break;
     case SAVED_REBUILT_HELD:
       imp->frozenMaxSpecId = sa->frozenMaxSpecId;
