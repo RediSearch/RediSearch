@@ -431,6 +431,9 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
                 sparse_stats.memory / (float)0x100000);
   }
   if (isDisk) {
+    REPLY_KVINT("ram_usage_bytes",
+                resources.ram_usage_bytes + text_overhead + tags_overhead + vector_stats.memory);
+    REPLY_KVINT("storage_bytes", resources.disk_usage);
     TextResourceMetrics text = resources.text;
     REPLY_KVMAP("column_families");
     REPLY_KVMAP("text");

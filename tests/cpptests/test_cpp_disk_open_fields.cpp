@@ -16,15 +16,15 @@ extern "C" {
 }
 
 #include "concurrent_ctx.h"
-#include "query_test_utils.h"
-#include "query_eval_ffi.h"
 
 extern "C" {
 #include "info/info_command.h"
+#include "info/field_spec_info.h"
 #include "rules.h"
 #include "search_disk.h"
 #include "search_disk_api.h"
 #include "tag_index.h"
+#include "vector_index.h"
 #include "triemap_ffi.h"
 int RegisterDebugCommands(RedisModuleCommand *debugCommand);
 int TagValsCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
@@ -32,7 +32,11 @@ extern RedisSearchDiskAPI *disk;
 extern bool isFlex;
 }
 
+#include "query_eval_ffi.h"
+#include "query_test_utils.h"
+
 #include <algorithm>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -1026,29 +1030,47 @@ TEST_F(DiskSchemaOpenTest, TagValsEnumeratesDiskDictionary) {
   reply.clear();
 }
 
-TEST_F(DiskSchemaOpenTest, IndexInfoReportsTagDictionaryMemory) {
+TEST_F(DiskSchemaOpenTest, IndexInfoReportsTagDictionaryMemoryAndResourceTotals) {
   api.docTable.getMaxDocId = [](RedisSearchDiskIndexSpec *) -> t_docId { return 0; };
   api.metrics.getNumRecords = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
-  api.metrics.getInvertedIndexTotalBlocks = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.getInvertedIndexTotalBlocks = [](RedisSearchDiskIndexSpec *) -> uint64_t {
+    return 0;
+  };
   api.metrics.getInvertedIndexTotalMemory =
       [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
-  api.metrics.collectIndexMetrics =
-      [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.collectIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t {
+    return 0;
+  };
   api.metrics.collectInfoIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) {
-    return CachedIndexMetrics{};
+    CachedIndexMetrics result{};
+    result.ram_usage_bytes = 123;
+    result.disk_usage = 4567;
+    result.memory = 99999;
+    return result;
+  };
+  api.metrics.getTextFieldMetrics = [](const RedisSearchDiskIndexSpec *, t_fieldId) {
+    return PerFieldTextDiskMetrics{};
   };
   api.metrics.getCfFieldMetrics = [](const RedisSearchDiskIndexSpec *, t_fieldIndex) {
     return PerFieldCfDiskMetrics{};
   };
 
   QueryError err = QueryError_Default();
-  IndexSpec *withTags = create("info_with_tags", {"tag", "TAG"}, &err);
+  IndexSpec *withTags =
+      create("info_with_tags", withVector({"tag", "TAG", "title", "TEXT"}, "embedding"), &err);
   ASSERT_NE(withTags, nullptr) << QueryError_GetUserError(&err);
   ASSERT_NE(withTags->diskSpec, nullptr);
   IndexSpec *withoutTags = create("info_without_tags", {"price", "NUMERIC"}, &err);
   ASSERT_NE(withoutTags, nullptr) << QueryError_GetUserError(&err);
   ASSERT_NE(withoutTags->diskSpec, nullptr);
 
+  VecSimIndex *vectorIndex = openVectorIndex(RSDummyContext, &withTags->fields[2], CREATE_INDEX);
+  ASSERT_NE(vectorIndex, nullptr);
+  float vector[] = {1, 2, 3, 4};
+  ASSERT_EQ(VecSimIndex_AddVector(vectorIndex, vector, 1), 1);
+  size_t vectorRam = IndexSpec_VectorIndexesSize(withTags);
+  ASSERT_GT(vectorRam, 0u);
+  IndexSpec_AddTerm(withTags, "hello", 5);
   const char *values[] = {"blue", "green"};
   TagIndex *tag = TagIndex_Open(&withTags->fields[0]);
   ASSERT_NE(tag, nullptr);
@@ -1056,10 +1078,14 @@ TEST_F(DiskSchemaOpenTest, IndexInfoReportsTagDictionaryMemory) {
 
   Restore stringHook{RedisModule_ReplyWithSimpleString};
   Restore doubleHook{RedisModule_ReplyWithDouble};
+  Restore integerHook{RedisModule_ReplyWithLongLong};
   static bool isTagOverheadKey;
+  static std::string key;
+  static std::map<std::string, long long> totals;
   static std::optional<double> tagOverhead;
   RedisModule_ReplyWithSimpleString = [](RedisModuleCtx *, const char *value) {
-    isTagOverheadKey = strcmp(value, "tag_overhead_sz_mb") == 0;
+    key = value;
+    isTagOverheadKey = key == "tag_overhead_sz_mb";
     return REDISMODULE_OK;
   };
   RedisModule_ReplyWithDouble = [](RedisModuleCtx *, double value) {
@@ -1069,15 +1095,27 @@ TEST_F(DiskSchemaOpenTest, IndexInfoReportsTagDictionaryMemory) {
     return REDISMODULE_OK;
   };
 
+  RedisModule_ReplyWithLongLong = [](RedisModuleCtx *, long long value) {
+    if (key == "ram_usage_bytes" || key == "storage_bytes") totals.emplace(key, value);
+    return REDISMODULE_OK;
+  };
+
   const auto readTagOverhead = [](const char *index) {
     isTagOverheadKey = false;
     tagOverhead.reset();
+    totals.clear();
     RMCK::ArgvList args(RSDummyContext, "FT.INFO", index);
     EXPECT_EQ(IndexInfoCommand(RSDummyContext, args.data(), args.size()), REDISMODULE_OK);
     return tagOverhead;
   };
   EXPECT_GT(readTagOverhead("info_with_tags").value_or(-1.0), 0.0);
+  EXPECT_EQ(totals.at("ram_usage_bytes"), 123 + IndexSpec_collect_tags_overhead(withTags) +
+                                              IndexSpec_collect_text_overhead(withTags) +
+                                              vectorRam);
+  EXPECT_EQ(totals.at("storage_bytes"), 4567);
   EXPECT_EQ(readTagOverhead("info_without_tags"), 0.0);
+  EXPECT_EQ(totals.at("ram_usage_bytes"), 123 + IndexSpec_collect_text_overhead(withoutTags));
+  EXPECT_EQ(totals.at("storage_bytes"), 4567);
 }
 
 // Every diagnostic carries its own value, so a reply that reads the wrong member fails.
