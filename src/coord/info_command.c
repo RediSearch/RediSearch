@@ -91,11 +91,6 @@ static InfoFieldSpec tagResourceSpecs[] = {
 static InfoFieldSpec storageResourceSpecs[] = {
     {.name = "memtable_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
-};
-
-static InfoFieldSpec numericGeoResourceSpecs[] = {
-    {.name = "memtable_bytes", .type = InfoField_WholeSum},
-    {.name = "storage_bytes", .type = InfoField_WholeSum},
     {.name = "active_memtable_bytes", .type = InfoField_WholeSum},
     {.name = "immutable_memtable_count", .type = InfoField_WholeSum},
     {.name = "immutable_memtable_entry_count", .type = InfoField_WholeSum},
@@ -177,8 +172,8 @@ typedef struct {
   InfoValue textResources[ARRAY_SIZE(textResourceSpecs)];
   InfoValue tagResources[ARRAY_SIZE(tagResourceSpecs)];
   InfoValue missingResources[ARRAY_SIZE(storageResourceSpecs)];
-  InfoValue numericResources[ARRAY_SIZE(numericGeoResourceSpecs)];
-  InfoValue geoResources[ARRAY_SIZE(numericGeoResourceSpecs)];
+  InfoValue numericResources[ARRAY_SIZE(storageResourceSpecs)];
+  InfoValue geoResources[ARRAY_SIZE(storageResourceSpecs)];
   InfoValue vectorResources[ARRAY_SIZE(vectorResourceSpecs)];
   InfoValue docTable[ARRAY_SIZE(docTableSpecs)];
 } InfoFields;
@@ -366,10 +361,10 @@ static void handleSpecialField(InfoFields *fields, const char *name, MRReply *va
                          storageResourceSpecs, ARRAY_SIZE(storageResourceSpecs), 1, error);
         } else if (group && !strcmp(group, "geo")) {
           processKvArray(fields, MRReply_ArrayElement(value, i + 1), fields->geoResources,
-                         numericGeoResourceSpecs, ARRAY_SIZE(numericGeoResourceSpecs), 1, error);
+                         storageResourceSpecs, ARRAY_SIZE(storageResourceSpecs), 1, error);
         } else if (group && !strcmp(group, "numeric")) {
           processKvArray(fields, MRReply_ArrayElement(value, i + 1), fields->numericResources,
-                         numericGeoResourceSpecs, ARRAY_SIZE(numericGeoResourceSpecs), 1, error);
+                         storageResourceSpecs, ARRAY_SIZE(storageResourceSpecs), 1, error);
         } else if (group && !strcmp(group, "vector")) {
           processKvArray(fields, MRReply_ArrayElement(value, i + 1), fields->vectorResources,
                          vectorResourceSpecs, ARRAY_SIZE(vectorResourceSpecs), 1, error);
@@ -542,14 +537,14 @@ static void generateFieldsReply(InfoFields *fields, RedisModule_Reply *reply, bo
     }
     if (fields->numericResources[0].isSet) {
       RedisModule_ReplyKV_Map(reply, "numeric");
-      replyKvArray(reply, fields, fields->numericResources, numericGeoResourceSpecs,
-                   ARRAY_SIZE(numericGeoResourceSpecs));
+      replyKvArray(reply, fields, fields->numericResources, storageResourceSpecs,
+                   ARRAY_SIZE(storageResourceSpecs));
       RedisModule_Reply_MapEnd(reply);
     }
     if (fields->geoResources[0].isSet) {
       RedisModule_ReplyKV_Map(reply, "geo");
-      replyKvArray(reply, fields, fields->geoResources, numericGeoResourceSpecs,
-                   ARRAY_SIZE(numericGeoResourceSpecs));
+      replyKvArray(reply, fields, fields->geoResources, storageResourceSpecs,
+                   ARRAY_SIZE(storageResourceSpecs));
       RedisModule_Reply_MapEnd(reply);
     }
     if (fields->vectorResources[0].isSet) {
