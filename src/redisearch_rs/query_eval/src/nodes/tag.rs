@@ -40,8 +40,7 @@ use crate::{
     constant_leaf_bound::ConstantLeaf,
     disk::{constant_bound_for, with_constant_bound_c},
     expansion::memory_stop,
-    index_load,
-    into_child_iterator,
+    index_load, into_child_iterator,
 };
 
 /// Run a TAG walk with a stop callback that cannot outlive the evaluation context.
