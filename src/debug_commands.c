@@ -3018,7 +3018,6 @@ DEBUG_COMMAND(ASMImportWindow) {
       return RedisModule_WrongArity(ctx);
     }
     DiskASM_ImportWindow_Reset();
-    DiskASM_RebuildSlots_Reset();
     return RedisModule_ReplyWithSimpleString(ctx, "OK");
   }
 
@@ -3095,8 +3094,8 @@ DEBUG_COMMAND(ASMSSTMode) {
 /**
  * FT.DEBUG ASM_IMPORT_FAIL_REBUILD
  *
- * Makes the next SST import rebuild that finishes on this node fail, as if its sweep had: a master
- * aborts the import, a replica requests a full sync (disk_asm_import_rebuild.h).
+ * Makes the next SST import rebuild that finishes on this node fail, as if its sweep had, which
+ * aborts the import (disk_asm_import_rebuild.h).
  */
 DEBUG_COMMAND(ASMImportFailRebuild) {
   if (!debugCommandsEnabled(ctx)) {
@@ -3109,34 +3108,6 @@ DEBUG_COMMAND(ASMImportFailRebuild) {
     return RedisModule_ReplyWithError(ctx, "The ASM import rebuild only runs with search on disk");
   }
   DiskASM_ImportRebuild_FailNextRebuildForTests();
-  return RedisModule_ReplyWithSimpleString(ctx, "OK");
-}
-
-/**
- * FT.DEBUG ASM_IMPORT_HOLD_REBUILD <ON|OFF>
- *
- * While ON, no SST import rebuild pass starts on this node: a master keeps the import gate, and
- * every rebuild waits (disk_asm_import_rebuild.h).
- */
-DEBUG_COMMAND(ASMImportHoldRebuild) {
-  if (!debugCommandsEnabled(ctx)) {
-    return RedisModule_ReplyWithError(ctx, NODEBUG_ERR);
-  }
-  if (argc != 3) {
-    return RedisModule_WrongArity(ctx);
-  }
-  if (!SearchDisk_IsEnabled()) {
-    return RedisModule_ReplyWithError(ctx, "The ASM import rebuild only runs with search on disk");
-  }
-  size_t len;
-  const char *mode = RedisModule_StringPtrLen(argv[2], &len);
-  if (STR_EQCASE(mode, len, "ON")) {
-    DiskASM_ImportRebuild_HoldPassesForTests(true);
-  } else if (STR_EQCASE(mode, len, "OFF")) {
-    DiskASM_ImportRebuild_HoldPassesForTests(false);
-  } else {
-    return RedisModule_ReplyWithError(ctx, "Expected ON or OFF");
-  }
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 
@@ -4425,7 +4396,6 @@ DebugCommandType commands[] = {{"DUMP_INVIDX", DumpInvertedIndex}, // Print all 
                                {"ASM_IMPORT_WINDOW", ASMImportWindow},
                                {"ASM_SST_MODE", ASMSSTMode},
                                {"ASM_IMPORT_FAIL_REBUILD", ASMImportFailRebuild},
-                               {"ASM_IMPORT_HOLD_REBUILD", ASMImportHoldRebuild},
                                {"INDEXER_SLEEP_BEFORE_YIELD_MICROS", IndexerSleepBeforeYieldMicros},
                                {"QUERY_CONTROLLER", queryController},
                                {"DUMP_SCHEMA", DumpSchema},
