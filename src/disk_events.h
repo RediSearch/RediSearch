@@ -48,11 +48,12 @@ void DiskEvents_OnHideUserDataFromLogsChanged(void);
  * DiskEvents_HandleLoadingEnded: call once at LOADING_ENDED. Returns true when Flex handled the end
  *   of the load (finishing the SST replication when one was staged); the caller must then skip the
  *   legacy in-memory end-of-load. *finishSst is set to whether the load reused SST.
- * DiskEvents_LoadingFailed: call at LOADING_FAILED; tears down anything staged for the round.
+ * DiskEvents_LoadingFailed: call at LOADING_FAILED; tears down anything staged for the load, deleting
+ *   the disk files of the indexes a non-SST load opened. useSst is the SST_RDB flag at the event.
  */
 void DiskEvents_LoadingStarted(bool useSst);
 bool DiskEvents_HandleLoadingEnded(RedisModuleCtx *ctx, bool useSst, bool *finishSst);
-void DiskEvents_LoadingFailed(RedisModuleCtx *ctx);
+void DiskEvents_LoadingFailed(RedisModuleCtx *ctx, bool useSst);
 
 /**
  * Keyspace-event hooks. HandleKeyspaceNotification calls the one that matches the event and keeps

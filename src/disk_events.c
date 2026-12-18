@@ -556,15 +556,16 @@ bool DiskEvents_HandleLoadingEnded(RedisModuleCtx *ctx, bool useSst, bool *finis
   return true;
 }
 
-void DiskEvents_LoadingFailed(RedisModuleCtx *ctx) {
-  // If the failure happens in the middle of an SST replication round (master
-  // aborted, network dropped, validation rejected, etc.) Redis fires LOADING_FAILED.
-  // Tear down anything we staged for the round so the next attempt starts from a
-  // clean slate.
-  // No-op when no specs are staged.
+void DiskEvents_LoadingFailed(RedisModuleCtx *ctx, bool useSst) {
+  // If the failure happens in the middle of a load (master aborted, network
+  // dropped, validation rejected, etc.) Redis fires LOADING_FAILED. Tear down
+  // anything we staged for the load so the next attempt starts from a clean
+  // slate. No-op when no specs are staged.
+  // As in LOADING_ENDED, the server may already have cleared the SST_RDB flag.
+  bool abortSst = useSst || g_sstLoadStaged;
   g_sstLoadStaged = false;
   if (SearchDisk_IsEnabled()) {
-    Indexes_AbortSSTReplicationLoading(ctx);
+    Indexes_AbortSSTReplicationLoading(ctx, abortSst);
   }
 }
 
