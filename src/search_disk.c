@@ -435,6 +435,16 @@ void SearchDisk_CloseIndexOnMainThread(RedisModuleCtx *ctx, IndexSpec *spec) {
   spec->diskRegistered = false;
 }
 
+void SearchDisk_CloseSpec(RedisModuleCtx *ctx, IndexSpec *spec, bool markForDeletion) {
+  if (!spec->diskSpec) {
+    return;
+  }
+  SearchDisk_CloseIndexOnMainThread(ctx, spec);
+  if (markForDeletion) {
+    SearchDisk_MarkIndexForDeletion(spec->diskSpec);
+  }
+}
+
 bool SearchDisk_CloseIndex(RedisSearchDiskIndexSpec *index) {
   RS_ASSERT(index);
   pthread_rwlock_rdlock(&diskLifetimeLock_g);

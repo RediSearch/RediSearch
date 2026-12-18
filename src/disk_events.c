@@ -20,6 +20,7 @@
 #include "doc_id_meta.h"
 #include "spec.h"
 #include "indexes.h"
+#include "disk_spec.h"
 #include "indexer.h"
 #include "doc_types.h"
 #include "redismodule.h"
