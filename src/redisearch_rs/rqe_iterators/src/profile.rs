@@ -292,6 +292,24 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for Profile<'index, I> 
         }
         result
     }
+
+    fn skip_to_with_threshold(
+        &mut self,
+        doc_id: DocId,
+        min_competitive_score: crate::score_bound::MinCompetitiveScore,
+    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
+        let start = Instant::now();
+        let result = self
+            .child
+            .skip_to_with_threshold(doc_id, min_competitive_score);
+        self.wall_time += start.elapsed();
+
+        self.counters.skip_to += 1;
+        if matches!(&result, Ok(None)) {
+            self.counters.eof = true;
+        }
+        result
+    }
 }
 
 use crate::profile_print::{ProfilePrint, ProfilePrintCtx};

@@ -182,6 +182,12 @@ pub trait RQEDynIterator<'index>: ProfilePrint + 'index {
         &mut self,
         min_competitive_score: crate::score_bound::MinCompetitiveScore,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError>;
+    /// Object-safe counterpart of [`RQEIterator::skip_to_with_threshold`].
+    fn skip_to_with_threshold(
+        &mut self,
+        doc_id: t_docId,
+        min_competitive_score: crate::score_bound::MinCompetitiveScore,
+    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError>;
 
     /// Type-erased counterpart of [`RQEIterator::suspend`].
     fn suspend(self: Box<Self>) -> TypeErasedRQESuspendedIterator<'index>;
@@ -778,6 +784,15 @@ impl<'index, T: RQEIterator<'index> + 'index> RQEDynIterator<'index> for T {
     }
 
     #[inline(always)]
+    fn skip_to_with_threshold(
+        &mut self,
+        doc_id: t_docId,
+        min_competitive_score: crate::score_bound::MinCompetitiveScore,
+    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
+        <T as RQEIterator<'index>>::skip_to_with_threshold(self, doc_id, min_competitive_score)
+    }
+
+    #[inline(always)]
     fn suspend(self: Box<Self>) -> TypeErasedRQESuspendedIterator<'index> {
         let suspended = <T as RQEIterator<'index>>::suspend(self);
         TypeErasedRQESuspendedIterator(
@@ -903,6 +918,15 @@ impl<'index> RQEIterator<'index> for TypeErasedRQEIterator<'index> {
         min_competitive_score: crate::score_bound::MinCompetitiveScore,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         self.0.read_with_threshold(min_competitive_score)
+    }
+
+    #[inline(always)]
+    fn skip_to_with_threshold(
+        &mut self,
+        doc_id: t_docId,
+        min_competitive_score: crate::score_bound::MinCompetitiveScore,
+    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
+        self.0.skip_to_with_threshold(doc_id, min_competitive_score)
     }
 }
 
