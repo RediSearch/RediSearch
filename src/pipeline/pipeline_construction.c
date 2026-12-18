@@ -899,6 +899,8 @@ int Pipeline_BuildAggregationPart(Pipeline *pipeline, const AggregationPipelineP
     }
   }
 
+  QITR_ConfigureMetadata(&pipeline->qctx);
+
   // In profile mode, we need to add RP_Profile before each RP
   if ((requestFlags & QEXEC_F_PROFILE) && pipeline->qctx.endProc) {
     Profile_AddRPs(&pipeline->qctx);
