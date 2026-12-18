@@ -315,7 +315,10 @@ fn intersection_ends_without_reading_when_its_list_bound_is_below_the_threshold(
     let (a, a_log) = leaf(vec![Block::uniform(1..=4, 1.0)]);
     let (b, b_log) = leaf(vec![Block::uniform(1..=4, 1.0)]);
     let mut it = Intersection::new(vec![a, b], 1.0, false);
-    assert_eq!(drain_above(&mut it, min_competitive(2.5)), []);
+    assert_eq!(
+        drain_above(&mut it, min_competitive(2.5)),
+        Vec::<DocId>::new()
+    );
     assert!(it.at_eof());
     assert_eq!(a_log.borrow().reads + a_log.borrow().skip_tos, 0);
     assert_eq!(b_log.borrow().reads + b_log.borrow().skip_tos, 0);
@@ -337,7 +340,7 @@ fn full_unions_end_without_reading_when_their_list_bound_is_below_the_threshold(
         let mut it = (case.build)(vec![a, b]);
         assert_eq!(
             drain_above(&mut it, min_competitive(2.5)),
-            [],
+            Vec::<DocId>::new(),
             "{}",
             case.name
         );
