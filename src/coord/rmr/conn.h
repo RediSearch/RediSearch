@@ -21,6 +21,9 @@ extern "C" {
 #include "util/dict.h"
 #include <uv.h>
 
+// The user that AUTH with the server's internal secret logs in as.
+#define INTERNALAUTH_USERNAME "internal connection"
+
 /*
  * The state of the connection.
  */
