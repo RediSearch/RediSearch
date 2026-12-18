@@ -172,6 +172,12 @@ int ReducerOpts_GetKey(const ReducerOptions *options, const RLookupKey **kout);
 #define ReducerOptions_GetKey ReducerOpts_GetKey
 
 /**
+ * Like ReducerOpts_GetKey, but a multi-value JSON field resolves to its all-values
+ * key (see Aggregate_GetAllValuesKey), whose value is an array of every value.
+ */
+int ReducerOpts_GetValuesKey(const ReducerOptions *options, const RLookupKey **kout);
+
+/**
  * Resolves an already-extracted (stripped) field name to an RLookupKey against
  * `options->srclookup`.
  *
@@ -222,6 +228,7 @@ Reducer *RDCRToList_New(const ReducerOptions *);
 Reducer *RDCRMin_New(const ReducerOptions *);
 Reducer *RDCRMax_New(const ReducerOptions *);
 Reducer *RDCRAvg_New(const ReducerOptions *);
+Reducer *RDCRCountNumbers_New(const ReducerOptions *);
 Reducer *RDCRCountDistinct_New(const ReducerOptions *);
 Reducer *RDCRCountDistinctish_New(const ReducerOptions *);
 Reducer *RDCRQuantile_New(const ReducerOptions *);

@@ -37,10 +37,11 @@ static const FuncEntry globalRegistry[] = {
   {"RANDOM_SAMPLE", RDCRRandomSample_New},
   {"HLL", RDCRHLL_New},
   {"HLL_SUM", RDCRHLLSum_New},
-  {"COLLECT", RDCRCollect_New}
+  {"COLLECT", RDCRCollect_New},
+  {"__COUNT_NUMBERS", RDCRCountNumbers_New}
 };
 
-#define REGISTRY_SIZE 15
+#define REGISTRY_SIZE 16
 static_assert(sizeof(globalRegistry) == sizeof(FuncEntry) * REGISTRY_SIZE);
 
 ReducerFactory RDCR_GetFactory(const char *name) {
@@ -98,7 +99,7 @@ const RLookupKey *Aggregate_GetAllValuesKey(RLookup *lookup, const char *name,
   return key;
 }
 
-int ReducerOpts_GetKey(const ReducerOptions *options, const RLookupKey **out) {
+static int getKey(const ReducerOptions *options, bool allValues, const RLookupKey **out) {
   ArgsCursor *ac = options->args;
   const char *s;
   size_t len;
@@ -111,7 +112,23 @@ int ReducerOpts_GetKey(const ReducerOptions *options, const RLookupKey **out) {
   if (!keyName) {
     return 0;
   }
+  if (allValues) {
+    const RLookupKey *key = Aggregate_GetAllValuesKey(options->srclookup, keyName,
+                                                      options->loadKeys, options->reqflags);
+    if (key) {
+      *out = key;
+      return 1;
+    }
+  }
   return ReducerOpts_ResolveKey(options, keyName, out) ? 1 : 0;
+}
+
+int ReducerOpts_GetKey(const ReducerOptions *options, const RLookupKey **out) {
+  return getKey(options, false, out);
+}
+
+int ReducerOpts_GetValuesKey(const ReducerOptions *options, const RLookupKey **out) {
+  return getKey(options, true, out);
 }
 
 int ReducerOpts_EnsureArgsConsumed(const ReducerOptions *options) {
