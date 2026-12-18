@@ -111,6 +111,7 @@ size_t memoryLimit = -1;
 size_t used_memory = 0;
 
 static redisearch_thpool_t *cleanPool = NULL;
+static pid_t cleanPoolPid;
 static GilGate cleanPoolGilGate = GIL_GATE_INIT;
 
 extern DebugCTX globalDebugCtx;
@@ -2330,6 +2331,7 @@ void CleanPool_ThreadPoolStart() {
     GilGate_Reset(&cleanPoolGilGate);
     // Single-threaded: DiskSlotCleanup_Run relies on it. More threads need a per-index guard there.
     cleanPool = redisearch_thpool_create(1, DEFAULT_HIGH_PRIORITY_BIAS_THRESHOLD, LogCallback, "cleanPool");
+    cleanPoolPid = getpid();
   }
 }
 
@@ -2353,7 +2355,16 @@ void removePendingIndexDrop() {
   __atomic_sub_fetch(&pendingIndexDropCount_g, 1, __ATOMIC_RELAXED);
 }
 
+static bool CleanPool_IsOwnedByCurrentProcess(void) {
+  // A fork child inherits the pool pointer but none of its worker threads.
+  // The PID check also works when a worker submits work without the Redis GIL.
+  return cleanPool && cleanPoolPid == getpid();
+}
+
 int CleanPool_AddWork(void (*work)(void *), void *arg) {
+  if (!CleanPool_IsOwnedByCurrentProcess()) {
+    return -1;
+  }
   return redisearch_thpool_add_work(cleanPool, work, arg, THPOOL_PRIORITY_HIGH);
 }
 
@@ -2600,13 +2611,14 @@ void IndexSpec_Free(IndexSpec *spec) {
     }
   }
 
-  // Free unlinked index spec on a second thread
-  if (RSGlobalConfig.freeResourcesThread == false || SearchDisk_IsEnabled()) {
-    IndexSpec_FreeUnlinkedData(spec);
-  } else {
-    redisearch_thpool_add_work(cleanPool, (redisearch_thpool_proc)IndexSpec_FreeUnlinkedDataBg,
-                               spec, THPOOL_PRIORITY_HIGH);
+  // SST import can reuse the database path before a queued disk teardown runs.
+  if (!SearchDisk_IsEnabled() && RSGlobalConfig.freeResourcesThread &&
+      CleanPool_AddWork(IndexSpec_FreeUnlinkedDataBg, spec) == 0) {
+    return;
   }
+  // Free inline without pruning in-memory document metadata, which could
+  // require reacquiring the GIL on a thread that already holds it.
+  IndexSpec_FreeUnlinkedData(spec);
 }
 
 //---------------------------------------------------------------------------------------------
