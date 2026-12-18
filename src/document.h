@@ -248,6 +248,10 @@ DocumentFieldsProbeResult Document_ProbeFieldsPresent(const IndexSpec *spec, Red
                                                       DocumentType type, t_fieldIndex start,
                                                       t_fieldIndex end);
 
+bool Document_PutSortString(RSSortingVector *sv, const FieldSpec *fs, const char *str,
+                            QueryError *status);
+int Document_ParseGeoHash(const char *str, size_t len, double *hash, QueryError *status);
+
 /**
  * Append a `FieldExpiration` entry for `field` (at position `ii` in
  * `spec->fields`) to `*out` when the hash key has a TTL on that field; no-op
