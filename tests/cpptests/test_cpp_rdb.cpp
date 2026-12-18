@@ -1559,7 +1559,7 @@ TEST_F(RdbMockTest, testHnswSq8ParamsRdbRoundtripAndLegacyDefaults) {
   legacyIo->read_pos = 0;
 
   VecSimParams legacyParams = {};
-  ASSERT_EQ(REDISMODULE_OK, VecSim_RdbLoad_v4(legacyIo, &legacyParams, originalRef, "v"));
+  ASSERT_EQ(REDISMODULE_OK, VecSim_RdbLoad_v4(legacyIo, &legacyParams, originalRef, "v", 0));
   const HNSWParams *legacyHnsw =
       &legacyParams.algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams;
   EXPECT_EQ(VecSimQuant_NONE, legacyHnsw->quantType);
@@ -1633,9 +1633,9 @@ TEST_F(RdbMockTest, testHnswSq8ValidatesRdbParameters) {
     bool disk = false;
     int expectedResult = REDISMODULE_ERR;
   };
-  const std::array<TestParams, 21> cases{{
+  const std::array<TestParams, 25> cases{{
       {VecSimQuant_NONE, 0, VecSimType_FLOAT32, 0, SIZE_MAX / 4 + 2},
-      {2, 0, VecSimType_FLOAT32, 0},
+      {5, 0, VecSimType_FLOAT32, 0},
       {(uint64_t{1} << 32) + VecSimQuant_SQ8, 0, VecSimType_FLOAT32, 0},
       {VecSimQuant_SQ8, HNSW_QUANT_MAX_TRAINING_THRESHOLD + 1, VecSimType_FLOAT32, 0},
       {VecSimQuant_SQ8, uint64_t{1} << 32, VecSimType_FLOAT32, 0},
@@ -1648,6 +1648,11 @@ TEST_F(RdbMockTest, testHnswSq8ValidatesRdbParameters) {
       {VecSimQuant_SQ8, 0, VecSimType_FLOAT32, 0, 64, VecSimMetric_L2, true, REDISMODULE_OK},
       {VecSimQuant_SQ8, 4, VecSimType_FLOAT32, 0, 64, VecSimMetric_L2, true, REDISMODULE_OK},
       {VecSimQuant_NONE, 0, VecSimType_FLOAT64, 0, 64, VecSimMetric_L2, true, REDISMODULE_OK},
+      {VecSimQuant_SQ4, 0, VecSimType_FLOAT32, 0, 64, VecSimMetric_L2, true, REDISMODULE_OK},
+      {VecSimQuant_SQ4, 4, VecSimType_FLOAT32, 0, 64, VecSimMetric_L2, true, REDISMODULE_OK},
+      {VecSimQuant_SQ4, 0, VecSimType_FLOAT16, 0, 64, VecSimMetric_L2, true},
+      {VecSimQuant_SQ4, HNSW_QUANT_MAX_TRAINING_THRESHOLD + 1, VecSimType_FLOAT32, 0, 64,
+       VecSimMetric_L2, true},
       // TQ2/TQ3: FLOAT32, IP or Cosine, and DIM a multiple of 64.
       {VecSimQuant_TQ2, 4, VecSimType_FLOAT32, 0, 65600, VecSimMetric_IP, false, REDISMODULE_OK},
       {VecSimQuant_TQ3, 0, VecSimType_FLOAT32, 0, 65600, VecSimMetric_Cosine, false,
@@ -1685,7 +1690,7 @@ TEST_F(RdbMockTest, testHnswSq8ValidatesRdbParameters) {
     RSGlobalConfig.diskSq8Enabled = false;
     const bool previousFloat64Gate = RSGlobalConfig.diskFloat64Enabled;
     RSGlobalConfig.diskFloat64Enabled = false;
-    const int result = VecSim_RdbLoad_v5(io, &loaded, specRef, "v");
+    const int result = VecSim_RdbLoad_v5(io, &loaded, specRef, "v", 0);
     RSGlobalConfig.diskSq8Enabled = previousSq8Gate;
     RSGlobalConfig.diskFloat64Enabled = previousFloat64Gate;
     RSGlobalConfig.simulateInFlex = previousFlex;
@@ -1721,7 +1726,7 @@ TEST_F(RdbMockTest, testSvsQuantBitsRdbLoad) {
     VecSim_RdbSave(io, &spec->fields[0].vectorOpts.vecSimParams);
     memcpy(io->buffer.data() + io->buffer.size() - quantBitsOffsetFromEnd, &quantBits,
            sizeof(quantBits));
-    const int result = VecSim_RdbLoad_v5(io, loaded, specRef, "v");
+    const int result = VecSim_RdbLoad_v5(io, loaded, specRef, "v", 0);
     RMCK_FreeRdbIO(io);
     return result;
   };
@@ -1780,7 +1785,7 @@ TEST_F(RdbMockTest, testSvsLeanVecReduceAboveDimIsClampedOnRdbLoad) {
     VecSim_RdbSave(io, params);
 
     VecSimParams loaded = {};
-    ASSERT_EQ(REDISMODULE_OK, VecSim_RdbLoad_v5(io, &loaded, specRef, "v"));
+    ASSERT_EQ(REDISMODULE_OK, VecSim_RdbLoad_v5(io, &loaded, specRef, "v", 0));
     EXPECT_EQ(0, RMCK_IsIOError(io));
     EXPECT_EQ(dim,
               loaded.algoParams.tieredParams.primaryIndexParams->algoParams.svsParams.leanvec_dim);

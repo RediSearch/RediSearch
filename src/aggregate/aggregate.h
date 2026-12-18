@@ -25,7 +25,7 @@
 #include "reply.h"
 #include "vector_index.h"
 #include "hybrid/vector_query_utils.h"
-#include "slot_ranges.h"
+#include "slots_tracker_ffi.h"
 #include "profile/profile.h"
 #include "rs_wall_clock.h"
 #include "info/global_stats.h" // QueryTimeoutStage (execution-phase marker + timeout breakdown)

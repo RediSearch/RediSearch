@@ -160,20 +160,6 @@ void Indexes_EndRDBLoadingEvent(RedisModuleCtx *ctx);
 // This function is to be called when loading finishes (failed or not)
 void Indexes_EndLoading();
 
-// Replica-side SST replication completion.
-//
-// Upon SST and RDB replication ending, complete the binding
-void Indexes_FinishSSTReplication(RedisModuleCtx *ctx);
-
-// Replica-side SST replication abort.
-//
-// Tear down everything staged for SST replication. Frees any pending disk RDB
-// state, closes any opened-but-unregistered disk specs, and unregisters +
-// closes any specs that had already been registered. Removes the affected
-// specs from specDict_g. Called from the REDISMODULE_SUBEVENT_SST_REPL_ABORT
-// handler.
-void Indexes_AbortSSTReplicationLoading(RedisModuleCtx *ctx);
-
 #ifdef __cplusplus
 }
 #endif

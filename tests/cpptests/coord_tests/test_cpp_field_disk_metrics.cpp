@@ -28,6 +28,7 @@ extern bool isFlex;
 }
 
 #include <algorithm>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -544,4 +545,60 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsWholeIndexResources) {
     EXPECT_EQ(std::find(ramOnly.begin(), ramOnly.end(), "string:ram_usage_bytes"), ramOnly.end());
     EXPECT_EQ(std::find(ramOnly.begin(), ramOnly.end(), "string:storage_bytes"), ramOnly.end());
   }
+}
+
+namespace {
+// An empty `deletedIds` models a shard that predates `deleted_ids_count`.
+MRReply *infoReplyWithDocTable(bool resp3, std::optional<long long> deletedIds) {
+  Resp r;
+  r.map(1, resp3).str("column_families");
+  r.map(1, resp3).str("doc_table");
+  r.map(deletedIds.has_value() ? 3 : 2, resp3);
+  r.str("memtable_bytes").integer(20);
+  r.str("storage_bytes").integer(1000);
+  if (deletedIds.has_value()) {
+    r.str("deleted_ids_count").integer(*deletedIds);
+  }
+  return parseReply(r.s);
+}
+}  // namespace
+
+TEST_F(FieldDiskMetricsTest, InfoReducerSumsDocTableDeletedIdsCount) {
+  const auto output =
+      reduceInfoReplies({infoReplyWithDocTable(false, 7), infoReplyWithDocTable(true, 11)});
+
+  const std::vector<std::string> resources = {"string:column_families",
+                                              "map:postponed",
+                                              "string:doc_table",
+                                              "map:postponed",
+                                              "string:memtable_bytes",
+                                              "integer:40",
+                                              "string:storage_bytes",
+                                              "integer:2000",
+                                              "string:deleted_ids_count",
+                                              "integer:18",
+                                              "setmap:3",
+                                              "setmap:1"};
+  EXPECT_NE(std::search(output.begin(), output.end(), resources.begin(), resources.end()),
+            output.end());
+}
+
+TEST_F(FieldDiskMetricsTest, InfoReducerSumsDeletedIdsCountOnlyOverShardsThatReportIt) {
+  const auto output = reduceInfoReplies(
+      {infoReplyWithDocTable(true, 7), infoReplyWithDocTable(true, std::nullopt)});
+
+  const std::vector<std::string> resources = {"string:column_families",
+                                              "map:postponed",
+                                              "string:doc_table",
+                                              "map:postponed",
+                                              "string:memtable_bytes",
+                                              "integer:40",
+                                              "string:storage_bytes",
+                                              "integer:2000",
+                                              "string:deleted_ids_count",
+                                              "integer:7",
+                                              "setmap:3",
+                                              "setmap:1"};
+  EXPECT_NE(std::search(output.begin(), output.end(), resources.begin(), resources.end()),
+            output.end());
 }
