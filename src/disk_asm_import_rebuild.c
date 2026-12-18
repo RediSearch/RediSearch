@@ -315,6 +315,10 @@ static void onReplicaWaitEnded(DiskASMReplicaWaitOutcome outcome,
     fail(imp, "a replica cannot rebuild the imported slots");
     return;
   }
+  if (outcome == DISK_ASM_REPLICA_UNREACHABLE) {
+    fail(imp, "a replica cannot be asked whether it rebuilt the imported slots");
+    return;
+  }
   imp->phase = DISK_ASM_IMPORT_REBUILT;
   imp->stats.gateHeld = false;
   RedisModule_Log(ctx, "notice", "ASM import %s: every replica rebuilt the slots, releasing the gate",
