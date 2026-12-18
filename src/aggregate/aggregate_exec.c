@@ -1533,6 +1533,14 @@ static int prepareExecutionPlan(AREQ *req, QueryError *status) {
   // Setting the timeout context should be done in the same thread that executes the query.
   SearchCtx_UpdateCurrentTime(sctx);
 
+  // Run optimizer analysis under the spec read lock so data-dependent guards (such as JSON
+  // non-scalar / multivalue checks) match the exact index state that `QAST_Iterate` and
+  // `QueryIteratorTree_Optimize` execute against.
+  if (IsOptimized(req)) {
+    QOptimizer_Parse(req);
+    QOptimizer_QueryNodes(ast->root, req->optimizer);
+  }
+
   req->iteratorTree = QAST_Iterate(ast, opts, sctx, AREQ_RequestFlags(req), status);
 
   // check possible optimization after creation of QueryIterator tree

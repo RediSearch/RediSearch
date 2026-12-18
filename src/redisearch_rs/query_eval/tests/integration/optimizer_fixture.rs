@@ -176,6 +176,9 @@ const fn ascending(range: Option<&NumericFilter>) -> NumericSortBy<'_> {
         field_name: FIELD_NAME,
         ascending: true,
         range,
+        implied_bounds: None,
+        sort_asc_map: 1,
+        tie_break_sort_idx: &[],
     }
 }
 
@@ -183,6 +186,7 @@ const fn ascending(range: Option<&NumericFilter>) -> NumericSortBy<'_> {
 const fn descending(range: Option<&NumericFilter>) -> NumericSortBy<'_> {
     NumericSortBy {
         ascending: false,
+        sort_asc_map: 0,
         ..ascending(range)
     }
 }
