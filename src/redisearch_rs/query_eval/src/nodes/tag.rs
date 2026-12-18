@@ -179,6 +179,7 @@ pub(crate) fn eval<'index>(
         config.min_union_iter_heap,
         QueryNodeType::Tag,
         weight,
+        crate::bound_composition(ctx, config),
     );
     Some(Evaluated::RustCompound(iter))
 }
@@ -389,6 +390,7 @@ fn eval_prefix<'index>(
             QueryNodeType::Prefix,
             q_str,
             effective_weight,
+            crate::bound_composition(ctx, config),
         )
     };
     Some(Evaluated::RustCompound(iter))
@@ -450,6 +452,7 @@ fn eval_lex_range<'index>(
                 QueryNodeType::LexRange,
                 q_str,
                 effective_weight,
+                crate::bound_composition(ctx, config),
             )
         },
         None => build_union(
@@ -458,6 +461,7 @@ fn eval_lex_range<'index>(
             config.min_union_iter_heap,
             QueryNodeType::LexRange,
             effective_weight,
+            crate::bound_composition(ctx, config),
         ),
     };
     Some(Evaluated::RustCompound(iter))
@@ -627,6 +631,7 @@ fn eval_wildcard<'index>(
             QueryNodeType::WildcardQuery,
             q_str,
             effective_weight,
+            crate::bound_composition(ctx, config),
         )
     };
     Some(Evaluated::RustCompound(iter))

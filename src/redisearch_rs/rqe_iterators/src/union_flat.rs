@@ -9,6 +9,7 @@
 
 //! Flat array variant of the union iterator with O(n) min-finding.
 
+use crate::score_bound::BoundComposition;
 use crate::utils::TimeoutContext;
 use index_result::{RSIndexResult, RawIndexResult};
 use ref_mode::{Active, Ref, Suspended};
@@ -145,6 +146,8 @@ pub struct RawUnionFlat<'query, Rf: Ref, I, const QUICK_EXIT: bool> {
     is_eof: bool,
     /// Aggregate result combining children's results, reused to avoid allocations.
     result: RawIndexResult<'query, Rf>,
+    /// How this composite combines its children's bounds; see [`BoundComposition`].
+    bound_composition: BoundComposition,
 }
 
 /// Alias for an [`Active`] [`RawUnionFlat`] — the only instantiation with an
@@ -171,6 +174,7 @@ const _: () = {
     assert!(offset_of!(A, num_estimated) == offset_of!(S, num_estimated));
     assert!(offset_of!(A, is_eof) == offset_of!(S, is_eof));
     assert!(offset_of!(A, result) == offset_of!(S, result));
+    assert!(offset_of!(A, bound_composition) == offset_of!(S, bound_composition));
     assert!(size_of::<A>() == size_of::<S>());
     assert!(align_of::<A>() == align_of::<S>());
 };
@@ -211,6 +215,13 @@ impl<'index, I, const QUICK_EXIT: bool> UnionFlat<'index, I, QUICK_EXIT>
 where
     I: RQEIterator<'index>,
 {
+    /// This composite, combining its children's bounds as `composition` does.
+    #[must_use]
+    pub const fn with_bound_composition(mut self, composition: BoundComposition) -> Self {
+        self.bound_composition = composition;
+        self
+    }
+
     /// Creates a new flat union iterator. If `children` is empty, returns an
     /// iterator immediately at EOF.
     #[must_use]
@@ -233,6 +244,7 @@ where
                 num_estimated: 0,
                 is_eof: true,
                 result: RSIndexResult::build_union(0).build(),
+                bound_composition: BoundComposition::Conservative,
             };
         }
 
@@ -242,6 +254,7 @@ where
             num_estimated,
             is_eof: false,
             result: RSIndexResult::build_union(num_children).build(),
+            bound_composition: BoundComposition::Conservative,
         }
     }
 
@@ -914,15 +927,16 @@ where
         if self.is_eof {
             return f64::INFINITY;
         }
-        // A superset of the children in the aggregate result: a quick-exit union keeps only the
-        // first one, and the bound only loosens.
+        // Every child on the document matches it, so each bounds its score, whichever of them a
+        // quick-exit union keeps in its aggregate result.
         let doc_id = self.last_doc_id();
-        crate::composite::summed_max_score(
+        crate::composite::combined_max_score(
             self.children
                 .iter()
                 .map(|child| &child.inner)
                 .filter(|child| child.last_doc_id() == doc_id),
             self.result.weight,
+            self.bound_composition,
         )
     }
 
@@ -932,9 +946,11 @@ where
         }
         // The same children the pivot reads, so an enclosing window and this union's own pivot
         // agree on which children bound the block.
-        crate::composite::summed_block_bound(
+        crate::composite::combined_block_bound(
             crate::composite::PivotingUnion::live_children(self),
             crate::composite::PivotingUnion::score_weight(self),
+            self.bound_composition,
+            crate::composite::Matching::Some,
         )
     }
 
@@ -965,6 +981,10 @@ where
 
     fn score_weight(&self) -> f64 {
         self.result.weight
+    }
+
+    fn bound_composition(&self) -> BoundComposition {
+        self.bound_composition
     }
 }
 
@@ -1225,6 +1245,7 @@ impl<'index, const QUICK_EXIT: bool> crate::interop::ProfileChildren<'index>
             num_estimated: self.num_estimated,
             is_eof: self.is_eof,
             result: self.result,
+            bound_composition: self.bound_composition,
         }
     }
 }

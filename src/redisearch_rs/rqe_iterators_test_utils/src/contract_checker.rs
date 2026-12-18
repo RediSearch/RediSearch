@@ -618,8 +618,9 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for ContractChecker<I> 
             return Ok(None);
         }
         let bound = self.inner.current_max_score();
+        // Not `!can_drop`, which a NaN bound passes: this is the result processor's own check.
         assert!(
-            !rqe_iterators::score_bound::can_drop(bound, min_competitive_score),
+            bound >= min_competitive_score.get(),
             "read_with_threshold: yielded doc {} whose bound {bound} cannot reach \
              {min_competitive_score:?}",
             self.inner.last_doc_id(),

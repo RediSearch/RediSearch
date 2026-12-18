@@ -18,7 +18,7 @@ use rqe_iterators::{
     Intersection, RQEIterator, RQEIteratorError, SkipToOutcome, TypeErasedRQEIterator,
     UnionFullFlat, UnionFullHeap, UnionQuickFlat, UnionQuickHeap,
     c2rust::CRQEIterator,
-    score_bound::MinCompetitiveScore,
+    score_bound::{BoundComposition, MinCompetitiveScore},
     union_opaque::build_union,
     utils::{NoTimeoutChecker, TimeoutContext},
 };
@@ -123,7 +123,14 @@ fn an_expired_request_deadline_stops_a_thresholded_read_through_the_c_api() {
             .into_iter()
             .map(CRQEIterator::from_rust_leaf)
             .collect();
-        let raw = build_union(children, false, 0, QueryNodeType::Union, 1.0);
+        let raw = build_union(
+            children,
+            false,
+            0,
+            QueryNodeType::Union,
+            1.0,
+            BoundComposition::Conservative,
+        );
         // SAFETY: `build_union` returns a uniquely-owned header with every callback set.
         let root = unsafe { CRQEIterator::new(raw) };
         let root = if profiled { root.into_profiled() } else { root };
