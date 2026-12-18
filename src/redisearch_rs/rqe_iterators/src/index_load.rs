@@ -245,6 +245,10 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for IndexLoad<'index, I
         self.child.current_block_bound()
     }
 
+    fn max_score(&self) -> f64 {
+        self.child.max_score()
+    }
+
     fn read_with_threshold(
         &mut self,
         min_competitive_score: MinCompetitiveScore,
