@@ -191,6 +191,16 @@ bool ReducerOpts_ResolveKey(const ReducerOptions *options, const char *keyName,
                             const RLookupKey **out);
 
 /**
+ * The all-values key through which FT.AGGREGATE reads every value of the
+ * multi-value field `name` (see RLookup_GetKey_AllValues), added to `*loadKeys`
+ * when new. NULL when `name` resolves as usual: in any other command, FT.HYBRID
+ * included (`reqflags`), when the step cannot load fields (`loadKeys` is NULL),
+ * or when `name` is not such a field.
+ */
+const RLookupKey *Aggregate_GetAllValuesKey(RLookup *lookup, const char *name,
+                                            const RLookupKey ***loadKeys, uint32_t reqflags);
+
+/**
  * This helper function ensures that all of a reducer's arguments are consumed.
  * Otherwise, an error is raised to the user.
  */

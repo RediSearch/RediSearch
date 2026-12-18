@@ -9,6 +9,7 @@
 
 #![allow(dead_code, reason = "used by later PRs")]
 
+mod all_values;
 mod hash;
 mod json;
 
@@ -280,6 +281,13 @@ where
 
         profiled(entry, || {
             if !force_load && should_skip_load(key_to_load, dst_row) {
+                return Ok(());
+            }
+            if key_to_load
+                .flags
+                .contains(RLookupKeyFlag::AllValues | RLookupKeyFlag::SvSrc)
+            {
+                all_values::load_from_sorting_vector(key_to_load, dst_row);
                 return Ok(());
             }
 

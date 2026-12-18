@@ -83,6 +83,21 @@ bool ReducerOpts_ResolveKey(const ReducerOptions *options, const char *keyName,
   return true;
 }
 
+const RLookupKey *Aggregate_GetAllValuesKey(RLookup *lookup, const char *name,
+                                            const RLookupKey ***loadKeys, uint32_t reqflags) {
+  // FT.HYBRID groups the values its subqueries loaded, so it keeps first values. Its
+  // GROUPBY marks it an aggregate too.
+  if (!loadKeys || !(reqflags & QEXEC_F_IS_AGGREGATE) || (reqflags & QEXEC_F_IS_HYBRID_TAIL)) {
+    return NULL;
+  }
+  bool isNew = false;
+  const RLookupKey *key = RLookup_GetKey_AllValues(lookup, name, strlen(name), &isNew);
+  if (isNew) {
+    *loadKeys = array_ensure_append_1(*loadKeys, key);
+  }
+  return key;
+}
+
 int ReducerOpts_GetKey(const ReducerOptions *options, const RLookupKey **out) {
   ArgsCursor *ac = options->args;
   const char *s;
