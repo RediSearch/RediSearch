@@ -119,6 +119,9 @@ bool RS_UsesProxyCoordination(void);
 #define RS_INDEX_LIST_CMD_PUBLIC "FT._LIST"
 #define RS_INDEX_LIST_CMD_INTERNAL "_" RS_INDEX_LIST_CMD_PUBLIC
 
+// Asked by an SST import's destination master of each replica (disk_asm_replica_wait.h).
+#define RS_ASM_REBUILD_STATUS_CMD "_FT.ASM_REBUILD_STATUS"
+
 // Read commands always use the internal "_FT" prefix
 #define RS_CMD_READ_PREFIX "_FT"
 #define RS_INFO_CMD RS_CMD_READ_PREFIX ".INFO"
