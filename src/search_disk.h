@@ -137,6 +137,20 @@ void SearchDisk_MarkIndexForDeletion(RedisSearchDiskIndexSpec *index);
 void SearchDisk_CloseIndexOnMainThread(RedisModuleCtx *ctx, IndexSpec *spec);
 
 /**
+ * @brief Close one spec's disk side on the main thread, and optionally mark it for deletion,
+ * before the spec is removed from the globals.
+ *
+ * The main-thread teardown must precede the close that IndexSpec_FreeUnlinkedData performs,
+ * which can run on a background thread when the last StrongRef drops. Idempotent, and a no-op
+ * for a spec with no disk side, so callers need no Flex check.
+ *
+ * @param ctx Redis module context
+ * @param spec IndexSpec to close (may have no diskSpec)
+ * @param markForDeletion If true, also mark the disk index for deletion after closing
+ */
+void SearchDisk_CloseSpec(RedisModuleCtx *ctx, IndexSpec *spec, bool markForDeletion);
+
+/**
  * @brief Close an index, **Important** must be called once and only once for every index
  *
  * Safe to call from any thread, including after the disk context was closed at shutdown: the last

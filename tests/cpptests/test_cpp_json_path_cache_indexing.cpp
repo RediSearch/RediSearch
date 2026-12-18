@@ -247,9 +247,14 @@ TEST_F(JSONPathIndexingTest, emptyLanguageFallsBackToDefault) {
   // An empty value whose pointer is followed by a valid language name: a lookup that reads past
   // the reported length finds English instead of falling back to the index default.
   Root doc = {{"$.lang", {0, "english", 0}}};
+  // The mock has no hide-user-data-from-logs config, so logs hide user data by default.
+  // Turn hiding off so the warning names the key.
+  const bool prevHide = RSGlobalConfig.hideUserDataFromLog;
+  RSGlobalConfig.hideUserDataFromLog = false;
   testing::internal::CaptureStderr();
   EXPECT_EQ(SchemaRule_JsonLang(ctx, spec->rule, &doc, "doc"), RS_LANG_ITALIAN);
   std::string log = testing::internal::GetCapturedStderr();
+  RSGlobalConfig.hideUserDataFromLog = prevHide;
   EXPECT_NE(log.find("invalid language for key doc"), std::string::npos) << log;
 }
 

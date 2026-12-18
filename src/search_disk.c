@@ -279,11 +279,14 @@ void SearchDisk_Close(RedisModuleCtx *ctx) {
     }
     SearchDisk_StopMetrics();
     pthread_rwlock_wrlock(&diskLifetimeLock_g);
-    disk->basic.close(ctx, disk_db);
+    RedisSearchDisk *closing = disk_db;
     disk_db = NULL;
     atomic_store(&asyncIOSupported_g, false);
     diskMemoryLimitBytes = 0;
     pthread_rwlock_unlock(&diskLifetimeLock_g);
+    // Closing the context can drain the clean pool. An index teardown on that pool
+    // must be able to acquire the read lock and see that the context is detached.
+    disk->basic.close(ctx, closing);
   }
 }
 
@@ -433,6 +436,16 @@ void SearchDisk_CloseIndexOnMainThread(RedisModuleCtx *ctx, IndexSpec *spec) {
   }
   disk->basic.closeIndexOnMainThread(ctx, disk_db, spec->diskSpec);
   spec->diskRegistered = false;
+}
+
+void SearchDisk_CloseSpec(RedisModuleCtx *ctx, IndexSpec *spec, bool markForDeletion) {
+  if (!spec->diskSpec) {
+    return;
+  }
+  SearchDisk_CloseIndexOnMainThread(ctx, spec);
+  if (markForDeletion) {
+    SearchDisk_MarkIndexForDeletion(spec->diskSpec);
+  }
 }
 
 bool SearchDisk_CloseIndex(RedisSearchDiskIndexSpec *index) {
