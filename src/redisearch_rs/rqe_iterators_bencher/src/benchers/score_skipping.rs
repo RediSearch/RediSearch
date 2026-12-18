@@ -531,6 +531,27 @@ fn scenarios() -> Vec<Scenario> {
                     .collect(),
             ),
         },
+        // Favourable: one strong term among many weak ones. The weak children together cannot
+        // reach the threshold, so MaxScore rejects a strong document scoring too low without
+        // moving them, where Block-Max WAND moves every one onto it first.
+        Scenario {
+            name: "favourable/or_one_strong_many_weak",
+            k: 10,
+            query: Query::Or(terms(
+                rng,
+                &[
+                    Term::new(20_000, 6.0),
+                    Term::new(200_000, 0.5),
+                    Term::new(200_000, 0.5),
+                    Term::new(200_000, 0.5),
+                    Term::new(200_000, 0.5),
+                    Term::new(200_000, 0.5),
+                    Term::new(200_000, 0.5),
+                    Term::new(200_000, 0.5),
+                    Term::new(200_000, 0.5),
+                ],
+            )),
+        },
         // Favourable: terms whose high scores sit in a few blocks. Each child reads with the
         // threshold less what the other can add, so it skips its low blocks itself.
         Scenario {
@@ -543,6 +564,20 @@ fn scenarios() -> Vec<Scenario> {
                     Term::new(400_000, 1.5).hot_blocks(),
                 ],
             )),
+        },
+        // Favourable: an intersection that cannot reach the threshold on its own, under a union
+        // with a strong term. MaxScore moves it only onto a strong document that could still
+        // reach the threshold with it.
+        Scenario {
+            name: "favourable/or_nested_weak_and",
+            k: 10,
+            query: Query::Or(vec![
+                Query::Term(Term::new(5_000, 6.0).generate(rng)),
+                Query::And(terms(
+                    rng,
+                    &[Term::new(300_000, 1.0), Term::new(300_000, 1.0)],
+                )),
+            ]),
         },
     ]
 }
