@@ -78,24 +78,21 @@ TEST_F(CreateOptionsTest, DeferredUnknownAndUnsupportedOptions) {
   }
 }
 
-TEST_F(CreateOptionsTest, ScoreSkippingIsAFlexOptionTakingYesOrNo) {
-  ASSERT_EQ(REDISMODULE_OK, parse({"SCORE_SKIPPING", "YES", "SCHEMA"}, true));
-  EXPECT_TRUE(options.flags & Index_DiskScoreSkipping);
-  ASSERT_EQ(REDISMODULE_OK, parse({"SCORE_SKIPPING", "yes", "SCHEMA"}, true));
-  EXPECT_TRUE(options.flags & Index_DiskScoreSkipping);
-  for (auto input : {std::initializer_list<const char *>{"SCORE_SKIPPING", "NO", "SCHEMA"},
-                     std::initializer_list<const char *>{"SCHEMA"}}) {
-    ASSERT_EQ(REDISMODULE_OK, parse(input, true));
-    EXPECT_FALSE(options.flags & Index_DiskScoreSkipping);
+TEST_F(CreateOptionsTest, ScoreSkippingTakesYesOrNoOnDiskAndRamIndexes) {
+  for (bool flex : {true, false}) {
+    ASSERT_EQ(REDISMODULE_OK, parse({"SCORE_SKIPPING", "YES", "SCHEMA"}, flex));
+    EXPECT_TRUE(options.flags & Index_DiskScoreSkipping);
+    ASSERT_EQ(REDISMODULE_OK, parse({"SCORE_SKIPPING", "yes", "SCHEMA"}, flex));
+    EXPECT_TRUE(options.flags & Index_DiskScoreSkipping);
+    for (auto input : {std::initializer_list<const char *>{"SCORE_SKIPPING", "NO", "SCHEMA"},
+                       std::initializer_list<const char *>{"SCHEMA"}}) {
+      ASSERT_EQ(REDISMODULE_OK, parse(input, flex));
+      EXPECT_FALSE(options.flags & Index_DiskScoreSkipping);
+    }
+    for (auto input : {std::initializer_list<const char *>{"SCORE_SKIPPING", "MAYBE", "SCHEMA"},
+                       std::initializer_list<const char *>{"SCORE_SKIPPING"}}) {
+      ASSERT_EQ(REDISMODULE_ERR, parse(input, flex));
+      EXPECT_TRUE(QueryError_HasError(&error));
+    }
   }
-  for (auto input : {std::initializer_list<const char *>{"SCORE_SKIPPING", "MAYBE", "SCHEMA"},
-                     std::initializer_list<const char *>{"SCORE_SKIPPING"}}) {
-    ASSERT_EQ(REDISMODULE_ERR, parse(input, true));
-    EXPECT_TRUE(QueryError_HasError(&error));
-  }
-  // A RAM index does not know it: parsing stops on it, and the caller reports it unknown.
-  ASSERT_EQ(REDISMODULE_OK, parse({"SCORE_SKIPPING", "YES", "SCHEMA"}));
-  EXPECT_FALSE(options.flags & Index_DiskScoreSkipping);
-  EXPECT_FALSE(options.unsupportedOption);
-  EXPECT_STREQ("SCORE_SKIPPING", AC_GetStringNC(&cursor, nullptr));
 }

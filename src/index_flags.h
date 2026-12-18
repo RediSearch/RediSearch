@@ -39,7 +39,9 @@ typedef enum {
 
   Index_HasSparseVec = 0x100000,  // Index has at least one sparse vector field
 
-  // A disk index whose term blocks keep score bounds. Set by `FT.CREATE ... SCORE_SKIPPING YES`
-  // and fixed for the index's lifetime, so AOF replay and replicas recreate it the same way.
+  // An index whose top-K queries may skip candidates that cannot outscore the K-th result, so
+  // their reported total can be lower than the number of matches. On disk, its term blocks also
+  // keep score bounds. Set by `FT.CREATE ... SCORE_SKIPPING YES` and fixed for the index's
+  // lifetime, so AOF replay and replicas recreate it the same way.
   Index_DiskScoreSkipping = 0x200000,
 } IndexFlags;

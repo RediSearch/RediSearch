@@ -32,15 +32,13 @@ use trie_rs::{
     iter::{PatternLendingIter, PatternMode, RangeBoundary, RangeFilter, RangeLendingIter},
 };
 
-use search_disk::SearchDiskHandle;
-
 use super::wildcard_query::below_min_term_prefix;
 use crate::{
     Config, Evaluated, QueryEvalContext, QueryNodeMut,
     constant_leaf_bound::ConstantLeaf,
-    disk::{constant_bound_for, with_constant_bound_c},
     expansion::memory_stop,
     index_load, into_child_iterator,
+    leaf_bound::{constant_bound_for, with_constant_bound_c},
 };
 
 /// Run a TAG walk with a stop callback that cannot outlive the evaluation context.
@@ -122,12 +120,7 @@ pub(crate) fn eval<'index>(
     // SAFETY: the tag index belongs to the field; the query's spec read lock keeps
     // it alive and excludes writers, so it is not restructured during evaluation.
     let index = unsafe { TagIndexRef::new(index, yield_request_idx) };
-    // SAFETY: `ctx.spec().diskSpec` is either null or a valid
-    // `RedisSearchDiskIndexSpec` that stays valid for `'index`
-    // (`QueryEvalContext` invariants 1/2).
-    let leaf_bound = unsafe { SearchDiskHandle::new(ctx.spec().diskSpec) }
-        .and_then(|disk| constant_bound_for(ctx, config, &disk, ConstantLeaf::Tag));
-    let index = index.with_leaf_bound(leaf_bound);
+    let index = index.with_leaf_bound(constant_bound_for(ctx, config, ConstantLeaf::Tag));
 
     let weight = node.opts().weight;
     let min_term_prefix = ctx.config().min_term_prefix as usize;
