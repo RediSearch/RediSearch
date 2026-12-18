@@ -282,6 +282,13 @@ bool SearchDisk_IndexTerm(RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchH
                           size_t offsetsLen);
 
 /**
+ * @brief The index's maximum document score; see `IndexDiskAPI.maxDocScore`.
+ *
+ * @param index Pointer to the index
+ */
+double SearchDisk_GetMaxDocScore(RedisSearchDiskIndexSpec *index);
+
+/**
  * @brief Index multiple tag values for a document
  *
  * @param ctx Redis module context for BigModule APIs
@@ -733,6 +740,16 @@ bool SearchDisk_SupportsMultiValue(FieldType types);
 bool SearchDisk_IsVectorWriteThrottling(void);
 
 // Vector API wrappers
+
+/**
+ * @brief Report whether the disk engine can create vector fields with this quantization.
+ *
+ * True when no engine is loaded, since validation-only mode creates no disk index.
+ *
+ * @param quantType Requested HNSW quantization
+ * @return true if a new disk vector field may use quantType
+ */
+bool SearchDisk_SupportsVectorQuantization(VecSimQuantType quantType);
 
 /**
  * @brief Create a disk-based vector index
