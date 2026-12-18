@@ -878,29 +878,22 @@ void RSExecDistHybrid(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
     RedisModule_Reply _reply = RedisModule_NewReply(ctx), *reply = &_reply;
     QueryError status = {0};
 
-    // CMD, index, expr, args...
-    const char *indexname = RedisModule_StringPtrLen(argv[1], NULL);
-    RedisSearchCtx *sctx = NewSearchCtxC(ctx, indexname, true);
-    if (!sctx) {
-        QueryError_SetWithUserDataFmt(&status, QUERY_ERROR_CODE_NO_INDEX, "No such index", " %s", indexname);
-        // return QueryError_ReplyAndClear(ctx, &status);
-        DistHybridCleanups(ctx, cmdCtx, NULL, NULL, NULL, reply, &status);
-        return;
-    }
-
 #ifdef ENABLE_ASSERT
     SyncPoint_Wait(SYNC_POINT_BEFORE_DIST_HYBRID_PROMOTE);
 #endif
 
-    // Check if the index still exists, and promote the ref accordingly
+    // Check if the index still exists, and promote the ref accordingly.
+    // This thread does not hold the GIL, so it must not look the index up by name: that reads
+    // (and may rehash) the global index dictionary concurrently with the main thread.
     StrongRef strong_ref = IndexSpecRef_Promote(ConcurrentCmdCtx_GetWeakRef(cmdCtx));
     IndexSpec *sp = StrongRef_Get(strong_ref);
     if (!sp) {
-        SearchCtx_Free(sctx);
         QueryError_SetCode(&status, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
         DistHybridCleanups(ctx, cmdCtx, sp, &strong_ref, NULL, reply, &status);
         return;
     }
+    RedisSearchCtx *sctx = rm_new(RedisSearchCtx);
+    *sctx = SEARCH_CTX_STATIC(ctx, sp);
 
     HybridRequest *hreq = MakeDefaultHybridRequest(sctx);
 
@@ -943,22 +936,16 @@ void DEBUG_RSExecDistHybrid(RedisModuleCtx *ctx, RedisModuleString **argv, int a
     // Strip debug params from argc for parsing
     int stripped_argc = argc - (int)debugParams.debug_params_count - 2;
 
-    const char *indexname = RedisModule_StringPtrLen(argv[1], NULL);
-    RedisSearchCtx *sctx = NewSearchCtxC(ctx, indexname, true);
-    if (!sctx) {
-        QueryError_SetWithUserDataFmt(&status, QUERY_ERROR_CODE_NO_INDEX, "Index not found", ": %s", indexname);
-        DistHybridCleanups(ctx, cmdCtx, NULL, NULL, NULL, reply, &status);
-        return;
-    }
-
+    // No GIL here: use the promoted ref, never a by-name lookup (see RSExecDistHybrid).
     StrongRef strong_ref = IndexSpecRef_Promote(ConcurrentCmdCtx_GetWeakRef(cmdCtx));
     IndexSpec *sp = StrongRef_Get(strong_ref);
     if (!sp) {
-        SearchCtx_Free(sctx);
         QueryError_SetCode(&status, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
         DistHybridCleanups(ctx, cmdCtx, sp, &strong_ref, NULL, reply, &status);
         return;
     }
+    RedisSearchCtx *sctx = rm_new(RedisSearchCtx);
+    *sctx = SEARCH_CTX_STATIC(ctx, sp);
 
     HybridRequest *hreq = MakeDefaultHybridRequest(sctx);
 

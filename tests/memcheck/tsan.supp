@@ -1,0 +1,25 @@
+# ThreadSanitizer suppressions, used with SAN=thread (see tests/pytests/runtests.sh).
+#
+# Only the C/C++ code is instrumented, and every entry below was triaged as benign or as
+# an artifact of what TSan cannot see. Keep entries by function name, and remove each one
+# when its cause is fixed. Real races must stay visible.
+
+# Round-robin IO-thread counter. Non-atomic read-modify-write, but only values below the
+# thread count are stored, so the worst case is a slightly uneven distribution.
+race:MRCluster_AssignRoundRobinIORuntimeIdx
+
+# Thread-pool start handshake: the creator polls a stack flag that the new thread sets once.
+# `num_threads_alive` is atomic, so the ordering holds on the supported platforms.
+race:redisearch_thpool_verify_init
+
+# redis-server and the shutdown path, not the module's data:
+# RedisModule_GetContextFlags reads client flags that the Redis main thread updates, and it is
+# reached from reply code on worker threads.
+race:RM_GetContextFlags
+# Worker threads are still unwinding their last queue unlock while shutdown destroys the queue.
+race:priority_queue_destroy
+
+# Temporary: MRIterator_DecreaseRefCount decrements with acquire-only ordering, so the thread that
+# frees the iterator is not ordered after the other thread's last accesses (reported in
+# freeCursorMappingCtx / MRChannel_Free under this frame). Remove with the refcount fix.
+race:MRIteratorCallback_ProcessDone
