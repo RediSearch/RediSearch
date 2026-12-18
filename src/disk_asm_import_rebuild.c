@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "asm_state_machine.h"
+#include "disk_asm_replica_wait.h"
 #include "doc_id_meta.h"
 #include "doc_types.h"
 #include "indexes.h"
@@ -29,7 +30,9 @@ typedef enum {
   DISK_ASM_IMPORT_AWAITING_OVERLAY_END,
   // The sweep is queued or running, and owns the DiskASMImport until its finish.
   DISK_ASM_IMPORT_SCANNING,
-  // The slots are rebuilt and the gate released.
+  // The master rebuilt the slots and waits for every replica to rebuild them too, holding the gate.
+  DISK_ASM_IMPORT_AWAITING_REPLICAS,
+  // The slots are rebuilt, and on the master the gate released.
   DISK_ASM_IMPORT_REBUILT,
   // The rebuild cannot complete: the attempt is aborted, and the gate is kept so it cannot
   // complete meanwhile.
@@ -45,6 +48,8 @@ static const char *phaseName(DiskASMImportPhase phase) {
       return "awaiting_overlay_end";
     case DISK_ASM_IMPORT_SCANNING:
       return "scanning";
+    case DISK_ASM_IMPORT_AWAITING_REPLICAS:
+      return "awaiting_replicas";
     case DISK_ASM_IMPORT_REBUILT:
       return "rebuilt";
     case DISK_ASM_IMPORT_REBUILD_FAILED:
@@ -61,6 +66,8 @@ typedef struct {
   char taskId[128];
   bool gateHeld;
   bool abortRequested;
+  // The master's wait for its replicas, once it settled.
+  DiskASMReplicaWaitStats replicaWait;
   size_t keysScanned;
   size_t keysIndexed;
   // A static string, or NULL.
@@ -83,6 +90,11 @@ typedef struct {
   // The attempt ended while the sweep ran: the sweep stops and frees the import. Read by the sweep
   // without the GIL.
   bool ended;
+  // A replica follows its master's attempt: the master holds the gate, and aborts the attempt when
+  // a replica reports a failed rebuild.
+  bool replica;
+  // Set in DISK_ASM_IMPORT_AWAITING_REPLICAS.
+  DiskASMReplicaWait *replicaWait;
 } DiskASMImport;
 
 // Flex runs at most one ASM task per node, and ends an attempt before retrying it. An ended
@@ -92,6 +104,7 @@ static DiskASMImport *activeImport = NULL;
 static DiskASMImportStats lastEnded;
 static DiskASMImportPhase lastEndedPhase;
 static bool anyEnded = false;
+static bool lastEndedOnReplica = false;
 // Set by FT.DEBUG ASM_IMPORT_FAIL_REBUILD.
 static bool failNextRebuild = false;
 
@@ -139,6 +152,13 @@ static void abortAttempt(DiskASMImport *imp, const char *error) {
 static void fail(DiskASMImport *imp, const char *error) {
   imp->phase = DISK_ASM_IMPORT_REBUILD_FAILED;
   imp->stats.lastError = error;
+  if (imp->replica) {
+    // The master learns it from _FT.ASM_REBUILD_STATUS, and aborts the attempt.
+    RedisModule_Log(RSDummyContext, "warning",
+                    "ASM import %s: search cannot rebuild the imported slots: %s", imp->taskId,
+                    error);
+    return;
+  }
   RedisModule_Log(RSDummyContext, "warning",
                   "ASM import %s: search cannot rebuild the imported slots, aborting it: %s",
                   imp->taskId, error);
@@ -151,8 +171,13 @@ static void detach(DiskASMImportPhase endPhase) {
   activeImport = NULL;
   lastEnded = imp->stats;
   lastEndedPhase = endPhase;
+  lastEndedOnReplica = imp->replica;
   lastEnded.gateHeld = false;
   anyEnded = true;
+  if (imp->replicaWait) {
+    DiskASMReplicaWait_Cancel(imp->replicaWait);
+    imp->replicaWait = NULL;
+  }
   if (imp->phase == DISK_ASM_IMPORT_SCANNING) {
     __atomic_store_n(&imp->ended, true, __ATOMIC_RELAXED);
   } else {
@@ -223,6 +248,9 @@ static bool importOnKey(AsyncScanJob *job, RedisModuleCtx *ctx, RedisModuleKey *
   return true;
 }
 
+static void onReplicaWaitEnded(DiskASMReplicaWaitOutcome outcome,
+                               const DiskASMReplicaWaitStats *stats, void *privdata);
+
 static void importFinish(AsyncScanJob *job, RedisModuleCtx *ctx, const AsyncScanEnd *end) {
   DiskASMImport *imp = (DiskASMImport *)job;
   RS_ASSERT(imp->phase == DISK_ASM_IMPORT_SCANNING);
@@ -254,11 +282,32 @@ static void importFinish(AsyncScanJob *job, RedisModuleCtx *ctx, const AsyncScan
   // Leave the window first: the gate release lets the live tail in, whose writes must be indexed
   // and whose deletes must find the docIds the sweep wrote.
   ASM_StateMachine_FinishImportRebuild(imp->slots);
-  imp->phase = DISK_ASM_IMPORT_REBUILT;
-  imp->stats.gateHeld = false;
   RedisModule_Log(ctx, "notice",
                   "ASM import %s: rebuilt the imported slots (scanned=%zu, indexed=%zu)",
                   imp->taskId, imp->stats.keysScanned, imp->stats.keysIndexed);
+  if (imp->replica) {
+    imp->phase = DISK_ASM_IMPORT_REBUILT;
+    return;
+  }
+  imp->phase = DISK_ASM_IMPORT_AWAITING_REPLICAS;
+  imp->replicaWait = DiskASMReplicaWait_Start(imp->taskId, onReplicaWaitEnded, imp);
+}
+
+static void onReplicaWaitEnded(DiskASMReplicaWaitOutcome outcome,
+                               const DiskASMReplicaWaitStats *stats, void *privdata) {
+  DiskASMImport *imp = privdata;
+  RedisModuleCtx *ctx = RSDummyContext;
+  RS_ASSERT(imp == activeImport && imp->phase == DISK_ASM_IMPORT_AWAITING_REPLICAS);
+  imp->replicaWait = NULL;
+  imp->stats.replicaWait = *stats;
+  if (outcome == DISK_ASM_REPLICA_FAILED) {
+    fail(imp, "a replica cannot rebuild the imported slots");
+    return;
+  }
+  imp->phase = DISK_ASM_IMPORT_REBUILT;
+  imp->stats.gateHeld = false;
+  RedisModule_Log(ctx, "notice", "ASM import %s: every replica rebuilt the slots, releasing the gate",
+                  imp->taskId);
   if (RedisModule_ClusterReleaseImportGate(ctx, imp->taskId) != REDISMODULE_OK) {
     // ENOENT: the attempt is gone, and its IMPORT_FAILED ends this import.
     imp->stats.lastError = "releasing the import gate failed";
@@ -293,7 +342,12 @@ void DiskASM_ImportRebuild_OnBaseReady(RedisModuleCtx *ctx,
       .onKey = importOnKey,
       .finish = importFinish,
   };
+  imp->replica = RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_SLAVE;
   activeImport = imp;
+  if (imp->replica) {
+    RedisModule_Log(ctx, "notice", "ASM import %s: following the master's import", imp->taskId);
+    return;
+  }
 
   // Every refusal is a misuse: base-ready is where the gate is taken, for a live SST attempt.
   int rc = RedisModule_ClusterAcquireImportGate(ctx, imp->taskId);
@@ -329,7 +383,13 @@ bool DiskASM_ImportRebuild_OnImportEnded(bool completed) {
   // Only an SST import creates a DiskASMImport: a logical import, or one that failed before its
   // base was ready, ends with none.
   if (!activeImport) return false;
-  if (completed) {
+  if (completed && activeImport->replica && activeImport->phase != DISK_ASM_IMPORT_REBUILT) {
+    // The master waited for every replica it could reach; this one missed the hold and gets the
+    // tail behind its stages from one backlog. Its documents in the slots cannot be trusted.
+    activeImport->stats.lastError = "the import completed before this replica rebuilt its slots";
+    RedisModule_Log(RSDummyContext, "warning", "ASM import %s: %s", activeImport->taskId,
+                    activeImport->stats.lastError);
+  } else if (completed) {
     // The gate is held until the rebuild completed, and Flex completes no import before.
     RS_LOG_ASSERT(activeImport->phase == DISK_ASM_IMPORT_REBUILT,
                   "ASM import: completed before search rebuilt its slots");
@@ -368,6 +428,8 @@ void DiskASM_ImportRebuild_FailNextRebuildForTests(void) {
 
 void DiskASM_ImportRebuild_AddInfo(RedisModuleInfoCtx *ctx) {
   RedisModule_InfoAddFieldULongLong(ctx, "disk_asm_imports_active", activeImport != NULL);
+  RedisModule_InfoAddFieldULongLong(ctx, "disk_asm_import_on_replica",
+                                    activeImport ? activeImport->replica : lastEndedOnReplica);
   const DiskASMImportStats *stats = NULL;
   const char *phase = "none";
   if (activeImport) {
@@ -388,4 +450,55 @@ void DiskASM_ImportRebuild_AddInfo(RedisModuleInfoCtx *ctx) {
                                     stats ? stats->keysIndexed : 0);
   RedisModule_InfoAddFieldCString(ctx, "disk_asm_import_last_error",
                                   stats && stats->lastError ? stats->lastError : "none");
+  const DiskASMReplicaWaitStats *wait = NULL;
+  if (activeImport && activeImport->replicaWait) {
+    wait = DiskASMReplicaWait_Stats(activeImport->replicaWait);
+  } else if (stats) {
+    wait = &stats->replicaWait;
+  }
+  RedisModule_InfoAddFieldULongLong(ctx, "disk_asm_import_replica_wait_rounds",
+                                    wait ? wait->rounds : 0);
+  RedisModule_InfoAddFieldULongLong(ctx, "disk_asm_import_replica_wait_replicas",
+                                    wait ? wait->replicas : 0);
+  RedisModule_InfoAddFieldULongLong(ctx, "disk_asm_import_replica_wait_done",
+                                    wait ? wait->done : 0);
+}
+
+//---------------------------------------------------------------------------------------------
+// _FT.ASM_REBUILD_STATUS
+
+static const char *rebuildStatus(RedisModuleCtx *ctx, const char *taskId) {
+  // Done only while in sync with the master: a replica that full-syncs, or lost its link, may
+  // still have to rebuild the slots.
+  int flags = RedisModule_GetContextFlags(ctx);
+  if (!(flags & REDISMODULE_CTX_FLAGS_SLAVE) || !(flags & REDISMODULE_CTX_FLAGS_REPLICA_IS_ONLINE) ||
+      (flags & REDISMODULE_CTX_FLAGS_LOADING)) {
+    return "pending";
+  }
+  if (activeImport && !strcmp(activeImport->taskId, taskId)) {
+    switch (activeImport->phase) {
+      case DISK_ASM_IMPORT_REBUILT:
+        return "done";
+      case DISK_ASM_IMPORT_REBUILD_FAILED:
+        return "failed";
+      default:
+        return "pending";
+    }
+  }
+  // The master releases the gate before the attempt completes, so the completion may already
+  // have reached this replica.
+  if (!activeImport && anyEnded && lastEndedPhase == DISK_ASM_IMPORT_COMPLETED &&
+      !strcmp(lastEnded.taskId, taskId)) {
+    return "done";
+  }
+  return "pending";
+}
+
+int DiskASM_ImportRebuild_StatusCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+  if (argc != 2) return RedisModule_WrongArity(ctx);
+  const char *taskId = RedisModule_StringPtrLen(argv[1], NULL);
+  RedisModule_ReplyWithArray(ctx, 2);
+  RedisModule_ReplyWithStringBuffer(ctx, RedisModule_GetMyClusterID(), REDISMODULE_NODE_ID_LEN);
+  RedisModule_ReplyWithCString(ctx, rebuildStatus(ctx, taskId));
+  return REDISMODULE_OK;
 }
