@@ -53,7 +53,6 @@ static int MRConn_SendAuth(MRConn *conn);
 
 #define RECONNECT_MS_DELAY 250
 #define REAUTH_MS_DELAY 1000
-#define INTERNALAUTH_USERNAME "internal connection"
 #define UNUSED(x) (void)(x)
 
 #define CONN_LOG(conn, fmt, ...)                                                      \

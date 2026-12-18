@@ -25,28 +25,24 @@ extern "C" {
  * The keys of an SST import arrive with the DocIdMeta of the source: their docIds
  * name the source's documents, and here they may name unrelated local ones. The RAM
  * overlay then replaces the stale SST copy of every key the source changed since its
- * last flush. For a key in the window:
+ * last flush, and search rebuilds the imported slots in a single scan after it. For a
+ * key in the window:
  *
- * - keyspace notifications are ignored: the rebuild that follows the overlay indexes
- *   the imported keys from their final values;
+ * - keyspace notifications are ignored: the rebuild is the only indexer of the
+ *   imported keys and sees their final values;
  * - the DocIdMeta unlink callback deletes no document by docId.
  *
- * The window opens when the overlay starts and closes when it ends, where the slots
- * become rebuilding slots (below). A failed import's slots enter it again until Flex
- * trims them.
+ * The window opens when the overlay starts and must stay open until the rebuild has
+ * indexed the slots, since the keys keep the source's docIds until then. It closes
+ * right before search releases the import gate, so the source's later writes that the
+ * gate held back are indexed normally, and whenever the import ends.
  *
- * Rebuilding slots carry the tag of the import search is rebuilding them for
- * (disk_asm_import_rebuild.h). DocIdMeta that search writes in such a slot carries that
- * tag, and DocIdMeta that does not is the source's: doc_id_meta.c treats it as absent.
- * So the rebuild and the writes that reach the slots while it runs, such as the live
- * tail on a replica, index each key exactly once, in either order.
- *
- * Both are driven by the ASM state machine (asm_state_machine.h) and the import rebuild,
+ * The window is driven by the ASM state machine (asm_state_machine.h), which opens it
  * only when search runs on disk.
  *
- * Every function, and every read of the counters below, must run on the main thread or
- * under the GIL: the stage events, keyspace notifications and the DocIdMeta callbacks all
- * do, so the state is not atomic. A reader off the GIL would need atomics.
+ * Every function, and every read of DiskASM_ImportWindow_numSlots_g, must run on the main
+ * thread or under the GIL: the stage events, keyspace notifications and the DocIdMeta
+ * unlink all do, so the state is not atomic. A reader off the GIL would need atomics.
  */
 
 // Number of slots in the window, exposed only for the inline fast path below.
@@ -81,30 +77,6 @@ bool DiskASM_IsAnyRangeSlotBeingImported(const RedisModuleSlotRangeArray *slots)
 static inline bool DiskASM_IsAnySlotBeingImported(const RedisModuleSlotRangeArray *slots) {
   return DiskASM_ImportWindow_numSlots_g != 0 && slots &&
          DiskASM_IsAnyRangeSlotBeingImported(slots);
-}
-
-// Number of rebuilding slots, exposed only for the inline fast path below.
-extern uint32_t DiskASM_RebuildSlots_numSlots_g;
-
-// `slots` are rebuilt for the import tagged `tag`, which is never 0, in place of any rebuild that
-// shares a slot with them.
-void DiskASM_RebuildSlots_Set(const RedisModuleSlotRangeArray *slots, uint64_t tag);
-
-// Every rebuild that shares a slot with `slots` stops: its slots are no longer rebuilt.
-void DiskASM_RebuildSlots_Clear(const RedisModuleSlotRangeArray *slots);
-
-// No slot is rebuilt.
-void DiskASM_RebuildSlots_Reset(void);
-
-// The tag `slot` is rebuilt for, or 0 when it is not rebuilt.
-uint64_t DiskASM_RebuildTagOfSlot(unsigned int slot);
-
-// The out-of-line part of DiskASM_RebuildTagOfKey.
-uint64_t DiskASM_RebuildTagOfKeySlot(const RedisModuleString *key);
-
-// The tag `key`'s slot is rebuilt for, or 0 when it is not rebuilt. `key` may be NULL.
-static inline uint64_t DiskASM_RebuildTagOfKey(const RedisModuleString *key) {
-  return DiskASM_RebuildSlots_numSlots_g != 0 && key ? DiskASM_RebuildTagOfKeySlot(key) : 0;
 }
 
 #ifdef __cplusplus
