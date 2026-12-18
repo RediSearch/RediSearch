@@ -647,15 +647,10 @@ static bool MRConn_UsesTLS(const MRConn *conn) {
   RS_ABORT("Unknown MREndpointTLS");
 }
 
-/* If TLS is configured for the cluster, build an SSL context and bind it to
- * the given hiredis async context. Returns REDIS_OK on success (including
- * "TLS not configured", which is a no-op) and REDIS_ERR on any setup failure;
- * a warning is logged on failure. The caller owns the ac on failure. */
-static int MRConn_InitTLS(MRConn *conn) {
-  if (!MRConn_UsesTLS(conn)) {
-    return REDIS_OK;
-  }
-
+/* Binds an SSL object built from the server's TLS config to `c` and runs the handshake. On failure
+ * `*error` is set, or left NULL when the TLS files are not configured. */
+static int MRConn_BindTLS(redisContext *c, const char **error) {
+  *error = NULL;
   RedisModuleString *client_cert = NULL, *client_key = NULL, *ca_cert = NULL, *key_file_pass = NULL;
   if (checkTLS(&client_key, &client_cert, &ca_cert, &key_file_pass) == REDIS_ERR) {
     return REDIS_ERR;
@@ -670,29 +665,48 @@ static int MRConn_InitTLS(MRConn *conn) {
   if (key_file_pass) RedisModule_FreeString(RSDummyContext, key_file_pass);
 
   if (ssl_context == NULL || ssl_error != 0) {
-    CONN_LOG_WARNING(conn, "Error on ssl context creation: %s",
-                     ssl_error != 0 ? redisSSLContextGetError(ssl_error) : "Unknown error");
+    *error = ssl_error != 0 ? redisSSLContextGetError(ssl_error) : "Unknown error";
     if (ssl_context) SSL_CTX_free(ssl_context);
     return REDIS_ERR;
   }
 
   SSL *ssl = SSL_new(ssl_context);
   if (!ssl) {
-    CONN_LOG_WARNING(conn, "Error creating SSL object");
+    *error = "Error creating SSL object";
     SSL_CTX_free(ssl_context);
     return REDIS_ERR;
   }
 
-  redisContext *c = &conn->conn->c;
   int rc = redisInitiateSSL(c, ssl);
   SSL_CTX_free(ssl_context);
   if (rc != REDIS_OK) {
-    CONN_LOG_WARNING(conn, "Error on tls auth, %s.", c->err ? c->errstr : "Unknown error");
+    *error = c->err ? c->errstr : "Unknown error";
     SSL_free(ssl);
     return REDIS_ERR;
   }
 
   return REDIS_OK;
+}
+
+/* If TLS is configured for the cluster, build an SSL context and bind it to
+ * the given hiredis async context. Returns REDIS_OK on success (including
+ * "TLS not configured", which is a no-op) and REDIS_ERR on any setup failure;
+ * a warning is logged on failure. The caller owns the ac on failure. */
+static int MRConn_InitTLS(MRConn *conn) {
+  if (!MRConn_UsesTLS(conn)) {
+    return REDIS_OK;
+  }
+  const char *error;
+  if (MRConn_BindTLS(&conn->conn->c, &error) != REDIS_OK) {
+    if (error) CONN_LOG_WARNING(conn, "Error on tls setup: %s", error);
+    return REDIS_ERR;
+  }
+  return REDIS_OK;
+}
+
+int MRConn_InitSyncTLS(redisContext *c) {
+  const char *error;
+  return MRConn_BindTLS(c, &error);
 }
 
 /* hiredis async connect callback.
