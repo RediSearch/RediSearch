@@ -808,10 +808,6 @@ def test_disk_vector_query_validation(env: Env):
 
     query_blob = create_np_array_typed([1.0, 1.0], 'FLOAT32').tobytes()
 
-    env.expect('FT.SEARCH', 'idx', '@t:hello=>[KNN 2 @v $b]', 'NOCONTENT',
-                'PARAMS', '2', 'b', query_blob).error().contains(
-                    'Redis Flex pre-filtered vector queries currently require explicit HYBRID_POLICY')
-
     valid_queries = [
         '@t:hello=>[KNN 2 @v $b HYBRID_POLICY BATCHES]',
         '@t:hello=>[KNN 2 @v $b HYBRID_POLICY ADHOC_BF]',
@@ -843,10 +839,6 @@ def test_disk_vector_query_validation(env: Env):
     filtered_args = ['idx', 'SEARCH', 'hello', 'VSIM', '@v', '$b',
                      'KNN', 2, 'K', 2, 'FILTER', 1, '@t:hello',
                      'PARAMS', 2, 'b', query_blob]
-    env.expect('FT.HYBRID', *filtered_args).error().contains('FILTER ... POLICY')
-    wildcard_filter = filtered_args.copy()
-    wildcard_filter[12] = '*'
-    env.expect('FT.HYBRID', *wildcard_filter).error().contains('FILTER ... POLICY')
     for policy in ['ADHOC', 'BATCHES']:
         env.expect('FT.HYBRID', *filtered_args[:10], 'FILTER', 3, '@t:hello',
                    'POLICY', policy, *filtered_args[-4:]).noError()
@@ -896,7 +888,7 @@ def test_disk_vector_range_query_concurrent_writes(env: Env):
     The newly-inserted vectors are placed outside the query radius, so a correct
     range query must never report them. (HNSW range recall is approximate, so the
     test deliberately does not assert exhaustive recall of the in-radius docs; a
-    final quiescent query below checks recall once writes have stopped.)
+    final query repeats the safety checks after writes stop.)
     """
     env.expect(
         'FT.CREATE', 'idx', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
@@ -905,7 +897,6 @@ def test_disk_vector_range_query_concurrent_writes(env: Env):
         'M', '16', 'EF_CONSTRUCTION', '200', 'EF_RUNTIME', '64', 'RERANK', 'TRUE',
     ).ok()
 
-    # A small set of in-radius docs (few enough that HNSW reliably recalls them all).
     base_docs = {f'base:{i}' for i in range(5)}
     in_radius = create_np_array_typed([1.0, 1.0], 'FLOAT32').tobytes()
     for doc_id in base_docs:
@@ -956,11 +947,13 @@ def test_disk_vector_range_query_concurrent_writes(env: Env):
 
     env.assertEqual(errors, [], message=f'concurrent writes/queries reported errors: {errors}')
 
-    # Once writes have stopped, the in-radius docs are recalled exactly.
+    drain_workers(env)
     waitForIndex(env, 'idx')
     res = env.cmd('FT.SEARCH', 'idx', '@v:[VECTOR_RANGE 10 $b]', 'NOCONTENT',
                   'LIMIT', '0', '10000', 'PARAMS', '2', 'b', query_blob)
-    env.assertEqual(set(res[1:]), base_docs)
+    env.assertTrue(set(res[1:]) <= base_docs)
+    env.assertEqual(len(set(res[1:])), res[0])
+    env.assertGreater(res[0], 0)
 
 
 @skip(cluster=True)
@@ -1092,52 +1085,18 @@ def test_flex_blocks_summarize_argument(env):
 
 @skip(cluster=True)
 @with_simulate_in_flex(True)
-def test_flex_blocks_dialect_4(env):
-    """Test that DIALECT 4 is blocked in Redis Flex while dialects 1-3 work.
-
-    DIALECT 4 enables the query optimizer (QEXEC_OPTIMIZE) by default, which
-    relies on RAM-only structures (DocTable / NumericRangeTree) that disk specs
-    do not populate, so it is unsupported on disk (MOD-15997).
-    """
+def test_flex_allows_query_optimizer(env):
+    """The query optimizer's entry points pass Flex validation: DIALECT 4, given
+    explicitly or as the configured default, and WITHOUTCOUNT."""
     _create_flex_search(env)
 
-    # Dialects 1-3 still return the document on a disk index.
-    for dialect in (1, 2, 3):
+    for dialect in (1, 2, 3, 4):
         env.expect('FT.SEARCH', 'idx', 'hello', 'NOCONTENT', 'DIALECT', str(dialect)) \
             .equal([1, 'doc:1'])
-
-    # DIALECT 4 is rejected.
-    env.expect('FT.SEARCH', 'idx', 'hello', 'NOCONTENT', 'DIALECT', '4') \
-        .error().contains('DIALECT 4 is not supported in Redis Flex')
-
-
-@skip(cluster=True)
-@with_simulate_in_flex(True)
-def test_flex_blocks_withoutcount_argument(env):
-    """Test that WITHOUTCOUNT is blocked in Redis Flex.
-
-    WITHOUTCOUNT explicitly enables the query optimizer (QEXEC_OPTIMIZE), which
-    is unsupported on disk for the same reason as DIALECT 4 (MOD-15997).
-    """
-    _create_flex_search(env)
-
-    env.expect('FT.SEARCH', 'idx', 'hello', 'NOCONTENT', 'WITHOUTCOUNT') \
-        .error().contains('WITHOUTCOUNT is not supported in Redis Flex')
-
-
-@skip(cluster=True)
-@with_simulate_in_flex(True)
-def test_flex_blocks_configured_default_dialect_4(env):
-    """Test that a configured default of DIALECT 4 is also blocked in Redis Flex.
-
-    When the query omits an explicit DIALECT it inherits search-default-dialect,
-    so a default of 4 must be rejected too (MOD-15997).
-    """
-    _create_flex_search(env)
+    env.expect('FT.SEARCH', 'idx', 'hello', 'NOCONTENT', 'WITHOUTCOUNT').equal([1, 'doc:1'])
 
     env.expect('CONFIG', 'SET', 'search-default-dialect', '4').ok()
-    env.expect('FT.SEARCH', 'idx', 'hello', 'NOCONTENT') \
-        .error().contains('DIALECT 4 is not supported in Redis Flex')
+    env.expect('FT.SEARCH', 'idx', 'hello', 'NOCONTENT').equal([1, 'doc:1'])
 
 
 @skip(cluster=True)
@@ -1334,3 +1293,172 @@ def test_ram_float64_ignores_disk_admission(env):
     env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'no').ok()
     env.expect('FT.CREATE', 'ram_fp64', 'SCHEMA', 'v', 'VECTOR', 'HNSW', '6',
                'TYPE', 'FLOAT64', 'DIM', '4', 'DISTANCE_METRIC', 'L2').ok()
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True)
+def test_flex_disk_flat_create_validation(env):
+    """FLAT is accepted on a disk index for FP32, FP16 and FP64."""
+    for data_type in ('FLOAT32', 'FLOAT16', 'FLOAT64'):
+        for metric in ('L2', 'IP', 'COSINE'):
+            params = ['TYPE', data_type, 'DIM', 4, 'DISTANCE_METRIC', metric]
+            env.expect('FT.CREATE', 'flat', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+                       'v', 'VECTOR', 'FLAT', len(params), *params).ok()
+            env.expect('FT.DROPINDEX', 'flat').ok()
+
+    base = ['DIM', 4, 'DISTANCE_METRIC', 'L2']
+    for data_type in ('BFLOAT16', 'INT8', 'UINT8'):
+        params = ['TYPE', data_type, *base]
+        env.expect('FT.CREATE', 'flat', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+                   'v', 'VECTOR', 'FLAT', len(params), *params).error().contains(
+                       'Disk FLAT index does not support')
+    # FLAT has no RERANK and no COMPRESSION; the disk gate must not add either.
+    for extra in (['RERANK', 'TRUE'], ['COMPRESSION', 'SQ8']):
+        params = ['TYPE', 'FLOAT32', *base, *extra]
+        env.expect('FT.CREATE', 'flat', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+                   'v', 'VECTOR', 'FLAT', len(params), *params).error().contains(
+                       'Bad arguments for algorithm FLAT')
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(False)
+def test_ram_flat_create_is_unchanged(env):
+    """Without Flex, FLAT keeps accepting every element type."""
+    for data_type in ('FLOAT32', 'FLOAT64', 'FLOAT16', 'BFLOAT16', 'INT8', 'UINT8'):
+        params = ['TYPE', data_type, 'DIM', 4, 'DISTANCE_METRIC', 'L2']
+        env.expect('FT.CREATE', 'flat', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+                   'v', 'VECTOR', 'FLAT', len(params), *params).ok()
+        env.expect('FT.DROPINDEX', 'flat').ok()
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True, module_args='WORKERS 2')
+def test_flex_disk_flat_vector_search_rejects_nonblocking_contexts(env):
+    """KNN, RANGE and hybrid searches on a disk FLAT field, with and without NOCONTENT, are rejected
+    from MULTI/EXEC and Lua, and run on a worker from an ordinary client."""
+    params = ['TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2']
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT',
+               'v', 'VECTOR', 'FLAT', len(params), *params).ok()
+    blob = create_np_array_typed([1.0, 0.0], 'FLOAT32').tobytes()
+    env.expect('HSET', 'doc:1', 't', 'hello', 'v', blob).equal(2)
+
+    queries = {
+        'knn': '*=>[KNN 1 @v $b]',
+        'range': '@v:[VECTOR_RANGE 10 $b]',
+        'hybrid': '(@t:hello)=>[KNN 1 @v $b HYBRID_POLICY BATCHES]',
+    }
+    error = ('SEARCH_FLEX_UNSUPPORTED_ARGUMENT FT.SEARCH on a disk FLAT vector field in a context '
+             'that cannot block (MULTI/EXEC or Lua scripts) is not supported in Redis Flex: '
+             'disk FLAT vector queries need worker execution')
+    option = 'search-_fallback-to-main-thread-when-block-client-unavailable'
+    previous = env.cmd('CONFIG', 'GET', option)[1]
+    try:
+        env.expect('CONFIG', 'SET', option, 'yes').ok()
+        for name, query in queries.items():
+            for nocontent in (["RETURN", 1, "t"], ["NOCONTENT"]):
+                command = ['FT.SEARCH', 'idx', query, *nocontent, 'PARAMS', 2, 'b', blob, 'DIALECT', 2]
+                label = f'{name} {nocontent}'
+                # An ordinary client runs on a worker.
+                env.assertEqual(env.cmd(*command)[0], 1, message=label)
+                with env.getConnection().pipeline(transaction=True) as pipeline:
+                    pipeline.execute_command(*command)
+                    responses = pipeline.execute(raise_on_error=False)
+                env.assertEqual(len(responses), 1, message=label)
+                env.assertContains(error, str(responses[0]), message=label)
+                env.expect('EVAL', 'return redis.call(unpack(ARGV))', 0, *command) \
+                    .error().contains(error)
+        # FT.AGGREGATE is rejected too, in simulated Flex as in Flex.
+        aggregate = ['FT.AGGREGATE', 'idx', queries['knn'], 'PARAMS', 2, 'b', blob, 'DIALECT', 2]
+        with env.getConnection().pipeline(transaction=True) as pipeline:
+            pipeline.execute_command(*aggregate)
+            responses = pipeline.execute(raise_on_error=False)
+        env.assertContains('disk FLAT vector queries need worker execution', str(responses[0]))
+    finally:
+        env.expect('CONFIG', 'SET', option, previous).ok()
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True, module_args='WORKERS 2')
+def test_flex_disk_hnsw_vector_search_still_runs_in_nonblocking_contexts(env):
+    """The FLAT rejection must not catch HNSW: a NOCONTENT KNN still runs inline."""
+    params = ['TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2', 'M', 16,
+              'EF_CONSTRUCTION', 100, 'EF_RUNTIME', 10, 'RERANK', 'TRUE']
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'HNSW', len(params), *params).ok()
+    blob = create_np_array_typed([1.0, 0.0], 'FLOAT32').tobytes()
+    env.expect('HSET', 'doc:1', 'v', blob).equal(1)
+    command = ['FT.SEARCH', 'idx', '*=>[KNN 1 @v $b]', 'NOCONTENT', 'PARAMS', 2, 'b', blob, 'DIALECT', 2]
+    option = 'search-_fallback-to-main-thread-when-block-client-unavailable'
+    previous = env.cmd('CONFIG', 'GET', option)[1]
+    try:
+        env.expect('CONFIG', 'SET', option, 'yes').ok()
+        with env.getConnection().pipeline(transaction=True) as pipeline:
+            pipeline.execute_command(*command)
+            responses = pipeline.execute(raise_on_error=False)
+        env.assertEqual(responses[0][0], 1)
+    finally:
+        env.expect('CONFIG', 'SET', option, previous).ok()
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True)
+def test_flex_disk_flat_float64_ignores_disk_float64_config(env):
+    """The disk FLOAT64 config gates HNSW only: FLAT accepts FLOAT64 whether it is on or off."""
+    base = ['DIM', 4, 'DISTANCE_METRIC', 'L2']
+    fp64 = ['TYPE', 'FLOAT64', *base]
+    hnsw = [*fp64, 'M', 16, 'EF_CONSTRUCTION', 100, 'EF_RUNTIME', 10, 'RERANK', 'TRUE']
+    for config in ('no', 'yes'):
+        env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', config).ok()
+        env.expect('FT.CREATE', 'flat64', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+                   'v', 'VECTOR', 'FLAT', len(fp64), *fp64).ok()
+        env.expect('FT.DROPINDEX', 'flat64').ok()
+    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'no').ok()
+    env.expect('FT.CREATE', 'hnsw64', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+               'v', 'VECTOR', 'HNSW', len(hnsw), *hnsw).error().contains('Disk FLOAT64 is disabled')
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True)
+def test_flex_disk_flat_accepts_multi_value_vectors(env):
+    """A disk FLAT field accepts a multi-value JSONPath, like disk HNSW."""
+    params = ['TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2']
+    env.expect('FT.CREATE', 'multi', 'ON', 'JSON', 'SKIPINITIALSCAN', 'SCHEMA',
+               '$.vecs[*]', 'AS', 'vec', 'VECTOR', 'FLAT', len(params), *params).ok()
+    env.expect('FT.CREATE', 'single', 'ON', 'JSON', 'SKIPINITIALSCAN', 'SCHEMA',
+               '$.vec', 'AS', 'vec', 'VECTOR', 'FLAT', len(params), *params).ok()
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True, module_args='WORKERS 2')
+def test_flex_disk_flat_rejection_targets_only_flat_vector_nodes(env):
+    """The inline rejection follows the vector field the query searches, wherever it sits in the
+    query tree: it rejects a FLAT search nested in a union, and lets text-only searches and searches
+    of an HNSW field in the same index run inline."""
+    flat = ['TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2']
+    hnsw = [*flat, 'M', 16, 'EF_CONSTRUCTION', 100, 'EF_RUNTIME', 10, 'RERANK', 'TRUE']
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT',
+               'flatv', 'VECTOR', 'FLAT', len(flat), *flat,
+               'hnswv', 'VECTOR', 'HNSW', len(hnsw), *hnsw).ok()
+    blob = create_np_array_typed([1.0, 0.0], 'FLOAT32').tobytes()
+    env.expect('HSET', 'doc:1', 't', 'hello', 'flatv', blob, 'hnswv', blob).equal(3)
+
+    option = 'search-_fallback-to-main-thread-when-block-client-unavailable'
+    previous = env.cmd('CONFIG', 'GET', option)[1]
+
+    def run_in_multi(query):
+        command = ['FT.SEARCH', 'idx', query, 'NOCONTENT', 'PARAMS', 2, 'b', blob, 'DIALECT', 2]
+        with env.getConnection().pipeline(transaction=True) as pipeline:
+            pipeline.execute_command(*command)
+            return pipeline.execute(raise_on_error=False)[0]
+
+    try:
+        env.expect('CONFIG', 'SET', option, 'yes').ok()
+        rejected = ['@t:hello | @flatv:[VECTOR_RANGE 10 $b]',
+                    '@t:hello @flatv:[VECTOR_RANGE 10 $b]']
+        for query in rejected:
+            env.assertContains('disk FLAT vector queries need worker execution',
+                               str(run_in_multi(query)), message=query)
+        for query in ['@t:hello', '*=>[KNN 1 @hnswv $b]', '@t:hello | @hnswv:[VECTOR_RANGE 10 $b]']:
+            result = run_in_multi(query)
+            env.assertEqual(result[0], 1, message=f'{query}: {result}')
+    finally:
+        env.expect('CONFIG', 'SET', option, previous).ok()

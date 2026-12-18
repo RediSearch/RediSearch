@@ -48,6 +48,8 @@ stack support, or when registration fails, the PRs stay ordinary PRs chained thr
 bases; a failure is only logged.
 
 The worker uses local `gh` for GitHub reads and the plugin collects feedback at turn starts.
+A stage PR GitHub reports as conflicting with its base is a CI finding: it asks for a rebase
+but holds no admission, since publishing the rebased stage is what resolves it.
 When only CI or comments remain, resume it later; the lean worker has no subscription tools.
 
 The worker's `tool.call` hook rejects direct reads, searches, edits and shell commands touching
@@ -71,25 +73,12 @@ and changed-part diff. A claim under an unreviewed plan is refused. Each
 1. **Gates**, at no cost: the scope, blank-line-only files, the growth floor (a reviewed
    stage's own diff, tests included, may not grow in tokens, whatever happens to the stages
    before it), the house rules, the cited tests, fixes the candidate lacks, and the profile's own
-   gates, such as everything the plan's `symbols` promise for the swap. An operator who accepts a
-   refused revision's growth runs **rust-port: Waive the growth floor**, which lets that exact
-   revision past the floor once and tells the worker to claim it again; every other gate, check
-   and review still runs. Once admitted, even on reused evidence, its size is the stage's new
-   floor, lowered only by later reviews. A waived revision held back by a failed check or finding
-   keeps its waiver; a fix in a new revision needs another. A later revision that passes the
-   floor withdraws the refusal from waiving.
+   gates, such as everything the plan's `symbols` promise for the swap, and that the swap leaves
+   the pure crate's production code to the Rust stage. An out-of-scope claim reports only the
+   scope until an operator waives it; then every other gate runs.
 2. **Checks**, in cost-ordered groups, one at a time: every check in a group runs and its failures
    are reported together, stopping before the next group if any failed. Bench runs alone, last;
-   then every fixed finding's reproduction. A maintainer who accepts a benchmark slowdown, say to
-   judge it with macro benchmarks instead, has an operator run **rust-port: Waive a benchmark
-   regression** in the worker's thread. It offers the latest claim of a stage that failed only
-   because a bench check measured Rust too slow, never a bench that crashed or measured
-   incompletely, and records the reason given. Claiming that exact revision again runs every
-   check; that bench command's slowdown stays a failure in the evidence, its finding closes as
-   `waived`, not `passed`, and the cited tests, reproductions, reviewers and admission go on as
-   usual. Reviewers and the PR are told it failed and why it was waived. A waiver covers one
-   revision and one bench command: any other failure still holds the claim back, and a fix in
-   a new revision, even a rebase, needs another.
+   then every fixed finding's reproduction.
 3. **Reviewers**, if all passed: one thread per role for the whole job, including the plan and
    its amendments. Threads rotate near 200k context tokens with their role's open and closed
    findings. A finding blocks only if its failing test fails, its deletion keeps the tests
@@ -105,7 +94,9 @@ and changed-part diff. A claim under an unreviewed plan is refused. Each
    merged stage can no longer be claimed, and its size still counts toward the stages after it.
    Publication never overwrites a PR head pushed outside the plugin; once an operator accepts
    such a push with **rust-port: Adopt a PR head pushed outside the plugin**, the next claim of
-   that stage may replace it. Adopting admits nothing.
+   that stage may replace it. Adopting admits nothing. A stage skipped for changing nothing
+   holds nothing, so the stage after it stands on the base branch wherever it moves: rebasing
+   the stack never needs the skipped stage claimed again.
 
 Evidence is an append-only assessment history. A claim reuses the latest assessment matching its
 stage, candidate, base and the hash of the header plus every stage up to that one. Amending a part
@@ -139,6 +130,30 @@ difference with that evidence. The Rust PR shows the table outside the folded ru
 including when publication is retried or the retrospective updates it. C is the baseline:
 `100 × (Rust / C − 1)`, negative for less time. The table describes microbenchmarks, not
 end-to-end speedups; comparison-scope caveats belong in the planned PR body.
+
+## Waiving a blocker
+
+When the plan's owner or a maintainer accepts what holds a revision back, an operator runs
+**rust-port: Waive a blocker** in the worker's thread. It lists every blocker an operator may
+waive, one or all of them, and requires the reason and who approved it:
+
+- a gate problem of the last claim the gates refused, worded as reported, such as a house rule,
+  the scope or a profile gate;
+- the growth floor of the last claim it refused;
+- a benchmark slowdown of a stage's latest claim, when slowdowns are all that failed it, never a
+  bench that crashed or measured incompletely.
+
+Each waiver covers one stage and one exact revision; a new revision, even a rebase, needs
+another. Only a blocker still listed can be waived: a later claim of the stage replaces what it
+listed. The worker hears of every waiver at once and claims again; every other gate, check and
+review still runs. A waived gate problem is left out of that revision's gates; the floor lets
+that revision grow once, and its size, once admitted even on reused evidence, is the stage's new
+floor, lowered only by later reviews; a waived slowdown stays a failure in the evidence and its
+finding closes as `waived`, not `passed`. Reviewers and the stage PR are told what was waived
+and why. A refused worker reports an approved exception with `port_blocked`; a stopped job's
+notification names the operator commands that could unblock it. Failed checks other than
+slowdowns, CI and reviewer findings have no waiver; **Settle a disputed finding** rules on the
+last.
 
 ## State and debugging
 

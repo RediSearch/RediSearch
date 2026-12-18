@@ -5,7 +5,7 @@
  * Licensed under your choice of the Redis Source Available License 2.0
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
-*/
+ */
 #include "indexes_info.h"
 
 #include <string.h>  // Add this for strerror
@@ -62,8 +62,19 @@ TotalIndexesInfo IndexesInfo_TotalInfo() {
     CachedIndexMetrics diskMetrics = {0};
     if (cachedDisk) {
       diskMetrics = SearchDisk_CollectInfoIndexMetrics(sp->diskSpec);
+      uint64_t ram = diskMetrics.ram_usage_bytes + text_overhead + tags_overhead + vec_info.memory;
+      info.disk_resources.ram_bytes += ram;
+      if (ram > info.disk_resources.largest_ram_bytes) {
+        info.disk_resources.largest_ram_bytes = ram;
+      }
+      if (diskMetrics.disk_usage > info.disk_resources.largest_storage_bytes) {
+        info.disk_resources.largest_storage_bytes = diskMetrics.disk_usage;
+      }
       info.text_ram_metadata_bytes += text_overhead;
       info.tag_ram_metadata_bytes += tags_overhead;
+      info.disk_vector_ram.frontend_ram_bytes += vec_info.ram.frontend_ram_bytes;
+      info.disk_vector_ram.backend_ram_bytes += vec_info.ram.backend_ram_bytes;
+      info.disk_vector_ram.management_ram_bytes += vec_info.ram.management_ram_bytes;
     }
     size_t cur_mem = IndexSpec_TotalMemUsageForInfo(sp, tags_overhead, text_overhead,
                                                     vec_info.memory, diskMetrics.memory);
@@ -76,6 +87,10 @@ TotalIndexesInfo IndexesInfo_TotalInfo() {
       InfoGCStats gcStats;
       GCContext_GetStats(sp->gc, &gcStats);
       InfoGCStats_Add(&info.gc_stats, &gcStats);
+      // One queued run per index at most, so counting indexes counts tasks.
+      if (sp->gc->diskGC && GCContext_HasQueuedTask(sp->gc)) {
+        info.pending_gc_task_count++;
+      }
     }
 
     // Index
@@ -88,7 +103,8 @@ TotalIndexesInfo IndexesInfo_TotalInfo() {
     info.total_active_write_threads += activeWrites;
     BGIndexerInProgress |= sp->scan_in_progress;
     info.total_num_docs_in_indexes += sp->stats.scoring.numDocuments;
-    info.total_inverted_index_blocks += cachedDisk ? diskMetrics.blocks : IndexSpec_TotalBlockCount(sp);
+    info.total_inverted_index_blocks +=
+        cachedDisk ? diskMetrics.blocks : IndexSpec_TotalBlockCount(sp);
 
     // Index errors metrics
     size_t index_error_count = IndexSpec_GetIndexErrorCount(sp);
@@ -106,7 +122,7 @@ TotalIndexesInfo IndexesInfo_TotalInfo() {
     IndexSpec_Unlock(sp);
   }
   dictReleaseIterator(iter);
-  if (info.min_mem == -1) info.min_mem = 0;             // No index found
+  if (info.min_mem == -1) info.min_mem = 0;                    // No index found
   if (BGIndexerInProgress) info.total_active_write_threads++;  // BG indexer is currently active
 
   // Process-wide vector memory not tied to any specific spec (e.g. the shared SVS

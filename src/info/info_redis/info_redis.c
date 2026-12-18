@@ -156,6 +156,8 @@ void RS_moduleInfoFunc(RedisModuleInfoCtx *ctx, int for_crash_report) {
         .text_ram_metadata_bytes = total_info.text_ram_metadata_bytes,
         .tag_ram_metadata_bytes = total_info.tag_ram_metadata_bytes,
         .num_docs = total_info.total_num_docs_in_indexes,
+        .vector_ram = total_info.disk_vector_ram,
+        .pending_gc_task_count = total_info.pending_gc_task_count,
     };
     SearchDisk_OutputInfoMetrics(ctx, &totals);
   }
@@ -269,14 +271,6 @@ void AddToInfo_Fields(RedisModuleInfoCtx *ctx) {
     RedisModule_InfoEndDictField(ctx);
   }
 
-  if (RSGlobalStats.fieldsStats.numSparseVectorFields > 0) {
-    RedisModule_InfoBeginDictField(ctx, "fields_sparse_vector");
-    RedisModule_InfoAddFieldLongLong(ctx, "SparseVector",
-                                     RSGlobalStats.fieldsStats.numSparseVectorFields);
-    RedisModule_InfoAddFieldLongLong(
-        ctx, "IndexErrors", FieldsGlobalStats_GetIndexErrorCount(INDEXFLD_T_SPARSE_VECTOR));
-    RedisModule_InfoEndDictField(ctx);
-  }
   // Total number of indexing operations by each field type, doc can be counted multiple times if it has multiple fields of the same type.
   RedisModule_InfoAddFieldLongLong(ctx, "total_indexing_ops_text_fields",
                                   RSGlobalStats.fieldsStats.textTotalDocsIndexed);
@@ -292,9 +286,13 @@ void AddToInfo_Fields(RedisModuleInfoCtx *ctx) {
                                   RSGlobalStats.fieldsStats.vectorTotalDocsIndexed);
   RedisModule_InfoAddFieldLongLong(ctx, "total_relabel_ops_vector_fields",
                                   RSGlobalStats.fieldsStats.vectorTotalDocsRelabeled);
-  // Reported only while a sparse field exists, like `fields_sparse_vector`, so INFO is unchanged
-  // for anyone not using the unstable feature (SPARSE_VECTOR_UNSTABLE_ERR).
   if (RSGlobalStats.fieldsStats.numSparseVectorFields > 0) {
+    RedisModule_InfoBeginDictField(ctx, "fields_sparse_vector");
+    RedisModule_InfoAddFieldLongLong(ctx, "SparseVector",
+                                     RSGlobalStats.fieldsStats.numSparseVectorFields);
+    RedisModule_InfoAddFieldLongLong(
+        ctx, "IndexErrors", FieldsGlobalStats_GetIndexErrorCount(INDEXFLD_T_SPARSE_VECTOR));
+    RedisModule_InfoEndDictField(ctx);
     RedisModule_InfoAddFieldLongLong(ctx, "total_indexing_ops_sparse_vector_fields",
                                      RSGlobalStats.fieldsStats.sparseVectorTotalDocsIndexed);
   }
@@ -339,6 +337,14 @@ void AddToInfo_Memory(RedisModuleInfoCtx *ctx, TotalIndexesInfo *total_info) {
   // Max
   RedisModule_InfoAddFieldULongLong(ctx, "largest_memory_index", total_info->max_mem);
   RedisModule_InfoAddFieldDouble(ctx, "largest_memory_index_human", MEMORY_MB(total_info->max_mem));
+
+  if (SearchDisk_IsEnabled()) {
+    RedisModule_InfoAddFieldULongLong(ctx, "indexes_ram_bytes", total_info->disk_resources.ram_bytes);
+    RedisModule_InfoAddFieldULongLong(ctx, "largest_index_ram_bytes",
+                                    total_info->disk_resources.largest_ram_bytes);
+    RedisModule_InfoAddFieldULongLong(ctx, "largest_index_storage_bytes",
+                                    total_info->disk_resources.largest_storage_bytes);
+  }
 }
 
 void AddToInfo_VectorIndex(RedisModuleInfoCtx *ctx, TotalIndexesInfo *total_info) {

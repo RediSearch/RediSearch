@@ -11,6 +11,8 @@ mod proximity;
 
 use std::ptr::{self, NonNull};
 
+pub use proximity::{OffsetIterator, PositionedTerm};
+
 use super::aggregate::RawAggregateResult;
 use super::kind::RSResultKind;
 use super::offsets::{RSOffsetVector, RawOffsetSlice};
@@ -403,6 +405,49 @@ impl<'a> PartialEq for RSIndexResult<'a> {
 impl<'a> Default for RSIndexResult<'a> {
     fn default() -> Self {
         Self::build_virt().build()
+    }
+}
+
+impl<'a> RSIndexResult<'a> {
+    /// Fill `terms` with the query terms under this result that carry a
+    /// [`yield_target`](RSQueryTerm::yield_target): each such term goes to the
+    /// entry of `terms` at its
+    /// [`yield_request_idx`](query_term::YieldTarget::yield_request_idx),
+    /// if the entry is still empty. Terms without one, or whose request is past
+    /// the end of `terms`, are skipped.
+    ///
+    /// Records are visited depth-first, each aggregate's children in the order
+    /// it holds them. A union orders its children by its own iteration state,
+    /// not by the query, so when several marked records share an index (a
+    /// document matching more than one value of `{a|b}`) which one fills it is
+    /// not specified.
+    pub fn collect_loaded_terms<'s>(&'s self, terms: &mut [Option<&'s RSQueryTerm>]) {
+        match &self.data {
+            RawResultData::Term(record) => {
+                let Some(term) = record.query_term() else {
+                    return;
+                };
+                if let Some(entry @ None) = term
+                    .yield_target()
+                    .and_then(|target| terms.get_mut(target.yield_request_idx as usize))
+                {
+                    *entry = Some(term);
+                }
+            }
+            RawResultData::Union(agg)
+            | RawResultData::Intersection(agg)
+            | RawResultData::HybridMetric(agg) => {
+                for i in 0..agg.len() {
+                    if let Some(child) = agg.get(i) {
+                        child.collect_loaded_terms(terms);
+                    }
+                }
+            }
+            RawResultData::Virtual
+            | RawResultData::Numeric(_)
+            | RawResultData::Metric(_)
+            | RawResultData::SparseScore(_) => {}
+        }
     }
 }
 

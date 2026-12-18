@@ -14636,7 +14636,7 @@ function hash(...parts) {
 function newState(owner, plan) {
     const job = {
         ...{ owner, plan, planHash: '', started: new Date().toISOString() },
-        ...{ sourceTokens: 0, sizeGrants: [], floorWaivers: [], benchWaivers: [] },
+        ...{ sourceTokens: 0, sizeGrants: [], floorWaivers: [], benchWaivers: [], gateWaivers: [] },
         ...{ admitted: {}, prs: {}, used: 0, grants: [], created: 0, delivered: 0, posted: [] },
     };
     return { job, evidence: [], findings: {} };
@@ -14670,6 +14670,17 @@ const stagePlanHash = (job, stage) => {
 /** Whether the stage was admitted with nothing to change, as its base. */
 const unchanged = (job, stage) => !!job.admitted[stage] && job.admitted[stage].candidate === job.admitted[stage].base;
 /**
+ * The admitted revision `stage` is built on: that of the nearest earlier stage that changed
+ * something, passing over skipped stages, which hold nothing. Undefined when the stage stands on
+ * the base branch, wherever it is: no such stage remains, or the one reached merged into it.
+ */
+function builtOn(job, stage) {
+    const prev = previousStage(job, stage);
+    if (!prev || job.merged?.[prev])
+        return undefined;
+    return unchanged(job, prev) ? builtOn(job, prev) : job.admitted[prev].candidate;
+}
+/**
  * A stage stays admitted while the plan and the admitted stage it was built on are unchanged. Once
  * that stage merged, the claim checked that the base carries its merge instead.
  */
@@ -14681,9 +14692,12 @@ function isAdmitted(job, stage) {
     const prev = previousStage(job, stage);
     if (admission?.plan !== stagePlanHash(job, stage))
         return false;
-    return (!prev ||
-        (isAdmitted(job, prev) &&
-            (!!job.merged?.[prev] || admission.base === job.admitted[prev].candidate)));
+    if (!prev)
+        return true;
+    if (!isAdmitted(job, prev))
+        return false;
+    const base = builtOn(job, stage);
+    return base === undefined || admission.base === base;
 }
 /** The latest assessment of exactly this stage, candidate, base and plan. */
 const evidenceFor = (state, stage, o) => state.evidence.findLast((e) => e.stage === stage && e.candidate === o.candidate && e.base === o.base && e.plan === o.plan);
@@ -14897,7 +14911,9 @@ function runReport(state) {
         `- ${findings.length} findings: ${tally((f) => f.source, ['review', 'plan', 'comment', 'check', 'ci'])}. ` +
             `${reviewed.filter((f) => f.blocking).length} of ${reviewed.length} reviewer findings confirmed or citing a rule.`,
         `- Closed: ${tally((f) => f.closed?.resolution, ['fixed', 'no-change', 'passed', 'superseded', 'waived'])}.`,
+        ...job.floorWaivers.map((w) => `- \`${w.stage}\` at ${w.candidate.slice(0, 10)}: growth floor waived by ${w.by} on ${w.at}${w.reason ? `: ${w.reason}` : '.'}`),
         ...job.benchWaivers.map((w) => `- \`${w.stage}\` at ${w.candidate.slice(0, 10)}: benchmark regression waived by ${w.by} on ${w.at}: ${w.reason} The check \`${w.command}\` failed: ${w.problem}`),
+        ...job.gateWaivers.map((w) => `- \`${w.stage}\` at ${w.candidate.slice(0, 10)}: gate waived by ${w.by} on ${w.at}: ${w.reason} The gate reported: ${w.problem}`),
         ...Object.entries(job.merged ?? {}).map(([s, m]) => `- \`${s}\` merged as #${m.number} in ${m.commit.slice(0, 10)}.`),
         ...(job.adopted ?? []).map((a) => `- \`${a.stage}\` head ${a.head.slice(0, 10)}, pushed outside the plugin over ${a.replaced.slice(0, 10)}, adopted by ${a.by} on ${a.at}.`),
     ];
@@ -14943,7 +14959,7 @@ const FAILED = 'FAILURE ERROR TIMED_OUT CANCELLED ACTION_REQUIRED STARTUP_FAILUR
 const REMOTE = /^(https:\/\/([^@/]+@)?github\.com\/|ssh:\/\/([^@/]+@)?github\.com\/|[^@/:]+@github\.com:)/i;
 const FEEDBACK = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-    state headRefOid url
+    state headRefOid url mergeable baseRefName
     reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor }
       nodes { id isResolved path line
       root: comments(first: 1) { nodes { databaseId } }
@@ -15054,6 +15070,14 @@ function readFeedback(ci, data, stage, number, posted = [], head) {
             const title = `${kind} by ${c.author?.login} on PR #${number}`;
             findings.push(finding('comment', key, title, trimComment(c.body), c.url));
         }
+    // GitHub reports UNKNOWN while it computes mergeability; only a known conflict is raised. As a
+    // CI finding it holds no admission, so the rebased stage can still publish, and it closes once
+    // the PR merges cleanly again.
+    if (pr.state === 'OPEN' && pr.mergeable === 'CONFLICTING')
+        findings.push({
+            ...finding('ci', `conflict:${stage}`, `PR #${number} conflicts with ${pr.baseRefName}`, `Rebase the stack onto ${pr.baseRefName}, resolve each conflict in the stage it belongs to, then claim the stages again from the first.`, pr.url),
+            revision: head ?? pr.headRefOid,
+        });
     if (stale)
         return { findings: [...findings, stale], pending: false };
     // The gate reports after the slowest check, so until then a failed check is reported at once
@@ -20055,16 +20079,21 @@ function ruleViolations(rules, path, before, after) {
 }
 /** Why the candidate cannot be the stage, before spending an assessment. */
 async function checkClaim(o) {
-    const { root, vcs, profile, state, stage, base, candidate } = o;
+    const { root, vcs, profile, state, stage, base, candidate, waived = () => false } = o;
     const { plan } = state.job;
     const files = parseDiff(await vcs.diff(base, candidate));
     const own = files.filter((f) => profile.classify(f.path) !== 'generated');
     const { paths } = plan.stages[stage];
     // Without rename detection a moved file names both its paths, so neither escapes the scope.
     const stray = filesOutside(own.map((f) => f.path), paths);
-    if (stray.length)
-        return [`it changes ${stray.join(', ')}, outside ${paths.join(', ')}; revert or amend`];
-    const problems = blankOnlyFiles(own).map((p) => `${p} changes only blank lines; restore it`);
+    const problems = stray.length
+        ? [`it changes ${stray.join(', ')}, outside ${paths.join(', ')}; revert or amend`]
+        : [];
+    // Out of scope, the other gates only add noise, unless an operator waived the scope problem:
+    // then they run, so that waiver lets nothing else through.
+    if (problems.length && !waived(problems[0]))
+        return problems;
+    problems.push(...blankOnlyFiles(own).map((p) => `${p} changes only blank lines; restore it`));
     for (const { path } of files) {
         const before = await vcs.readFileAt(base, path);
         const after = await vcs.readFileAt(candidate, path);
@@ -20136,6 +20165,7 @@ function stateFile(o) {
         state.job.sizeGrants ??= [];
         state.job.floorWaivers ??= [];
         state.job.benchWaivers ??= [];
+        state.job.gateWaivers ??= [];
         for (const finding of Object.values(state.findings)) {
             const reviewer = finding.reviewer;
             if (reviewer?.label) {
@@ -20235,6 +20265,16 @@ const RETRO_SCHEMA = Object.fromEntries(Object.entries(RETRO).map(([list, fields
         },
     },
 ]));
+/** A blocker as the worker hears of it: a floor's measurements stay private. */
+const toldWorker = (b) => b.kind === 'floor' ? `${b.stage} at ${b.candidate.slice(0, 10)}: the growth floor` : b.title;
+/** What tells a blocker from every other, its title aside. */
+const blockerKey = (b) => JSON.stringify([
+    b.kind,
+    b.stage,
+    b.candidate,
+    'problem' in b && b.problem,
+    'command' in b && b.command,
+]);
 function engine(o) {
     const { root, profile, host, vcs } = o;
     const stages = profile.stages.map((s) => s.name);
@@ -20586,7 +20626,24 @@ function engine(o) {
         // Merged stages are upstream now, but still count, so a merge neither frees room nor resets it.
         const tokens = measured.tokens + (await mergedTokens(state, stage, portBase));
         const own = (await measureSize(vcs, profile, base, candidate)).tokens;
-        const problems = await checkClaim(claimed);
+        // An operator's waiver lets through only the exact problem it names, and only at this revision.
+        const gateWaiver = (problem) => job.gateWaivers.find((w) => w.stage === stage && w.candidate === candidate && w.problem === problem);
+        const gatesWaived = [];
+        const problems = [];
+        for (const problem of await checkClaim({ ...claimed, waived: (p) => !!gateWaiver(p) })) {
+            const w = gateWaiver(problem);
+            if (w)
+                gatesWaived.push(w);
+            else
+                problems.push(problem);
+        }
+        if (gatesWaived.length)
+            debug(`${stage} ${candidate} passes waived gates: ${gatesWaived.map((w) => w.problem)}`);
+        if (problems.length)
+            job.gateRefusal = { stage, candidate, problems: [...problems] };
+        else if (job.gateRefusal?.stage === stage)
+            delete job.gateRefusal;
+        const gated = problems.length;
         // Evidence recorded before stage sizes were kept is measured from its own revisions, and kept
         // only once measured: one whose revisions are gone counts with the port's size until then.
         for (const e of reviewedEvidence(state, stage))
@@ -20622,8 +20679,12 @@ function engine(o) {
                 .notify(`${profile.name}: ${stage} needs a human size review. ${pressure}`)
                 .catch((e) => debug(`size notification failed: ${e}`));
         await save(state);
-        if (problems.length)
-            throw new Error(`${stage} at ${candidate} cannot be admitted:\n- ${problems.join('\n- ')}${pressure ? `\n\n${pressure}` : ''}`);
+        if (problems.length) {
+            const waivable = gated
+                ? `\n\nFix these unless the plan's owner or a maintainer approved one as an exception; then report which, and who approved it, with ${tool('blocked')}. Only an operator can waive a gate, for this exact revision, with ${profile.name}: Waive a blocker.`
+                : '';
+            throw new Error(`${stage} at ${candidate} cannot be admitted:\n- ${problems.join('\n- ')}${waivable}${pressure ? `\n\n${pressure}` : ''}`);
+        }
         const admission = { candidate, base, plan: stagePlanHash(job, stage) };
         let evidence = evidenceFor(state, stage, admission);
         // A stage that changes nothing has nothing to check or review, and opens no PR.
@@ -20636,7 +20697,8 @@ function engine(o) {
             const reason = stopReason(job);
             if (reason)
                 throw new Error(`Stopped: ${reason}. Report where the work stands and end your turn.`);
-            const assessment = assess(state, stage, candidate, base, { tokens, own }, signal);
+            const size = { tokens, own };
+            const assessment = assess(state, stage, candidate, base, size, gatesWaived, signal);
             const result = await assessment.finally(discardCheckChanges);
             if ((await vcs.currentRevision().catch(() => '')) !== candidate)
                 throw new Error('The checkout changed during assessment; its evidence was discarded');
@@ -20703,6 +20765,10 @@ function engine(o) {
             return portBase;
         if (!isAdmitted(state.job, prev))
             throw new Error(`Get ${prev} admitted before ${stage}`);
+        // A skipped stage holds nothing, so the next one stands where it would: on the stage before
+        // it, or on the base branch wherever it is now, so a rebase needs no claim of the skipped one.
+        if (unchanged(state.job, prev))
+            return stageBase(state, prev, candidate, portBase);
         const base = admitted[prev]?.candidate;
         if (base && (await descends(candidate, base)))
             return base;
@@ -20760,7 +20826,7 @@ function engine(o) {
      * the patch unchanged keeps its reviews. A failed reviewer or cancelled claim records no
      * evidence, because that says nothing about the candidate.
      */
-    async function assess(state, stage, candidate, base, size, signal) {
+    async function assess(state, stage, candidate, base, size, gatesWaived, signal) {
         const { job } = state;
         const dir = join(o.dir, 'runs', `${job.used + 1}-${stage}`);
         await mkdir(dir, { recursive: true });
@@ -20827,7 +20893,13 @@ function engine(o) {
                 ...{ candidate, base, diff, delta, prior },
                 amendments: job.amendments?.slice(prior?.amendments ?? 0),
                 stat: diffStat(parseDiff(text)),
-                notes: profile.describeChange?.(parseDiff(text)),
+                notes: [
+                    profile.describeChange?.(parseDiff(text)),
+                    gatesWaived.length &&
+                        `An operator waived these gates for this revision; a finding that only restates one is no finding:\n${gatesWaived.map((w) => `- ${w.problem} (${w.by}: ${w.reason})`).join('\n')}`,
+                ]
+                    .filter(Boolean)
+                    .join('\n\n') || undefined,
                 waived: checks.filter((c) => c.waived),
                 ...{ signal: stop, timeoutMs, debug },
             });
@@ -20856,7 +20928,7 @@ function engine(o) {
         return Promise.all(evidence.checks.filter(fails).map(async (c) => {
             const tail = (await readLog(c.log)).trimEnd().split('\n').slice(-20).join('\n');
             const waivable = slowdown(c) &&
-                `Only an operator can accept this slowdown for this exact revision, with ${profile.name}: Waive a benchmark regression; if a maintainer accepted it, report that with ${tool('blocked')}.`;
+                `Only an operator can accept this slowdown for this exact revision, with ${profile.name}: Waive a blocker; if a maintainer accepted it, report that with ${tool('blocked')}.`;
             return {
                 ...{ key: checkKey(stage, c), source: 'check', stage },
                 ...{ revision: candidate, blocking: true, title: `${c.kind} check ${c.problem}` },
@@ -20894,14 +20966,25 @@ function engine(o) {
             .findLast((s) => job.prs[s] && !unchanged(job, s) && !job.merged?.[s]);
         const admission = job.admitted[stage];
         const evidence = admission && evidenceFor(state, stage, admission);
-        const reports = evidence?.checks
-            .flatMap((c) => [
-            c.waived &&
-                `**Benchmark regression waived.** \`${c.command}\` failed: ${c.problem} ${c.waived.by} waived it on ${c.waived.at}: ${c.waived.reason}`,
-            c.report,
-        ])
+        const here = (w) => w.stage === stage && w.candidate === candidate;
+        const waivers = [
+            ...job.floorWaivers
+                .filter(here)
+                .map((w) => `**Growth floor waived.** ${w.by} waived it on ${w.at}${w.reason ? `: ${w.reason}` : '.'}`),
+            ...job.gateWaivers
+                .filter(here)
+                .map((w) => `**Gate waived.** ${w.problem} ${w.by} waived it on ${w.at}: ${w.reason}`),
+        ];
+        const reports = [
+            ...waivers,
+            ...(evidence?.checks ?? []).flatMap((c) => [
+                c.waived &&
+                    `**Benchmark regression waived.** \`${c.command}\` failed: ${c.problem} ${c.waived.by} waived it on ${c.waived.at}: ${c.waived.reason}`,
+                c.report,
+            ]),
+        ]
             .filter(Boolean)
-            .join('\n\n') ?? '';
+            .join('\n\n');
         const overBudget = evidence && sizeBand(evidence.tokens, job.sourceTokens, sizeGranted(job)) === 'far';
         const forge = o.forge(job.plan.repository);
         const pr = pullRequest(job.plan, profile, stage, runReport(state), reports);
@@ -20917,6 +21000,53 @@ function engine(o) {
             .linkStack({ base: job.plan.baseBranch, prs: stages.flatMap((s) => job.prs[s] ?? []) })
             .catch((e) => debug(`registering the stage PRs as a stack failed: ${e}`));
         await postReplies(state);
+    }
+    // ## Waivers
+    //
+    // An operator may let one revision of a stage past a blocker an owner or maintainer accepted:
+    // a gate problem, the growth floor, or a benchmark slowdown. Each applies where its blocker
+    // fires, and only to that revision.
+    /**
+     * Every blocker an operator may waive: the problems of the last claim the gates refused, the
+     * last claim the floor refused, and the slowdowns of each stage's latest claim, when they are
+     * all that failed it. A later claim of the stage replaces each, whatever its outcome.
+     */
+    function blockers(state) {
+        const { job } = state;
+        const where = (stage, candidate) => `${stage} at ${candidate.slice(0, 10)}`;
+        const found = [];
+        const gates = job.gateRefusal;
+        // A gate may report the same problem twice, such as two cited tests in one missing file.
+        for (const problem of new Set(gates?.problems)) {
+            const { stage, candidate } = gates;
+            found.push({
+                kind: 'gate',
+                stage,
+                candidate,
+                problem,
+                title: `${where(stage, candidate)}: ${problem}`,
+            });
+        }
+        if (job.floorRefusal) {
+            const { stage, candidate, tokens, floor } = job.floorRefusal;
+            const title = `${where(stage, candidate)}: grows the reviewed stage to ${tokens} tokens, past its floor of ${floor}; once admitted, its size is the new floor`;
+            found.push({ kind: 'floor', stage, candidate, title });
+        }
+        const latest = stages
+            .map((s) => state.evidence.findLast((e) => e.stage === s))
+            .filter((e) => e !== undefined);
+        for (const { stage, candidate, checks } of latest) {
+            const failed = checks.filter(fails);
+            if (!failed.length || !failed.every(slowdown))
+                continue;
+            for (const { command, problem } of failed)
+                if (!job.benchWaivers.some((w) => w.stage === stage && w.candidate === candidate && w.command === command))
+                    found.push({
+                        ...{ kind: 'bench', stage, candidate, command, problem: problem },
+                        title: `${where(stage, candidate)}: \`${command}\` ${problem}`,
+                    });
+        }
+        return found;
     }
     // ## Disputed findings
     //
@@ -21038,9 +21168,10 @@ function engine(o) {
             debug(`PR #${number}: ${comments.length} comments, CI ${feedback.pending ? 'pending' : 'reported'}`);
             pending ||= feedback.pending;
             addFindings(state, comments);
-            // CI still running on a new head has not passed yet, so its finding stays open.
+            // CI still running on a new head has not passed yet, so its finding stays open. A conflict
+            // is known now, whatever CI says, so it stays open only while the forge still reports it.
             const running = feedback.pending
-                ? outstanding(state).filter((f) => f.stage === stage && f.source === 'ci')
+                ? outstanding(state).filter((f) => f.stage === stage && f.source === 'ci' && !f.key.startsWith('conflict:'))
                 : [];
             replaceFindings(state, stage, 'ci', [...ci, ...running]);
         }
@@ -21192,76 +21323,54 @@ function engine(o) {
                 `Limits: quiet up to ${limits.quiet}, large up to ${limits.large}, over up to ${limits.over}, far beyond.`,
             ].join('\n');
         },
-        /** The last claim the growth floor refused, as an operator weighs waiving it. */
-        async floorRefusal() {
-            const refusal = (await loadQuietly())?.job.floorRefusal;
-            if (!refusal)
-                return;
-            const { stage, candidate, tokens, floor } = refusal;
-            return {
-                ...{ stage, candidate },
-                details: `${stage} at ${candidate} grows the stage to ${tokens} tokens; its floor is ${floor}. A waiver lets this exact revision past the floor once; every other gate, check and review still runs, and once it is admitted, its size becomes the new floor.`,
-            };
-        },
-        /** Waives the growth floor for one revision of `stage`, and tells the worker to claim it. */
-        waiveFloor: (stage, candidate, by) => enqueue(`waive the floor of ${stage} at ${candidate}`, async () => {
-            const state = await load();
-            if (!state)
-                throw new Error(`No ${profile.name} job`);
-            state.job.floorWaivers.push({ stage, candidate, at: new Date().toISOString(), by });
-            // Another refusal recorded while the operator decided stays to be waived on its own.
-            const refusal = state.job.floorRefusal;
-            if (refusal?.stage === stage && refusal.candidate === candidate)
-                delete state.job.floorRefusal;
-            await save(state);
-            await host
-                .sendMessage(state.job.owner, `${prefix} ${by} waived the growth floor for ${stage} at ${candidate}: claim it again.`)
-                .catch((e) => debug(`telling the worker of the floor waiver failed: ${e}`));
-        }),
-        /**
-         * The latest claim of a stage that failed only on benchmark slowdowns no operator waived, as an
-         * operator weighs waiving them; undefined when there is none. A later claim of the stage
-         * withdraws it, whatever its outcome.
-         */
-        async benchRefusal() {
+        /** What an operator may waive now, for one revision of a stage each; empty without a job. */
+        blockers: async () => {
             const state = await loadQuietly();
-            if (!state)
-                return;
-            const latest = stages
-                .map((s) => state.evidence.findLastIndex((e) => e.stage === s))
-                .filter((i) => i >= 0)
-                .sort((a, b) => b - a)
-                .map((i) => state.evidence[i]);
-            for (const { stage, candidate, checks } of latest) {
-                const failed = checks.filter(fails);
-                if (!failed.length || !failed.every(slowdown))
-                    continue;
-                const { command, problem } = failed[0];
-                const waived = state.job.benchWaivers.some((w) => w.stage === stage && w.candidate === candidate && w.command === command);
-                if (!waived)
-                    return { stage, candidate, command, problem: problem };
-            }
+            return state ? blockers(state) : [];
         },
         /**
-         * Records an operator's waiver of the benchmark slowdown of `command` at one revision of
-         * `stage`, and tells the worker to claim it again, when its every check runs again.
+         * Records an operator's waiver of `chosen`, each still a blocker, with one reason, and tells
+         * the worker to claim the revisions again. How each waiver applies depends on its kind.
          */
-        waiveBench: (o, reason, by) => enqueue(`waive the ${o.stage} benchmark regression at ${o.candidate}`, async () => {
+        waive: (chosen, reason, by) => enqueue(`waive ${chosen.map((b) => b.title).join('; ')}`, async () => {
+            chosen = [...new Map(chosen.map((b) => [blockerKey(b), b])).values()];
             const state = await load();
             if (!state)
                 throw new Error(`No ${profile.name} job`);
-            if (!reason.trim())
-                throw new Error('A benchmark waiver needs the reason it is accepted');
-            state.job.benchWaivers.push({
-                ...o,
-                reason: reason.trim(),
-                at: new Date().toISOString(),
-                by,
-            });
+            reason = reason.trim();
+            if (!reason)
+                throw new Error('A waiver needs the reason it is accepted');
+            const current = new Set(blockers(state).map(blockerKey));
+            const stale = chosen.filter((b) => !current.has(blockerKey(b)));
+            if (!chosen.length || stale.length)
+                throw new Error(`Only a current blocker can be waived${stale.length ? `, not: ${stale.map((b) => b.title).join('; ')}` : ''}`);
+            const { job } = state;
+            const at = new Date().toISOString();
+            for (const b of chosen) {
+                const { stage, candidate } = b;
+                const same = (r) => r?.stage === stage && r.candidate === candidate;
+                if (b.kind === 'floor') {
+                    job.floorWaivers.push({ stage, candidate, reason, at, by });
+                    // Another refusal recorded while the operator decided stays to be waived on its own.
+                    if (same(job.floorRefusal))
+                        delete job.floorRefusal;
+                }
+                else if (b.kind === 'bench') {
+                    const { command, problem } = b;
+                    job.benchWaivers.push({ stage, candidate, command, problem, reason, at, by });
+                }
+                else {
+                    job.gateWaivers.push({ stage, candidate, problem: b.problem, reason, at, by });
+                    const refusal = job.gateRefusal;
+                    refusal.problems = refusal.problems.filter((p) => p !== b.problem);
+                    if (!refusal.problems.length)
+                        delete job.gateRefusal;
+                }
+            }
             await save(state);
             await host
-                .sendMessage(state.job.owner, `${prefix} ${by} waived the benchmark regression of ${o.stage} at ${o.candidate} (${reason.trim()}): claim it again. Every check and review still runs; the waiver covers only this revision's slowdown in \`${o.command}\`.`)
-                .catch((e) => debug(`telling the worker of the benchmark waiver failed: ${e}`));
+                .sendMessage(job.owner, `${prefix} ${by} waived (${reason}):\n- ${chosen.map(toldWorker).join('\n- ')}\n\nClaim each revision again. Every other gate, check and review still runs; each waiver covers only its revision.`)
+                .catch((e) => debug(`telling the worker of the waiver failed: ${e}`));
         }),
         /** Grants an operator's further size allowance, in tokens; false when there is no job. */
         grantSize: (tokens, by) => enqueue(`grant ${tokens} size tokens`, async () => {
@@ -21400,7 +21509,7 @@ async function judgeBenchmarks(dirs, since, slowdownPercent) {
     return {
         measurements: Object.fromEntries(measurements.map((r) => [r.name, r.ratio])),
         problem: slow.length
-            ? `is too slow compared with C: ${slow.join(', ')}. Optimize the Rust and claim again.`
+            ? `is too slow compared with C: ${slow.join(', ')}. Profile the slow groups, optimize the Rust and claim again.`
             : undefined,
         report: `### Microbenchmark results
 
@@ -21780,21 +21889,63 @@ const C_TESTS = /\.(c|cpp|cc)$/;
 const FFI_DUTIES = 'convert between C and Rust types, errors and status codes included, check pointers, read ' +
     'globals and configuration to pass them as arguments, own and free resources, hold a ' +
     'pure-crate value between callbacks, and write outputs';
+/** A crate's root, before the first `src`, `tests` or `benches` directory Cargo looks for. */
+const CRATE_ROOT = /^(.*?\/)(?:src|tests|benches)\//;
 /**
- * Functions a C header declares: a name with a return type before it, either type words or a
- * macro call on the same line such as `arrayof(char**)`. Column-zero macro calls such as
- * `KHASH_MAP_INIT_INT64(...)` have none, and comments, typedefs and static functions are skipped.
+ * The root directories of the pure crate the `rust` stage writes: the crates of the pure contract
+ * tests cited at it within its paths, however finely those paths divide the crate. Benchers and
+ * other crates it changes are not that crate.
  */
-function headerFunctions(header) {
+function pureCrateDirs(plan, rust, layout) {
+    const paths = plan.stages[rust]?.paths ?? [];
+    const roots = (plan.contract ?? [])
+        .flatMap((c) => c?.tests ?? [])
+        .filter((t) => t?.stage === rust && layout.isPure(t.path ?? '') && !filesOutside([t.path], paths).length)
+        // A test outside Cargo's layout stands for the directory holding it.
+        .map((t) => CRATE_ROOT.exec(t.path)?.[1] ?? t.path.replace(/[^/]*$/, ''));
+    return [...new Set(roots)];
+}
+/**
+ * The prototypes in C code: a name with a return type before it, either type words or a macro
+ * call on the same line such as `arrayof(char**)`, and the code from its opening parenthesis.
+ * Column-zero macro calls such as `KHASH_MAP_INIT_INT64(...)` have none, and comments, typedefs
+ * and static functions are skipped.
+ */
+function prototypes(text) {
     // Comments become blank space, keeping lines, so prose in them never reads as a prototype.
     // `extern` is dropped, so a variable typed by a macro call, `extern arrayof(int*) x;`, does
     // not read as a function named for its macro.
-    const code = header
+    const code = text
         .replace(/\/\*[\s\S]*?\*\//g, (c) => c.replace(/[^\n]/g, ' '))
         .replace(/\/\/[^\n]*/g, '')
         .replace(/^extern\s+/gm, '');
     const pattern = /^(?!typedef\b|static\b|#|\/\/|\/?\*|\s)(?:\w+\([^()]*\)(?:[ \t]*|[ \t]*\n[ \t]+)|(?:[\w*]+[\s*]+)+)(\w+)\s*\(/gm;
-    return [...code.matchAll(pattern)].map((m) => m[1]);
+    return [...code.matchAll(pattern)].map((m) => ({
+        name: m[1],
+        rest: code.slice(m.index + m[0].length - 1),
+    }));
+}
+/** Functions a C header declares. */
+const headerFunctions = (header) => prototypes(header).map((p) => p.name);
+/**
+ * Functions a C source defines with external linkage: prototypes whose parameter list a body
+ * follows. A forward declaration of a function defined elsewhere is not one of them.
+ */
+function sourceFunctions(source) {
+    const defined = ({ rest }) => {
+        let depth = 0;
+        for (const [i, c] of [...rest].entries()) {
+            depth += c === '(' ? 1 : c === ')' ? -1 : 0;
+            if (!depth)
+                return /^\s*\{/.test(rest.slice(i + 1));
+        }
+        return false;
+    };
+    return [
+        ...new Set(prototypes(source)
+            .filter(defined)
+            .map((p) => p.name)),
+    ];
 }
 /**
  * Tests a C or C++ file defines: gtest's `TEST`, `TEST_F`, `TEST_P`, `TYPED_TEST` and
@@ -21810,19 +21961,23 @@ function cTests(text) {
     ];
 }
 /**
- * What a port's plan gets wrong: a module without sources and headers, symbols missing or
- * invented against the headers on the base branch, replaced tests the base branch lacks, outside
- * the swap's paths or covered by no cited test, contract behavior the pure crate does not
- * implement by the Rust stage, tests named for their artifact, filtered benchmarks, missing
- * Cargo tools, and paths spanning several crates.
+ * What a port's plan gets wrong: a module without sources, symbols missing or invented against
+ * its headers on the base branch, or its sources when it has no headers of its own, replaced
+ * tests the base branch lacks, outside the swap's paths or covered by no cited test, contract
+ * behavior the pure crate does not implement by the Rust stage, tests named for their artifact,
+ * filtered benchmarks, missing Cargo tools, and paths spanning several crates.
  */
 async function checkPortPlan(plan, stages, o) {
     const errors = [];
     const nonblank = (v) => typeof v === 'string' && v.trim();
-    if (!plan.module?.some((p) => p?.endsWith?.('.c')) || !plan.module.some((p) => p.endsWith('.h')))
-        errors.push('module needs the C files being ported: sources and headers');
+    // A module whose functions a shared header declares lists only its sources: the swap deletes
+    // the module, and the shared header stays.
+    if (!Array.isArray(plan.module) ||
+        !plan.module.every(nonblank) ||
+        !plan.module.some((p) => p.endsWith('.c')))
+        errors.push('module needs the C files being ported: its sources and any headers of its own');
     if (!plan.symbols?.length)
-        errors.push('symbols needs every function the headers declare');
+        errors.push('symbols needs every function the module declares');
     for (const [i, s] of (plan.symbols ?? []).entries())
         if (!nonblank(s?.c) ||
             !nonblank(s?.rust ?? s?.retired) ||
@@ -21863,6 +22018,20 @@ async function checkPortPlan(plan, stages, o) {
                 `crate implements every behavior and the FFI crate may only ${FFI_DUTIES}; set ` +
                 'boundary, with the reason, only when the C ABI alone can observe it');
     }
+    // The swap only exports the pure crate, so it may change that crate's tests and benches and
+    // nothing else of it. A plan already recorded so keeps its swap paths until it amends them.
+    const swapPaths = plan.stages[swap]?.paths ?? [];
+    const keptSwap = sameCrate && isDeepStrictEqual(o.recorded?.stages?.[swap]?.paths, swapPaths);
+    if (rust && !keptSwap) {
+        const crates = pureCrateDirs(plan, rust, o.layout);
+        for (const path of swapPaths) {
+            const dir = path.replace(/\/*$/, '/');
+            const crate = crates.find((c) => c.startsWith(dir) || (dir.startsWith(c) && !o.layout.isTest(dir)));
+            if (crate)
+                errors.push(`${swap} paths include ${path}, in the pure crate ${crate} that ${rust} writes: ` +
+                    `the ${swap} may change only its tests and benches; change the rest in ${rust}`);
+        }
+    }
     for (const t of cited.filter((t) => namedForArtifact(t.name)))
         errors.push(`${t.path}::${t.name} is named for its artifact; name it for the behavior it asserts`);
     for (const { name } of stages) {
@@ -21873,13 +22042,15 @@ async function checkPortPlan(plan, stages, o) {
     if (errors.length)
         return errors;
     errors.push(...(await missingCargoTools(o.root, o.workspace)));
+    // Without headers of its own, the module's functions are those its sources define externally.
     const declared = new Set();
-    for (const path of plan.module.filter((p) => p.endsWith('.h'))) {
-        const header = await o.vcs.readFileAt(o.base, path);
-        if (header === undefined)
+    const headers = plan.module.filter((p) => p.endsWith('.h'));
+    for (const path of headers.length ? headers : plan.module.filter((p) => p.endsWith('.c'))) {
+        const text = await o.vcs.readFileAt(o.base, path);
+        if (text === undefined)
             errors.push(`${path} is not on ${plan.baseBranch}`);
         else
-            for (const name of headerFunctions(header))
+            for (const name of (headers.length ? headerFunctions : sourceFunctions)(text))
                 declared.add(name);
     }
     const mapped = new Set(plan.symbols.map((s) => s.c));
@@ -21912,7 +22083,8 @@ ${(plan.replacedTests ?? []).map((r) => `- \`${r.path}::${r.name}\`: by \`${r.by
 /**
  * What the swap leaves undone: a Rust replacement or generated export missing, a module file or
  * replaced test left, a C test deleted that the plan does not replace, an export no production
- * code calls, or Rust outside the FFI crate without a mutants check.
+ * code calls, production code of the pure crate the stage before it writes, or other Rust outside
+ * the FFI crate without a mutants check.
  * A C definition left elsewhere fails to link against the Rust export of its name. The candidate
  * is the clean checkout at `root`.
  */
@@ -21920,8 +22092,20 @@ async function checkSwap(layout, o) {
     const problems = [];
     const tracked = await o.vcs.listFiles(o.candidate);
     const read = fileReader(o.root);
-    // Exports are not mutation candidates, but other Rust the swap adds is.
-    const pure = o.files.map((f) => f.path).filter((f) => layout.isPure(f) && !layout.isTest(f));
+    // The stage before the swap writes the pure crate, which reviewers of that PR expect to read in
+    // full; the swap only exports it, so it may change the crate's tests and benches alone.
+    const crates = pureCrateDirs(o.plan, o.rust, layout);
+    const changed = o.files.map((f) => f.path).filter((f) => !layout.isTest(f));
+    const misplaced = changed.filter((f) => crates.some((c) => f.startsWith(c)));
+    if (misplaced.length)
+        problems.push(`${o.stage} changes the pure crate ${o.rust} writes (${misplaced.join(', ')}): move these ` +
+            `changes into the ${o.rust} commit, claim ${o.rust} again, then rebase ${o.stage} onto it`);
+    // Exports are not mutation candidates, but other Rust the swap adds is. Deleted lines, imports
+    // and linkage, such as a removed build script or an `extern crate`, give it nothing to mutate.
+    const pure = o.files
+        .filter((f) => changed.includes(f.path) && layout.isPure(f.path) && addsCode(f.added))
+        .map((f) => f.path)
+        .filter((f) => !misplaced.includes(f));
     if (pure.length && !o.plan.stages[o.stage].checks.flat().some((c) => c.kind === 'mutants'))
         problems.push(`${o.stage} changes Rust outside its FFI crate (${pure.join(', ')}): add a mutants check`);
     const headers = tracked.filter((f) => f.startsWith(layout.headers));
@@ -21959,6 +22143,19 @@ async function checkSwap(layout, o) {
     return problems;
 }
 /**
+ * Whether added Rust lines hold anything but comments, attributes, `use`, `extern crate` and
+ * `mod` declarations: code cargo mutants could mutate. A macro call counts, since it may expand
+ * to code.
+ */
+function addsCode(added) {
+    const rest = added
+        .join('\n')
+        .replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '')
+        .replace(/#!?\[[^\]]*\]/g, '')
+        .replace(/\b(pub(\([^)]*\))?\s+)?(use|extern\s+crate)\b[^;]*;|\bmod\s+\w+\s*;/g, '');
+    return /\S/.test(rest);
+}
+/**
  * The C and C++ tests a diff deletes: definitions it removes and does not add back, as a
  * rewritten one would be. Only the swap may delete them, each listed in `replacedTests`.
  */
@@ -21993,12 +22190,21 @@ async function filesMatching(paths, read, pattern) {
 /**
  * Whether the crate a Rust path starts with defines each item after it, so `geo::RadiusFilter::new`
  * needs `fn new` in a file of the `geo` crate that implements `RadiusFilter`, not any `fn new`.
+ * A bare name is the C symbol it replaces, which production Rust of the workspace exports.
  */
 async function definesRust(layout, tracked, read, path) {
     const [crate, ...items] = path.split('::');
+    if (!items.length) {
+        const exported = new RegExp(`#\\[(unsafe\\()?no_mangle\\)?\\][^{;]*?\\bfn\\s+${crate}\\b`);
+        for (const f of tracked)
+            if (f.startsWith(layout.workspace) && f.endsWith('.rs') && !layout.isTest(f))
+                if (exported.test(withoutTests(await read(f))))
+                    return true;
+        return false;
+    }
     const manifests = tracked.filter((f) => f.startsWith(layout.workspace) && f.endsWith('Cargo.toml'));
     const [manifest] = await filesMatching(manifests, read, new RegExp(`^name = "${crate}"`, 'm'));
-    if (!manifest || !items.length)
+    if (!manifest)
         return false;
     const dir = manifest.replace(/Cargo\.toml$/, '');
     const inCrate = tracked.filter((f) => f.startsWith(dir));
@@ -22346,7 +22552,7 @@ const profile = {
     checkClaim: async (o) => [
         ...multiCratePaths(o.plan.stages[o.stage].paths, await o.vcs.listFiles(o.candidate)),
         ...(o.stage === 'swap'
-            ? await checkSwap(layout, o)
+            ? await checkSwap(layout, { ...o, rust: profile.stages.at(-2).name })
             : deletedCTests(layout, o.files).map((t) => `${t.path}::${t.name} is deleted; only swap deletes C tests, as replacedTests`)),
     ],
     describePlan: (plan) => describePortPlan(plan, 'swap'),
@@ -22590,7 +22796,7 @@ async function plugin (amp) {
         disposed: disposed.signal,
     });
     const drift = pluginDrift(join(root, PLUGIN, 'dist', 'plugin.js'), port.debug);
-    for (const name of ['planning', 'claiming', 'resolving-findings', 'retrospecting'])
+    for (const name of ['planning', 'claiming', 'resolving-findings', 'retrospecting', 'profiling'])
         await amp.registerSkill({ path: `skills/${name}`, listed: false });
     const worker = amp.createAgent({
         name: WORKER,
@@ -22661,42 +22867,29 @@ async function plugin (amp) {
         if (Number.isInteger(tokens) && tokens > 0)
             await port.grantSize(tokens, amp.system.user?.email ?? 'unknown');
     });
-    command('waive-floor', 'Waive the growth floor', 'Operator-only: let one refused revision of a reviewed stage grow', async (ctx) => {
-        const refusal = await port.floorRefusal();
-        if (!refusal)
-            return ctx.ui.notify('No claim was refused by the growth floor');
-        const WAIVE = `Waive it for ${refusal.stage} at ${refusal.candidate.slice(0, 10)}`;
+    command('waive', 'Waive a blocker', 'Operator-only: let one revision past a gate, the growth floor or a benchmark slowdown an owner or maintainer accepted, with the reason', async (ctx) => {
+        const blockers = await port.blockers();
+        if (!blockers.length)
+            return ctx.ui.notify('No claim is held back by a blocker an operator may waive');
+        const ALL = `All ${blockers.length} blockers`;
+        const KEEP = 'Waive nothing';
         const choice = await ctx.ui.select({
-            title: 'Waive the growth floor?',
-            message: refusal.details,
-            options: [WAIVE, 'Keep the floor'],
+            title: 'Waive which blocker?',
+            message: 'A waiver lets that exact revision past that one blocker, with your reason shown to reviewers and on its PR. Claiming it again runs every other gate, check and review. A new revision, even a rebase, needs a new waiver.',
+            options: [...(blockers.length > 1 ? [ALL] : []), ...blockers.map((b) => b.title), KEEP],
             requireHuman: true,
         });
-        if (choice === WAIVE)
-            await port.waiveFloor(refusal.stage, refusal.candidate, amp.system.user?.email ?? 'unknown');
-    });
-    command('waive-bench', 'Waive a benchmark regression', "Operator-only: accept one revision's benchmark slowdown, with the reason, so its claim goes on", async (ctx) => {
-        const refusal = await port.benchRefusal();
-        if (!refusal)
-            return ctx.ui.notify('No claim is held back only by a benchmark slowdown');
-        const { stage, candidate, command, problem } = refusal;
-        const WAIVE = `Waive it for ${stage} at ${candidate.slice(0, 10)}`;
-        const choice = await ctx.ui.select({
-            title: 'Waive the benchmark regression?',
-            message: `${stage} at ${candidate}: \`${command}\` failed: ${problem}\n\nA waiver lets this exact revision's slowdown in this check through, recorded as a failure with your reason on its PR. Claiming it again runs every check, the cited tests, reproductions and reviewers; any other failure still holds it back. A new revision needs a new waiver.`,
-            options: [WAIVE, 'Keep the benchmark gate'],
-            requireHuman: true,
-        });
-        if (choice !== WAIVE)
+        if (!choice || choice === KEEP)
             return;
         const reason = await ctx.ui.input({
-            title: 'Why is this regression accepted?',
-            helpText: 'Recorded with the waiver and shown on the stage PR.',
+            title: 'Why is this accepted, and who approved it?',
+            helpText: 'Recorded with the waiver, shown to reviewers and on the stage PR.',
             requireHuman: true,
         });
         if (!reason?.trim())
             return ctx.ui.notify('No reason given, so nothing was waived');
-        await port.waiveBench(refusal, reason, amp.system.user?.email ?? 'unknown');
+        const chosen = choice === ALL ? blockers : blockers.filter((b) => b.title === choice);
+        await port.waive(chosen, reason, amp.system.user?.email ?? 'unknown');
     });
     command('settle', 'Settle a disputed finding', 'Operator-only ruling on a no-change a reviewer rejected or could not judge', async (ctx) => {
         const disputes = await port.disputes();
@@ -22752,10 +22945,15 @@ async function plugin (amp) {
             return;
         const next = await port.endTurn(event.thread.id);
         if (next && 'stop' in next) {
-            const settle = (await port.disputes()).length
-                ? ` Rule with ${profile.name}: Settle a disputed finding.`
+            // What an operator may decide, so a stop names the command that unblocks it.
+            const decisions = [
+                (await port.disputes()).length && 'Settle a disputed finding',
+                (await port.blockers()).length && 'Waive a blocker',
+            ].filter(Boolean);
+            const hint = decisions.length
+                ? ` Operator commands: ${decisions.map((d) => `${profile.name}: ${d}`).join(', ')}.`
                 : '';
-            return void amp.ui.notify(`${profile.name} stopped: ${next.stop}.${settle}`).catch(() => { });
+            return void amp.ui.notify(`${profile.name} stopped: ${next.stop}.${hint}`).catch(() => { });
         }
         // The progress check is the bound; Amp's default cap of 5 would stop a healthy job.
         if (next)

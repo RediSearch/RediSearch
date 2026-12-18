@@ -406,6 +406,12 @@ typedef struct {
     size_t dim;          // Vector size (dimension).
 } VecSimIndexBasicInfo;
 
+typedef struct {
+    uint64_t frontend_ram_bytes;
+    uint64_t backend_ram_bytes;
+    uint64_t management_ram_bytes;
+} VecSimMemoryBreakdown;
+
 /**
  * Index info for statistics - a thin and efficient (no locks, no calculations) info. Can be used in
  * production without worrying about performance
@@ -420,6 +426,7 @@ typedef struct {
     size_t directHNSWInsertions;  // Count of vectors inserted directly into HNSW by main thread
                                   // (bypassing flat buffer). Tiered HNSW only.
     size_t flatBufferSize;        // Current flat buffer size. Tiered indexes only.
+    VecSimMemoryBreakdown memoryBreakdown;
 } VecSimIndexStatsInfo;
 
 typedef struct {

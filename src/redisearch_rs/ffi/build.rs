@@ -30,7 +30,7 @@ struct HeaderAllowlist {
 const HEADERS: &[HeaderAllowlist] = &[
     HeaderAllowlist {
         path: "deps/cndict/cndict_data.h",
-        fns: &[],
+        fns: &["ChineseDictConfigure"],
         types: &[],
         vars: &[
             "ChineseDict",
@@ -46,6 +46,13 @@ const HEADERS: &[HeaderAllowlist] = &[
             "friso_dic_add_with_fre",
             "friso_dic_get",
             "friso_all_dic_size",
+            "friso_new",
+            "friso_free",
+            "friso_new_config",
+            "friso_init_from_ifile",
+            "friso_new_task",
+            "friso_free_task",
+            "friso_set_text",
         ],
         types: &["friso_dic_t"],
         vars: &["__FRISO_LEXICON_LENGTH__"],
@@ -53,6 +60,13 @@ const HEADERS: &[HeaderAllowlist] = &[
     HeaderAllowlist {
         path: "deps/friso/friso_API.h",
         fns: &["new_array_list_with_opacity", "array_list_add"],
+        types: &[],
+        vars: &[],
+    },
+    // The C reference implementation for the Chinese tokenizer benchmark.
+    HeaderAllowlist {
+        path: "src/tokenize_cn.h",
+        fns: &["NewChineseTokenizer"],
         types: &[],
         vars: &[],
     },
@@ -102,7 +116,7 @@ const HEADERS: &[HeaderAllowlist] = &[
             "VecSimIndex_GetDistanceFrom_Unsafe",
             "VecSimIndex_IndexSize",
             "VecSimIndex_New",
-            "VecSimIndex_PreferAdHocSearch",
+            "VecSimIndex_PreferAdHocSearchOverBatch",
             "VecSimIndex_RangeQuery",
             "VecSimIndex_TopKQuery",
             "VecSimParams_GetQueryBlobSize",
@@ -114,7 +128,7 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &[],
     },
     // RSE: `ThrottleCB` and `VecSimParamsDisk` are consumed by the disk
-    // vector-index API exposed through `src/search_disk_api.h`.
+    // vector-index API exposed through `src/search_disk_api.h` / `src/search_disk_types.h`.
     HeaderAllowlist {
         path: "src/vecsim/vec_sim_common.h",
         fns: &[],
@@ -276,12 +290,6 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &["RedisJSONAPI_MIN_API_VER", "japi", "japi_ver"],
     },
     HeaderAllowlist {
-        path: "src/numeric_filter.h",
-        fns: &["NewNumericFilter", "NumericFilter_Free", "parseDoubleRange"],
-        types: &[],
-        vars: &[],
-    },
-    HeaderAllowlist {
         path: "src/obfuscation/hidden.h",
         fns: &[
             "HiddenString_CompareC",
@@ -314,6 +322,7 @@ const HEADERS: &[HeaderAllowlist] = &[
     HeaderAllowlist {
         path: "src/query_memory.h",
         fns: &[
+            "QueryMemory_GetCheckpointCalls",
             "QueryMemory_ResetFakePressure",
             "QueryMemory_SetForcedRatio",
             "QueryMemory_SetPressureAtCall",
@@ -362,6 +371,23 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &["BAD_POINTER_ADDR"],
     },
     HeaderAllowlist {
+        path: "src/extension.h",
+        fns: &[
+            "Extension_Load",
+            "Extensions_Free",
+            "Extensions_GetScoringFunction",
+            "Extensions_Init",
+        ],
+        types: &["ExtScoringFunctionCtx"],
+        vars: &[],
+    },
+    HeaderAllowlist {
+        path: "src/ext/default.h",
+        fns: &["DefaultExtensionInit"],
+        types: &[],
+        vars: &[],
+    },
+    HeaderAllowlist {
         path: "src/doc_id_meta.h",
         fns: &["DocIdMeta_Get"],
         types: &[],
@@ -399,7 +425,11 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "src/search_disk.h",
-        fns: &["SearchDisk_GetMaxDocId"],
+        fns: &[
+            "SearchDisk_GetMaxDocId",
+            "SearchDisk_GetMaxDocScore",
+            "SearchDisk_DocIdDeleted",
+        ],
         types: &[],
         vars: &[],
     },
@@ -410,11 +440,28 @@ const HEADERS: &[HeaderAllowlist] = &[
         types: &[],
         vars: &["DOCID_META_DOCLEN_UNKNOWN"],
     },
-    // RSE: the entire disk API struct family lives in this header and is
-    // consumed by `redisearch_disk` to bridge from C into the Rust storage
-    // layer. None of these symbols are referenced by RediSearch itself.
+    // RSE: the disk API vtable structs live in this header and are consumed by
+    // `redisearch_disk` to bridge from C into the Rust storage layer. None of
+    // these symbols are referenced by RediSearch itself.
     HeaderAllowlist {
         path: "src/search_disk_api.h",
+        fns: &[],
+        types: &[
+            "BasicDiskAPI",
+            "DocTableDiskAPI",
+            "IndexDiskAPI",
+            "SlotMigrationAPI",
+            "MetricsDiskAPI",
+            "RedisSearchDiskAPI",
+            "VectorDiskAPI",
+        ],
+        vars: &[],
+    },
+    // RSE: handles, callbacks and plain structs shared between the vtable and
+    // its C callers, split out of `search_disk_api.h`. Consumed by
+    // `redisearch_disk`.
+    HeaderAllowlist {
+        path: "src/search_disk_types.h",
         fns: &[],
         types: &[
             "AllocateDMDCallback",
@@ -423,23 +470,16 @@ const HEADERS: &[HeaderAllowlist] = &[
             "AsyncReadResult",
             "AsyncReadFailure",
             "DiskReadFailureReason",
-            "BasicDiskAPI",
             // RETURN_STRICT GIL handshake context.
             "QueryRequest",
             "DiskGCRunResult",
-            "DocTableDiskAPI",
-            "IndexDiskAPI",
             "IndexInfoTotals",
-            "SlotMigrationAPI",
-            "MetricsDiskAPI",
             "RedisSearchDisk",
-            "RedisSearchDiskAPI",
             "RedisSearchDiskAsyncReadPool",
             "RedisSearchDiskRdbState",
             "RedisSearchDiskQueryView",
             "SearchDiskCompactionCallbacks",
             "SearchDiskWriteBatchHandle",
-            "VectorDiskAPI",
         ],
         vars: &[],
     },
@@ -458,6 +498,7 @@ const HEADERS: &[HeaderAllowlist] = &[
             "IndexSpec_DecrementNumTerms",
             "IndexSpec_DecrementTrieTermCount",
             "IndexSpec_GetFieldWithLength",
+            "IndexSpec_GetStats",
             "IndexSpec_LockRead",
             "IndexSpec_ParseC",
             "IndexSpec_ReleaseWriteLock",
@@ -599,12 +640,6 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &["DICT_OK", "dictTypeHeapHiddenStrings"],
     },
     HeaderAllowlist {
-        path: "src/util/quantile.h",
-        fns: &["NewQuantileStream", "QS_Insert", "QS_Query", "QS_Free"],
-        types: &["QuantStream"],
-        vars: &[],
-    },
-    HeaderAllowlist {
         path: "src/util/references.h",
         fns: &["StrongRef_Get"],
         types: &[],
@@ -683,14 +718,15 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     // `DocumentType` is used as a bitfield in `RSDocumentMetadata`
     // (src/redisearch.h) — the full enum definition is required.
     "document_rs.h",
+    // `redisearch.h` exposes the offset iterator's callback layout to C callers.
+    "offset_vector_ffi.h",
     // `FieldExpirationPredicate` is taken by value in TTL table function
     // signatures (src/ttl_table.h).
     "field.h",
     // `SparseMetric` is stored by value in `FieldSpec.sparseVecOpts`
     // (src/field_spec.h) — the full enum definition is required.
     "sparse_vector_index.h",
-    // `RSOffsetVector` is embedded by value in `RSByteOffsets`
-    // (src/byte_offsets.h) — the struct body is required.
+    // `src/forward_index.h` returns `AddRecordOutcome` by value.
     "inverted_index.h",
     // Required by `inverted_index.h`.
     "index_result_rs.h",
@@ -702,6 +738,8 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     "language.h",
     // `src/redisearch.h` and `src/tokenize.h` include it for `Stemmer` and `STEM_PREFIX`.
     "stemmer.h",
+    // `search_options.h` supplies the filter declarations to the v1 query parser.
+    "numeric_filter_ffi.h",
     // `QEFlags` is included by `src/aggregate/aggregate.h`.
     "query_flags.h",
     // `QueryNodeType` is taken by value in `src/query_node.h`. `src/ext/default.h`
@@ -753,10 +791,10 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     "tokenize.h",
     // `aggregate.h` includes `value_ffi.h`.
     "value_ffi.h",
-    // `src/byte_offsets.h` defines `static inline` functions that call
-    // `NewVarintVectorWriter` / `VVW_Free` / `VVW_Write`. The whole file is
-    // small (one opaque type + a handful of functions).
+    // The forward index includes the varint writer declarations.
     "varint_ffi.h",
+    // `src/doc_table.h` calls `SlotRangeArray_ContainsSlot` from a static inline accessor.
+    "slots_tracker_ffi.h",
 ];
 
 /// Types defined in Rust (re-exported from their owning crate in

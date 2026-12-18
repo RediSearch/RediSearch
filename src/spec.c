@@ -59,6 +59,7 @@
 #include "info/field_spec_info.h"
 #include "rs_wall_clock.h"
 #include "search_disk.h"
+#include "disk_spec.h"
 #include "search_disk_utils.h"
 #include "iterators_ffi.h"
 #include "vecsim/vec_sim.h"
@@ -110,6 +111,7 @@ size_t memoryLimit = -1;
 size_t used_memory = 0;
 
 static redisearch_thpool_t *cleanPool = NULL;
+static pid_t cleanPoolPid;
 static GilGate cleanPoolGilGate = GIL_GATE_INIT;
 
 extern DebugCTX globalDebugCtx;
@@ -258,27 +260,9 @@ arrayof(FieldSpec *) IndexSpec_GetFieldsByMask(const IndexSpec *sp, t_fieldMask 
 
 //---------------------------------------------------------------------------------------------
 
-// Forward declaration
-static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenString *name,
-                                           ArgsCursor *ac_in, QueryError *status);
-static void IndexSpec_BindFieldsStorage(IndexSpec *sp);
-
-/*
-* Parse an index spec from redis command arguments.
-* Returns REDISMODULE_ERR if there's a parsing error.
-* The command only receives the relevant part of argv.
-*
-* The format currently is FT.CREATE {index} [NOOFFSETS] [NOFIELDS] [NOFREQS]
-    SCHEMA {field} [TEXT [WEIGHT {weight}]] | [NUMERIC]
-*/
-StrongRef IndexSpec_ParseRedisArgs(RedisModuleCtx *ctx, const HiddenString *name,
-                                    RedisModuleString **argv, int argc, QueryError *status) {
-  ArgsCursor ac = {0};
-  ArgsCursor_InitRString(&ac, argv, argc);
-  // IndexSpec_ParseFromArgCursor returns a valid spec, or sets the error and
-  // returns INVALID_STRONG_REF after tearing down its partial state.
-  return IndexSpec_ParseFromArgCursor(ctx, name, &ac, status);
-}
+static IndexSpec *IndexSpec_NewSpec(const HiddenString *name);
+static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, IndexSpec *spec, ArgsCursor *ac,
+                                              QueryError *status);
 
 arrayof(FieldSpec *) getFieldsByType(IndexSpec *spec, FieldType type) {
 #define FIELDS_ARRAY_CAP 2
@@ -289,6 +273,11 @@ arrayof(FieldSpec *) getFieldsByType(IndexSpec *spec, FieldType type) {
     }
   }
   return fields;
+}
+
+bool IsReplayedCommand(RedisModuleCtx *ctx) {
+  return (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_REPLICATED) ||
+         (RedisModule_GetClientId && RedisModule_IsAOFClient(RedisModule_GetClientId(ctx)));
 }
 
 /* Check if Redis is currently loading from RDB. Our thread starts before RDB loading is finished */
@@ -487,10 +476,11 @@ IndexSpec *IndexSpec_CreateNew(RedisModuleCtx *ctx, RedisModuleString **argv, in
   size_t nameLen;
   const char *rawName = RedisModule_StringPtrLen(argv[1], &nameLen);
   HiddenString *name = NewHiddenString(rawName, nameLen, true);
-  // Create the IndexSpec, along with its corresponding weak\strong refs
-  StrongRef spec_ref = IndexSpec_ParseRedisArgs(ctx, name, &argv[2], argc - 2, status);
-  IndexSpec *sp = StrongRef_Get(spec_ref);
-  if (sp == NULL) {
+  ArgsCursor ac = {0};
+  ArgsCursor_InitRString(&ac, &argv[2], argc - 2);
+  IndexSpec *sp = IndexSpec_NewSpec(name);
+  StrongRef spec_ref = IndexSpec_ParseFromArgCursor(ctx, sp, &ac, status);
+  if (StrongRef_Get(spec_ref) == NULL) {
     return NULL;
   }
 
@@ -595,6 +585,8 @@ static int parseVectorField_GetHnswQuantType(ArgsCursor *ac, VecSimQuantType *qu
   }
   if (STR_EQCASE(quantTypeStr, len, VECSIM_SQ8)) {
     *quantType = VecSimQuant_SQ8;
+  } else if (STR_EQCASE(quantTypeStr, len, VECSIM_SQ4)) {
+    *quantType = VecSimQuant_SQ4;
   } else if (STR_EQCASE(quantTypeStr, len, VECSIM_TQ2)) {
     *quantType = VecSimQuant_TQ2;
   } else if (STR_EQCASE(quantTypeStr, len, VECSIM_TQ3)) {
@@ -949,6 +941,18 @@ static int parseVectorField_hnsw(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Q
     QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
                         "COMPRESSION is only supported for FLOAT32 and FLOAT16 vector types");
     return 0;
+  }
+  if (hnswParams->quantType == VecSimQuant_SQ4) {
+    if (hnswParams->type != VecSimType_FLOAT32) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
+                          "COMPRESSION SQ4 is only supported for FLOAT32 vector types");
+      return 0;
+    }
+    if (!isSpecOnDiskForValidation(sp)) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
+                          "COMPRESSION SQ4 is only supported for disk-based vector indexes");
+      return 0;
+    }
   }
   if (hnswParams->quantType == VecSimQuant_NONE && trainingThresholdSet) {
     QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
@@ -1364,6 +1368,19 @@ static bool validateJsonFieldPath(const IndexSpec *sp, const FieldSpec *fs, Quer
   return false;
 }
 
+// Admission rules of a FLAT vector field on a disk index. The element types match disk HNSW's
+// and multi-value vectors are accepted. FLOAT64 is not behind the disk FLOAT64 config, which
+// gates HNSW only.
+static int parseVectorField_validate_disk_flat(const BFParams *bfParams, QueryError *status) {
+  if (bfParams->type != VecSimType_FLOAT32 && bfParams->type != VecSimType_FLOAT16 &&
+      bfParams->type != VecSimType_FLOAT64) {
+    QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
+      "Disk FLAT index does not support %s vector type", VecSimType_ToString(bfParams->type));
+    return 0;
+  }
+  return 1;
+}
+
 static int parseVectorField(IndexSpec *sp, StrongRef sp_ref, FieldSpec *fs, ArgsCursor *ac,
                             QueryError *status) {
   // this is a vector field
@@ -1395,22 +1412,21 @@ static int parseVectorField(IndexSpec *sp, StrongRef sp_ref, FieldSpec *fs, Args
   }
   VecSimLogCtx *logCtx = rm_new(VecSimLogCtx);
   logCtx->index_field_name = HiddenString_GetUnsafe(fs->fieldName, NULL);
+  logCtx->field_index = fs->index;
   fs->vectorOpts.vecSimParams.logCtx = logCtx;
 
   if (STR_EQCASE(algStr, len, VECSIM_ALGORITHM_BF)) {
-    // Disk mode does not support FLAT algorithm
-    if (isSpecOnDiskForValidation(sp)) {
-      QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
-        "Disk index does not support FLAT algorithm");
-      rm_free(logCtx);
-      fs->vectorOpts.vecSimParams.logCtx = NULL;  // Prevent double-free in cleanup
-      return 0;
-    }
     fs->vectorOpts.vecSimParams.algo = VecSimAlgo_BF;
     fs->vectorOpts.vecSimParams.algoParams.bfParams.initialCapacity = SIZE_MAX;
     fs->vectorOpts.vecSimParams.algoParams.bfParams.blockSize = 0;
     fs->vectorOpts.vecSimParams.algoParams.bfParams.multi = multi;
     result = parseVectorField_flat(fs, &fs->vectorOpts.vecSimParams, ac, status);
+    // The disk FLAT index stores FP32, FP16 and FP64 vectors, single or multi-value. It takes no
+    // COMPRESSION or RERANK, which parseVectorField_flat already rejects as unknown FLAT parameters.
+    if (result && isSpecOnDiskForValidation(sp)) {
+      result = parseVectorField_validate_disk_flat(&fs->vectorOpts.vecSimParams.algoParams.bfParams,
+                                                   status);
+    }
   } else if (STR_EQCASE(algStr, len, VECSIM_ALGORITHM_HNSW)) {
     fs->vectorOpts.vecSimParams.algo = VecSimAlgo_TIERED;
     TieredIndexParams *tieredParams = &fs->vectorOpts.vecSimParams.algoParams.tieredParams;
@@ -1756,6 +1772,11 @@ static int validateDiskFloat64Admission(RedisModuleCtx *ctx, const FieldSpec *fs
   if (!FIELD_IS(fs, INDEXFLD_T_VECTOR) || RSGlobalConfig.diskFloat64Enabled) {
     return 1;
   }
+  // Only a tiered (HNSW) field has a primary index to read below. FLOAT64 is always accepted on a
+  // disk FLAT field, which is not tiered.
+  if (fs->vectorOpts.vecSimParams.algo != VecSimAlgo_TIERED) {
+    return 1;
+  }
 
   const VecSimParams *primary =
       fs->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams;
@@ -1763,17 +1784,41 @@ static int validateDiskFloat64Admission(RedisModuleCtx *ctx, const FieldSpec *fs
     return 1;
   }
 
-  if (ctx) {
-    const int flags = RedisModule_GetContextFlags(ctx);
-    if ((flags & REDISMODULE_CTX_FLAGS_REPLICATED) ||
-        (RedisModule_GetClientId && RedisModule_IsAOFClient(RedisModule_GetClientId(ctx)))) {
-      return 1;
-    }
+  if (ctx && IsReplayedCommand(ctx)) {
+    return 1;
   }
 
   QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
                       "Disk FLOAT64 is disabled; enable search-disk-float64-enabled "
                       "only after all receivers support it");
+  return 0;
+}
+
+// Gates new client requests only: FT.CREATE is re-run on replicas and during AOF replay, which
+// must accept an index the primary already admitted.
+static int validateDiskSq4Admission(RedisModuleCtx *ctx, const FieldSpec *fs,
+                                    QueryError *status) {
+  if (!FIELD_IS(fs, INDEXFLD_T_VECTOR) || RSGlobalConfig.diskSq4Enabled) {
+    return 1;
+  }
+  // Only a tiered (HNSW) field has a primary index to read below; disk FLAT has no COMPRESSION.
+  if (fs->vectorOpts.vecSimParams.algo != VecSimAlgo_TIERED) {
+    return 1;
+  }
+
+  const VecSimParams *primary =
+      fs->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams;
+  if (primary->algoParams.hnswParams.quantType != VecSimQuant_SQ4) {
+    return 1;
+  }
+
+  if (ctx && IsReplayedCommand(ctx)) {
+    return 1;
+  }
+
+  QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
+                      "Disk COMPRESSION SQ4 is disabled; enable search-disk-sq4-enabled "
+                      "only after all nodes have upgraded");
   return 0;
 }
 
@@ -1841,6 +1886,9 @@ static int IndexSpec_AddFieldsInternal(IndexSpec *sp, StrongRef spec_ref, RedisM
     if (isSpecOnDiskForValidation(sp))
     {
       if (!validateDiskFloat64Admission(ctx, fs, status)) {
+        goto reset;
+      }
+      if (!validateDiskSq4Admission(ctx, fs, status)) {
         goto reset;
       }
       if (!validateDiskJsonPath(sp, fs, status)) {
@@ -2024,6 +2072,7 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
   size_t dummy2;
   int rc = AC_OK;
   ACArgSpec *errarg = NULL;
+  const char *scoreSkipping = NULL;
   ACArgSpec flex_argopts[] = {
     {.name = "ON", .target = &options->rule.type, .len = &dummy2, .type = AC_ARGTYPE_STRING},
     {.name = "PREFIX", .target = &options->prefixes, .type = AC_ARGTYPE_SUBARGS},
@@ -2037,6 +2086,7 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
     {AC_MKUNFLAG(SPEC_NOOFFSETS_STR, &options->flags,
                 Index_StoreTermOffsets | Index_StoreByteOffsets)},
     {AC_MKUNFLAG(SPEC_NOFIELDS_STR, &options->flags, Index_StoreFieldFlags)},
+    {.name = SPEC_SCORE_SKIPPING_STR, .target = &scoreSkipping, .len = &dummy2, .type = AC_ARGTYPE_STRING},
     {.name = NULL}
   };
   ACArgSpec non_flex_argopts[] = {
@@ -2070,6 +2120,16 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
       return REDISMODULE_ERR;
     }
   }
+  if (scoreSkipping) {
+    if (!strcasecmp(scoreSkipping, "YES")) {
+      options->flags |= Index_DiskScoreSkipping;
+    } else if (strcasecmp(scoreSkipping, "NO")) {
+      QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                                    SPEC_SCORE_SKIPPING_STR " must be YES or NO", ", got `%s`",
+                                    scoreSkipping);
+      return REDISMODULE_ERR;
+    }
+  }
   if ((options->flags & Index_WideSchema) && !(options->flags & Index_StoreFieldFlags)) {
     QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
                         SPEC_SCHEMA_EXPANDABLE_STR " cannot be used with " SPEC_NOFIELDS_STR);
@@ -2084,13 +2144,16 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
   return REDISMODULE_OK;
 }
 
-static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenString *name,
-                                           ArgsCursor *ac, QueryError *status) {
+static IndexSpec *IndexSpec_NewSpec(const HiddenString *name) {
   IndexSpec *spec = NewIndexSpec(name);
-  StrongRef spec_ref = StrongRef_New(spec, (RefManager_Free)IndexSpec_Free);
-  spec->own_ref = spec_ref;
-
+  spec->own_ref = StrongRef_New(spec, (RefManager_Free)IndexSpec_Free);
   IndexSpec_MakeKeyless(spec);
+  return spec;
+}
+
+static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, IndexSpec *spec, ArgsCursor *ac,
+                                              QueryError *status) {
+  StrongRef spec_ref = spec->own_ref;
 
   IndexSpecOptions options;
   int rc = IndexSpec_ParseOptions(ac, isSpecOnDiskForValidation(spec), &options, status);
@@ -2158,7 +2221,7 @@ static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenS
   }
 
   if (spec->diskSpec) {
-    IndexSpec_BindFieldsStorage(spec);
+    DiskSpec_BindFieldsStorage(spec);
   }
 
   if (spec->rule->filter_exp) {
@@ -2171,9 +2234,7 @@ failure:  // Result-like contract: on failure the error is set in `status`, the
           // partially-built spec (never registered) is torn down here, and
           // INVALID_STRONG_REF is returned. On success a valid spec is returned.
   spec->flags &= ~Index_Temporary;
-  if (spec->diskSpec) {
-    SearchDisk_CloseIndexOnMainThread(ctx, spec);
-  }
+  SearchDisk_CloseSpec(ctx, spec, false);
   IndexSpec_Unlink(spec_ref, false);
   return INVALID_STRONG_REF;
 }
@@ -2182,9 +2243,10 @@ StrongRef IndexSpec_ParseC(RedisModuleCtx *ctx, const char *name, const char **a
   HiddenString *hidden = NewHiddenString(name, strlen(name), true);
   ArgsCursor ac = {0};
   ArgsCursor_InitCString(&ac, argv, argc);
+  IndexSpec *spec = IndexSpec_NewSpec(hidden);
   // IndexSpec_ParseFromArgCursor returns a valid spec, or sets the error and
   // returns INVALID_STRONG_REF after tearing down its partial state.
-  return IndexSpec_ParseFromArgCursor(ctx, hidden, &ac, status);
+  return IndexSpec_ParseFromArgCursor(ctx, spec, &ac, status);
 }
 
 static void RSIndexStats_FromScoringStats(const ScoringIndexStats *scoring, RSIndexStats *stats) {
@@ -2298,6 +2360,7 @@ void CleanPool_ThreadPoolStart() {
     GilGate_Reset(&cleanPoolGilGate);
     // Single-threaded: DiskSlotCleanup_Run relies on it. More threads need a per-index guard there.
     cleanPool = redisearch_thpool_create(1, DEFAULT_HIGH_PRIORITY_BIAS_THRESHOLD, LogCallback, "cleanPool");
+    cleanPoolPid = getpid();
   }
 }
 
@@ -2321,7 +2384,16 @@ void removePendingIndexDrop() {
   __atomic_sub_fetch(&pendingIndexDropCount_g, 1, __ATOMIC_RELAXED);
 }
 
+static bool CleanPool_IsOwnedByCurrentProcess(void) {
+  // A fork child inherits the pool pointer but none of its worker threads.
+  // The PID check also works when a worker submits work without the Redis GIL.
+  return cleanPool && cleanPoolPid == getpid();
+}
+
 int CleanPool_AddWork(void (*work)(void *), void *arg) {
+  if (!CleanPool_IsOwnedByCurrentProcess()) {
+    return -1;
+  }
   return redisearch_thpool_add_work(cleanPool, work, arg, THPOOL_PRIORITY_HIGH);
 }
 
@@ -2353,7 +2425,7 @@ size_t CleanInProgressOrPending() {
 static void IndexSpec_FreeUnlinkedData(IndexSpec *spec) {
 
   // Free fields data first. For disk-backed vector fields,
-  // IndexSpec_PopulateVectorDiskParams stored spec->diskSpec in each field's
+  // DiskSpec_BindFieldsStorage stored spec->diskSpec in each field's
   // diskCtx.storage, and FieldSpec_Cleanup routes those vector handles through
   // SearchDisk_FreeVectorIndex; freeing a VecSim disk index after its backing
   // storage handle was closed would be a use-after-free, so this must run
@@ -2568,13 +2640,14 @@ void IndexSpec_Free(IndexSpec *spec) {
     }
   }
 
-  // Free unlinked index spec on a second thread
-  if (RSGlobalConfig.freeResourcesThread == false || SearchDisk_IsEnabled()) {
-    IndexSpec_FreeUnlinkedData(spec);
-  } else {
-    redisearch_thpool_add_work(cleanPool, (redisearch_thpool_proc)IndexSpec_FreeUnlinkedDataBg,
-                               spec, THPOOL_PRIORITY_HIGH);
+  // SST import can reuse the database path before a queued disk teardown runs.
+  if (!SearchDisk_IsEnabled() && RSGlobalConfig.freeResourcesThread &&
+      CleanPool_AddWork(IndexSpec_FreeUnlinkedDataBg, spec) == 0) {
+    return;
   }
+  // Free inline without pruning in-memory document metadata, which could
+  // require reacquiring the GIL on a thread that already holds it.
+  IndexSpec_FreeUnlinkedData(spec);
 }
 
 //---------------------------------------------------------------------------------------------
@@ -3079,15 +3152,20 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
     }
     if (encver >= INDEX_HNSW_QUANT_VERSION) {
       if (VecSim_RdbLoad_v5(rdb, &f->vectorOpts.vecSimParams, sp_ref,
-                            HiddenString_GetUnsafe(f->fieldName, NULL)) != REDISMODULE_OK) {
+                            HiddenString_GetUnsafe(f->fieldName, NULL),
+                            f->index) != REDISMODULE_OK) {
         goto fail;
       }
     } else if (encver >= INDEX_VECSIM_SVS_VAMANA_VERSION) {
-      if (VecSim_RdbLoad_v4(rdb, &f->vectorOpts.vecSimParams, sp_ref, HiddenString_GetUnsafe(f->fieldName, NULL)) != REDISMODULE_OK) {
+      if (VecSim_RdbLoad_v4(rdb, &f->vectorOpts.vecSimParams, sp_ref,
+                            HiddenString_GetUnsafe(f->fieldName, NULL),
+                            f->index) != REDISMODULE_OK) {
         goto fail;
       }
     } else if (encver >= INDEX_VECSIM_TIERED_VERSION) {
-      if (VecSim_RdbLoad_v3(rdb, &f->vectorOpts.vecSimParams, sp_ref, HiddenString_GetUnsafe(f->fieldName, NULL)) != REDISMODULE_OK) {
+      if (VecSim_RdbLoad_v3(rdb, &f->vectorOpts.vecSimParams, sp_ref,
+                            HiddenString_GetUnsafe(f->fieldName, NULL),
+                            f->index) != REDISMODULE_OK) {
         goto fail;
       }
     } else {
@@ -3104,6 +3182,7 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
       // index to a tiered index.
       VecSimLogCtx *logCtx = rm_new(VecSimLogCtx);
       logCtx->index_field_name = HiddenString_GetUnsafe(f->fieldName, NULL);
+      logCtx->field_index = f->index;
       f->vectorOpts.vecSimParams.logCtx = logCtx;
       if (f->vectorOpts.vecSimParams.algo == VecSimAlgo_HNSWLIB) {
         VecSimParams hnswParams = f->vectorOpts.vecSimParams;
@@ -3462,46 +3541,6 @@ void IndexSpec_AddToInfo(RedisModuleInfoCtx *ctx, IndexSpec *sp, bool obfuscate,
 
 ///////////////////////////////////////////////////////////////////////////////////////////////
 
-// Point a disk-backed vector field's diskCtx at the open sp->diskSpec.
-static void IndexSpec_PopulateVectorDiskParams(IndexSpec *sp, FieldSpec *fs) {
-  // Only HNSW indexes support disk mode (tiered with HNSW primary)
-  VecSimParams *params = &fs->vectorOpts.vecSimParams;
-  RS_ASSERT(params->algo == VecSimAlgo_TIERED);
-
-  VecSimParams *primaryParams = params->algoParams.tieredParams.primaryIndexParams;
-  RS_ASSERT(primaryParams && primaryParams->algo == VecSimAlgo_HNSWLIB);
-
-  size_t nameLen;
-  const char *namePtr = HiddenString_GetUnsafe(fs->fieldName, &nameLen);
-
-  // Free any existing indexName to avoid memory leak
-  if (fs->vectorOpts.diskCtx.indexName) {
-    rm_free((void *)fs->vectorOpts.diskCtx.indexName);
-  }
-
-  fs->vectorOpts.diskCtx.storage = sp->diskSpec;
-  fs->vectorOpts.diskCtx.indexName = rm_strndup(namePtr, nameLen);
-  fs->vectorOpts.diskCtx.indexNameLen = nameLen;
-  // The disk storage layer keys this field's data by its stable field index.
-  fs->vectorOpts.diskCtx.userData = fs->index;
-}
-
-// Point each field's in-memory handle (vector diskCtx, TAG disk index) at the
-// storage the disk layer opened for it. Call after every sp->diskSpec open.
-static void IndexSpec_BindFieldsStorage(IndexSpec *sp) {
-  RS_ASSERT(sp->diskSpec);
-  for (size_t i = 0; i < sp->numFields; ++i) {
-    FieldSpec *fs = sp->fields + i;
-    if (FIELD_IS(fs, INDEXFLD_T_VECTOR)) {
-      IndexSpec_PopulateVectorDiskParams(sp, fs);
-    }
-    if (FIELD_IS(fs, INDEXFLD_T_TAG)) {
-      TagIndex_Ensure(fs, sp->diskSpec, FieldSpec_HasSuffixTrie(fs));
-    }
-  }
-  IndexSpec_RefreshSpecCache(sp);
-}
-
 // Opens sp->diskSpec from
 // the pending RDB state, eagerly materializes each disk-backed VecSimIndex,
 // and replays the in-memory blob stashed on the matching FieldSpec.
@@ -3528,7 +3567,7 @@ bool IndexSpec_SSTRdbOpenAndApply(RedisModuleCtx *ctx, IndexSpec *sp) {
     return false;
   }
 
-  IndexSpec_BindFieldsStorage(sp);
+  DiskSpec_BindFieldsStorage(sp);
 
   // Materialize each disk-backed VecSimIndex up front so the HNSW graph
   // metadata + SQ8 vectors are available to readers immediately after RDB
@@ -3666,6 +3705,16 @@ static void compileLoadedJsonPaths(IndexSpec *sp) {
   }
 }
 
+// Index names and aliases are saved with their terminating NUL, and their length is the saved one
+// minus that NUL: they may hold interior NULs, so strlen would cut them short.
+static bool savedNameLength(const char *buf, size_t *len) {
+  if (*len == 0 || buf[*len - 1] != '\0') {
+    return false;
+  }
+  --*len;
+  return true;
+}
+
 IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryError *status) {
   IndexSpec *sp = NULL;
   StrongRef spec_ref = {0};
@@ -3680,8 +3729,12 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
   bool loadDiskSpec = false;
   bool loadTagDictionaries = false;
 
-  rawName = LoadStringBuffer_IOError(rdb, NULL, goto cleanup_no_index);
-  len = strlen(rawName);
+  rawName = LoadStringBuffer_IOError(rdb, &len, goto cleanup_no_index);
+  if (!savedNameLength(rawName, &len)) {
+    RedisModule_Free(rawName);
+    QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Index name is not NUL-terminated");
+    goto cleanup_no_index;
+  }
   specName = NewHiddenString(rawName, len, true);
   RedisModule_Free(rawName);
 
@@ -3770,8 +3823,14 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
     // Aux data replayed from several source shards loads the same index repeatedly, and each
     // repeat finds its aliases already registered, so this error path is routine.
     QueryError _status = QueryError_Default();
-    char *s = LoadStringBuffer_IOError(rdb, NULL, goto cleanup);
-    HiddenString* alias = NewHiddenString(s, strlen(s), false);
+    size_t aliasLen = 0;
+    char *s = LoadStringBuffer_IOError(rdb, &aliasLen, goto cleanup);
+    if (!savedNameLength(s, &aliasLen)) {
+      RedisModule_Free(s);
+      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Index alias is not NUL-terminated");
+      goto cleanup;
+    }
+    HiddenString* alias = NewHiddenString(s, aliasLen, false);
     int rc = IndexAlias_Add(alias, spec_ref, 0, &_status);
     HiddenString_Free(alias, false);
     RedisModule_Free(s);
@@ -3835,10 +3894,7 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
   return sp;
 
 cleanup:
-  if (sp->diskSpec) {
-    // Idempotent — no-op if the open never registered on this path.
-    SearchDisk_CloseIndexOnMainThread(ctx, sp);
-  }
+  SearchDisk_CloseSpec(ctx, sp, false);
   IndexSpec_RdbLoadDiscard(spec_ref);
   goto cleanup_no_index;
 cleanup_name:
@@ -3864,7 +3920,7 @@ int IndexSpec_RdbLoadOpenDisk(RedisModuleCtx *ctx, IndexSpec *sp, bool useSst, Q
       }
       return REDISMODULE_ERR;
     }
-    IndexSpec_BindFieldsStorage(sp);
+    DiskSpec_BindFieldsStorage(sp);
   }
   return REDISMODULE_OK;
 }
@@ -4351,21 +4407,33 @@ static int indexSpecUpdateDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleS
 
   unsigned int numOps = doc.numFields != 0 ? doc.numFields: 1;
   IndexerYieldWhileLoading(ctx, numOps, REDISMODULE_YIELD_FLAG_CLIENTS);
-  IndexSpec_LockWrite(sctx.spec);
   IndexSpec_IncrActiveWrites(spec);
 
+  // Building the context and preprocessing the fields (tokenizing, parsing, filling the sorting
+  // vector) run before taking the write lock, so they do not block index readers. They touch
+  // the document, the schema, the synonym map and global pools, which are guarded by the GIL
+  // rather than the spec lock; this caller holds the GIL until the document is submitted.
   RSAddDocumentCtx *aCtx = NewAddDocumentCtx(spec, &doc, &status);
+  // NewAddDocumentCtx rejects a field given twice or typed outside the schema. The loaders above
+  // build `doc` from the schema, one entry per schema field and with the schema's types, so
+  // neither can happen here.
+  RS_LOG_ASSERT(aCtx, "a document loaded from the schema must fit the schema");
   aCtx->stateFlags |= ACTX_F_NOFREEDOC;
   // Reuse the caller's open key handle for the DocIdMeta update, if provided.
   aCtx->disk.openKey = openKey;
   AddDocumentCtx_MarkForRelabel(aCtx, spec, changedFields, numChangedFields, alterAddedFieldsStart);
-  AddDocumentCtx_Submit(aCtx, &sctx, DOCUMENT_ADD_REPLACE);
+  AddDocumentCtx_Preprocess(aCtx, &sctx, DOCUMENT_ADD_REPLACE);
 
-  Document_Free(&doc);
+  IndexSpec_LockWrite(sctx.spec);
+  AddDocumentCtx_Submit(aCtx);
 
   spec->stats.totalIndexTime += rs_wall_clock_elapsed_ns(&startDocTime);
   IndexSpec_DecrActiveWrites(spec);
   IndexSpec_Unlock(sctx.spec);
+
+  // The document owns everything it frees: the doc table copied the payload and took the field
+  // expirations, so the index no longer refers to it and the lock is not needed.
+  Document_Free(&doc);
   return REDISMODULE_OK;
 }
 
