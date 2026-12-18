@@ -81,6 +81,14 @@ int DiskASM_ImportRebuild_RegisterType(RedisModuleCtx *ctx);
 // Makes the next rebuild that finishes on this node fail, as if its sweep had.
 void DiskASM_ImportRebuild_FailNextRebuildForTests(void);
 
+// Makes the next master wait for its replicas settle at once, as if every replica had rebuilt.
+void DiskASM_ImportRebuild_SkipNextReplicaWaitForTests(void);
+
+// _FT.ASM_GATE_RELEASED <task_id>: replicated by the master as it releases attempt `task_id`'s
+// gate. A replica that has not rebuilt the slots by then missed the hold, and requests a full sync.
+int DiskASM_ImportRebuild_GateReleasedCommand(RedisModuleCtx *ctx, RedisModuleString **argv,
+                                              int argc);
+
 // _FT.ASM_REBUILD_STATUS <task_id>: replies [this node's id, done|failed|pending], whether this
 // replica rebuilt the slots of its master's attempt `task_id`. Called by the master's replica wait
 // (disk_asm_replica_wait.h).
