@@ -74,7 +74,7 @@ typedef struct {
   DiskASMImportStats stats;
   // The participating indexes, frozen when the overlay ends. All have a specId of at most
   // frozenMaxSpecId: specIds only grow, so an index created later, even under a reused name, is
-  // never swept. TODO(MOD-20203): make FT.CREATE during an import wait for it to end, so such an
+  // never swept. TODO: make FT.CREATE during an import wait for it to end, so such an
   // index gets the imported keys.
   arrayof(WeakRef) specs;
   uint64_t frozenMaxSpecId;
@@ -114,7 +114,7 @@ static void importFree(DiskASMImport *imp) {
 static void fail(DiskASMImport *imp, const char *error) {
   imp->phase = DISK_ASM_IMPORT_REBUILD_FAILED;
   imp->stats.lastError = error;
-  // TODO(MOD-20202): abort the attempt with RedisModule_ClusterAbortSlotMigration; until then it
+  // TODO: abort the attempt with RedisModule_ClusterAbortSlotMigration; until then it
   // stays blocked on the gate.
   RedisModule_Log(RSDummyContext, "warning",
                   "ASM import %s: search cannot rebuild the imported slots: %s", imp->taskId,
