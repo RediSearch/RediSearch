@@ -20,6 +20,7 @@
 #include "module.h"
 #include "rmalloc.h"
 #include "rmutil/rm_assert.h"
+#include "tls_client.h"
 
 #define ROUND_PERIOD_MS 100
 #define REPLICA_IO_TIMEOUT_MS 1000
@@ -43,6 +44,7 @@ typedef struct {
   char *secret;
   size_t secretLen;
   bool tls;
+  TLSClientConfig *tlsConfig;
   ReplicaTarget *targets;
   size_t numTargets;
   uint64_t forksAtStart;
@@ -72,6 +74,7 @@ void DiskASMReplicaWait_OnForkChild(RedisModuleCtx *ctx, RedisModuleEvent eid, u
 static void roundFree(PollRound *round) {
   rm_free(round->taskId);
   rm_free(round->secret);
+  TLSClientConfig_Free(round->tlsConfig);
   rm_free(round->targets);
   rm_free(round);
 }
@@ -113,7 +116,9 @@ static ReplicaAnswer askReplica(const PollRound *round, const ReplicaTarget *t) 
     return REPLICA_PENDING;
   }
   redisSetTimeout(c, timeout);
-  if (round->tls && MRConn_InitSyncTLS(c) != REDIS_OK) {
+  const char *tlsError;
+  if (round->tls &&
+      (!round->tlsConfig || TLSClient_Bind(c, round->tlsConfig, &tlsError) != REDIS_OK)) {
     redisFree(c);
     return REPLICA_PENDING;
   }
@@ -162,6 +167,7 @@ static PollRound *startRound(RedisModuleCtx *ctx, DiskASMReplicaWait *wait) {
   round->forksAtStart = forkCount;
   // The cluster config gives each node's TLS port when the cluster bus and its ports use TLS.
   round->tls = getRedisConfigBool(ctx, "tls-cluster", false);
+  if (round->tls) round->tlsConfig = TLSClientConfig_Read(ctx);
   round->targets = listReplicas(ctx, &round->numTargets);
   size_t len = 0;
   const char *secret = RedisModule_GetInternalSecret(ctx, &len);
