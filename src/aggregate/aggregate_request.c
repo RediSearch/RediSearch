@@ -27,6 +27,7 @@
 #include "profile/profile.h"
 #include "config.h"
 #include "query_optimizer.h"
+#include "index_loading.h"
 #include "obfuscation/hidden.h"
 #include "hybrid/vector_query_utils.h"
 #include "vector_index.h"
@@ -72,7 +73,7 @@
 #include "search_ctx.h"
 #include "search_disk_types.h"
 #include "search_options.h"
-#include "slot_ranges.h"
+#include "slots_tracker_ffi.h"
 #include "spec.h"
 #include "stopwords.h"
 #include "util/arr/arr.h"
@@ -1777,6 +1778,13 @@ int AREQ_ApplyContext(AREQ *req, RedisSearchCtx *sctx, QueryError *status) {
   if (QAST_EvalParams(ast, opts, dialectVersion, status) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
+
+  // The TAG loader reads its value off the filter's term records, which skipping rich results
+  // drops from a KNN top-k.
+  if (ast->root && IndexLoading_TreeLoadsTag(ast->root)) {
+    opts->flags &= ~Search_CanSkipRichResults;
+  }
+
   if (applyGlobalFilters(opts, ast, sctx, dialectVersion, status) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }

@@ -209,10 +209,12 @@ typedef uint16_t FieldSpecDedupeArray[SPEC_MAX_FIELDS];
 #define INDEX_DEFAULT_FLAGS \
   Index_StoreFreqs | Index_StoreTermOffsets | Index_StoreFieldFlags | Index_StoreByteOffsets
 
-#define INDEX_CURRENT_VERSION 32
-#define INDEX_VECTOR_ALPHA_VERSION 32
-#define INDEX_SPARSE_VECTOR_VERSION 31
-#define INDEX_SST_TAG_VALUES_VERSION 30
+#define INDEX_CURRENT_VERSION 33
+#define INDEX_VECTOR_ALPHA_VERSION 33
+#define INDEX_SPARSE_VECTOR_VERSION 32
+#define INDEX_SST_TAG_VALUES_VERSION 31
+// 30 is reserved for per-index GC settings. Keeping it directly above 29 lets a release branch at
+// 29 adopt it without also taking on the formats above it.
 #define INDEX_SST_SPEC_ID_VERSION 29
 #define INDEX_HNSW_QUANT_VERSION 28
 #define INDEX_VECTOR_RERANK_VERSION 27
@@ -562,16 +564,6 @@ size_t IndexSpec_GetIndexErrorCount(const IndexSpec *sp);
 
 /* Get the count of total blocks*/
 size_t IndexSpec_TotalBlockCount(const IndexSpec *sp);
-
-/*
- * Parse an index spec from redis command arguments.
- * Returns REDISMODULE_ERR if there's a parsing error.
- * The command only receives the relevant part of argv.
- *
- * The format currently is <field> <weight>, <field> <weight> ...
- */
-StrongRef IndexSpec_ParseRedisArgs(RedisModuleCtx *ctx, const HiddenString *name,
-                                   RedisModuleString **argv, int argc, QueryError *status);
 
 arrayof(FieldSpec *) getFieldsByType(IndexSpec *spec, FieldType type);
 int isRdbLoading(RedisModuleCtx *ctx);
@@ -950,7 +942,9 @@ char *IndexSpec_FormatObfuscatedName(const HiddenString *specName);
 
 void CleanPool_ThreadPoolStart();
 void CleanPool_ThreadPoolDestroy();
-// Queue high-priority background work, ahead of queued low-priority jobs. Returns 0 on success.
+// Queue high-priority background work, ahead of queued low-priority jobs. Returns 0 on success,
+// and nonzero if the work was not queued: no pool is running (before start, after destroy, or in a
+// fork child), or the pool rejected it. The caller must then run the work itself.
 int CleanPool_AddWork(void (*work)(void *), void *arg);
 // Block until every queued clean-pool job has finished.
 void CleanPool_Wait();

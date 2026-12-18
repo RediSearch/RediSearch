@@ -8,6 +8,7 @@
  */
 
 #include "unit_test_utils.h"
+#include "vecsim/vec_sim_debug.h"
 #include "gtest/gtest.h"
 #include "vecsim/utils/vec_utils.h"
 #include "vecsim/memory/vecsim_malloc.h"
@@ -905,3 +906,25 @@ void testDebugInfoIteratorFieldOrder(VecSimDebugInfoIterator *infoIterator,
 }
 } // namespace test_debug_info_iterator_order
 } // namespace test_utils
+
+void assertReachableLabels(VecSimIndex *index) {
+    auto info = index->debugInfo();
+    ASSERT_EQ(info.commonInfo.basicInfo.algo, VecSimAlgo_HNSWLIB);
+    std::vector<size_t> pending{info.hnswInfo.entrypoint};
+    std::unordered_set<size_t> visited;
+    while (!pending.empty()) {
+        size_t label = pending.back();
+        pending.pop_back();
+        if (!visited.insert(label).second) {
+            continue;
+        }
+        int **edges = nullptr;
+        VecSimDebug_GetElementNeighborsInHNSWGraph(index, label, &edges);
+        ASSERT_NE(edges, nullptr);
+        for (int i = 1; i <= edges[0][0]; ++i) {
+            pending.push_back(edges[0][i]);
+        }
+        VecSimDebug_ReleaseElementNeighborsInHNSWGraph(edges);
+    }
+    ASSERT_EQ(visited.size(), index->indexLabelCount());
+}

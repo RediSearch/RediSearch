@@ -267,6 +267,7 @@ typedef struct TextResourceMetrics {
 typedef struct DocTableResourceMetrics {
   uint64_t memtable_bytes;
   uint64_t storage_bytes;
+  uint64_t deleted_ids_count;
 } DocTableResourceMetrics;
 
 typedef struct MissingResourceMetrics {
@@ -306,6 +307,8 @@ typedef struct VectorResourceMetrics {
 /* Numeric cached values; reading these never collects native properties. */
 typedef struct CachedIndexMetrics {
   uint64_t memory;
+  /* Memtables and estimated SST-reader RAM, excluding SST storage and cache. */
+  uint64_t ram_usage_bytes;
   uint64_t disk_usage;
   uint64_t blocks;
   TextResourceMetrics text;
@@ -323,6 +326,7 @@ typedef struct IndexInfoTotals {
   uint64_t tag_ram_metadata_bytes;
   uint64_t num_docs;
   VecSimMemoryBreakdown vector_ram;
+  uint64_t pending_gc_task_count;
 } IndexInfoTotals;
 
 

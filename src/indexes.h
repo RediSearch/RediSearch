@@ -134,6 +134,16 @@ void Indexes_SpecOpsIndexingCtxFree(SpecOpIndexingCtx *specs);
 
 int Indexes_RdbLoad(RedisModuleIO *rdb, int encver, int when);
 
+// ft_reqcap AUX block: a bitmask of capabilities a snapshot needs. Set a bit
+// only if a build without it cannot load the data: builds that predate the
+// type refuse any snapshot that carries the block. Never unregister the type.
+#define REQCAPS_ENCVER 1
+#define REQCAP_DISK_MULTI_VECTOR (1ULL << 0)
+#define REQCAPS_KNOWN REQCAP_DISK_MULTI_VECTOR
+
+void Indexes_ReqCapsAuxSave2(RedisModuleIO *rdb, int when);
+int Indexes_ReqCapsAuxLoad(RedisModuleIO *rdb, int encver, int when);
+
 // Finalize a spec just loaded from RDB by publishing it into the global registry
 // (specDict_g/specIdDict_g) and starting its GC, or discarding it if a spec with
 // the same name already exists. Consumes the spec's reference on the duplicate
@@ -149,20 +159,6 @@ void Indexes_EndRDBLoadingEvent(RedisModuleCtx *ctx);
 
 // This function is to be called when loading finishes (failed or not)
 void Indexes_EndLoading();
-
-// Replica-side SST replication completion.
-//
-// Upon SST and RDB replication ending, complete the binding
-void Indexes_FinishSSTReplication(RedisModuleCtx *ctx);
-
-// Replica-side SST replication abort.
-//
-// Tear down everything staged for SST replication. Frees any pending disk RDB
-// state, closes any opened-but-unregistered disk specs, and unregisters +
-// closes any specs that had already been registered. Removes the affected
-// specs from specDict_g. Called from the REDISMODULE_SUBEVENT_SST_REPL_ABORT
-// handler.
-void Indexes_AbortSSTReplicationLoading(RedisModuleCtx *ctx);
 
 #ifdef __cplusplus
 }

@@ -30,6 +30,7 @@ typedef enum {
   GC_SCHED_NONE = 0x00,
   GC_SCHED_RUN_PENDING = 0x01,  // a run is queued on the GC pool, or executing
   GC_SCHED_PAUSED = 0x02,       // a disk consistency window is open
+  GC_SCHED_TASK_QUEUED = 0x04,  // the run is on the GC pool's queue, not yet picked up
 } GCSchedFlags;
 
 typedef struct InfoGCStats {
@@ -139,9 +140,11 @@ typedef struct GCContext {
   RedisModuleTimerID timerID;  // a live timer, or 0. Never a sentinel. Guarded by the GIL
   // RAM GC publishes its next interval with the worker's re-arm callback.
   long long pendingIntervalMs;
-  // Main thread only in the real path; the atomic covers the RS_IsMock fallback, where the GC
-  // thread clears it. A bit set so a bit added later can be tested against RUN_PENDING in one
-  // read-modify-write; separate relaxed accesses would not be ordered.
+  // The main thread sets every bit; the GC thread clears only TASK_QUEUED when it picks the run
+  // up (and RUN_PENDING in the RS_IsMock fallback, which has no event loop). Each bit is changed
+  // by its own atomic read-modify-write, so those writers never lose each other's update. A bit
+  // set so a bit added later can be tested against RUN_PENDING in one read-modify-write;
+  // separate relaxed accesses would not be ordered.
   RS_Atomic(unsigned) schedFlags;
   bool enabled;  // periodic collection wanted. Guarded by the GIL
   bool diskGC;   // a disk index's context, whatever GC_POLICY says
@@ -180,6 +183,13 @@ bool GCContext_BeginDrop(GCContext* gc);
 // that discovers the drop and frees the context.
 void GCContext_FinishDrop(GCContext* gc);
 bool GCContext_IsEnabled(const GCContext* gc);
+// Whether `gc` has GC_SCHED_TASK_QUEUED set. Safe from any thread.
+bool GCContext_HasQueuedTask(const GCContext* gc);
+#ifdef ENABLE_ASSERT
+// Makes the next run submitted to the GC pool fail, as a failed job allocation would, which a test
+// cannot otherwise cause.
+void GC_FailNextSubmitForTests(void);
+#endif
 // On the main thread, a pending pass prevents pausing its storage workers.
 bool GCContext_RunPending(const GCContext* gc);
 // Suspend/resume scheduling for a disk consistency window, leaving `enabled` untouched so a

@@ -287,13 +287,7 @@ int HandleKeyspaceNotification(RedisModuleCtx *ctx, enum RedisCmd redisCommand,
       // document we must copy it
       if (!IS_SST_RDB_LOADING(ctx)) {
         key = RedisModule_CreateStringFromString(ctx, key);
-        // Without SST the index is rebuilt from the keyspace, so any D-ID the key
-        // arrived with names the saving process's documents. Clearing it here, rather
-        // than dropping it in docIdMetaRDBLoad, keeps that callback faithful for Flex,
-        // which reuses it to read keys back from flash during the load.
-        if (SearchDisk_IsEnabled()) {
-          DocIdMeta_Clear(ctx, key);
-        }
+        DiskEvents_KeyLoaded(ctx, key);
         Indexes_UpdateMatchingWithSchemaRules(ctx, key, getDocTypeFromString(key), changedFields, numChangedFields); //TODO: avoid getDocTypeFromString ?
         RedisModule_FreeString(ctx, key);
       }
@@ -310,14 +304,8 @@ int HandleKeyspaceNotification(RedisModuleCtx *ctx, enum RedisCmd redisCommand,
       }
       break;
     case hexpired_cmd:
-      if (!SearchDisk_IsEnabled()) {
+      if (!DiskEvents_HandleHashFieldExpired(ctx)) {
         Indexes_UpdateMatchingWithSchemaRules(ctx, key, DocumentType_Hash, changedFields, numChangedFields);
-      } else {
-        static bool hexpired_warned = false;
-        if (!hexpired_warned && Indexes_Count() > 0) {
-          RedisModule_Log(ctx, "warning", "HEXPIRED event is not supported on Search when Flex is enabled. Ignoring HEXPIRED on Search");
-          hexpired_warned = true;
-        }
       }
       break;
 
@@ -326,11 +314,8 @@ int HandleKeyspaceNotification(RedisModuleCtx *ctx, enum RedisCmd redisCommand,
       // EXPIRE/PERSIST only change the key's TTL; the document content,
       // schema-rule filters and inverted indexes are all unaffected. In the
       // in-memory flow we only need to refresh the doc-level expiration on
-      // the matching DMDs. Disk-backed indexes still take the full reindex
-      // path until they grow an equivalent fast path.
-      if (SearchDisk_IsEnabled()) {
-        Indexes_UpdateMatchingWithSchemaRules(ctx, key, getDocTypeFromString(key), changedFields, numChangedFields);
-      } else {
+      // the matching DMDs. Disk-backed indexes take their own path.
+      if (!DiskEvents_HandleKeyTtlChange(ctx, key, changedFields, numChangedFields)) {
         Indexes_UpdateMatchingDocExpiration(ctx, key, getDocTypeFromString(key));
       }
       break;
@@ -342,9 +327,7 @@ int HandleKeyspaceNotification(RedisModuleCtx *ctx, enum RedisCmd redisCommand,
       // Optimization option: Open Key once and pass the open key down the stack to Indexes_UpdateMatchingWithSchemaRules.
       // Split of logic would be the risk (Indexes_UpdateMatchingWithSchemaRules is a clear signal on all the notifications that reindex a key)
       // Only processes that register the D-ID rdb_load can receive it (DocIdMeta_Init).
-      if (SearchDisk_IsEnabledForValidation()) {
-        DocIdMeta_Clear(ctx, key);
-      }
+      DiskEvents_KeyRestored(ctx, key);
       Indexes_UpdateMatchingWithSchemaRules(ctx, key, getDocTypeFromString(key), changedFields, numChangedFields);
       break;
     case copy_to_cmd:
@@ -404,14 +387,8 @@ int HandleKeyspaceNotification(RedisModuleCtx *ctx, enum RedisCmd redisCommand,
       // HEXPIRE/HPERSIST only change per-field TTL metadata, so refresh the
       // matching specs' TTL tables without re-indexing the document. Disk-
       // backed indexes do not support field-TTL metadata and are skipped.
-      if (!SearchDisk_IsEnabled()) {
+      if (!DiskEvents_HandleHashFieldTtlChange(ctx)) {
         Indexes_UpdateMatchingHashFieldExpiration(ctx, key, getDocTypeFromString(key));
-      } else {
-        static bool hpexpire_warned = false;
-        if (!hpexpire_warned && Indexes_Count() > 0) {
-          RedisModule_Log(ctx, "warning", "Field-level expiration is not supported on Search when Flex is enabled. Ignoring HPEXPIRE/HPERSIST on Search");
-          hpexpire_warned = true;
-        }
       }
       break;
 
@@ -600,6 +577,8 @@ void ClusterSlotMigrationEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64
       RedisModule_Log(RSDummyContext, "notice", "Got ASM migrate module propagate event.");
       // We need to propagate all auxiliary data (schemas and dictionaries)
       // If a new type implement `aux_save` and `aux_load` (of any version) we MUST propagate it here too.
+      // ft_reqcap is exempt: it is recomputed from the propagated schemas on the next save,
+      // and disk mode (the only writer) has no ASM.
 
       RedisModule_Log(RSDummyContext, "notice", "Propagating %zu schemas.", Indexes_Count());
       Indexes_Propagate(ctx);
@@ -659,18 +638,17 @@ void ShutdownEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subevent,
   RedisModule_Log(ctx, "notice", "%s", "End releasing RediSearch resources");
 }
 
-#define BIGREDIS_MAX_RAM "bigredis-max-ram"
-
 #define HIDE_USER_DATA_FROM_LOGS "hide-user-data-from-log"
 #define REDIS_LOGLEVEL "loglevel"
 
 bool getHideUserDataFromLogs() {
-  return getRedisConfigBool(RSDummyContext, HIDE_USER_DATA_FROM_LOGS, false);
+  return getRedisConfigBool(RSDummyContext, HIDE_USER_DATA_FROM_LOGS, true);
 }
 
 void onUpdatedHideUserDataFromLogs(RedisModuleCtx *ctx) {
-  RSGlobalConfig.hideUserDataFromLog = getHideUserDataFromLogs();
-  SearchDisk_UpdateLogObfuscation();
+  __atomic_store_n(&RSGlobalConfig.hideUserDataFromLog, getHideUserDataFromLogs(),
+                   __ATOMIC_RELAXED);
+  DiskEvents_OnHideUserDataFromLogsChanged();
   if (RSGlobalConfig.hideUserDataFromLog) {
     RedisModule_Log(ctx, "notice", "Hide user data from search logs is now enabled, "
                    "search entity names (such as indexes and fields) in the logs will now be obfuscated");
@@ -689,14 +667,6 @@ static void onUpdatedLogLevel(RedisModuleCtx *ctx) {
   RedisModule_FreeString(ctx, level);
 }
 
-static void refreshDiskResourceState(RedisModuleCtx *ctx) {
-  if (!SearchDisk_IsInitialized()) {
-    return;
-  }
-  long long configured_memory_limit = getRedisConfigNumeric(ctx, BIGREDIS_MAX_RAM, 0);
-  SearchDisk_UpdateMemoryLimit((size_t)configured_memory_limit);
-}
-
 void ConfigChangedCallback(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t event, void *data) {
   if (eid.id != REDISMODULE_EVENT_CONFIG ||
       event != REDISMODULE_SUBEVENT_CONFIG_CHANGE) {
@@ -708,9 +678,7 @@ void ConfigChangedCallback(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t e
     if (!strcmp(conf, HIDE_USER_DATA_FROM_LOGS)) {
       onUpdatedHideUserDataFromLogs(ctx);
     }
-    if (!strcmp(conf, BIGREDIS_MAX_RAM)) {
-      refreshDiskResourceState(ctx);
-    }
+    DiskEvents_OnConfigChange(ctx, conf);
     if (strcmp(conf, REDIS_LOGLEVEL) == 0) {
       onUpdatedLogLevel(ctx);
     }
@@ -824,6 +792,9 @@ void Initialize_ServerEventNotifications(RedisModuleCtx *ctx) {
 
   RedisModule_Log(ctx, "notice", "Subscribe to config changes");
   RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Config, ConfigChangedCallback);
+  // Config events fire only on CONFIG SET, so read the startup value now.
+  __atomic_store_n(&RSGlobalConfig.hideUserDataFromLog, getHideUserDataFromLogs(),
+                   __ATOMIC_RELAXED);
 
   RedisModule_Log(ctx, "notice", "Subscribe to cluster slot migration events");
   RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_ClusterSlotMigration, ClusterSlotMigrationEvent);
@@ -845,7 +816,7 @@ void Initialize_ServerEventNotifications(RedisModuleCtx *ctx) {
 
 
 void Initialize_RdbNotifications(RedisModuleCtx *ctx) {
-  int optionsFlags = SearchDisk_IsEnabled() ? REDISMODULE_OPTIONS_HANDLE_IO_ERRORS | REDISMODULE_OPTIONS_REQUIRE_LOADED_KEYS_IN_RAM : REDISMODULE_OPTIONS_HANDLE_IO_ERRORS;
+  int optionsFlags = REDISMODULE_OPTIONS_HANDLE_IO_ERRORS | DiskEvents_ModuleOptions();
   RedisModule_SetModuleOptions(ctx, optionsFlags);
 }
 
@@ -867,15 +838,6 @@ void Initialize_RoleChangeNotifications(RedisModuleCtx *ctx) {
   RedisModule_Log(ctx, "notice", "Enabled role change notification");
 }
 
-// Latched at any LOADING_*_START when an SST load is staged.
-//
-// The SST_RDB context flag is reliably ON when a load starts, but the server may
-// clear it before LOADING_ENDED fires: a hot restart always does, and an SST
-// replication does so once its RDB and SST phases are done, before the final
-// ingestion wait. Latching at start lets the LOADING_ENDED handler run the
-// finish step regardless of the flag's clear-timing.
-static bool g_sstLoadStaged = false;
-
 // This function is called in case the server is started or
 // when the replica is loading the RDB file from the master.
 void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subevent, void *data) {
@@ -885,9 +847,7 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
   case REDISMODULE_SUBEVENT_LOADING_RDB_START:
   case REDISMODULE_SUBEVENT_LOADING_AOF_START:
   case REDISMODULE_SUBEVENT_LOADING_REPL_START: {
-    if (useSst) {
-      g_sstLoadStaged = true;
-    }
+    DiskEvents_LoadingStarted(useSst);
     // Two orthogonal dimensions here, logged separately:
     //  - source: where the data arrives from (chosen by rdbflags in the
     //    server's loadingFireEvent) — an RDB file, an AOF, or a replication
@@ -921,15 +881,10 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     RedisModule_Log(RSDummyContext, "notice", "LOAD rdb-stream end");
     break;
   case REDISMODULE_SUBEVENT_LOADING_ENDED: {
-    // The server may have cleared the SST_RDB flag before firing this event
-    // (see g_sstLoadStaged), so decide from the latch as well as the flag.
-    bool finishSst = useSst || g_sstLoadStaged;
-    g_sstLoadStaged = false;
-    if (!SearchDisk_IsEnabled()) {
+    bool finishSst = false;
+    if (!DiskEvents_HandleLoadingEnded(ctx, useSst, &finishSst)) {
       // This only handles legacy indices that are not available in disk
       Indexes_EndRDBLoadingEvent(ctx);
-    } else if (finishSst) {
-      Indexes_FinishSSTReplication(ctx);
     }
     workersThreadPool_OnEventEnd(true);
     Indexes_EndLoading();
@@ -938,14 +893,7 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     break;
   }
   case REDISMODULE_SUBEVENT_LOADING_FAILED:
-    // If the failure happens in the middle of an SST replication round (master
-    // aborted, network dropped, validation rejected, etc.) Redis fires LOADING_FAILED. Tear down anything we
-    // staged for the round so the next attempt starts from a clean slate.
-    // No-op when no specs are staged.
-    g_sstLoadStaged = false;
-    if (SearchDisk_IsEnabled()) {
-      Indexes_AbortSSTReplicationLoading(ctx);
-    }
+    DiskEvents_LoadingFailed(ctx);
     workersThreadPool_OnEventEnd(true);
     Indexes_EndLoading();
     RedisModule_Log(RSDummyContext, "notice", "LOAD end ok=false");

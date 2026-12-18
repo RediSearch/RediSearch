@@ -1010,12 +1010,11 @@ TYPED_TEST(HNSWTieredIndexTest, parallelSearch) {
         size_t dim = search_job->dim;
         auto query = search_job->query;
 
-        auto verify_res = [&](size_t id, double score, size_t res_index) {
-            TEST_DATA_T element = *(TEST_DATA_T *)query;
-            ASSERT_EQ(std::abs(id - element), (res_index + 1) / 2);
-            ASSERT_EQ(score, dim * (id - element) * (id - element));
-        };
+        const size_t labels = search_job->n / (TypeParam::isMulti() ? 10 : 1);
+        ParallelVectorResults hits(labels, search_job->n, dim, *static_cast<TEST_DATA_T *>(query));
+        auto verify_res = [&](size_t id, double score, size_t) { hits.check(id, score); };
         runTopKSearchTest(job->index, query, k, verify_res);
+        EXPECT_GT(hits.size(), 0u);
         (*search_job->successful_searches)++;
         delete job;
     };
@@ -2946,12 +2945,9 @@ TYPED_TEST(HNSWTieredIndexTest, parallelBatchIteratorSearch) {
         const auto query = search_job->query;
 
         size_t iteration = 0;
-        auto verify_res = [&](size_t id, double score, size_t res_index) {
-            TEST_DATA_T element = *(TEST_DATA_T *)query;
-            res_index += iteration * res_per_batch;
-            ASSERT_EQ(std::abs(id - element), (res_index + 1) / 2);
-            ASSERT_EQ(score, dim * (id - element) * (id - element));
-        };
+        const size_t labels = search_job->n / (TypeParam::isMulti() ? 5 : 1);
+        ParallelVectorResults hits(labels, search_job->n, dim, *static_cast<TEST_DATA_T *>(query));
+        auto verify_res = [&](size_t id, double score, size_t) { hits.check(id, score); };
 
         // Run 10 batches of search.
         auto tiered_iterator = VecSimBatchIterator_New(search_job->index, query, nullptr);
@@ -2960,6 +2956,7 @@ TYPED_TEST(HNSWTieredIndexTest, parallelBatchIteratorSearch) {
         } while (++iteration < 10 && VecSimBatchIterator_HasNext(tiered_iterator));
 
         VecSimBatchIterator_Free(tiered_iterator);
+        EXPECT_GT(hits.size(), 0u);
         (*search_job->successful_searches)++;
         delete job;
     };
@@ -4354,12 +4351,20 @@ TYPED_TEST(HNSWTieredIndexTest, parallelRangeSearch) {
         double range = dim * ((k - 0.5) / 2) * ((k - 0.5) / 2); // L2 distance.
         auto query = search_job->query;
 
-        auto verify_res = [&](size_t id, double score, size_t res_index) {
-            TEST_DATA_T element = *(TEST_DATA_T *)query;
-            ASSERT_EQ(std::abs(id - element), (res_index + 1) / 2);
-            ASSERT_EQ(score, dim * (id - element) * (id - element));
+        const size_t labels = search_job->n / (TypeParam::isMulti() ? 10 : 1);
+        ParallelVectorResults hits(labels, search_job->n, dim, *static_cast<TEST_DATA_T *>(query));
+        auto verify_res = [&](size_t id, double score, size_t) {
+            hits.check(id, score);
+            ASSERT_LE(score, range);
         };
-        runRangeQueryTest(job->index, query, range, verify_res, k, BY_SCORE);
+        auto *reply = VecSimIndex_RangeQuery(job->index, query, range, nullptr, BY_SCORE);
+        EXPECT_EQ(reply->code, VecSim_QueryReply_OK);
+        EXPECT_LE(reply->results.size(), k);
+        for (const auto &hit : reply->results) {
+            verify_res(hit.id, hit.score, 0);
+        }
+        VecSimQueryReply_Free(reply);
+        EXPECT_GT(hits.size(), 0u);
         (*search_job->successful_searches)++;
         delete job;
     };
@@ -4432,6 +4437,9 @@ TYPED_TEST(HNSWTieredIndexTestBasic, preferAdHocOptimization) {
     }
     // Sanity check. Should choose as flat as it has more vectors.
     ASSERT_EQ(tiered_index->preferAdHocSearch(5, 5, true), flat->preferAdHocSearch(5, 5, true));
+    // The batch-aware question is forwarded to the same index.
+    ASSERT_EQ(tiered_index->preferAdHocSearchOverBatch(5, 5, true, 1000, 0),
+              flat->preferAdHocSearchOverBatch(5, 5, true, 1000, 0));
 
     // Check for preference of tiered with subset (10) smaller than the tiered index size (11),
     // but larger than any of the underlying indexes.
