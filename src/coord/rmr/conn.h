@@ -141,12 +141,6 @@ void MRConnManager_Expand(MRConnManager *m, uint32_t num, uv_loop_t *loop);
  */
 void MRConnManager_Shutdown(MRConnManager *mgr);
 
-/*
- * Binds TLS from the server's TLS config to a connected blocking context and completes the
- * handshake. Takes the GIL: never call it while holding it.
- */
-int MRConn_InitSyncTLS(redisContext *c);
-
 #ifdef __cplusplus
 }
 #endif
