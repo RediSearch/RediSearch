@@ -26,7 +26,8 @@ extern "C" {
  * replica's sweep has completed: no replica can then meet a tail write in a slot it still sweeps.
  *
  * The wait runs in rounds. Each round asks every replica the cluster config lists for this node
- * (`_FT.ASM_REBUILD_STATUS`), from a background thread. The wait ends:
+ * (`_FT.ASM_REBUILD_STATUS`), from a background thread, over TLS when `tls-cluster` is set. The
+ * wait ends:
  * - with DISK_ASM_REPLICAS_REBUILT after a round in which every replica answered done, no
  *   replica joined the config, the master links no more replicas than the round asked, and the
  *   server forked no child (a link or a fork may be a replica the config does not list yet);
