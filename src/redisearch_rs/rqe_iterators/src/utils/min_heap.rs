@@ -166,6 +166,38 @@ impl DocIdMinHeap {
         self.sift_down(0);
     }
 
+    /// Moves the entry of `child_idx` to `doc_id`, or removes it when `doc_id` is `None`, and
+    /// restores the heap property. Returns whether the heap held an entry for `child_idx`.
+    ///
+    /// # Complexity
+    ///
+    /// O(n) to find the entry, then O(log n).
+    pub fn update_child(&mut self, child_idx: usize, doc_id: Option<DocId>) -> bool {
+        let Some(idx) = self.data.iter().position(|e| e.child_idx == child_idx) else {
+            return false;
+        };
+        match doc_id {
+            Some(doc_id) => {
+                let old = self.data[idx].doc_id;
+                self.data[idx].doc_id = doc_id;
+                if doc_id >= old {
+                    self.sift_down(idx);
+                } else {
+                    self.sift_up(idx);
+                }
+            }
+            None => {
+                self.data.swap_remove(idx);
+                if idx < self.data.len() {
+                    // The entry moved in from the end may belong above or below its new slot.
+                    self.sift_down(idx);
+                    self.sift_up(idx);
+                }
+            }
+        }
+        true
+    }
+
     /// Sifts an element up the tree to restore heap property.
     ///
     /// Used after pushing a new element at the end of the heap.
