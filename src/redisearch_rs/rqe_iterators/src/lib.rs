@@ -367,6 +367,16 @@ pub trait RQEIterator<'index>: profile_print::ProfilePrint + 'index {
         f64::INFINITY
     }
 
+    /// Whether every bound the iterator reports, [`current_max_score`](Self::current_max_score)
+    /// and [`current_block_bound`](Self::current_block_bound) included, is its
+    /// [`max_score`](Self::max_score): no bound finer than the list's can drop a document.
+    ///
+    /// A composite that holds only such children can then check its list bound once per
+    /// thresholded call and read plainly. Fixed when the iterator is built.
+    fn bound_is_constant(&self) -> bool {
+        false
+    }
+
     /// [`read`](Self::read), except that the iterator may move past documents whose
     /// [`current_max_score`](Self::current_max_score) is below `min_competitive_score` without
     /// yielding them. It never moves past a document that could reach `min_competitive_score`,
