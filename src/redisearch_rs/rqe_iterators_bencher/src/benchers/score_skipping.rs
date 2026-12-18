@@ -23,6 +23,12 @@
 //! Before timing, each scenario checks that its thresholded top K matches the one plain reads
 //! give, and prints how many documents its leaves positioned on: the work a disk leaf would
 //! decode.
+//!
+//! [`RamBencher`] runs the same scenarios as an in-memory index does: every leaf reports only a
+//! [`ConstantBound`] at its list bound, with no block or document bound, and each candidate is
+//! scored from the postings, which stands in for the document-table lookup and scorer call an
+//! in-memory query pays per candidate. Its baseline reads plainly, as an in-memory index without
+//! score bounds does.
 
 use std::{
     cell::Cell, cmp::Reverse, collections::BinaryHeap, hint::black_box, rc::Rc, time::Duration,
@@ -34,8 +40,8 @@ use index_spec::IndexSpecReadGuard;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use rqe_core::DocId;
 use rqe_iterators::{
-    Intersection, IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
-    SkipToOutcome, TypeErasedRQEIterator, UnionFullHeap,
+    ConstantBound, Intersection, IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator,
+    ResumeOutcome, SkipToOutcome, TypeErasedRQEIterator, UnionFullHeap,
     profile_print::{ProfilePrint, ProfilePrintCtx},
     score_bound::{BlockBound, BoundComposition, MinCompetitiveScore, can_drop},
 };
@@ -189,7 +195,7 @@ impl<'index> RQEIterator<'index> for ScoredLeaf<'index> {
             posting: self.posting,
             list_bound: self.list_bound,
             next: self.next,
-            doc_id: self.result.doc_id,
+            result: RSIndexResult::build_virt().doc_id(self.result.doc_id).build(),
         })
     }
 
@@ -291,11 +297,15 @@ impl<'index> RQEIterator<'index> for ScoredLeaf<'index> {
 }
 
 /// Suspended counterpart of [`ScoredLeaf`].
+///
+/// Holds a whole [`RSIndexResult`] rather than its document id, because
+/// [`ConstantBound`] suspends its child in place and so needs both forms to
+/// share a layout.
 pub struct ScoredLeafSuspended {
     posting: Rc<Posting>,
     list_bound: bool,
     next: usize,
-    doc_id: DocId,
+    result: RSIndexResult<'static>,
 }
 
 impl<'query> RQESuspendedIterator<'query> for ScoredLeafSuspended {
@@ -313,12 +323,12 @@ impl<'query> RQESuspendedIterator<'query> for ScoredLeafSuspended {
     {
         let mut leaf = ScoredLeaf::new(self.posting, self.list_bound);
         leaf.next = self.next;
-        leaf.result.doc_id = self.doc_id;
+        leaf.result.doc_id = self.result.doc_id;
         Ok(ResumeOutcome::Ok(Box::new(leaf)))
     }
 
     fn last_doc_id(&self) -> DocId {
-        self.doc_id
+        self.result.doc_id
     }
 
     fn num_estimated(&self) -> usize {
@@ -371,6 +381,53 @@ impl Query {
         }
     }
 
+    /// The tree an in-memory index builds: each leaf a plain reader, wrapped in a
+    /// [`ConstantBound`] at its list bound when `bounded`.
+    fn build_ram(&self, bounded: bool) -> TypeErasedRQEIterator<'static> {
+        let children = |queries: &[Self]| queries.iter().map(|q| q.build_ram(bounded)).collect();
+        match self {
+            Self::Term(posting) => {
+                let leaf = ScoredLeaf::new(Rc::clone(posting), false);
+                if bounded {
+                    TypeErasedRQEIterator::boxed(ConstantBound::new(leaf, posting.list_bound))
+                } else {
+                    TypeErasedRQEIterator::boxed(leaf)
+                }
+            }
+            Self::And(queries) => TypeErasedRQEIterator::boxed(
+                Intersection::new(children(queries), 1.0, false)
+                    .with_bound_composition(BoundComposition::WeightedSum),
+            ),
+            Self::Or(queries) => {
+                let mut union = TypeErasedRQEIterator::boxed(
+                    UnionFullHeap::new(children(queries))
+                        .with_bound_composition(BoundComposition::WeightedSum),
+                );
+                union
+                    .current()
+                    .expect("an unread union over children holds a result")
+                    .weight = 1.0;
+                union
+            }
+        }
+    }
+
+    /// The score a summing scorer gives `doc`, or `None` when the query does not match it.
+    fn score(&self, doc: DocId) -> Option<f64> {
+        match self {
+            Self::Term(posting) => posting
+                .ids
+                .binary_search(&doc)
+                .ok()
+                .map(|at| posting.scores[at]),
+            Self::And(queries) => queries.iter().map(|q| q.score(doc)).sum(),
+            Self::Or(queries) => queries
+                .iter()
+                .filter_map(|q| q.score(doc))
+                .reduce(|a, b| a + b),
+        }
+    }
+
     fn postings(&self, out: &mut Vec<Rc<Posting>>) {
         match self {
             Self::Term(posting) => out.push(Rc::clone(posting)),
@@ -409,6 +466,17 @@ impl Ord for Candidate {
 /// Drains `root` into the best `k` documents, as the score sorter does: plain reads until its
 /// heap is full, then reads under the heap minimum. With `thresholds` off it never passes one.
 fn top_k(root: &mut TypeErasedRQEIterator<'_>, k: usize, thresholds: bool) -> Vec<(DocId, f64)> {
+    top_k_scored(root, k, thresholds, |root, _| root.current_max_score()).0
+}
+
+/// [`top_k`], scoring each candidate with `score`, and counting the candidates it scored.
+fn top_k_scored(
+    root: &mut TypeErasedRQEIterator<'_>,
+    k: usize,
+    thresholds: bool,
+    score: impl Fn(&TypeErasedRQEIterator<'_>, DocId) -> f64,
+) -> (Vec<(DocId, f64)>, u64) {
+    let mut candidates = 0;
     let mut heap: BinaryHeap<Reverse<Candidate>> = BinaryHeap::with_capacity(k + 1);
     loop {
         let theta = (thresholds && heap.len() == k)
@@ -424,7 +492,8 @@ fn top_k(root: &mut TypeErasedRQEIterator<'_>, k: usize, thresholds: bool) -> Ve
         let Some(doc) = read.expect("read failed").map(|r| r.doc_id) else {
             break;
         };
-        let candidate = Candidate(root.current_max_score(), Reverse(doc));
+        candidates += 1;
+        let candidate = Candidate(score(root, doc), Reverse(doc));
         if heap.len() < k {
             heap.push(Reverse(candidate));
         } else if heap.peek().is_some_and(|Reverse(worst)| candidate > *worst) {
@@ -437,7 +506,7 @@ fn top_k(root: &mut TypeErasedRQEIterator<'_>, k: usize, thresholds: bool) -> Ve
         .map(|Reverse(Candidate(score, Reverse(doc)))| (doc, score))
         .collect();
     best.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    best
+    (best, candidates)
 }
 
 /// A query shape to time, and how many results its sorter keeps.
@@ -623,4 +692,58 @@ impl Bencher {
 
 const fn on_off(on: bool) -> &'static str {
     if on { "on" } else { "off" }
+}
+
+/// Score skipping as an in-memory index does it: list bounds only, through [`ConstantBound`].
+#[derive(Default)]
+pub struct RamBencher;
+
+impl RamBencher {
+    pub fn bench(&self, c: &mut Criterion) {
+        let mut group = super::group(
+            c,
+            "score_skipping_ram",
+            Duration::from_secs(3),
+            Duration::from_secs(1),
+        );
+        for scenario in scenarios() {
+            let mut postings = Vec::new();
+            scenario.query.postings(&mut postings);
+            let exact = |_: &TypeErasedRQEIterator<'_>, doc| {
+                scenario
+                    .query
+                    .score(doc)
+                    .expect("a candidate matches the query")
+            };
+            let mut expected = None;
+            for bounded in [false, true] {
+                postings.iter().for_each(|p| p.visited.set(0));
+                let (got, candidates) = top_k_scored(
+                    &mut scenario.query.build_ram(bounded),
+                    scenario.k,
+                    bounded,
+                    exact,
+                );
+                let expected = expected.get_or_insert_with(|| got.clone());
+                assert_eq!(
+                    &got, expected,
+                    "{}: list bounds changed the top K",
+                    scenario.name
+                );
+                let visited: u64 = postings.iter().map(|p| p.visited.get()).sum();
+                let id = format!("{}/list_bounds={}", scenario.name, on_off(bounded));
+                eprintln!(
+                    "{id}: leaves positioned on {visited} documents, {candidates} candidates scored"
+                );
+                group.bench_function(&id, |b| {
+                    b.iter_batched(
+                        || scenario.query.build_ram(bounded),
+                        |mut root| black_box(top_k_scored(&mut root, scenario.k, bounded, exact)),
+                        BatchSize::SmallInput,
+                    );
+                });
+            }
+        }
+        group.finish();
+    }
 }
