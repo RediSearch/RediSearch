@@ -857,24 +857,12 @@ static int moduleOptions(bool asmKeyspaceSST) {
   return asmKeyspaceSST ? optionsFlags | REDISMODULE_OPTIONS_HANDLE_ASM_KEYSPACE_SST : optionsFlags;
 }
 
-bool ASM_KeyspaceSSTSupported(void) {
-  // The import rebuild (disk_asm_import_rebuild.h) calls these unchecked.
-  return SearchDisk_IsEnabled() && RedisModule_ClusterAcquireImportGate &&
-         RedisModule_ClusterReleaseImportGate && RedisModule_ClusterAbortSlotMigration &&
-         RedisModule_ReplicaRequestFullSync && RedisModule_GetInternalSecret && RedisModule_IsKeyExpired &&
-         RedisModule_AsyncScanStart;
-}
-
 void Initialize_RdbNotifications(RedisModuleCtx *ctx) {
-  bool asmKeyspaceSST = ASM_KeyspaceSSTSupported();
-  if (SearchDisk_IsEnabled() && !asmKeyspaceSST) {
-    RedisModule_Log(ctx, "notice", "Slot migrations stay logical: the server lacks an SST import API");
-  }
-  RedisModule_SetModuleOptions(ctx, moduleOptions(asmKeyspaceSST));
+  RedisModule_SetModuleOptions(ctx, moduleOptions(SearchDisk_IsEnabled()));
 }
 
 void ASM_SetKeyspaceSSTModeForTests(RedisModuleCtx *ctx, bool enabled) {
-  RS_ASSERT(ASM_KeyspaceSSTSupported());
+  RS_ASSERT(SearchDisk_IsEnabled());
   RedisModule_SetModuleOptions(ctx, moduleOptions(enabled));
 }
 

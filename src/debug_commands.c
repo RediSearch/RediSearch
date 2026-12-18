@@ -3065,7 +3065,7 @@ DEBUG_COMMAND(ASMImportWindow) {
  * FT.DEBUG ASM_SST_MODE ON|OFF
  *
  * Lets Flex choose the SST mode, or not, for the slot migrations that start from now on. Search
- * allows it by default when ASM_KeyspaceSSTSupported; OFF lets tests drive a logical migration.
+ * allows it by default on disk; OFF lets tests drive a logical migration.
  */
 DEBUG_COMMAND(ASMSSTMode) {
   if (!debugCommandsEnabled(ctx)) {
@@ -3074,8 +3074,8 @@ DEBUG_COMMAND(ASMSSTMode) {
   if (argc != 3) {
     return RedisModule_WrongArity(ctx);
   }
-  if (!ASM_KeyspaceSSTSupported()) {
-    return RedisModule_ReplyWithError(ctx, "The ASM SST mode needs search on disk and a server with the SST import APIs");
+  if (!SearchDisk_IsEnabled()) {
+    return RedisModule_ReplyWithError(ctx, "The ASM SST mode is only used with search on disk");
   }
   size_t len;
   const char *mode = RedisModule_StringPtrLen(argv[2], &len);
