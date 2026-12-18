@@ -38,7 +38,8 @@ static void pushResultProcessor(QueryProcessingCtx *qctx, ResultProcessor *rp) {
 }
 
 // should make sure the product of AREQ_BuildPipeline would result in rpSorter only (can set up the aggplan to be a sorter only)
-int HybridRequest_BuildDistributedDepletionPipeline(HybridRequest *req) {
+int HybridRequest_BuildDistributedDepletionPipeline(HybridRequest *req,
+                                                    const HybridPipelineParams *params) {
   // Create synchronization context for coordinating depleter processors
   StrongRef sync_ref = DepleterSync_New(req->nrequests);
 
@@ -56,13 +57,9 @@ int HybridRequest_BuildDistributedDepletionPipeline(HybridRequest *req) {
 
       // Obtain the query processing context for the current AREQ
       QueryProcessingCtx *qctx = AREQ_QueryProcessingCtx(areq);
-      // Set the result limit for the current AREQ - hack for now, should use window value
-      if (IsHybridVectorSubquery(areq)){
-        qctx->resultLimit = areq->maxAggregateResults;
-      } else {
-        RS_ASSERT(IsHybridSearchSubquery(areq));
-        qctx->resultLimit = areq->maxSearchResults;
-      }
+      // Set the result limit for the current AREQ
+      size_t window = HybridScoringContext_GetWindow(params->scoringCtx);
+      qctx->resultLimit = window;
       // Create a depleter processor to extract results from this pipeline
       // The depleter will feed results to the hybrid merger
       RedisSearchCtx *depletingThread = AREQ_SearchCtx(areq);
@@ -113,7 +110,7 @@ arrayof(char*) HybridRequest_BuildDistributedPipeline(HybridRequest *hreq,
     // Set the spec cache since we dont call buildQueryPart
     RLookup_SetCache(tailLookup, IndexSpec_GetSpecCache(hreq->sctx->spec));
 
-    int rc = HybridRequest_BuildDistributedDepletionPipeline(hreq);
+    int rc = HybridRequest_BuildDistributedDepletionPipeline(hreq, hybridParams);
     if (rc != REDISMODULE_OK) {
       // The error is set at either the tail or the subqueries error array
       // need to copy it to the status so it will be visible to the user

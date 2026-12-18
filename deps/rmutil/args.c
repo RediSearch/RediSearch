@@ -90,7 +90,7 @@ static int tryReadAsDouble(ArgsCursor *ac, long long *ll, int flags) {
   if ((double)(long long)dTmp != dTmp) {
     return AC_ERR_PARSE;
   } else {
-    *ll = dTmp;
+    *ll = (long long)dTmp;
     return AC_OK;
   }
 }
