@@ -45,6 +45,7 @@
 #include "trie/levenshtein.h"
 #include "query_param.h"
 #include "dictionary.h"
+#include "disk_asm_import_rebuild.h"
 #include "suggest.h"
 #include "alias.h"
 #include "module.h"
@@ -1863,6 +1864,8 @@ int RediSearch_InitModuleInternal(RedisModuleCtx *ctx) {
 
   RM_TRY_F(Indexes_RegisterType, ctx);
 
+  RM_TRY_F(DiskASM_ImportRebuild_RegisterType, ctx);
+
   RM_TRY_F(RegisterLegacyTypes, ctx);
 
   RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Loading, RDB_LoadingEvent);
@@ -1921,6 +1924,8 @@ int RediSearch_InitModuleInternal(RedisModuleCtx *ctx) {
     DEFINE_COMMAND(RS_DICT_DUMP,      DiskDisabledCmd(DictDumpCommand), "readonly",       SetFtDictdumpInfo,   SET_COMMAND_INFO, "",           true, indexOnlyCmdArgs, false),
     DEFINE_COMMAND(RS_SYNDUMP_CMD,    DiskDisabledCmd(SynDumpCommand),         "readonly",       SetFtSyndumpInfo,    SET_COMMAND_INFO, "",           true, indexOnlyCmdArgs, false),
     DEFINE_COMMAND(RS_INDEX_LIST_CMD_INTERNAL, IndexListInternal, "readonly",   SetDontCacheInfo,    SET_COMMAND_INFO, "",           true, indexOnlyCmdArgs, true),
+    DEFINE_COMMAND(RS_ASM_REBUILD_STATUS_CMD, DiskASM_ImportRebuild_StatusCommand, "readonly fast allow-loading allow-stale", NULL, NONE, "", true, indexOnlyCmdArgs, true),
+    DEFINE_COMMAND(RS_ASM_GATE_RELEASED_CMD, DiskASM_ImportRebuild_GateReleasedCommand, "readonly fast allow-loading allow-stale", NULL, NONE, "", true, indexOnlyCmdArgs, true),
     DEFINE_COMMAND(RS_SYNADD_CMD,     DiskDisabledCmd(SynAddCommand),          "write deny-oom", NULL,                NONE,             "",           true, indexOnlyCmdArgs, false),
     // read only commands
     DEFINE_COMMAND(RS_INFO_CMD,      IndexInfoCommand,         "readonly"                , SetDontCacheInfo,          SET_COMMAND_INFO,      "",                     true,             indexOnlyCmdArgs, true),

@@ -55,6 +55,7 @@
 #include "notifications.h"
 #include "search_disk.h"
 #include "search_disk_utils.h"
+#include "disk_asm_import_rebuild.h"
 #include "aggregate/expr/expression.h"
 #include "doc_table.h"
 #include "field_spec.h"
@@ -504,6 +505,9 @@ void Indexes_Propagate(RedisModuleCtx *ctx) {
 static void onFlush(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subevent, void *data) {
   if (subevent != REDISMODULE_SUBEVENT_FLUSHDB_START) {
     return;
+  }
+  if (SearchDisk_IsEnabled()) {
+    DiskASM_ImportRebuild_OnFlush();
   }
   if (specDict_g) {
     Indexes_Free(ctx, specDict_g, true);

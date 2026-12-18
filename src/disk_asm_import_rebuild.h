@@ -24,80 +24,80 @@ extern "C" {
  * their slots while the RAM overlay replays (disk_asm_import_window.h). Each import attempt
  * (`task_id`) then rebuilds them:
  *
- * - IMPORT_SST_BASE_READY: a master takes the import gate, which holds back the source's later
- *   writes (the live tail) until search releases it.
+ * - IMPORT_SST_BASE_READY: the master takes the import gate, which holds back the source's later
+ *   writes (the live tail) until search releases it. A replica runs every step below on its
+ *   master's stage events, but holds no gate: the tail reaches it only after its master's.
  * - IMPORT_RAM_OVERLAY_RESTORE_END: freezes the participating indexes, the disk indexes that
- *   exist now, turns the slots into rebuilding slots tagged for the attempt, and starts an
- *   AsyncScan pass over them. For every key that does not carry the tag, it clears the DocIdMeta,
- *   skips the key if it expired, and indexes it into each participating index whose rule selects
- *   it, under the tag. An index created later is never indexed into, even under a reused name.
- * - The pass completed: the slots stop being rebuilt and a master releases the gate, so the live
- *   tail is indexed by its notifications, and its deletes find the sweep's own docIds. A pass
- *   that ends any other way fails the rebuild: a master aborts the attempt
- *   (RedisModule_ClusterAbortSlotMigration), a replica requests a full sync
- *   (RedisModule_ReplicaRequestFullSync).
- * - IMPORT_COMPLETED / IMPORT_FAILED: ends the attempt. A failed attempt's pass stops, and its
- *   slots stay in the import window until Flex trims them with TRIM_BACKGROUND, whose handler
- *   deletes their documents.
- *
- * A replica takes no gate, so the master's live tail and IMPORT_COMPLETED can reach it while its
- * pass runs. The tag lets the tail and the pass index each key once, whichever comes first, so a
- * replica's rebuild outlives a completed attempt. If the replica cannot yet scan every slot when
- * the attempt completes, the pass may miss keys, and a second one runs once it can. A replica
- * that full-synced after its master's base was ready starts the rebuild at the overlay's end.
- * - The backfill of an index created after a rebuild froze its indexes waits until every such
- *   rebuild on this node ended (DiskASM_ImportRebuild_DefersBackfill): the sweep never indexes
- *   into it, and the backfill skips slots this node does not serve yet, so started earlier it
- *   would miss them for good. On a master that is the attempt's end. On a replica it is its own
- *   rebuild's end, which can come after: a backfill that reached an imported key first would tag
- *   it, and the rebuild would skip it for the indexes it froze.
- *
- * A replica that loads its master's dataset during an import gets IMPORT_STARTED for it from
- * Flex, and none of the stages the import already went through. It rebuilds the import's slots
- * under the import's tag once the load ended and it serves them, or from the stages that still
- * reach it. A node that hot-restarts after its master completed the import, with its own rebuild
- * unfinished, loses the rebuild: nothing records it.
+ *   exist now, and starts a single AsyncScan sweep of the slots. For every key it clears the
+ *   DocIdMeta, skips the key if it expired, and indexes it into each participating index whose
+ *   rule selects it. An index created later is never indexed into, even under a reused name.
+ * - The sweep completed: the slots leave the import window. The master releases the gate once
+ *   every replica's sweep completed too (disk_asm_replica_wait.h), so the live tail is indexed by
+ *   its notifications, and its deletes find the sweep's own docIds, on every node. A replica
+ *   whose rebuild fails makes the master fail its own. A sweep
+ *   that ends any other way fails the attempt, which keeps the gate and is never re-swept: a
+ *   second sweep would clear DocIdMeta the first one wrote.
+ * - A failed rebuild aborts the attempt (RedisModule_ClusterAbortSlotMigration).
+ * - IMPORT_COMPLETED / IMPORT_FAILED: ends the attempt, stopping its sweep.
+ * - After IMPORT_FAILED, the slots stay in the import window until Flex trims them with
+ *   TRIM_BACKGROUND, whose handler deletes their documents.
+ * - The backfill of an index created after the overlay ended waits for the import to end
+ *   (DiskASM_ImportRebuild_DefersBackfill): the sweep never indexes into it, and the backfill
+ *   skips slots this node does not serve yet, so started earlier it would miss them for good.
  *
  * Every function runs on the main thread or under the GIL.
  */
 
 // Handlers of the import's stage events. Flex runs at most one ASM task per node, so each applies
 // to the live attempt.
-void DiskASM_ImportRebuild_OnImportStarted(RedisModuleCtx *ctx,
-                                           const RedisModuleClusterSlotMigrationInfo *info);
 void DiskASM_ImportRebuild_OnBaseReady(RedisModuleCtx *ctx,
                                        const RedisModuleClusterSlotMigrationInfo *info);
-void DiskASM_ImportRebuild_OnOverlayEnd(RedisModuleCtx *ctx,
-                                        const RedisModuleClusterSlotMigrationInfo *info);
+void DiskASM_ImportRebuild_OnOverlayStart(void);
+void DiskASM_ImportRebuild_OnOverlayEnd(RedisModuleCtx *ctx, const char *taskId);
 // Returns whether the slots stay in the import window until their trim.
-bool DiskASM_ImportRebuild_OnImportEnded(const char *taskId, bool completed);
-
-// The trim of `slots` starts: a rebuild of any of them is abandoned.
-void DiskASM_ImportRebuild_OnTrimStarted(const RedisModuleSlotRangeArray *slots);
-
-// A load replaces the dataset: every rebuild is abandoned, with a full sync this replica still
-// waits to request. The load may restore its master's import, rebuilt once it ended.
-void DiskASM_ImportRebuild_OnLoadingStarted(void);
-void DiskASM_ImportRebuild_OnLoadingEnded(void);
+bool DiskASM_ImportRebuild_OnImportEnded(bool completed);
 
 #ifdef ENABLE_ASSERT
-// Whether `key`'s slot is being rebuilt behind the import gate. Flex promises that no write and
-// no delete reaches such a slot until the gate is released, which debug builds assert. `key` may
-// be NULL.
-bool DiskASM_ImportRebuild_IsGatedKey(const RedisModuleString *key);
+// Whether `key`'s slot is being rebuilt. Flex promises that no write and no delete reaches such a
+// slot until the gate is released, which debug builds assert.
+bool DiskASM_ImportRebuild_IsRebuildingKey(const RedisModuleString *key);
 #endif
 
+// A replica's dataset is replaced: by a flush, or a load. The load then restores the attempt its
+// master's snapshot shows (DiskASM_ImportRebuild_RegisterType), once it ended. `fromSst`: the
+// load reused the snapshot's disk indexes rather than rebuilding them from the keyspace.
+void DiskASM_ImportRebuild_OnFlush(void);
+void DiskASM_ImportRebuild_OnLoadingStarted(void);
+void DiskASM_ImportRebuild_OnLoadingEnded(RedisModuleCtx *ctx, bool fromSst);
+void DiskASM_ImportRebuild_OnLoadingFailed(void);
+
+// Registers the aux-only type a snapshot saves the live attempt in: its task, slots, frozen
+// specId, and how far its rebuild got. A replica that loads its master's snapshot during the hold
+// restores the attempt from it: it waits for the stages still to come, sweeps the slots again
+// when the snapshot caught the sweep part way, or is done. The backfills the load starts for later
+// indexes wait for the restored attempt as for a live one.
+int DiskASM_ImportRebuild_RegisterType(RedisModuleCtx *ctx);
+
+// Makes the next rebuild that finishes on this node fail, as if its sweep had.
+void DiskASM_ImportRebuild_FailNextRebuildForTests(void);
+
+// Makes the next master wait for its replicas settle at once, as if every replica had rebuilt.
+void DiskASM_ImportRebuild_SkipNextReplicaWaitForTests(void);
+
+// _FT.ASM_GATE_RELEASED <task_id>: replicated by the master as it releases attempt `task_id`'s
+// gate. A replica that has not rebuilt the slots by then missed the hold, and requests a full sync.
+int DiskASM_ImportRebuild_GateReleasedCommand(RedisModuleCtx *ctx, RedisModuleString **argv,
+                                              int argc);
+
+// _FT.ASM_REBUILD_STATUS <task_id>: replies [this node's id, done|failed|pending], whether this
+// replica rebuilt the slots of its master's attempt `task_id`. Called by the master's replica wait
+// (disk_asm_replica_wait.h).
+int DiskASM_ImportRebuild_StatusCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 // Whether the backfill of the index `specId` must not start yet. Only meaningful on disk, the only
 // mode with SST imports. Lock-free, for reindex threads.
 bool DiskASM_ImportRebuild_DefersBackfill(uint64_t specId);
 
-// Makes the next rebuild that finishes on this node fail, as if its pass had.
-void DiskASM_ImportRebuild_FailNextRebuildForTests(void);
-
-// While held, no rebuild pass starts; the rebuilds wait.
-void DiskASM_ImportRebuild_HoldPassesForTests(bool hold);
-
-// INFO fields of the latest rebuild, active or ended.
+// INFO fields of the latest import attempt, active or ended.
 void DiskASM_ImportRebuild_AddInfo(RedisModuleInfoCtx *ctx);
 
 #ifdef __cplusplus
