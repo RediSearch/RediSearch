@@ -2108,6 +2108,8 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
                                     scoreSkipping);
       return REDISMODULE_ERR;
     }
+  } else if (flex) {
+    options->flags |= Index_DiskScoreSkipping;
   }
   if ((options->flags & Index_WideSchema) && !(options->flags & Index_StoreFieldFlags)) {
     QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
