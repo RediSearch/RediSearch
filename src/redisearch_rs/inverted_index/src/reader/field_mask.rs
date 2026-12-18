@@ -177,17 +177,21 @@ impl<'index, IR: IndexReader<'index>> IndexReader<'index> for FilterMaskReader<I
         &mut self,
         result: &mut RSIndexResult<'index>,
         min_competitive_score: MinCompetitiveScore,
+        should_stop: &mut dyn FnMut() -> bool,
     ) -> std::io::Result<bool> {
         loop {
             if !self
                 .inner
-                .next_record_with_threshold(result, min_competitive_score)?
+                .next_record_with_threshold(result, min_competitive_score, should_stop)?
             {
                 return Ok(false);
             }
 
             if result.field_mask & self.mask > 0 {
                 return Ok(true);
+            }
+            if should_stop() {
+                return Ok(false);
             }
         }
     }

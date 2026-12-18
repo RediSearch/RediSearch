@@ -7,7 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-use std::ptr::NonNull;
+use std::{marker::PhantomData, ptr::NonNull};
 
 use ffi::{QueryIterator_IsBlockedClientTimedOut, QueryRequestLimits, RedisSearchCtx};
 pub use timeout::{DeadlineTimeoutChecker, NoTimeoutChecker, TimeoutCheckResult, TimeoutChecker};
@@ -52,6 +52,40 @@ pub trait TimeoutContext {
     /// for variants that do not maintain any internal counter (such as
     /// [`NoTimeoutChecker`]).
     fn reset_counter(&mut self);
+
+    /// The query's request limits this context reads, for a callee that only takes the raw
+    /// limits, such as a C iterator's `ReadWithThreshold`. `None` when it reads none.
+    fn request_limits(&self) -> Option<RequestLimits<'_>> {
+        None
+    }
+}
+
+/// Request limits that a [`TimeoutContext`] reads, valid while the context is borrowed.
+///
+/// Only [`RequestLimits::new`] builds one, so a safe [`TimeoutContext`] cannot hand a callee a
+/// pointer it would trust without meeting that contract.
+#[derive(Debug, Clone, Copy)]
+pub struct RequestLimits<'context> {
+    limits: NonNull<QueryRequestLimits>,
+    _context: PhantomData<&'context ()>,
+}
+
+impl RequestLimits<'_> {
+    /// # Safety
+    ///
+    /// 1. `limits` must uphold requirements 1. to 3. of [`TimeoutContextRequest::new`] for as
+    ///    long as the returned handle lives.
+    pub const unsafe fn new(limits: NonNull<QueryRequestLimits>) -> Self {
+        Self {
+            limits,
+            _context: PhantomData,
+        }
+    }
+
+    /// The limits, valid as [`RequestLimits::new`] requires.
+    pub const fn as_ptr(self) -> *mut QueryRequestLimits {
+        self.limits.as_ptr()
+    }
 }
 
 impl<TC: TimeoutChecker> TimeoutContext for TC {
@@ -159,19 +193,23 @@ impl TimeoutContextRequest {
     ///
     /// # Safety
     ///
-    /// `timeout` must stay [valid] at a stable address for as long as this context and any
-    /// iterator built from it are used. Source changes and deadline writes must occur only
-    /// between probes, after the previous execution cycle has stopped. Only the blocked-client
-    /// marker and the memory stop flag may be updated concurrently, and only atomically.
+    /// 1. `timeout` must stay [valid] at a stable address for as long as this context and any
+    ///    iterator built from it are used.
+    /// 2. Its timeout source may change, and its deadline be written, only between probes,
+    ///    after the previous execution cycle has stopped.
+    /// 3. Only the blocked-client marker and the memory stop flag may be updated concurrently
+    ///    with a probe, and only atomically.
     ///
     /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
     pub unsafe fn new(timeout: NonNull<QueryRequestLimits>, granularity: u32) -> Self {
-        // SAFETY: projecting a union field does not read it. The clock checker only reads
-        // the field when a later probe sees CLOCK_DEADLINE as the active source.
+        // SAFETY: 1. keeps `timeout` valid, and projecting a union field does not read it. The
+        // clock checker only reads the field when a later probe sees CLOCK_DEADLINE as the
+        // active source.
         let deadline = unsafe { &raw mut (*timeout.as_ptr()).timeout.source.clock.deadline };
         let deadline = NonNull::new(deadline).expect("projected from a non-null request timeout");
-        // SAFETY: the caller keeps the request timeout at a stable address and changes its
-        // source only between execution cycles, when no probe can run.
+        // SAFETY: `deadline` lies inside `timeout`, so 1. keeps it valid at a stable address
+        // and 2. confines its writes and source changes to between probes, as
+        // `TimeoutContextDeadline::new` requires.
         let clock = unsafe { TimeoutContextDeadline::new(deadline, granularity) };
         Self { timeout, clock }
     }
@@ -180,15 +218,16 @@ impl TimeoutContextRequest {
 impl TimeoutChecker for TimeoutContextRequest {
     #[inline(always)]
     fn check_timeout(&mut self) -> TimeoutCheckResult {
-        // SAFETY: the constructor contract keeps the request valid and its kind stable
-        // for this probe. Only the active union member is accessed below.
+        // SAFETY: 1. and 2. of [`TimeoutContextRequest::new`] keep the request valid and its
+        // kind stable for this probe. Only the active union member is accessed below.
         match unsafe { (*self.timeout.as_ptr()).timeout.kind } {
             ffi::QueryRequestTimeoutKind_QUERY_REQUEST_TIMEOUT_UNARMED => TimeoutCheckResult::Ok,
             ffi::QueryRequestTimeoutKind_QUERY_REQUEST_TIMEOUT_CLOCK_DEADLINE => {
                 TimeoutChecker::check_timeout(&mut self.clock)
             }
             ffi::QueryRequestTimeoutKind_QUERY_REQUEST_TIMEOUT_BLOCKED_CLIENT => {
-                // SAFETY: the C bridge atomically reads the currently active marker.
+                // SAFETY: 1. of [`TimeoutContextRequest::new`] keeps the request valid, and the
+                // C bridge reads the marker atomically, the only access 3. allows here.
                 let timed_out =
                     unsafe { QueryIterator_IsBlockedClientTimedOut(self.timeout.as_ptr()) };
                 if timed_out {
@@ -222,17 +261,31 @@ impl AnyTimeoutContext {
     ///
     /// # Safety
     ///
-    /// `sctx` must stay [valid] at a stable address for as long as the returned context and any
-    /// iterator built from it are used. If `sctx.limits` is non-null, it must uphold the
-    /// requirements of [`TimeoutContextRequest::new`].
+    /// 1. `sctx` must stay [valid] at a stable address for as long as the returned context and
+    ///    any iterator built from it are used.
+    /// 2. A non-null `sctx.limits` must uphold requirements 1. to 3. of
+    ///    [`TimeoutContextRequest::new`].
     ///
     /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
     pub unsafe fn from_sctx(sctx: NonNull<RedisSearchCtx>, granularity: u32) -> Self {
-        // SAFETY: the caller guarantees `sctx` is valid throughout this call.
-        let timeout = unsafe { (*sctx.as_ptr()).limits };
-        match NonNull::new(timeout) {
+        // SAFETY: 1. keeps `sctx` valid for this read.
+        let limits = unsafe { (*sctx.as_ptr()).limits };
+        // SAFETY: 2. is requirement 1. of `from_limits`.
+        unsafe { Self::from_limits(limits, granularity) }
+    }
+
+    /// Build a context from a query's request limits, or one without a timeout when `limits` is
+    /// null.
+    ///
+    /// # Safety
+    ///
+    /// 1. A non-null `limits` must uphold requirements 1. to 3. of
+    ///    [`TimeoutContextRequest::new`].
+    pub unsafe fn from_limits(limits: *mut QueryRequestLimits, granularity: u32) -> Self {
+        match NonNull::new(limits) {
             Some(timeout) => {
-                // SAFETY: the caller guarantees the retained request satisfies `new`'s contract.
+                // SAFETY: `timeout` is `limits`, non-null here, so 1. discharges 1. to 3. of
+                // `TimeoutContextRequest::new`.
                 Self::Request(unsafe { TimeoutContextRequest::new(timeout, granularity) })
             }
             None => Self::NoTimeout(NoTimeoutChecker),
@@ -254,6 +307,16 @@ impl TimeoutContext for AnyTimeoutContext {
         match self {
             Self::Request(request) => TimeoutContext::reset_counter(request),
             Self::NoTimeout(no_timeout) => TimeoutContext::reset_counter(no_timeout),
+        }
+    }
+
+    fn request_limits(&self) -> Option<RequestLimits<'_>> {
+        match self {
+            // SAFETY: 1.: `request` comes from `TimeoutContextRequest::new`, whose caller upheld
+            // its 1. to 3. for `request.timeout` while `request` is used. The handle borrows
+            // `self`, so it cannot outlive `request`.
+            Self::Request(request) => Some(unsafe { RequestLimits::new(request.timeout) }),
+            Self::NoTimeout(_) => None,
         }
     }
 }

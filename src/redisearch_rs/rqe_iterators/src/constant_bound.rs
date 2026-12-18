@@ -11,6 +11,7 @@
 
 use std::{mem::MaybeUninit, ptr::NonNull};
 
+use crate::utils::TimeoutContext;
 use index_result::RSIndexResult;
 use rqe_core::DocId;
 
@@ -175,6 +176,7 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for ConstantBound<I> {
     fn read_with_threshold(
         &mut self,
         min_competitive_score: MinCompetitiveScore,
+        _timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         if can_drop(self.max_score, min_competitive_score) {
             self.dropped_rest = true;

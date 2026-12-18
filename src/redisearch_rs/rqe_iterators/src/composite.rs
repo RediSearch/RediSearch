@@ -21,6 +21,7 @@ use rqe_core::{DocId, FieldMask};
 use crate::{
     RQEIterator, RQEIteratorError,
     score_bound::{self, BlockBound, BoundComposition, MinCompetitiveScore},
+    utils::TimeoutContext,
 };
 
 /// Which of a composite's children match the documents a bound covers.
@@ -310,10 +311,14 @@ where
 /// skips straight to it, so the children behind the pivot jump over documents that cannot reach
 /// the threshold without reading them. A document it lands on whose own bound cannot reach the
 /// threshold is dropped.
-pub(crate) fn union_read_with_threshold<'index, U>(
-    union: &mut U,
+///
+/// Polls `timeout` before each move. Every document up to where the union stands is decided
+/// by then, so a stopped read resumes from there.
+pub(crate) fn union_read_with_threshold<'union, 'index, U>(
+    union: &'union mut U,
     min_competitive_score: MinCompetitiveScore,
-) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError>
+    timeout: &mut dyn TimeoutContext,
+) -> Result<Option<&'union mut RSIndexResult<'index>>, RQEIteratorError>
 where
     U: PivotingUnion<'index>,
 {
@@ -321,6 +326,7 @@ where
         if union.at_eof() {
             return Ok(None);
         }
+        timeout.check_timeout()?;
         let step = match union.last_doc_id().checked_add(1) {
             None => PivotStep::Read,
             Some(start) => pivot_step(union, start, min_competitive_score),
