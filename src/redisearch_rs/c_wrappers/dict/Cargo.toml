@@ -12,4 +12,5 @@ workspace = true
 ffi.workspace = true
 hidden_string.workspace = true
 inverted_index.workspace = true
+value.workspace = true
 workspace_hack.workspace = true

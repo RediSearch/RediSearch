@@ -244,6 +244,7 @@ dictEntry **RS_dictFindEntryRefByPtrAndHash(dict *d, const void *oldptr, uint64_
 #define dictGetHash RS_dictGetHash
 #define dictFindEntryRefByPtrAndHash RS_dictFindEntryRefByPtrAndHash
 
+extern dictType dictTypeRSValueSet;
 extern dictType dictTypeHeapStrings;
 extern dictType dictTypeHeapHiddenStrings;
 extern dictType dictTypeHeapRedisStrings;
