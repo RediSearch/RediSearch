@@ -49,7 +49,8 @@ extern "C" {
 // to the live attempt.
 void DiskASM_ImportRebuild_OnBaseReady(RedisModuleCtx *ctx,
                                        const RedisModuleClusterSlotMigrationInfo *info);
-void DiskASM_ImportRebuild_OnOverlayEnd(RedisModuleCtx *ctx);
+void DiskASM_ImportRebuild_OnOverlayStart(void);
+void DiskASM_ImportRebuild_OnOverlayEnd(RedisModuleCtx *ctx, const char *taskId);
 // Returns whether the slots stay in the import window until their trim.
 bool DiskASM_ImportRebuild_OnImportEnded(bool completed);
 
@@ -58,6 +59,20 @@ bool DiskASM_ImportRebuild_OnImportEnded(bool completed);
 // slot until the gate is released, which debug builds assert.
 bool DiskASM_ImportRebuild_IsRebuildingKey(const RedisModuleString *key);
 #endif
+
+// A replica's dataset is replaced: by a flush, or a load. The load then restores the attempt its
+// master's snapshot shows (DiskASM_ImportRebuild_RegisterType), once it ended. `fromSst`: the
+// load reused the snapshot's disk indexes rather than rebuilding them from the keyspace.
+void DiskASM_ImportRebuild_OnFlush(void);
+void DiskASM_ImportRebuild_OnLoadingStarted(void);
+void DiskASM_ImportRebuild_OnLoadingEnded(RedisModuleCtx *ctx, bool fromSst);
+void DiskASM_ImportRebuild_OnLoadingFailed(void);
+
+// Registers the aux-only type a snapshot saves the live attempt in: its task, slots, frozen
+// specId, and how far its rebuild got. A replica that loads its master's snapshot during the hold
+// restores the attempt from it: it waits for the stages still to come, sweeps the slots again
+// when the snapshot caught the sweep part way, or is done.
+int DiskASM_ImportRebuild_RegisterType(RedisModuleCtx *ctx);
 
 // Makes the next rebuild that finishes on this node fail, as if its sweep had.
 void DiskASM_ImportRebuild_FailNextRebuildForTests(void);
