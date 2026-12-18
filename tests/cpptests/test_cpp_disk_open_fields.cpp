@@ -382,7 +382,7 @@ TEST_F(DiskSchemaOpenTest, CreateIsRefusedAboveTheWriteBufferBudget) {
   EXPECT_EQ(openCalls.size(), 2u);
 }
 
-TEST_F(DiskSchemaOpenTest, CacheLimitPercentageReachesDiskBackend) {
+TEST_F(DiskSchemaOpenTest, BufferCachePercentageReachesDiskBackend) {
   Restore<decltype(RSGlobalConfig.diskMaxMemoryPercentage)> percentage{
       RSGlobalConfig.diskMaxMemoryPercentage};
   static size_t appliedPercentage;
@@ -396,7 +396,7 @@ TEST_F(DiskSchemaOpenTest, CacheLimitPercentageReachesDiskBackend) {
 
   const char *reason = nullptr;
   RSGlobalConfig.diskMaxMemoryPercentage = 45;
-  EXPECT_TRUE(SearchDisk_UpdateCacheLimitPercentage(&reason));
+  EXPECT_TRUE(SearchDisk_UpdateBufferCachePercentage(&reason));
   EXPECT_EQ(appliedPercentage, 45u);
 
   RSGlobalConfig.diskMaxMemoryPercentage = 55;
@@ -404,12 +404,12 @@ TEST_F(DiskSchemaOpenTest, CacheLimitPercentageReachesDiskBackend) {
   EXPECT_EQ(appliedPercentage, 55u);
 
   applyResult = false;
-  EXPECT_FALSE(SearchDisk_UpdateCacheLimitPercentage(&reason));
+  EXPECT_FALSE(SearchDisk_UpdateBufferCachePercentage(&reason));
   ASSERT_NE(reason, nullptr);
   EXPECT_NE(std::string(reason).find("see the log"), std::string::npos) << reason;
 }
 
-TEST_F(DiskSchemaOpenTest, CacheLimitPercentageBelowTheRegisteredIndexesIsRefused) {
+TEST_F(DiskSchemaOpenTest, BufferCachePercentageBelowTheRegisteredIndexesIsRefused) {
   Restore<decltype(RSGlobalConfig.diskMaxMemoryPercentage)> percentage{
       RSGlobalConfig.diskMaxMemoryPercentage};
   static size_t backendCalls;
@@ -430,13 +430,13 @@ TEST_F(DiskSchemaOpenTest, CacheLimitPercentageBelowTheRegisteredIndexesIsRefuse
   // The maximum memory is the budget of one index.
   RSGlobalConfig.diskMaxMemoryPercentage = 25;
   const char *reason = nullptr;
-  EXPECT_FALSE(SearchDisk_UpdateCacheLimitPercentage(&reason));
+  EXPECT_FALSE(SearchDisk_UpdateBufferCachePercentage(&reason));
   ASSERT_NE(reason, nullptr);
   EXPECT_NE(std::string(reason).find("existing disk indexes"), std::string::npos) << reason;
   EXPECT_EQ(backendCalls, 0u);
 
   RSGlobalConfig.diskMaxMemoryPercentage = 50;
-  EXPECT_TRUE(SearchDisk_UpdateCacheLimitPercentage(&reason));
+  EXPECT_TRUE(SearchDisk_UpdateBufferCachePercentage(&reason));
   EXPECT_EQ(backendCalls, 1u);
 }
 

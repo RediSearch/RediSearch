@@ -112,9 +112,9 @@ static bool SearchDisk_HasMemoryForIndexCount(size_t count, bool restoring, Quer
         status, QUERY_ERROR_CODE_DISK_CREATION,
         restoring
             ? "Cannot restore disk index: write-buffer budget exceeds Search disk maximum memory; "
-              "raise search-disk-cache-limit-percentage or reduce the number of indexes"
+              "raise search-disk-buffer-cache-percentage or reduce the number of indexes"
             : "Cannot create disk index: write-buffer budget exceeds Search disk maximum memory; "
-              "raise search-disk-cache-limit-percentage or reduce the number of indexes");
+              "raise search-disk-buffer-cache-percentage or reduce the number of indexes");
     return false;
   }
   return true;
@@ -929,7 +929,7 @@ void SearchDisk_UpdateMemoryLimit(size_t memoryLimitBytes) {
   }
 }
 
-bool SearchDisk_UpdateCacheLimitPercentage(const char **reason) {
+bool SearchDisk_UpdateBufferCachePercentage(const char **reason) {
   RS_ASSERT(disk && disk_db && reason);
   size_t maxCount;
   // A value that the registered indexes do not fit would also fail their restore on the next load.
