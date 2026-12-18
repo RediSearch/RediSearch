@@ -3018,7 +3018,6 @@ DEBUG_COMMAND(ASMImportWindow) {
       return RedisModule_WrongArity(ctx);
     }
     DiskASM_ImportWindow_Reset();
-    DiskASM_RebuildSlots_Reset();
     return RedisModule_ReplyWithSimpleString(ctx, "OK");
   }
 
@@ -3095,8 +3094,8 @@ DEBUG_COMMAND(ASMSSTMode) {
 /**
  * FT.DEBUG ASM_IMPORT_FAIL_REBUILD
  *
- * Makes the next SST import rebuild that finishes on this node fail, as if its sweep had: a master
- * aborts the import, a replica requests a full sync (disk_asm_import_rebuild.h).
+ * Makes the next SST import rebuild that finishes on this node fail, as if its sweep had, which
+ * aborts the import (disk_asm_import_rebuild.h).
  */
 DEBUG_COMMAND(ASMImportFailRebuild) {
   if (!debugCommandsEnabled(ctx)) {

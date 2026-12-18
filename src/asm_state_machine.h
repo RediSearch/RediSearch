@@ -95,7 +95,7 @@ static inline void ASM_StateMachine_StartImport(const RedisModuleSlotRangeArray 
 
 /**
  * The RAM overlay of an SST import starts restoring the slots' keys. On disk, the slots
- * enter the import window (disk_asm_import_window.h) until the overlay ends.
+ * enter the import window (disk_asm_import_window.h) until they are rebuilt.
  */
 static inline void ASM_StateMachine_StartImportOverlay(const RedisModuleSlotRangeArray *slots) {
   if (SearchDisk_IsEnabled()) {
@@ -111,22 +111,12 @@ static inline void ASM_StateMachine_CompleteImport(const RedisModuleSlotRangeArr
 }
 
 /**
- * The RAM overlay of an SST import ended and search starts rebuilding its slots
- * (disk_asm_import_rebuild.h): they leave the import window and become rebuilding slots tagged
- * `tag`, so writes that reach them are indexed by their notifications.
- */
-static inline void ASM_StateMachine_StartImportRebuild(const RedisModuleSlotRangeArray *slots,
-                                                       uint64_t tag) {
-  DiskASM_ImportWindow_Close(slots);
-  DiskASM_RebuildSlots_Set(slots, tag);
-}
-
-/**
- * Search rebuilt the slots of an SST import: they stop being rebuilt, so the source's writes that
- * the import gate held back find the docIds of the rebuild.
+ * Search rebuilt the slots of an SST import (disk_asm_import_rebuild.h): they leave the import
+ * window, so the source's writes that the import gate held back are indexed by their
+ * notifications.
  */
 static inline void ASM_StateMachine_FinishImportRebuild(const RedisModuleSlotRangeArray *slots) {
-  DiskASM_RebuildSlots_Clear(slots);
+  DiskASM_ImportWindow_Close(slots);
 }
 
 /**
@@ -138,11 +128,10 @@ static inline void ASM_StateMachine_FailImport(const RedisModuleSlotRangeArray *
 }
 
 /**
- * An SST import of the slots failed (disk_asm_import_rebuild.h): they stop being rebuilt, and stay
- * in, or enter, the import window until Flex trims them.
+ * An SST import of the slots failed (disk_asm_import_rebuild.h): they stay in, or enter, the
+ * import window until Flex trims them.
  */
 static inline void ASM_StateMachine_AwaitFailedImportTrim(const RedisModuleSlotRangeArray *slots) {
-  DiskASM_RebuildSlots_Clear(slots);
   DiskASM_ImportWindow_Open(slots);
 }
 
