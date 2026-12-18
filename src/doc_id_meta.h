@@ -112,17 +112,6 @@ int DocIdMeta_DeleteWithOpenKey(RedisModuleKey *key, uint64_t specId);
 // Open-key variant of DocIdMeta_Clear.
 int DocIdMeta_ClearWithOpenKey(RedisModuleKey *key);
 
-/*
- * Import tags (disk_asm_import_window.h).
- *
- * The metadata of a key carries the tag of the rebuilding slot it was written in, 0 elsewhere.
- * In a rebuilding slot, metadata with another tag came from the import's source: Get, GetEntry
- * and Delete find no entry in it, Set replaces it, and the unlink deletes no document by it.
- */
-
-// Whether the key carries metadata written under `tag`.
-bool DocIdMeta_HasTagWithOpenKey(RedisModuleKey *key, uint64_t tag);
-
 // Set the persistence-in-progress flag. When true, RDB save/load callbacks
 // become no-ops. Called from notifications.c during persistence events.
 void DocIdMeta_SetForgetDocIdMetadata(bool inProgress);
