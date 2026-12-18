@@ -95,6 +95,33 @@ fn test_encode_full() {
     }
 }
 
+/// Peeking walks records by their lengths, adding up their deltas, and gives up where the
+/// buffer ends.
+#[test]
+fn full_peek_delta_sums_the_deltas_ahead() {
+    // (delta, frequency, field mask, term offsets)
+    let records = [
+        (7u32, 1u32, 1 as FieldMask, vec![1u8, 2, 3]),
+        (70_000, 300, u32::MAX as FieldMask, vec![]),
+        (0, 1, 1, vec![9; 300]),
+        (u32::MAX, u32::MAX, 1, vec![1]),
+    ];
+    let mut buf = Cursor::new(Vec::new());
+    for (delta, freq, field_mask, offsets) in &records {
+        let record = TestTermRecord::new(1, *field_mask, *freq, offsets);
+        Full::encode(&mut buf, *delta, &record.record).expect("to encode full record");
+    }
+    let buf = buf.into_inner();
+
+    let mut expected = 0;
+    for (hops, (delta, ..)) in records.iter().enumerate() {
+        expected += u64::from(*delta);
+        assert_eq!(Full::peek_delta(&buf, hops), Some(expected));
+    }
+    assert_eq!(Full::peek_delta(&buf, records.len()), None);
+    assert_eq!(Full::peek_delta(&buf[..1], 0), None);
+}
+
 #[test]
 fn test_encode_full_wide() {
     // Test cases for the full wide encoder and decoder.

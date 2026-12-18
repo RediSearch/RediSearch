@@ -25,7 +25,7 @@ use rqe_core::{DocId, RS_FIELDMASK_ALL};
 
 use crate::{
     FieldExpirationChecker, IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator,
-    ResumeOutcome, SkipToOutcome,
+    ResumeOutcome, SkipToOutcome, UpcomingDocIds,
     expiration_checker::ExpirationChecker,
     profile_print::{ProfilePrint, ProfilePrintCtx},
     score_bound::{BlockBound, MinCompetitiveScore},
@@ -227,6 +227,16 @@ where
     }
 
     #[inline(always)]
+    fn upcoming_doc_ids(&self) -> UpcomingDocIds {
+        self.it.upcoming_doc_ids()
+    }
+
+    #[inline(always)]
+    fn hints_upcoming_doc_ids(&self) -> bool {
+        self.it.hints_upcoming_doc_ids()
+    }
+
+    #[inline(always)]
     fn last_doc_id(&self) -> DocId {
         self.it.last_doc_id()
     }
@@ -388,6 +398,16 @@ impl<'index> IndexReader<'index> for TermIndexReader<'index> {
     #[inline(always)]
     fn unique_docs(&self) -> u64 {
         term_ir_dispatch!(self, unique_docs)
+    }
+
+    #[inline(always)]
+    fn upcoming_doc_id(&self) -> DocId {
+        term_ir_dispatch!(self, upcoming_doc_id)
+    }
+
+    #[inline(always)]
+    fn hints_upcoming_doc_id(&self) -> bool {
+        term_ir_dispatch!(self, hints_upcoming_doc_id)
     }
 
     #[inline(always)]

@@ -19,7 +19,7 @@ use rqe_core::DocId;
 
 use crate::{
     IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
-    SkipToOutcome,
+    SkipToOutcome, UpcomingDocIds,
     interop::RQEIteratorWrapper,
     profile_print,
     score_bound::{BlockBound, MinCompetitiveScore},
@@ -64,8 +64,8 @@ pub struct CRQEIterator {
     /// 2. [`Self::header`] is an owning pointer, in the same way `Box` owns the
     ///    allocated heap data.
     /// 3. All callbacks are defined (i.e. the function pointers are not NULL),
-    ///    with the exception of `SkipTo`, `ProfileChildren` and
-    ///    `IntersectionSortWeight`, which are optional.
+    ///    with the exception of `SkipTo`, `ProfileChildren`,
+    ///    `IntersectionSortWeight` and `UpcomingDocIds`, which are optional.
     /// 4. All callbacks can be safely called, when the right aliasing conditions are
     ///    in place
     header: NonNull<QueryIterator>,
@@ -149,8 +149,8 @@ impl CRQEIterator {
     /// 2. `header` is an owning pointer, in the same way `Box` owns the
     ///    allocated heap data.
     /// 3. All callbacks are defined (i.e. the function pointers are not NULL),
-    ///    with the exception of `SkipTo`, `ProfileChildren` and
-    ///    `IntersectionSortWeight`, which are optional.
+    ///    with the exception of `SkipTo`, `ProfileChildren`,
+    ///    `IntersectionSortWeight` and `UpcomingDocIds`, which are optional.
     /// 4. All callbacks can be safely called, when the right aliasing conditions are
     ///    in place
     pub unsafe fn new(header: NonNull<QueryIterator>) -> Self {
@@ -380,6 +380,25 @@ impl<'index> RQEIterator<'index> for CRQEIterator {
         };
         // SAFETY: As in `reports_score_bounds`.
         unsafe { callback(self.header.as_ptr(), prioritize_union_children) }
+    }
+
+    #[inline(always)]
+    fn upcoming_doc_ids(&self) -> UpcomingDocIds {
+        let mut doc_ids = UpcomingDocIds::default();
+        if let Some(callback) = self.UpcomingDocIds {
+            // SAFETY: Per invariant 3. of [`CRQEIterator::header`] the callback is a valid
+            // function pointer (the `Some` just matched), and per invariant 4. it can be called
+            // here: `self.header` is a valid `QueryIterator` (invariant 1.) and the callback
+            // only reads from it through a shared reference. `doc_ids` is a writable array of
+            // exactly `ITERATOR_UPCOMING_DOC_IDS` entries, which is all the callback writes.
+            unsafe { callback(self.header.as_ptr(), doc_ids.as_mut_ptr()) };
+        }
+        doc_ids
+    }
+
+    #[inline(always)]
+    fn hints_upcoming_doc_ids(&self) -> bool {
+        self.UpcomingDocIds.is_some()
     }
 
     fn reports_score_bounds(&self) -> bool {

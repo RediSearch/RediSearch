@@ -82,6 +82,36 @@ impl<E: Encoder> BaseTest<E> {
         self.doc_ids.iter().map(|id| *id)
     }
 
+    /// Reads `it` to the end, checking after each read that its first
+    /// [upcoming doc id](RQEIterator::upcoming_doc_ids) is one a later read yields, and that
+    /// only the last few reads come without one.
+    pub(super) fn read_checking_upcoming_doc_ids<'index, I>(&self, it: &mut I)
+    where
+        I: RQEIterator<'index>,
+    {
+        assert!(it.hints_upcoming_doc_ids());
+        for (read, &doc_id) in self.doc_ids.iter().enumerate() {
+            assert_eq!(it.read().unwrap().unwrap().doc_id, doc_id);
+            let [upcoming, unused] = it.upcoming_doc_ids();
+            assert_eq!(unused, 0);
+            let later = &self.doc_ids[read + 1..];
+            if upcoming == 0 {
+                assert!(
+                    later.len() < 16,
+                    "no hint with {} records left",
+                    later.len()
+                );
+            } else {
+                assert!(
+                    later.contains(&upcoming),
+                    "{upcoming} is not read after {doc_id}"
+                );
+            }
+        }
+        assert!(it.read().unwrap().is_none());
+        assert_eq!(it.upcoming_doc_ids(), [0, 0]);
+    }
+
     /// test read functionality for a given iterator.
     ///
     /// `docs_ids` is an iterator over the expected document ids to read.

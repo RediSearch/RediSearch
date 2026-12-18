@@ -63,6 +63,77 @@ macro_rules! union_common_tests {
             );
         }
 
+        /// A child that lands past the union's position names a document the union yields
+        /// later.
+        #[test]
+        fn upcoming_doc_ids_name_where_a_child_landed() {
+            let mut union_iter = Union::new(vec![
+                MockVec::new_boxed(vec![1, 4]),
+                MockVec::new_boxed(vec![2, 5]),
+            ]);
+            assert_eq!(union_iter.read().unwrap().unwrap().doc_id, 1);
+            assert_eq!(union_iter.read().unwrap().unwrap().doc_id, 2);
+
+            assert_eq!(union_iter.upcoming_doc_ids()[0], 4);
+
+            union_iter.rewind();
+            assert_eq!(union_iter.read().unwrap().unwrap().doc_id, 1);
+            assert_eq!(union_iter.upcoming_doc_ids(), [0, 0]);
+        }
+
+        /// Landing spots alone do not make a union hint: without a child that hints, it has
+        /// none.
+        #[test]
+        fn no_upcoming_doc_ids_without_a_hinting_child() {
+            let union_iter = Union::new(vec![
+                MockVec::new_boxed(vec![1, 4]),
+                MockVec::new_boxed(vec![2, 5]),
+            ]);
+            assert!(!union_iter.hints_upcoming_doc_ids());
+        }
+
+        proptest::proptest! {
+            /// Whatever mix of reads and skips drives the union, a hint names a document past
+            /// the current one that a child holds.
+            #[test]
+            #[cfg_attr(miri, ignore = "proptest is too slow under miri")]
+            fn upcoming_doc_ids_name_documents_past_the_current_one(
+                children in proptest::collection::vec(
+                    proptest::collection::btree_set(1u64..400, 1..60),
+                    1..12,
+                ),
+                moves in proptest::collection::vec(proptest::option::of(1u64..40), 1..200),
+            ) {
+                let all: std::collections::BTreeSet<u64> =
+                    children.iter().flatten().copied().collect();
+                let children: Vec<TypeErasedRQEIterator<'static>> = children
+                    .into_iter()
+                    .map(|doc_ids| MockVec::new_boxed(doc_ids.into_iter().collect()))
+                    .collect();
+                let mut union_iter = Union::new(children);
+
+                // `None` reads, `Some` skips that far ahead.
+                for skip in moves {
+                    let current = match skip {
+                        Some(by) => union_iter
+                            .skip_to(union_iter.last_doc_id() + by)
+                            .unwrap()
+                            .map(|outcome| match outcome {
+                                SkipToOutcome::Found(r) | SkipToOutcome::NotFound(r) => r.doc_id,
+                            }),
+                        None => union_iter.read().unwrap().map(|r| r.doc_id),
+                    };
+                    let Some(current) = current else { break };
+                    for upcoming in union_iter.upcoming_doc_ids() {
+                        if upcoming != 0 {
+                            proptest::prop_assert!(upcoming > current);
+                            proptest::prop_assert!(all.contains(&upcoming));
+                        }
+                    }
+                }
+            }
+        }
+
         #[rstest::rstest]
         #[case::c2_small(2, &[1u64, 2, 3, 40, 50])]
         #[case::c2_medium(2, &[5u64, 6, 7, 24, 25, 46, 47, 48, 49, 50, 51, 234, 2345])]

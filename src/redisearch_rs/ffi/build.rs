@@ -281,7 +281,7 @@ const HEADERS: &[HeaderAllowlist] = &[
         path: "src/iterators/iterator_api.h",
         fns: &[],
         types: &["QueryIterator"],
-        vars: &[],
+        vars: &["ITERATOR_UPCOMING_DOC_IDS"],
     },
     HeaderAllowlist {
         path: "src/json.h",

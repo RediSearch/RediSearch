@@ -37,8 +37,9 @@ def testDocTable():
     env.expect('ft.drop', 'idx').ok()
 
 
-# Enough docs that a wildcard scan's metadata outgrows WILDCARD_DMD_PREFETCH_MIN_BYTES.
-PREFETCHING_NUM_DOCS = 40000
+# Enough docs that the live ones (after the tests delete some) keep their metadata at more than
+# twice DMD_PREFETCH_MIN_BYTES.
+PREFETCHING_NUM_DOCS = 80000
 
 
 def _assertWildcardScanSkipsDeleted(env, numDocs, createOptions=()):
@@ -91,3 +92,49 @@ def testWildcardScanWithDeletedDocsInChainedTable():
 def testWildcardScanWithDeletedDocsIndexAll(env):
     # With INDEXALL, `*` walks the existing-docs inverted index instead of the docId range.
     _assertWildcardScanSkipsDeleted(env, PREFETCHING_NUM_DOCS, ('INDEXALL', 'ENABLE'))
+
+
+def _assertHintedPrefetchSkipsDeleted(env, numDocs):
+    """Any query other than a wildcard scan prefetches the metadata of the documents its iterator
+    expects to yield next. Deleted documents among them, and hints near the end of the index, must
+    neither change the results nor read out of bounds."""
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH',
+               'SCHEMA', 'n', 'NUMERIC', 't', 'TEXT').ok()
+    pipe = conn.pipeline(transaction=False)
+    for i in range(numDocs):
+        pipe.execute_command('HSET', f'doc{i}', 'n', i, 't', f'w{i % 5} common')
+    pipe.execute()
+    # Single holes, a long run, and the tail of the table.
+    deleted = set(range(0, numDocs, 7)) | set(range(100, 140)) | set(range(numDocs - 20, numDocs))
+    for i in deleted:
+        pipe.execute_command('DEL', f'doc{i}')
+    pipe.execute()
+    live = [i for i in range(numDocs) if i not in deleted]
+
+    queries = {
+        # One numeric range, read straight from its inverted index.
+        '@n:[50 60]': lambda i: 50 <= i <= 60,
+        # Many ranges of the numeric tree, united.
+        f'@n:[90 {numDocs - 10}]': lambda i: 90 <= i <= numDocs - 10,
+        'common': lambda i: True,
+        'w1|w3': lambda i: i % 5 in (1, 3),
+        f'@n:[0 200] | @n:[{numDocs - 300} +inf] | w4': lambda i: i <= 200 or i >= numDocs - 300 or i % 5 == 4,
+    }
+    for query, matches in queries.items():
+        expected = sorted(f'doc{i}' for i in live if matches(i))
+        res = env.cmd('FT.SEARCH', 'idx', query, 'NOCONTENT', 'LIMIT', 0, numDocs)
+        env.assertEqual(res[0], len(expected), message=query)
+        env.assertEqual(sorted(res[1:]), expected, message=query)
+
+
+@skip(cluster=True)
+def testHintedPrefetchWithDeletedDocs(env):
+    _assertHintedPrefetchSkipsDeleted(env, PREFETCHING_NUM_DOCS)
+
+
+@skip(cluster=True)
+def testHintedPrefetchWithDeletedDocsInChainedTable():
+    # A doc table smaller than the number of docs, so buckets hold chains of several docs.
+    env = Env(moduleArgs='MAXDOCTABLESIZE 4000')
+    _assertHintedPrefetchSkipsDeleted(env, PREFETCHING_NUM_DOCS)

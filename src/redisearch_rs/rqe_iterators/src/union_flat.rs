@@ -21,7 +21,7 @@ use crate::union::{
 };
 use crate::{
     IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
-    SkipToOutcome,
+    SkipToOutcome, UpcomingDocIds,
     boxed::{ResumeSlotOutcome, resume_child_slot_in_place},
 };
 use index_spec::IndexSpecReadGuard;
@@ -144,6 +144,9 @@ pub struct RawUnionFlat<'query, Rf: Ref, I, const QUICK_EXIT: bool> {
     is_eof: bool,
     /// Aggregate result combining children's results, reused to avoid allocations.
     result: RawIndexResult<'query, Rf>,
+    /// The doc id the child advanced last landed on: a document the union yields some reads
+    /// from now, unless a skip takes it past. Feeds [`RQEIterator::upcoming_doc_ids`].
+    landed: DocId,
 }
 
 /// Alias for an [`Active`] [`RawUnionFlat`] — the only instantiation with an
@@ -170,6 +173,7 @@ const _: () = {
     assert!(offset_of!(A, num_estimated) == offset_of!(S, num_estimated));
     assert!(offset_of!(A, is_eof) == offset_of!(S, is_eof));
     assert!(offset_of!(A, result) == offset_of!(S, result));
+    assert!(offset_of!(A, landed) == offset_of!(S, landed));
     assert!(size_of::<A>() == size_of::<S>());
     assert!(align_of::<A>() == align_of::<S>());
 };
@@ -232,6 +236,7 @@ where
                 num_estimated: 0,
                 is_eof: true,
                 result: RSIndexResult::build_union(0).build(),
+                landed: 0,
             };
         }
 
@@ -241,6 +246,7 @@ where
             num_estimated,
             is_eof: false,
             result: RSIndexResult::build_union(num_children).build(),
+            landed: 0,
         }
     }
 
@@ -520,6 +526,7 @@ where
                 }
                 // Otherwise, child.last_doc_id() was updated by read(); the child
                 // is still positioned on that document, so it stays active.
+                self.landed = child.last_doc_id();
             }
 
             // Track minimum doc_id (fused with advance loop)
@@ -672,6 +679,7 @@ where
                 }
                 Some(SkipToOutcome::NotFound(r)) => {
                     let id = r.doc_id;
+                    self.landed = id;
                     if id < min_id {
                         min_id = id;
                     }
@@ -750,6 +758,7 @@ where
                     Some(SkipToOutcome::NotFound(r)) => {
                         // Track as potential minimum
                         let id = r.doc_id;
+                        self.landed = id;
                         if id < min_id {
                             min_id = id;
                             min_child_idx = i;
@@ -875,11 +884,39 @@ where
         self.is_eof = self.children.is_empty();
         self.result.reset_aggregate();
         self.children.iter_mut().for_each(|c| c.rewind());
+        self.landed = 0;
     }
 
     #[inline(always)]
     fn num_estimated(&self) -> usize {
         self.num_estimated
+    }
+
+    /// Where the child advanced last landed, and what the child behind the current result
+    /// expects next: with this few children, the same child often yields the next result too.
+    #[inline(always)]
+    fn upcoming_doc_ids(&self) -> UpcomingDocIds {
+        let current = self.result.doc_id;
+        // A landing spot the union has reached or passed is no longer upcoming.
+        let landed = if self.landed > current {
+            self.landed
+        } else {
+            0
+        };
+        let next_in_child = self.children[..self.num_active]
+            .iter()
+            .rev()
+            .find(|child| child.last_doc_id() == current)
+            .map_or(0, |child| child.upcoming_doc_ids()[0]);
+        [landed, next_in_child]
+    }
+
+    /// As for [`UnionHeap`](crate::UnionHeap): only when a child hints.
+    #[inline(always)]
+    fn hints_upcoming_doc_ids(&self) -> bool {
+        self.children
+            .iter()
+            .any(|child| child.hints_upcoming_doc_ids())
     }
 
     #[inline(always)]
@@ -1223,6 +1260,7 @@ impl<'index, const QUICK_EXIT: bool> crate::interop::ProfileChildren<'index>
             num_estimated: self.num_estimated,
             is_eof: self.is_eof,
             result: self.result,
+            landed: self.landed,
         }
     }
 }
