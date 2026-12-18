@@ -26,6 +26,7 @@ build_utils = { path = "../build_utils" }
 
 [dependencies]
 criterion.workspace = true
+document.workspace = true
 ffi.workspace = true
 field.workspace = true
 index_result.workspace = true

@@ -183,6 +183,9 @@ impl ScoredLeaf<'_> {
         self.posting.visited.set(self.posting.visited.get() + 1);
         self.next = at + 1;
         self.result.doc_id = self.posting.ids[at];
+        // The score in steps, which a scorer reads off the result tree as it reads a term's
+        // frequency.
+        self.result.freq = (self.posting.scores[at] / SCORE_STEP) as u32;
         Some(self.result.doc_id)
     }
 }
@@ -474,7 +477,7 @@ fn top_k_scored(
     root: &mut TypeErasedRQEIterator<'_>,
     k: usize,
     thresholds: bool,
-    score: impl Fn(&TypeErasedRQEIterator<'_>, DocId) -> f64,
+    score: impl Fn(&mut TypeErasedRQEIterator<'_>, DocId) -> f64,
 ) -> (Vec<(DocId, f64)>, u64) {
     let mut candidates = 0;
     let mut heap: BinaryHeap<Reverse<Candidate>> = BinaryHeap::with_capacity(k + 1);
@@ -690,6 +693,149 @@ impl Bencher {
     }
 }
 
+/// The sum of the scores of the leaves under `result`, each read off its frequency, as a scorer
+/// such as BM25 walks an aggregate result for its terms.
+fn summed_leaf_scores(result: &RSIndexResult<'_>) -> f64 {
+    match result.as_aggregate() {
+        Some(agg) => agg.iter().map(summed_leaf_scores).sum(),
+        None => f64::from(result.freq) * SCORE_STEP,
+    }
+}
+
+unsafe extern "C" {
+    /// Not in the `ffi` crate's allowlist; declared from `doc_table.h`.
+    fn DocTable_Borrow(t: *const ffi::DocTable, doc_id: DocId) -> *const ffi::RSDocumentMetadata;
+}
+
+/// Releases a reference [`DocTable_Borrow`] or `DocTable_Put` handed out, as the C
+/// `DMD_Return` does.
+///
+/// # Safety
+///
+/// `dmd` holds a reference the caller owns.
+unsafe fn dmd_return(dmd: *const ffi::RSDocumentMetadata) {
+    use std::sync::atomic::{AtomicU16, Ordering, fence};
+    // SAFETY: `dmd` is live while the caller's reference is, and C updates `ref_count` only
+    // atomically.
+    let ref_count = unsafe { AtomicU16::from_ptr(&raw mut (*dmd.cast_mut()).ref_count) };
+    if ref_count.fetch_sub(1, Ordering::Release) == 1 {
+        fence(Ordering::Acquire);
+        // SAFETY: that was the last reference.
+        unsafe { ffi::DMD_Free(dmd) };
+    }
+}
+
+/// A real C document table over every id a [`Term`] can sample, each document scored in
+/// `[0.5, 1]`, so that its maximum is 1 and the leaves' list bounds hold unscaled.
+struct MockDocTable(ffi::DocTable);
+
+impl MockDocTable {
+    fn new() -> Self {
+        redis_mock::init_redis_module_mock();
+        let rng = &mut StdRng::seed_from_u64(RNG_SEED + 2);
+        // As `DocTable_New` sizes a spec's table, with the default maximum size.
+        // SAFETY: no precondition.
+        let mut table = unsafe { ffi::NewDocTable(1_000, 1_000_000, false) };
+        for id in 1..=NUM_DOCS {
+            let key = format!("doc:{id}");
+            // A multiple of `SCORE_STEP`, so that scaling a sum of leaf scores by it is exact.
+            let score = f64::from(rng.random_range(32u32..=64)) * SCORE_STEP;
+            // SAFETY: `table` is live and `key` is valid for its length.
+            let dmd = unsafe {
+                ffi::DocTable_Put(
+                    &mut table,
+                    key.as_ptr().cast(),
+                    key.len(),
+                    score,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    document::DocumentType::Hash,
+                )
+            };
+            assert_eq!(unsafe { (*dmd).id }, id, "the table assigns ids in order");
+            // SAFETY: `DocTable_Put` hands the caller a reference.
+            unsafe { dmd_return(dmd) };
+        }
+        Self(table)
+    }
+
+    /// The score of the document `root` stands on, as the index and scorer result processors
+    /// give it: borrow its metadata, walk the result tree for the terms' scores, scale them by
+    /// the document's score, and return the metadata.
+    fn score(&self, root: &mut TypeErasedRQEIterator<'_>, doc: DocId) -> f64 {
+        // SAFETY: the table is live, and nothing writes to it during a query.
+        let dmd = unsafe { DocTable_Borrow(&self.0, doc) };
+        assert!(!dmd.is_null(), "every candidate is in the table");
+        // SAFETY: `dmd` is borrowed until it is returned below.
+        let doc_score = f64::from(unsafe { (*dmd).score });
+        let result = root.current().expect("the root stands on the candidate");
+        let score = summed_leaf_scores(result) * doc_score;
+        // SAFETY: the reference `DocTable_Borrow` handed out.
+        unsafe { dmd_return(dmd) };
+        score
+    }
+}
+
+impl Drop for MockDocTable {
+    fn drop(&mut self) {
+        // SAFETY: the table is live and freed once.
+        unsafe { ffi::DocTable_Free(&mut self.0) };
+    }
+}
+
+/// [`RamBencher`] with each candidate scored as a query on an in-memory index scores it: from a
+/// real document table and the result tree, as [`MockDocTable::score`] does, rather than from
+/// the postings.
+#[derive(Default)]
+pub struct RamDocTableBencher;
+
+impl RamDocTableBencher {
+    pub fn bench(&self, c: &mut Criterion) {
+        let table = MockDocTable::new();
+        let mut group = super::group(
+            c,
+            "score_skipping_ram_doc_table",
+            Duration::from_secs(3),
+            Duration::from_secs(1),
+        );
+        let score = |root: &mut TypeErasedRQEIterator<'_>, doc| table.score(root, doc);
+        for scenario in scenarios() {
+            let mut postings = Vec::new();
+            scenario.query.postings(&mut postings);
+            let mut expected = None;
+            for bounded in [false, true] {
+                postings.iter().for_each(|p| p.visited.set(0));
+                let (got, candidates) = top_k_scored(
+                    &mut scenario.query.build_ram(bounded),
+                    scenario.k,
+                    bounded,
+                    score,
+                );
+                let expected = expected.get_or_insert_with(|| got.clone());
+                assert_eq!(
+                    &got, expected,
+                    "{}: list bounds changed the top K",
+                    scenario.name
+                );
+                let visited: u64 = postings.iter().map(|p| p.visited.get()).sum();
+                let id = format!("{}/list_bounds={}", scenario.name, on_off(bounded));
+                eprintln!(
+                    "{id}: leaves positioned on {visited} documents, {candidates} candidates scored"
+                );
+                group.bench_function(&id, |b| {
+                    b.iter_batched(
+                        || scenario.query.build_ram(bounded),
+                        |mut root| black_box(top_k_scored(&mut root, scenario.k, bounded, score)),
+                        BatchSize::SmallInput,
+                    );
+                });
+            }
+        }
+        group.finish();
+    }
+}
+
 const fn on_off(on: bool) -> &'static str {
     if on { "on" } else { "off" }
 }
@@ -709,7 +855,7 @@ impl RamBencher {
         for scenario in scenarios() {
             let mut postings = Vec::new();
             scenario.query.postings(&mut postings);
-            let exact = |_: &TypeErasedRQEIterator<'_>, doc| {
+            let exact = |_: &mut TypeErasedRQEIterator<'_>, doc| {
                 scenario
                     .query
                     .score(doc)

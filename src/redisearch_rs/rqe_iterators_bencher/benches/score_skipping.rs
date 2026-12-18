@@ -15,6 +15,7 @@ use rqe_iterators_bencher::benchers;
 fn benchmark_score_skipping(c: &mut Criterion) {
     benchers::score_skipping::Bencher.bench(c);
     benchers::score_skipping::RamBencher.bench(c);
+    benchers::score_skipping::RamDocTableBencher.bench(c);
 }
 
 criterion_group!(benches, benchmark_score_skipping);
