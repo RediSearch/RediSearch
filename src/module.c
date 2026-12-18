@@ -1864,6 +1864,8 @@ int RediSearch_InitModuleInternal(RedisModuleCtx *ctx) {
 
   RM_TRY_F(Indexes_RegisterType, ctx);
 
+  RM_TRY_F(DiskASM_ImportRebuild_RegisterType, ctx);
+
   RM_TRY_F(RegisterLegacyTypes, ctx);
 
   RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Loading, RDB_LoadingEvent);
