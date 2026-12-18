@@ -42,13 +42,9 @@ void Initialize_KeyspaceNotifications();
 void Initialize_ServerEventNotifications(RedisModuleCtx *ctx);
 void Initialize_RdbNotifications(RedisModuleCtx *ctx);
 
-// True on disk with a server that has every API the SST import rebuild calls
-// (disk_asm_import_rebuild.h). Search then lets Flex choose the SST mode for its slot migrations
-// from load on, which sends search the import stage events.
-bool ASM_KeyspaceSSTSupported(void);
-
-// Lets Flex choose the SST mode, or not, for the slot migrations that start from now on. For tests;
-// only when ASM_KeyspaceSSTSupported.
+// Lets Flex choose the SST mode, or not, for the slot migrations that start from now on, which
+// sends search the import stage events (disk_asm_import_rebuild.h). Disk only, where search allows
+// it from load on; for tests.
 void ASM_SetKeyspaceSSTModeForTests(RedisModuleCtx *ctx, bool enabled);
 void Initialize_RoleChangeNotifications(RedisModuleCtx *ctx);
 void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subevent, void *data);
