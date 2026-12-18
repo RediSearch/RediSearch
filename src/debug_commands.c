@@ -3064,8 +3064,8 @@ DEBUG_COMMAND(ASMImportWindow) {
 /**
  * FT.DEBUG ASM_SST_MODE ON|OFF
  *
- * Lets Flex choose the SST mode for the slot migrations that start from now on, so tests can drive
- * the disk import rebuild (disk_asm_import_rebuild.h) through real migrations.
+ * Lets Flex choose the SST mode, or not, for the slot migrations that start from now on. Search
+ * allows it by default on disk; OFF lets tests drive a logical migration.
  */
 DEBUG_COMMAND(ASMSSTMode) {
   if (!debugCommandsEnabled(ctx)) {

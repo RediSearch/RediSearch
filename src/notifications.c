@@ -858,7 +858,7 @@ static int moduleOptions(bool asmKeyspaceSST) {
 }
 
 void Initialize_RdbNotifications(RedisModuleCtx *ctx) {
-  RedisModule_SetModuleOptions(ctx, moduleOptions(false));
+  RedisModule_SetModuleOptions(ctx, moduleOptions(SearchDisk_IsEnabled()));
 }
 
 void ASM_SetKeyspaceSSTModeForTests(RedisModuleCtx *ctx, bool enabled) {
