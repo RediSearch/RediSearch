@@ -790,7 +790,7 @@ TEST_F(RdbMockTest, testSchemaRuleRdbLoadKeepsBinaryPrefixes) {
         }
 
         const char *args[] = {"SCHEMA", "title", "TEXT"};
-        QueryError err = QueryError_Default();
+        QueryError err = {QUERY_OK};
         StrongRef ref = IndexSpec_ParseC("binary_prefix_idx", args, std::size(args), &err);
         ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
         IndexSpec *spec = (IndexSpec *)StrongRef_Get(ref);
@@ -821,7 +821,7 @@ TEST_F(RdbMockTest, testSchemaRuleRdbLoadKeepsBinaryPrefixes) {
         RMCK_SaveUnsigned(io, 0);  // index_all
         io->read_pos = 0;
 
-        QueryError status = QueryError_Default();
+        QueryError status = {QUERY_OK};
         ASSERT_EQ(REDISMODULE_OK, SchemaRule_RdbLoad(ref, io, INDEX_CURRENT_VERSION, &status))
             << QueryError_GetUserError(&status);
         ASSERT_TRUE(spec->rule != nullptr);
