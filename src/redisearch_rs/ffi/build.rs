@@ -30,7 +30,7 @@ struct HeaderAllowlist {
 const HEADERS: &[HeaderAllowlist] = &[
     HeaderAllowlist {
         path: "deps/cndict/cndict_data.h",
-        fns: &[],
+        fns: &["ChineseDictConfigure"],
         types: &[],
         vars: &[
             "ChineseDict",
@@ -46,6 +46,13 @@ const HEADERS: &[HeaderAllowlist] = &[
             "friso_dic_add_with_fre",
             "friso_dic_get",
             "friso_all_dic_size",
+            "friso_new",
+            "friso_free",
+            "friso_new_config",
+            "friso_init_from_ifile",
+            "friso_new_task",
+            "friso_free_task",
+            "friso_set_text",
         ],
         types: &["friso_dic_t"],
         vars: &["__FRISO_LEXICON_LENGTH__"],
@@ -53,6 +60,13 @@ const HEADERS: &[HeaderAllowlist] = &[
     HeaderAllowlist {
         path: "deps/friso/friso_API.h",
         fns: &["new_array_list_with_opacity", "array_list_add"],
+        types: &[],
+        vars: &[],
+    },
+    // The C reference implementation for the Chinese tokenizer benchmark.
+    HeaderAllowlist {
+        path: "src/tokenize_cn.h",
+        fns: &["NewChineseTokenizer"],
         types: &[],
         vars: &[],
     },
@@ -102,7 +116,7 @@ const HEADERS: &[HeaderAllowlist] = &[
             "VecSimIndex_GetDistanceFrom_Unsafe",
             "VecSimIndex_IndexSize",
             "VecSimIndex_New",
-            "VecSimIndex_PreferAdHocSearch",
+            "VecSimIndex_PreferAdHocSearchOverBatch",
             "VecSimIndex_RangeQuery",
             "VecSimIndex_TopKQuery",
             "VecSimParams_GetQueryBlobSize",
@@ -357,6 +371,23 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &["BAD_POINTER_ADDR"],
     },
     HeaderAllowlist {
+        path: "src/extension.h",
+        fns: &[
+            "Extension_Load",
+            "Extensions_Free",
+            "Extensions_GetScoringFunction",
+            "Extensions_Init",
+        ],
+        types: &["ExtScoringFunctionCtx"],
+        vars: &[],
+    },
+    HeaderAllowlist {
+        path: "src/ext/default.h",
+        fns: &["DefaultExtensionInit"],
+        types: &[],
+        vars: &[],
+    },
+    HeaderAllowlist {
         path: "src/doc_id_meta.h",
         fns: &["DocIdMeta_Get"],
         types: &[],
@@ -394,7 +425,11 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "src/search_disk.h",
-        fns: &["SearchDisk_GetMaxDocId", "SearchDisk_DocIdDeleted"],
+        fns: &[
+            "SearchDisk_GetMaxDocId",
+            "SearchDisk_GetMaxDocScore",
+            "SearchDisk_DocIdDeleted",
+        ],
         types: &[],
         vars: &[],
     },

@@ -881,6 +881,7 @@ dependencies = [
  "redis-module",
  "redis_mock",
  "redisearch_rs",
+ "tokenize_cn",
  "workspace_hack",
 ]
 
@@ -2186,6 +2187,7 @@ dependencies = [
  "lending-iterator",
  "numeric_range_tree",
  "numeric_score_source",
+ "proptest",
  "query",
  "query_error",
  "query_eval",
@@ -3790,6 +3792,29 @@ dependencies = [
  "stemmer",
  "stopwords",
  "tokenize",
+ "workspace_hack",
+]
+
+[[package]]
+name = "tokenize_cn"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "toksep",
+ "workspace_hack",
+]
+
+[[package]]
+name = "tokenize_cn_bencher"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "criterion",
+ "ffi",
+ "friso",
+ "redis_mock",
+ "redisearch_rs",
+ "tokenize_cn",
  "workspace_hack",
 ]
 

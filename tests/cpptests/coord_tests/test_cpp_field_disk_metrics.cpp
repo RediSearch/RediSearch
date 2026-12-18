@@ -28,6 +28,7 @@ extern bool isFlex;
 }
 
 #include <algorithm>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -343,7 +344,7 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsTagColumnFamilyResources) {
 }
 
 TEST_F(FieldDiskMetricsTest, InfoReducerSumsStorageColumnFamilyResources) {
-  for (const char *group : {"missing", "numeric", "geo"}) {
+  for (const char *group : {"numeric", "geo"}) {
     SCOPED_TRACE(group);
     auto shardReply = [group](long long memtable, long long storage) {
       Resp r;
@@ -373,6 +374,60 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsStorageColumnFamilyResources) {
     EXPECT_NE(std::search(output.begin(), output.end(), expected.begin(), expected.end()),
               output.end());
   }
+}
+
+TEST_F(FieldDiskMetricsTest, InfoReducerSumsMissingColumnFamilyResources) {
+  static const char *const names[] = {"memtable_bytes",
+                                      "storage_bytes",
+                                      "active_memtable_bytes",
+                                      "immutable_memtable_count",
+                                      "immutable_memtable_entry_count",
+                                      "flush_pending_column_family_count",
+                                      "live_version_count",
+                                      "compaction_cycles_total",
+                                      "compaction_duration_ms_total"};
+  // Field k carries k * scale, so each sum is unique to its row and needs both replies.
+  auto shardReply = [](bool resp3, long long scale) {
+    Resp r;
+    r.map(1, resp3)
+        .str("column_families")
+        .map(1, resp3)
+        .str("missing")
+        .map(std::size(names), resp3);
+    for (size_t k = 0; k < std::size(names); ++k) {
+      r.str(names[k]).integer((k + 1) * scale);
+    }
+    return parseReply(r.s);
+  };
+  const auto output = reduceInfoReplies({shardReply(false, 1), shardReply(true, 100)});
+
+  const std::vector<std::string> expected = {"string:column_families",
+                                             "map:postponed",
+                                             "string:missing",
+                                             "map:postponed",
+                                             "string:memtable_bytes",
+                                             "integer:101",
+                                             "string:storage_bytes",
+                                             "integer:202",
+                                             "string:active_memtable_bytes",
+                                             "integer:303",
+                                             "string:immutable_memtable_count",
+                                             "integer:404",
+                                             "string:immutable_memtable_entry_count",
+                                             "integer:505",
+                                             "string:flush_pending_column_family_count",
+                                             "integer:606",
+                                             "string:live_version_count",
+                                             "integer:707",
+                                             "string:compaction_cycles_total",
+                                             "integer:808",
+                                             "string:compaction_duration_ms_total",
+                                             "integer:909",
+                                             "setmap:9",
+                                             "setmap:1"};
+  EXPECT_NE(std::search(output.begin(), output.end(), expected.begin(), expected.end()),
+            output.end())
+      << ::testing::PrintToString(output);
 }
 
 TEST_F(FieldDiskMetricsTest, InfoReducerSumsVectorResourcesAndKeepsLegacyMemory) {
@@ -520,6 +575,62 @@ TEST_F(FieldDiskMetricsTest, InfoReducerAggregatesTopLevelDocStatsAndColumnFamil
                                               "string:storage_bytes",
                                               "integer:5000",
                                               "setmap:2",
+                                              "setmap:1"};
+  EXPECT_NE(std::search(output.begin(), output.end(), resources.begin(), resources.end()),
+            output.end());
+}
+
+namespace {
+// An empty `deletedIds` models a shard that predates `deleted_ids_count`.
+MRReply *infoReplyWithDocTable(bool resp3, std::optional<long long> deletedIds) {
+  Resp r;
+  r.map(1, resp3).str("column_families");
+  r.map(1, resp3).str("doc_table");
+  r.map(deletedIds.has_value() ? 3 : 2, resp3);
+  r.str("memtable_bytes").integer(20);
+  r.str("storage_bytes").integer(1000);
+  if (deletedIds.has_value()) {
+    r.str("deleted_ids_count").integer(*deletedIds);
+  }
+  return parseReply(r.s);
+}
+}  // namespace
+
+TEST_F(FieldDiskMetricsTest, InfoReducerSumsDocTableDeletedIdsCount) {
+  const auto output =
+      reduceInfoReplies({infoReplyWithDocTable(false, 7), infoReplyWithDocTable(true, 11)});
+
+  const std::vector<std::string> resources = {"string:column_families",
+                                              "map:postponed",
+                                              "string:doc_table",
+                                              "map:postponed",
+                                              "string:memtable_bytes",
+                                              "integer:40",
+                                              "string:storage_bytes",
+                                              "integer:2000",
+                                              "string:deleted_ids_count",
+                                              "integer:18",
+                                              "setmap:3",
+                                              "setmap:1"};
+  EXPECT_NE(std::search(output.begin(), output.end(), resources.begin(), resources.end()),
+            output.end());
+}
+
+TEST_F(FieldDiskMetricsTest, InfoReducerSumsDeletedIdsCountOnlyOverShardsThatReportIt) {
+  const auto output = reduceInfoReplies(
+      {infoReplyWithDocTable(true, 7), infoReplyWithDocTable(true, std::nullopt)});
+
+  const std::vector<std::string> resources = {"string:column_families",
+                                              "map:postponed",
+                                              "string:doc_table",
+                                              "map:postponed",
+                                              "string:memtable_bytes",
+                                              "integer:40",
+                                              "string:storage_bytes",
+                                              "integer:2000",
+                                              "string:deleted_ids_count",
+                                              "integer:7",
+                                              "setmap:3",
                                               "setmap:1"};
   EXPECT_NE(std::search(output.begin(), output.end(), resources.begin(), resources.end()),
             output.end());

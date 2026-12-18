@@ -31,6 +31,7 @@
 #include "search_disk.h"
 #include "config.h"
 #include "field.h"
+#include "obfuscation/obfuscation_api.h"
 #include "geometry/geometry_types.h"
 #include "param.h"
 #include "query.h"
@@ -168,35 +169,6 @@ VecSimIndex *openVectorIndex(RedisModuleCtx *ctx, FieldSpec *fieldSpec, bool cre
   return fieldSpec->vectorOpts.vecSimIndex;
 }
 
-static bool VectorQuery_HasParam(const VectorQuery *vq, const char *param_name, size_t param_name_len) {
-  for (size_t i = 0; i < array_len(vq->params.params); ++i) {
-    const VecSimRawParam *param = &vq->params.params[i];
-    if (param->nameLen == param_name_len && !strcasecmp(param->name, param_name)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-static int VectorQuery_ValidateDiskHybridPolicy(const QueryEvalCtx *q, const VectorQuery *vq,
-                                                const QueryIterator *child_it) {
-  if (!SearchDisk_IsEnabledForValidation() || vq->type != VECSIM_QT_KNN || child_it == NULL) {
-    return REDISMODULE_OK;
-  }
-
-  if (!VectorQuery_HasParam(vq, VECSIM_HYBRID_POLICY, sizeof(VECSIM_HYBRID_POLICY) - 1)) {
-    const char *policy = q->reqFlags & QEXEC_F_IS_HYBRID_VECTOR_AGGREGATE_SUBQUERY
-                             ? "FILTER ... POLICY"
-                             : "HYBRID_POLICY";
-    QueryError_SetWithoutUserDataFmt(
-        q->status, QUERY_ERROR_CODE_INVAL,
-        "Redis Flex pre-filtered vector queries currently require explicit %s", policy);
-    return REDISMODULE_ERR;
-  }
-
-  return REDISMODULE_OK;
-}
-
 bool VectorIndex_GetBlobSize(size_t dim, VecSimType type, size_t *size, QueryError *status) {
   size_t elementSize = VecSimType_sizeof(type);
   // Leave room for normalization and storage metadata in downstream size calculations.
@@ -241,9 +213,6 @@ QueryIterator *NewVectorIterator(QueryEvalCtx *q, VectorQuery *vq, QueryIterator
             q->status, QUERY_ERROR_CODE_INVAL,
             "Error parsing vector similarity query: query vector blob size",
             " (%zu) does not match index's expected size (%zu).", vq->knn.vecLen, blobSize);
-        return NULL;
-      }
-      if (VectorQuery_ValidateDiskHybridPolicy(q, vq, child_it) != REDISMODULE_OK) {
         return NULL;
       }
       VecsimQueryType queryType = child_it != NULL ? QUERY_TYPE_HYBRID : QUERY_TYPE_KNN;
@@ -593,13 +562,15 @@ static bool isValidSvsQuantBits(uint64_t quantBits) {
 }
 
 static int VecSim_RdbLoad_v4_v5(RedisModuleIO *rdb, VecSimParams *vecsimParams, StrongRef sp_ref,
-                                const char *field_name, bool hasHnswQuantParams) {
+                                const char *field_name, t_fieldIndex field_index,
+                                bool hasHnswQuantParams) {
   VecSimLogCtx *logCtx = NULL;
   VecSimParams *primaryParams = NULL;
 
   vecsimParams->algo = LoadUnsigned_IOError(rdb, goto fail);
   logCtx = rm_new(VecSimLogCtx);
   logCtx->index_field_name = field_name;
+  logCtx->field_index = field_index;
   vecsimParams->logCtx = logCtx;
 
   switch (vecsimParams->algo) {
@@ -702,23 +673,24 @@ fail:
 }
 
 int VecSim_RdbLoad_v4(RedisModuleIO *rdb, VecSimParams *vecsimParams, StrongRef sp_ref,
-                      const char *field_name) {
-  return VecSim_RdbLoad_v4_v5(rdb, vecsimParams, sp_ref, field_name, false);
+                      const char *field_name, t_fieldIndex field_index) {
+  return VecSim_RdbLoad_v4_v5(rdb, vecsimParams, sp_ref, field_name, field_index, false);
 }
 
 int VecSim_RdbLoad_v5(RedisModuleIO *rdb, VecSimParams *vecsimParams, StrongRef sp_ref,
-                      const char *field_name) {
-  return VecSim_RdbLoad_v4_v5(rdb, vecsimParams, sp_ref, field_name, true);
+                      const char *field_name, t_fieldIndex field_index) {
+  return VecSim_RdbLoad_v4_v5(rdb, vecsimParams, sp_ref, field_name, field_index, true);
 }
 
 int VecSim_RdbLoad_v3(RedisModuleIO *rdb, VecSimParams *vecsimParams, StrongRef sp_ref,
-                      const char *field_name) {
+                      const char *field_name, t_fieldIndex field_index) {
   VecSimLogCtx *logCtx = NULL;
   VecSimParams *primaryParams = NULL;
 
   vecsimParams->algo = LoadUnsigned_IOError(rdb, goto fail);
   logCtx = rm_new(VecSimLogCtx);
   logCtx->index_field_name = field_name;
+  logCtx->field_index = field_index;
   vecsimParams->logCtx = logCtx;
 
   switch (vecsimParams->algo) {
@@ -953,6 +925,13 @@ void VecSimLogCallback(void *ctx, const char *level, const char *message) {
     return;
   }
   VecSimLogCtx *log_ctx = (VecSimLogCtx *)ctx;
+  // VecSim may log from worker threads while CONFIG SET updates the flag.
+  if (__atomic_load_n(&RSGlobalConfig.hideUserDataFromLog, __ATOMIC_RELAXED)) {
+    char name[MAX_OBFUSCATED_FIELD_NAME];
+    Obfuscate_Field(log_ctx->field_index, name);
+    RedisModule_Log(RSDummyContext, level, "vector index '%s' - %s", name, message);
+    return;
+  }
   RedisModule_Log(RSDummyContext, level, "vector index '%s' - %s", log_ctx->index_field_name, message);
 }
 

@@ -850,10 +850,6 @@ def test_disk_vector_query_validation(env: Env):
 
     query_blob = create_np_array_typed([1.0, 1.0], 'FLOAT32').tobytes()
 
-    env.expect('FT.SEARCH', 'idx', '@t:hello=>[KNN 2 @v $b]', 'NOCONTENT',
-                'PARAMS', '2', 'b', query_blob).error().contains(
-                    'Redis Flex pre-filtered vector queries currently require explicit HYBRID_POLICY')
-
     valid_queries = [
         '@t:hello=>[KNN 2 @v $b HYBRID_POLICY BATCHES]',
         '@t:hello=>[KNN 2 @v $b HYBRID_POLICY ADHOC_BF]',
@@ -885,10 +881,6 @@ def test_disk_vector_query_validation(env: Env):
     filtered_args = ['idx', 'SEARCH', 'hello', 'VSIM', '@v', '$b',
                      'KNN', 2, 'K', 2, 'FILTER', 1, '@t:hello',
                      'PARAMS', 2, 'b', query_blob]
-    env.expect('FT.HYBRID', *filtered_args).error().contains('FILTER ... POLICY')
-    wildcard_filter = filtered_args.copy()
-    wildcard_filter[12] = '*'
-    env.expect('FT.HYBRID', *wildcard_filter).error().contains('FILTER ... POLICY')
     for policy in ['ADHOC', 'BATCHES']:
         env.expect('FT.HYBRID', *filtered_args[:10], 'FILTER', 3, '@t:hello',
                    'POLICY', policy, *filtered_args[-4:]).noError()
