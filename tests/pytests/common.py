@@ -382,6 +382,10 @@ def _redis_config_file(settings):
             f.write(f'{name} {value}\n')
     return path
 
+def log_file_path(env):
+    """Path of the server's log file. Needs a live server."""
+    return os.path.join(env.cmd('CONFIG', 'GET', 'dir')[1], env.cmd('CONFIG', 'GET', 'logfile')[1])
+
 def min_maintenance_workers_conf(workers):
     """A config file setting search-min-maintenance-workers; see redis_config_file."""
     return redis_config_file({'search-min-maintenance-workers': workers})

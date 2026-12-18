@@ -784,10 +784,7 @@ int DropIndexCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   // Save the index name for logging (before the index is freed)
   char *indexName = rm_strdup(IndexSpec_FormatName(sp, RSGlobalConfig.hideUserDataFromLog));
 
-  if (sp->diskSpec) {
-    SearchDisk_CloseIndexOnMainThread(ctx, sp);
-    SearchDisk_MarkIndexForDeletion(sp->diskSpec);
-  }
+  SearchDisk_CloseSpec(ctx, sp, true);
 
   // A temporary index takes its documents with it regardless of the argument.
   if (sp->flags & Index_Temporary) {
