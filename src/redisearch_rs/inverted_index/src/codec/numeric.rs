@@ -512,82 +512,157 @@ fn decode<'index>(
     base: DocId,
     result: &mut RSIndexResult<'index>,
 ) -> Result<(), std::io::Error> {
-    let mut header = [0; 1];
-    cursor.read_exact(&mut header)?;
+    // The fixed-width loads do not cover a decimal, so trying them on one is wasted work.
+    let fixed_width = if next_is_decimal(cursor) {
+        None
+    } else {
+        decode_fixed_width(cursor)
+    };
+    let (delta, num) = match fixed_width {
+        Some(v) => v,
+        None => {
+            let mut header = [0; 1];
+            cursor.read_exact(&mut header)?;
 
-    let header = header[0];
-    let delta_bytes = (header & 0b111) as usize;
-    let type_bits = (header >> 3) & 0b11;
-    let upper_bits = header >> 5;
+            let header = header[0];
+            let delta_bytes = (header & 0b111) as usize;
+            let type_bits = (header >> 3) & 0b11;
+            let upper_bits = header >> 5;
 
-    let (delta, num) = match type_bits {
-        Numeric::TINY_TYPE => {
-            let delta = read_only_u64(cursor, delta_bytes)?;
-            let num = upper_bits;
+            match type_bits {
+                Numeric::TINY_TYPE => {
+                    let delta = read_only_u64(cursor, delta_bytes)?;
+                    let num = upper_bits;
 
-            (delta, num as f64)
+                    (delta, num as f64)
+                }
+                Numeric::INT_POS_TYPE => {
+                    let (delta, num) =
+                        read_u64_and_u64(cursor, delta_bytes, upper_bits as usize + 1)?;
+
+                    (delta, num as f64)
+                }
+                Numeric::INT_NEG_TYPE => {
+                    let (delta, num) =
+                        read_u64_and_u64(cursor, delta_bytes, upper_bits as usize + 1)?;
+
+                    (delta, (num as f64).copysign(-1.0))
+                }
+                Numeric::FLOAT_TYPE => match upper_bits {
+                    FLOAT32_POSITIVE => {
+                        let (delta, num) = read_u64_and_f32(cursor, delta_bytes)?;
+
+                        (delta, num as f64)
+                    }
+                    FLOAT32_NEGATIVE => {
+                        let (delta, num) = read_u64_and_f32(cursor, delta_bytes)?;
+
+                        (delta, num.copysign(-1.0) as f64)
+                    }
+                    FLOAT64_POSITIVE => {
+                        let (delta, num) = read_u64_and_f64(cursor, delta_bytes)?;
+
+                        (delta, num)
+                    }
+                    FLOAT64_NEGATIVE => {
+                        let (delta, num) = read_u64_and_f64(cursor, delta_bytes)?;
+
+                        (delta, num.copysign(-1.0))
+                    }
+                    FLOAT_INFINITE => {
+                        let delta = read_only_u64(cursor, delta_bytes)?;
+
+                        (delta, f64::INFINITY)
+                    }
+                    FLOAT_NEGATIVE_INFINITE => {
+                        let delta = read_only_u64(cursor, delta_bytes)?;
+
+                        (delta, f64::NEG_INFINITY)
+                    }
+                    DECIMAL_POSITIVE => read_u64_and_decimal(cursor, delta_bytes)?,
+                    DECIMAL_NEGATIVE => {
+                        let (delta, num) = read_u64_and_decimal(cursor, delta_bytes)?;
+
+                        (delta, num.copysign(-1.0))
+                    }
+                    _ => unreachable!("All upper bits combinations are covered"),
+                },
+                _ => unreachable!("All four possible combinations are covered"),
+            }
         }
-        Numeric::INT_POS_TYPE => {
-            let (delta, num) = read_u64_and_u64(cursor, delta_bytes, upper_bits as usize + 1)?;
-
-            (delta, num as f64)
-        }
-        Numeric::INT_NEG_TYPE => {
-            let (delta, num) = read_u64_and_u64(cursor, delta_bytes, upper_bits as usize + 1)?;
-
-            (delta, (num as f64).copysign(-1.0))
-        }
-        Numeric::FLOAT_TYPE => match upper_bits {
-            FLOAT32_POSITIVE => {
-                let (delta, num) = read_u64_and_f32(cursor, delta_bytes)?;
-
-                (delta, num as f64)
-            }
-            FLOAT32_NEGATIVE => {
-                let (delta, num) = read_u64_and_f32(cursor, delta_bytes)?;
-
-                (delta, num.copysign(-1.0) as f64)
-            }
-            FLOAT64_POSITIVE => {
-                let (delta, num) = read_u64_and_f64(cursor, delta_bytes)?;
-
-                (delta, num)
-            }
-            FLOAT64_NEGATIVE => {
-                let (delta, num) = read_u64_and_f64(cursor, delta_bytes)?;
-
-                (delta, num.copysign(-1.0))
-            }
-            FLOAT_INFINITE => {
-                let delta = read_only_u64(cursor, delta_bytes)?;
-
-                (delta, f64::INFINITY)
-            }
-            FLOAT_NEGATIVE_INFINITE => {
-                let delta = read_only_u64(cursor, delta_bytes)?;
-
-                (delta, f64::NEG_INFINITY)
-            }
-            DECIMAL_POSITIVE => read_u64_and_decimal(cursor, delta_bytes)?,
-            DECIMAL_NEGATIVE => {
-                let (delta, num) = read_u64_and_decimal(cursor, delta_bytes)?;
-
-                (delta, num.copysign(-1.0))
-            }
-            _ => unreachable!("All upper bits combinations are covered"),
-        },
-        _ => unreachable!("All four possible combinations are covered"),
     };
 
-    let doc_id = base + delta;
-
-    result.doc_id = doc_id;
+    result.doc_id = base + delta;
     // SAFETY: Caller must ensure `result` is numeric
     unsafe {
         *result.as_numeric_unchecked_mut() = num;
     }
 
     Ok(())
+}
+
+/// Whether the record at the cursor is a [decimal](self#decimal-value).
+#[inline(always)]
+fn next_is_decimal(cursor: &Cursor<&[u8]>) -> bool {
+    let header = usize::try_from(cursor.position())
+        .ok()
+        .and_then(|at| cursor.get_ref().get(at));
+    header.is_some_and(|header| {
+        (header >> 3) & 0b11 == Numeric::FLOAT_TYPE
+            && matches!(header >> 5, DECIMAL_POSITIVE | DECIMAL_NEGATIVE)
+    })
+}
+
+/// The bytes [`decode_fixed_width`] loads: the header, a 7-byte delta and an 8-byte value.
+const FIXED_WIDTH_WINDOW: usize = 1 + 7 + 8;
+
+/// Decodes one record with two fixed-width loads and advances the cursor past it.
+///
+/// The length-dependent copies of the [`Read`] path leave the value they assemble behind a
+/// store the following load cannot be forwarded from, which stalls every record.
+///
+/// Returns `None`, leaving the cursor untouched, for a record this path does not cover: one
+/// with fewer than [`FIXED_WIDTH_WINDOW`] bytes left in the buffer, since the loads read that
+/// many whatever the record's length, or a [decimal](self#decimal-value), which
+/// [`read_u64_and_decimal`] reads with a window of its own.
+#[inline(always)]
+fn decode_fixed_width(cursor: &mut Cursor<&[u8]>) -> Option<(u64, f64)> {
+    let start = usize::try_from(cursor.position()).ok()?;
+    let window = cursor
+        .get_ref()
+        .get(start..)?
+        .first_chunk::<FIXED_WIDTH_WINDOW>()?;
+
+    let header = window[0];
+    let delta_bytes = (header & 0b111) as usize;
+    let type_bits = (header >> 3) & 0b11;
+    let upper_bits = header >> 5;
+
+    let load = |at: usize| window[at..].first_chunk().copied().map(u64::from_le_bytes);
+    // `delta_bytes` is at most 7, so the shift stays below the width of a `u64`.
+    let delta = load(1)? & ((1u64 << (8 * delta_bytes)) - 1);
+    let raw = load(1 + delta_bytes)?;
+    // An integer takes 1 to 8 bytes, so this shift stays below the width of a `u64` too.
+    let int_bytes = upper_bits as usize + 1;
+    let int = (raw & (u64::MAX >> (64 - 8 * int_bytes))) as f64;
+
+    let (num, value_bytes) = match type_bits {
+        Numeric::TINY_TYPE => (upper_bits as f64, 0),
+        Numeric::INT_POS_TYPE => (int, int_bytes),
+        Numeric::INT_NEG_TYPE => (int.copysign(-1.0), int_bytes),
+        _ => match upper_bits {
+            FLOAT32_POSITIVE => (f32::from_bits(raw as u32) as f64, 4),
+            FLOAT32_NEGATIVE => (f32::from_bits(raw as u32).copysign(-1.0) as f64, 4),
+            FLOAT64_POSITIVE => (f64::from_bits(raw), 8),
+            FLOAT64_NEGATIVE => (f64::from_bits(raw).copysign(-1.0), 8),
+            FLOAT_INFINITE => (f64::INFINITY, 0),
+            FLOAT_NEGATIVE_INFINITE => (f64::NEG_INFINITY, 0),
+            _ => return None,
+        },
+    };
+
+    cursor.set_position((start + 1 + delta_bytes + value_bytes) as u64);
+    Some((delta, num))
 }
 
 #[inline(always)]
