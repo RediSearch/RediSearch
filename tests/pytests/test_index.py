@@ -6,6 +6,7 @@
 # GNU Affero General Public License v3 (AGPLv3).
 
 from common import *
+from test_legacy_module_types import _binary_conn, _dump_payload, _module_string
 
 def validate_spec_invidx_info(env, expected_reply, msg, depth=0):
     debug_output = env.cmd(debug_cmd(), "SPEC_INVIDXES_INFO", "idx")
@@ -296,6 +297,42 @@ def test_restore_schema_of_existing_aliased_index(env: Env):
     env.expect('FT.ALIASADD', 'a1', 'idx').ok()
     env.expect('FT.SEARCH', 'a1', 'hello', 'NOCONTENT').equal([1, 'doc:1'])
     env.assertEqual(sorted(env.cmd('FT.ALIASLIST', 'idx')), ['a1', 'a2'])
+
+@skip(cluster=True)
+def test_restore_rejects_field_strings_without_terminating_nul(env: Env):
+    """Field names and paths are saved with their terminating NUL. A RESTORE payload whose field
+    string is empty, or does not end in NUL, is malformed: RESTORE must reject it and the server must
+    keep running, instead of the loader asserting on the empty string and exiting."""
+    skipOnExistingEnv(env)
+    conn = _binary_conn(env)
+    # `p AS title` saves the path `p` after the name `title`, so both strings are in the payload.
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'p', 'AS', 'title', 'TEXT').ok()
+    dump, encode = env.cmd(debug_cmd(), 'DUMP_SCHEMA', 'idx', NEVER_DECODE=True)
+    encver = int(encode)
+    env.expect('FT.DROPINDEX', 'idx').ok()
+
+    name, path = _module_string(b'title\x00'), _module_string(b'p\x00')
+    for saved in (name, path):
+        env.assertEqual(dump.count(saved), 1, message=saved)
+    malformed = {
+        'empty name': dump.replace(name, _module_string(b'')),
+        'name without NUL': dump.replace(name, _module_string(b'title')),
+        'empty path': dump.replace(path, _module_string(b'')),
+        'path without NUL': dump.replace(path, _module_string(b'p')),
+    }
+    for case, body in malformed.items():
+        key = 'bad:' + case
+        env.expect('RESTORE', key, 0, _dump_payload(conn, 'ft_index0', body, encver)) \
+           .error().contains('Bad data format')
+        env.assertEqual(conn.execute_command('EXISTS', key), 0, message=case)
+        env.assertTrue(env.isUp(), message=case)
+    env.expect('FT._LIST').equal([])
+
+    # The unmodified payload restores, so the rejections above come from the field strings. A plain
+    # RESTORE of a valid payload would store the index as a key that is never freed.
+    env.cmd('DEBUG', 'MARK-INTERNAL-CLIENT')
+    env.expect('_FT._RESTOREIFNX', 'SCHEMA', encode, dump).ok()
+    env.expect('FT._LIST').equal(['idx'])
 
 @skip(cluster=True)
 def test_forward_index_reuse_after_large_document(env: Env):
