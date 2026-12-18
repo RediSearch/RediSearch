@@ -125,7 +125,7 @@ static void importFree(DiskASMImport *imp) {
 static void fail(DiskASMImport *imp, const char *error) {
   imp->phase = DISK_ASM_IMPORT_REBUILD_FAILED;
   imp->stats.lastError = error;
-  // TODO(MOD-20202): abort the attempt with RedisModule_ClusterAbortSlotMigration; until then it
+  // TODO: abort the attempt with RedisModule_ClusterAbortSlotMigration; until then it
   // stays blocked on the gate.
   RedisModule_Log(RSDummyContext, "warning",
                   "ASM import %s: search cannot rebuild the imported slots: %s", imp->taskId,
