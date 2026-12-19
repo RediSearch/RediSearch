@@ -12,6 +12,7 @@ workspace = true
 c_trie.workspace = true
 deleted_docs.workspace = true
 dict.workspace = true
+doc_table_ffi.workspace = true
 ffi.workspace = true
 field_spec.workspace = true
 hidden_string.workspace = true

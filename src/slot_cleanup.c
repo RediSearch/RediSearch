@@ -28,6 +28,18 @@ typedef struct {
 // TODO: consider a single pass under the write lock that unchains matching DMDs in place. It saves
 // the id buffer and the second lookup per doc, but holds the exclusive lock while scanning docs it
 // will not delete, which costs queries when only a small share of the docs is in deleted slots.
+typedef struct {
+  const PendingSlotDeletion *pending;
+  arrayof(t_docId) *docIds;
+} SlotCleanupVisit;
+
+static void SlotCleanup_CollectCovered(void *ctx, const RSDocumentMetadata *dmd) {
+  SlotCleanupVisit *visit = ctx;
+  if (PendingSlotDeletion_Covers(visit->pending, dmd)) {
+    array_append(*visit->docIds, dmd->id);
+  }
+}
+
 arrayof(t_docId) SlotCleanup_CollectDocIds(IndexSpec *spec, const PendingSlotDeletion *pending,
                                            SlotCleanupCursor *cursor) {
   // Sized for a full chunk; a pass that finishes a long chain may still grow it.
@@ -39,17 +51,15 @@ arrayof(t_docId) SlotCleanup_CollectDocIds(IndexSpec *spec, const PendingSlotDel
   // below the capacity seen now.
   if (!cursor->started) {
     cursor->started = true;
-    cursor->bucketLimit = t->cap;
+    cursor->bucketLimit = DocTable_Capacity(t);
   }
   size_t visited = 0;
+  SlotCleanupVisit visit = {.pending = pending, .docIds = &docIds};
+  // Whole buckets only, so a pass never stops inside a chain.
   while (cursor->nextBucket < cursor->bucketLimit && visited < SLOT_CLEANUP_SCAN_LIMIT &&
          array_len(docIds) < SLOT_CLEANUP_CHUNK_DOC_LIMIT) {
-    for (const RSDocumentMetadata *dmd = t->buckets[cursor->nextBucket].root; dmd; dmd = dmd->nextInChain) {
-      ++visited;
-      if (PendingSlotDeletion_Covers(pending, dmd)) {
-        array_append(docIds, dmd->id);
-      }
-    }
+    visited += DocTable_VisitBuckets(t, cursor->nextBucket, cursor->nextBucket + 1,
+                                     SlotCleanup_CollectCovered, &visit);
     ++cursor->nextBucket;
   }
   IndexSpec_Unlock(spec);

@@ -34,10 +34,13 @@ class DocTablePrefetchTest : public ::testing::Test {
 
   void deleteDoc(t_docId id) { DMD_Return(DocTable_DeleteById(&dt, id)); }
 
-  // The prefetch reads bucket memory, so with ASan this catches any out-of-bounds read.
+  // Prefetches as the wildcard scan does; with ASan this catches any out-of-bounds read.
   void prefetchAllAndBeyond() {
-    for (t_docId id = 0; id <= dt.maxDocId + 2 * MAX_SIZE; ++id) {
-      DocTable_Prefetch(&dt, id);
+    for (t_docId id = 0; id <= DocTable_GetMaxDocId(&dt) + 2 * MAX_SIZE; ++id) {
+      const RSDocumentMetadata *head = DocTable_GetBucketHead(&dt, id);
+      if (head) {
+        __builtin_prefetch(head);
+      }
     }
   }
 };
@@ -80,13 +83,9 @@ TEST_F(DocTablePrefetchTest, LeavesDocsAndRefCountsUnchanged) {
 }
 
 TEST_F(DocTablePrefetchTest, IdBeyondCapacity) {
-  put("doc1");
-  ASSERT_LT(dt.cap, MAX_SIZE);
-  // DocTable_Put keeps the buckets ahead of maxDocId, so fake an id past them: the bounds check
-  // must not rely on that. A read past the buckets has no visible effect here; the sanitizer CI
-  // job reports it.
-  dt.maxDocId = MAX_SIZE - 1;
-  ASSERT_GE(DocTable_GetBucket(&dt, dt.maxDocId), dt.cap);
-  DocTable_Prefetch(&dt, dt.maxDocId);
-  dt.maxDocId = 1;
+  const t_docId id = put("doc1");
+  ASSERT_LT(DocTable_Capacity(&dt), MAX_SIZE - 1);
+  EXPECT_EQ(DocTable_GetBucketHead(&dt, id)->id, id);
+  // An unassigned id, even one whose bucket is past the allocated ones, has no head.
+  EXPECT_EQ(DocTable_GetBucketHead(&dt, MAX_SIZE - 1), nullptr);
 }

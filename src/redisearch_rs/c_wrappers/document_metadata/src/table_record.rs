@@ -198,6 +198,85 @@ fn new_payload(payload: &[u8]) -> *mut RSPayload {
     }))
 }
 
+/// Attaches term byte offsets to a record and marks it as having them.
+///
+/// Any previous offsets are not released; indexing attaches them once per record.
+///
+/// # Safety
+/// 1. `pointer` is [valid] for an initialized lean or full record, and the caller has
+///    exclusive access to its offsets and flags.
+/// 2. `offsets` is null or owned by the caller, which transfers it to the record.
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+pub unsafe fn set_byte_offsets(
+    pointer: NonNull<RSDocumentMetadata>,
+    offsets: *mut ffi::RSByteOffsets,
+) {
+    let p = pointer.as_ptr();
+    // SAFETY: (1) The offsets field is in the initialized prefix and exclusively accessible.
+    let field = unsafe { field!(p, byteOffsets) };
+    // SAFETY: (1, 2) The aligned field admits an exclusive write of the transferred offsets.
+    unsafe { field.write(offsets) };
+    // SAFETY: (1) The bitfield is in the initialized prefix and exclusively accessible.
+    let flags = unsafe { RSDocumentMetadata::flags_raw(p) } as u8;
+    let flags = RecordFlags::from_bits_retain(flags) | RecordFlags::HAS_OFFSETS;
+    // SAFETY: (1) No other access to the flags overlaps this exclusive write.
+    unsafe { RSDocumentMetadata::set_flags_raw(p, flags.bits().into()) };
+}
+
+/// Releases a record and everything it owns: its key, payload, sort values and offsets.
+///
+/// Records come from [`OwnedDocumentMetadata`]'s constructor or from the disk reader,
+/// which allocates a full record with the Redis allocator. Either way every allocation
+/// is released through the Redis allocator, which also serves Rust's global allocator.
+///
+/// # Safety
+/// 1. `pointer` is [valid] for an initialized lean or full record whose last strong
+///    reference the caller released, so nothing else can reach it.
+/// 2. Its key is null or a live SDS, a set `HAS_PAYLOAD` flag means a payload
+///    allocated with its terminated data, and its offsets are null or owned by it.
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+pub unsafe fn free_record(pointer: NonNull<RSDocumentMetadata>) {
+    // SAFETY: The module API entry point is published before any record exists.
+    let free = unsafe { raw::RedisModule_Free }.expect("Redis allocator is installed");
+    let p = pointer.as_ptr();
+    // SAFETY: (1) The bitfield is in the initialized prefix of the unreachable record.
+    let flags = RecordFlags::from_bits_retain(unsafe { RSDocumentMetadata::flags_raw(p) } as u8);
+    if flags.contains(RecordFlags::HAS_PAYLOAD) {
+        // SAFETY: (1, 2) HAS_PAYLOAD guarantees a full record, which has this field.
+        let field = unsafe { field!(p, payload) };
+        // SAFETY: (1, 2) The full record's payload pointer is initialized.
+        let payload = unsafe { field.read() };
+        // SAFETY: (2) The record owns its payload and nothing else references it.
+        let data = unsafe { (*payload).data };
+        // SAFETY: (2) The data came from the Redis allocator and is freed once.
+        unsafe { free(data.cast()) };
+        // SAFETY: (2) The payload came from the Redis allocator and is freed once.
+        unsafe { free(payload.cast()) };
+    }
+    // SAFETY: (1) The vector is in the record's initialized prefix.
+    let vector = unsafe { field!(p, sortVector) }.cast::<RSSortingVector>();
+    // SAFETY: (1) The vector is initialized and owned by this record.
+    unsafe { ptr::drop_in_place(vector) };
+    // SAFETY: (1) The offsets pointer is in the initialized prefix.
+    let offsets = unsafe { field!(p, byteOffsets) };
+    // SAFETY: (1) As above; the pointer is initialized.
+    let offsets = unsafe { offsets.read() };
+    if !offsets.is_null() {
+        // SAFETY: (2) The record owns these offsets and releases them once.
+        unsafe { RSByteOffsets_Free(offsets.cast()) };
+    }
+    // SAFETY: (1) The key pointer is in the initialized prefix.
+    let key = unsafe { field!(p, keyPtr) };
+    // SAFETY: (1) As above; the pointer is initialized.
+    let key = unsafe { key.read() };
+    // SAFETY: (2) The record owns its key; `sdsfree` accepts a null key.
+    unsafe { ffi::sdsfree(key) };
+    // SAFETY: (1) The record's allocation is unreachable and released once.
+    unsafe { free(p.cast()) };
+}
+
 /// Transfers a sort vector's ownership into the bindgen ABI representation.
 fn into_c_vector(vector: RSSortingVector) -> ffi::RSSortingVector {
     let vector = ManuallyDrop::new(vector);

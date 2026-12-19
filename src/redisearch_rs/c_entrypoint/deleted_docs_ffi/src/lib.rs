@@ -15,32 +15,11 @@ use std::ffi::c_void;
 use deleted_docs::DeletedDocs;
 use rqe_core::DocId;
 
-/// A new, empty set. Free with [`DeletedDocs_Free`].
-#[unsafe(no_mangle)]
-pub extern "C" fn DeletedDocs_New() -> *mut DeletedDocs {
-    Box::into_raw(Box::new(DeletedDocs::new()))
-}
-
-/// Free a set made by [`DeletedDocs_New`]. A null `docs` is a no-op.
-///
-/// # Safety
-///
-/// 1. `docs` is null, or came from [`DeletedDocs_New`] and has not been freed.
-/// 2. No other reference to the set is live, and it is not used after this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn DeletedDocs_Free(docs: *mut DeletedDocs) {
-    if !docs.is_null() {
-        // SAFETY: (1) `docs` is a live allocation from `Box::into_raw` in
-        // `DeletedDocs_New`; (2) nothing else refers to it, so it is freed exactly once.
-        drop(unsafe { Box::from_raw(docs) });
-    }
-}
-
 /// Record `id` as deleted. Called under the spec write lock.
 ///
 /// # Safety
 ///
-/// 1. `docs` came from [`DeletedDocs_New`] and has not been freed.
+/// 1. `docs` is a live set, such as one returned by `DocTable_DeletedDocs`.
 /// 2. No other reference to the set is live for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn DeletedDocs_Record(docs: *mut DeletedDocs, id: DocId) {
@@ -54,7 +33,7 @@ pub unsafe extern "C" fn DeletedDocs_Record(docs: *mut DeletedDocs, id: DocId) {
 ///
 /// # Safety
 ///
-/// 1. `docs` came from [`DeletedDocs_New`] and is not freed, and nothing changes
+/// 1. `docs` is a live set, such as one returned by `DocTable_DeletedDocs`, and nothing changes
 ///    it during the call.
 /// 2. `cb` is a non-null function that may be called with `ctx` any number of
 ///    times during the call.

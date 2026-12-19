@@ -157,7 +157,7 @@ class GeometryAlterRelabelTest : public PartialUpdateTest {
     const size_t before = geomIndexedOps();
 
     backfillExtra();
-    const t_docId neu = spec->docs.maxDocId;
+    const t_docId neu = DocTable_GetMaxDocId(&spec->docs);
 
     EXPECT_GT(neu, old);
     expectGeomOnlyUnder("g1", old, neu, kPoly);

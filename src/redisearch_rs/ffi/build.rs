@@ -209,26 +209,6 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &[],
     },
     HeaderAllowlist {
-        path: "src/doc_table.h",
-        fns: &[
-            "DMD_Free",
-            "DocTable_AddPendingDeletion",
-            "DocTable_Borrow",
-            "DocTable_BuildKeyMapBatch",
-            "DocTable_DeleteById",
-            "DocTable_Exists",
-            "DocTable_ForEachLiveId",
-            "DocTable_Free",
-            "DocTable_IsVisible",
-            "DocTable_KeyEquals",
-            "DocTable_Put",
-            "DocTable_StartKeyMap",
-            "NewDocTable",
-        ],
-        types: &[],
-        vars: &[],
-    },
-    HeaderAllowlist {
         path: "src/gc/index_gc.h",
         fns: &[],
         types: &["IndexGC"],
@@ -367,7 +347,7 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "src/redisearch.h",
-        fns: &[],
+        fns: &["DMD_Free"],
         types: &["RSToken"],
         vars: &["BAD_POINTER_ADDR"],
     },
@@ -794,8 +774,12 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     "value_ffi.h",
     // The forward index includes the varint writer declarations.
     "varint_ffi.h",
-    // `src/doc_table.h` calls `SlotRangeArray_ContainsSlot` from a static inline accessor.
+    // `src/aggregate/aggregate.h` and `src/result_processor.h` include the slot range types.
     "slots_tracker_ffi.h",
+    // `IndexSpec` (src/spec.h) embeds the `DocTable` handle by value.
+    "doc_table.h",
+    // Required by `doc_table.h` for the field expiration types it takes by value.
+    "ttl_table_rs.h",
 ];
 
 /// Types defined in Rust (re-exported from their owning crate in

@@ -11,6 +11,7 @@
 
 use std::ptr::NonNull;
 
+use doc_table_ffi::{DocTable, RecordTable};
 use index_result::{RSIndexResult, RawIndexResult};
 use index_spec::IndexSpecReadGuard;
 use inverted_index::codec::{doc_ids_only::DocIdsOnly, raw_doc_ids_only::RawDocIdsOnly};
@@ -928,7 +929,7 @@ pub unsafe fn new_wildcard_iterator_on_disk<'index>(
 ///    [`new_wildcard_iterator_optimized`] which reads from the
 ///    [`existingDocs`](ffi::IndexSpec::existingDocs) inverted index.
 /// 3. **Fallback** — creates a simple [`Wildcard`] iterator that yields all
-///    document ids up to [`docTable.maxDocId`](ffi::DocTable::maxDocId).
+///    document ids up to the document table's maximum ID.
 ///
 /// # Safety
 ///
@@ -942,7 +943,7 @@ pub unsafe fn new_wildcard_iterator_on_disk<'index>(
 /// 5. When [`SchemaRule`](ffi::SchemaRule)`.index_all` is true, the preconditions of
 ///    [`new_wildcard_iterator_optimized`] must also hold.
 /// 6. `query.docTable` must be a non-null pointer to a valid [`DocTable`](ffi::DocTable) that
-///    remains valid for `'index`.
+///    remains valid, and is not changed, for `'index`.
 /// 7. `query.sctx.spec.diskSpec`, when non-null, must point to a valid
 ///    [`RedisSearchDiskIndexSpec`](ffi::RedisSearchDiskIndexSpec) that remains valid for `'index`.
 /// 8. When `query.sctx.spec.diskSpec` is non-null, [`SEARCH_ENTERPRISE_ITERATORS`] must be
@@ -994,8 +995,11 @@ pub unsafe fn new_wildcard_iterator<'index>(
     } else {
         // SAFETY: Caller guarantees `query.docTable` is a valid, non-null
         // pointer (6).
-        let doc_table = unsafe { &*query.docTable };
-        NewWildcardIterator::NotOptimized(Wildcard::new(doc_table.maxDocId, weight))
+        let handle = unsafe { &*query.docTable };
+        // SAFETY: The handle belongs to a table that nothing changes for `'index` (6).
+        let doc_table = unsafe { DocTable::from_ffi(handle) };
+        let max_doc_id = doc_table.table().map_or(0, RecordTable::max_id);
+        NewWildcardIterator::NotOptimized(Wildcard::new(max_doc_id, weight))
     }
 }
 

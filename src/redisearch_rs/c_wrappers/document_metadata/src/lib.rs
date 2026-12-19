@@ -10,7 +10,8 @@
 mod table_record;
 
 pub use table_record::{
-    NewRecord, OwnedByteOffsets, RecordEdit, RecordFlags, RecordHeader, RecordView,
+    NewRecord, OwnedByteOffsets, RecordEdit, RecordFlags, RecordHeader, RecordView, free_record,
+    set_byte_offsets,
 };
 
 use redis_module::RedisString;

@@ -265,7 +265,7 @@ struct InvertedIndexGcDelta *InvertedIndex_GcDelta_Read(struct II_GCReader *rd);
  * - `idx` must be a valid, non NULL, pointer to an `InvertedIndex` instance.
  * - `cb` must be a valid, non NULL, pointer to an `InvertedIndexGCCallback` instance.
  * - The `spec` field of the `RedisSearchCtx` must be a valid, non NULL, pointer to an
- *   `IndexSpec` instance.
+ *   `IndexSpec` instance, whose document table nothing changes during the scan.
  */
 bool InvertedIndex_GcDelta_Scan(struct II_GCWriter *wr, RedisSearchCtx *sctx, struct InvertedIndex *idx, struct II_GCCallback *cb);
 

@@ -44,7 +44,10 @@ RefManager* RediSearch_CreateIndex(const char* name, const RSIndexOptions* optio
   spec->flags = (IndexFlags)(spec->flags | Index_Temporary);  // temporary is so that we will not use threads!!
 
   if (options->flags & RSIDXOPT_DOCTBLSIZE_UNLIMITED) {
-    spec->docs.maxSize = DOCID_MAX;
+    // Recreate the still-empty table with no bucket limit, keeping its deletion tracking.
+    const bool trackDeleted = DocTable_DeletedDocs(&spec->docs) != NULL;
+    DocTable_Free(&spec->docs);
+    spec->docs = NewDocTable(INITIAL_DOC_TABLE_SIZE, DOCID_MAX, trackDeleted);
   }
   if (options->gcPolicy != GC_POLICY_NONE) {
     spec->gc = GCContext_CreateGC(spec->own_ref, options->gcPolicy);
@@ -136,13 +139,22 @@ int RediSearch_DeleteDocument(RefManager* rm, const void* docKey, size_t len) {
   // The in-memory DocTable no longer holds a key -> docId trie (that mapping
   // lives on the Redis key as DocIdMeta). This test helper does not go through
   // the Redis keyspace, so resolve the key by scanning the table's DMDs.
-  t_docId id = 0;
-  DOCTABLE_FOREACH(dt, {
-    if (id == 0 && !(dmd->flags & Document_Deleted) && sdslen(dmd->keyPtr) == len &&
-        memcmp(dmd->keyPtr, docKey, len) == 0) {
-      id = dmd->id;
-    }
-  });
+  struct KeySearch {
+    const void* key;
+    size_t len;
+    t_docId id;
+  } search = {docKey, len, 0};
+  DocTable_VisitBuckets(
+      dt, 0, SIZE_MAX,
+      [](void* ctx, const RSDocumentMetadata* dmd) {
+        KeySearch* search = static_cast<KeySearch*>(ctx);
+        if (search->id == 0 && sdslen(dmd->keyPtr) == search->len &&
+            memcmp(dmd->keyPtr, search->key, search->len) == 0) {
+          search->id = dmd->id;
+        }
+      },
+      &search);
+  const t_docId id = search.id;
   if (id == 0) {
     return REDISMODULE_ERR;
   }

@@ -58,6 +58,7 @@ impl Drop for MockQueryEvalCtx {
                 self.yield_requests_p.cast(),
                 Layout::new::<*mut rlookup::YieldRequest<'static>>(),
             );
+            doc_table_ffi::DocTable_Free(self.doc_table.cast());
             dealloc(self.doc_table.cast(), Layout::new::<ffi::DocTable>());
             drop(Box::from_raw(self.config));
             dealloc(self.qctx.cast(), Layout::new::<ffi::QueryEvalCtx>());
@@ -171,9 +172,16 @@ impl MockQueryEvalCtx {
         self.opts
     }
 
+    /// Replaces the document table with an empty one whose greatest assigned ID is
+    /// `max_doc_id`.
+    #[cfg(feature = "unittest")]
     pub fn set_max_doc_id(&mut self, max_doc_id: rqe_core::DocId) {
-        // SAFETY: `self.doc_table` is a valid, exclusively-owned allocation.
-        unsafe { (*self.doc_table).maxDocId = max_doc_id }
+        // SAFETY: `self.doc_table` is this mock's own handle, zeroed or live, and no
+        // other reference to it exists during this call.
+        unsafe {
+            doc_table_ffi::DocTable_Free(self.doc_table.cast());
+            *self.doc_table = doc_table_ffi::DocTable::with_max_id(max_doc_id).into_ffi();
+        }
     }
 
     /// Set `spec.diskSpec` to a non-null sentinel so that

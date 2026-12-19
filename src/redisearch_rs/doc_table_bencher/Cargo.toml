@@ -23,7 +23,6 @@ criterion.workspace = true
 doc_table.workspace = true
 document.workspace = true
 document_metadata.workspace = true
-ffi.workspace = true
 redis-module.workspace = true
 redis_mock.workspace = true
 redisearch_rs = { path = "../c_entrypoint/redisearch_rs", features = ["mock_allocator"] }

@@ -13,7 +13,6 @@ use std::{
     alloc::{Layout, alloc_zeroed, dealloc},
     cell::OnceCell,
     ffi::CString,
-    num::NonZeroUsize,
     ptr::{self, NonNull},
     sync::{
         Mutex, Once,
@@ -22,11 +21,12 @@ use std::{
 };
 
 use dict::{Dict, MissingFieldDictType};
+use doc_table::RecordFlags;
 use ffi::{IndexFlags, IndexFlags_Index_WideSchema};
 use hidden_string::HiddenString;
 use inverted_index::opaque::InvertedIndex;
 use rqe_core::{DocId, FieldMask};
-use slots_tracker::{SlotRange, SlotRangeArray};
+use slots_tracker::SlotRange;
 
 /// Global counter for generating unique index names across tests.
 static INDEX_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -286,94 +286,62 @@ impl TestContext {
         ptr::NonNull::new(alloc.qctx).expect("QueryEvalCtx should not be null")
     }
 
-    /// Insert a document with the given key into the spec's [`DocTable`](ffi::DocTable)
-    /// and return the document ID assigned to it.
+    /// Insert a document with the given key into the spec's document table and
+    /// return the document ID assigned to it.
     ///
-    /// This populates the same `DocTable` that [`qctx`](TestContext::qctx) exposes
-    /// via `docTable` (a docId -> DMD store), assigning a fresh incremental docId.
-    /// Key -> docId resolution lives in Redis key metadata, not in the DocTable.
+    /// This populates the same table that [`qctx`](TestContext::qctx) exposes
+    /// via `docTable`, assigning a fresh incremental docId. Key -> docId
+    /// resolution lives in Redis key metadata, not in the table.
     pub fn add_document(&self, key: &str) -> DocId {
-        // SAFETY: `self.spec` is a valid, exclusively-owned `IndexSpec`, so
-        // `&spec.docs` is a valid `DocTable`. The key bytes outlive the call,
-        // and a NULL payload tells `DocTable_Put` there is no payload.
-        let dmd = unsafe {
-            ffi::DocTable_Put(
-                std::ptr::addr_of_mut!((*self.spec).docs),
-                key.as_ptr().cast(),
-                key.len(),
+        let mut guard = self.spec_write();
+        let table = guard
+            .doc_table_mut()
+            .expect("the spec has a document table");
+        // Dropping the caller's reference leaves the table's own one.
+        table
+            .put(
+                key.as_bytes(),
                 1.0,
-                0,
-                std::ptr::null(),
-                0,
+                RecordFlags::empty(),
+                None,
                 document::DocumentType::Hash,
             )
-        };
-        assert!(!dmd.is_null(), "DocTable_Put returned null");
-        // SAFETY: `DocTable_Put` returns a valid, non-null `RSDocumentMetadata`.
-        let id = unsafe { (*dmd).id };
-
-        // `DocTable_Put` returns the DMD with an extra reference for the caller
-        // on top of the DocTable's own reference. Release it here so the DMD is
-        // freed by `DocTable_Free` during teardown rather than leaking. The
-        // DocTable keeps its own reference, so this never drops the last one;
-        // the document is single-threaded here, so a plain decrement is enough.
-        // SAFETY: `dmd` is the valid, non-null DMD just returned above.
-        unsafe { (*dmd).ref_count -= 1 };
-
-        id
+            .id()
     }
 
-    /// Remove `doc_id` from the spec's [`DocTable`](ffi::DocTable), but not
-    /// from the inverted indexes.
+    /// Remove `doc_id` from the spec's document table, but not from the
+    /// inverted indexes.
     ///
     /// # Panics
     ///
     /// Panics if the doc table holds no document `doc_id`.
     pub fn delete_document(&self, doc_id: DocId) {
-        // SAFETY: `self.spec` is a valid, exclusively-owned `IndexSpec`, so
-        // `&spec.docs` is a valid `DocTable`.
-        let removed =
-            unsafe { ffi::DocTable_DeleteById(ptr::addr_of_mut!((*self.spec).docs), doc_id) };
-        let removed = NonNull::new(removed).expect("the document is in the doc table");
-        // SAFETY: `DocTable_DeleteById` hands over the last reference.
-        unsafe { ffi::DMD_Free(removed.as_ptr()) };
+        let mut guard = self.spec_write();
+        let table = guard
+            .doc_table_mut()
+            .expect("the spec has a document table");
+        drop(
+            table
+                .delete(doc_id)
+                .expect("the document is in the doc table"),
+        );
     }
 
     /// Add a pending slot deletion for `range`, hiding the documents the
-    /// spec's [`DocTable`](ffi::DocTable) holds in those slots. Documents added
-    /// afterwards stay visible.
+    /// spec's document table holds in those slots. Documents added afterwards
+    /// stay visible.
     pub fn add_pending_slot_deletion(&self, range: SlotRange) {
-        /// A [`SlotRangeArray`] with its one flexible-array element.
-        #[repr(C)]
-        struct SingleSlotRangeArray {
-            header: SlotRangeArray,
-            range: SlotRange,
-        }
-
-        let slots = SingleSlotRangeArray {
-            header: SlotRangeArray {
-                num_ranges: 1,
-                ranges: [],
-            },
-            range,
-        };
-        // SAFETY: `self.spec` is a valid, exclusively-owned `IndexSpec`, so
-        // `&spec.docs` is a valid `DocTable`. The call copies `slots`, and the
-        // doc table frees the returned node.
-        unsafe {
-            ffi::DocTable_AddPendingDeletion(
-                ptr::addr_of_mut!((*self.spec).docs),
-                (&raw const slots).cast(),
-            )
-        };
+        let mut guard = self.spec_write();
+        let table = guard
+            .doc_table_mut()
+            .expect("the spec has a document table");
+        table.add_pending(&[range]);
     }
 
-    /// Whether the spec's [`DocTable`](ffi::DocTable) holds `doc_id` and no
-    /// pending slot deletion hides it.
+    /// Whether the spec's document table holds `doc_id` and no pending slot
+    /// deletion hides it.
     pub fn is_visible(&self, doc_id: DocId) -> bool {
-        // SAFETY: `self.spec` is a valid `IndexSpec`, so `&spec.docs` is a
-        // valid `DocTable`.
-        unsafe { ffi::DocTable_IsVisible(ptr::addr_of!((*self.spec).docs), doc_id) }
+        self.spec_read().is_doc_visible(doc_id)
     }
 
     /// Create a new [`TestContext`] with a numeric inverted index having the given records.
@@ -1270,25 +1238,6 @@ impl TestContext {
         let mut guard = self.spec_write();
         guard.set_monitor_document_expiration(true);
         guard.set_monitor_field_expiration(true);
-
-        // `IndexSpecWriteGuard::doc_table()` returns a *copy* of the document
-        // table, so initializing `ttl` through it would leave the spec's real
-        // table untouched (and a later `TimeToLiveTable_Add` would dereference a
-        // NULL `ttl`). Borrow the spec's actual table through the guard instead,
-        // which keeps the guard as the sole mutable path to the spec.
-        let docs = guard.doc_table_mut();
-
-        // Already initialized
-        if !docs.ttl.is_null() {
-            return;
-        }
-
-        let ttl = &mut docs.ttl;
-
-        let max_size = NonZeroUsize::new(docs.maxSize as usize)
-            .expect("doc table maxSize must be non-zero to initialize the TTL table");
-        let time_to_live_table = Box::into_raw(Box::new(ttl_table::TimeToLiveTable::new(max_size)));
-        *ttl = time_to_live_table as *mut ffi::TimeToLiveTable;
     }
 
     /// Add a TTL entry for the given field in the given document.
@@ -1331,12 +1280,10 @@ impl TestContext {
         };
 
         let mut guard = self.spec_write();
-        let ttl = guard.doc_table_mut().ttl as *mut ttl_table::TimeToLiveTable;
-
-        // Safety: we initialized it above
-        let ttl = unsafe { &mut *ttl };
-
-        ttl.add(doc_id, fe);
+        let table = guard
+            .doc_table_mut()
+            .expect("the spec has a document table");
+        table.update_fields(doc_id, fe);
     }
 
     /// Replace the [`IteratorsConfig`] that [`qctx`](TestContext::qctx) exposes

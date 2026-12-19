@@ -7,67 +7,77 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-use std::mem;
+use std::{io::Cursor, mem, num::NonZeroUsize};
 
+use doc_table_ffi::{DocTable, RecordTable};
 use index_gc::liveness::{GoneIds, MAX_BITMAP_BYTES};
 use index_spec::IndexSpecReadGuard;
 use inverted_index::DocLiveness;
+use rdb_io::RdbIO;
+use redis_module::raw;
 use rqe_core::DocId;
 
 // Link both Rust-provided and C-provided symbols
 extern crate redisearch_rs;
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
 
-/// A spec whose document table holds `docs` (id, deleted) chained into
-/// `buckets` buckets, laid out the way `DocTable_Put` would place them.
+/// The legacy encoding that saves each record's ID, which lets a fixture choose them.
+const LEGACY_COMPACTED_ENCODING: i32 = 12;
+
+/// A spec whose document table holds `docs` (id, deleted) in `buckets` buckets.
+///
+/// The table is restored from a legacy RDB, the only way to assign arbitrary IDs.
+/// A deleted record is read but never linked, as a deletion leaves it.
 struct TestTable {
     spec: ffi::IndexSpec,
-    _documents: Box<[ffi::RSDocumentMetadata]>,
-    _buckets: Box<[ffi::DMDChain]>,
 }
 
 impl TestTable {
     fn new(buckets: usize, docs: impl IntoIterator<Item = (DocId, bool)>) -> Self {
-        let mut documents: Box<[ffi::RSDocumentMetadata]> = docs
-            .into_iter()
-            .map(|(id, deleted)| {
-                // SAFETY: zero is valid for the scalar fields and nullable pointers.
-                let mut document: ffi::RSDocumentMetadata = unsafe { mem::zeroed() };
-                document.id = id;
-                if deleted {
-                    document.set_flags(ffi::RSDocumentFlags_Document_Deleted);
-                }
-                document
-            })
-            .collect();
-        let mut chains: Box<[ffi::DMDChain]> = (0..buckets)
-            .map(|_| ffi::DMDChain {
-                root: std::ptr::null_mut(),
-            })
-            .collect();
-        for document in documents.iter_mut() {
-            let chain = &mut chains[document.id as usize % buckets];
-            document.nextInChain = chain.root;
-            chain.root = document;
+        // SAFETY: Tests set the slot hook before creating any record.
+        unsafe {
+            raw::RedisModule_ClusterKeySlotC =
+                Some(redis_mock::cluster::RedisModule_ClusterKeySlotC);
         }
+        let docs: Vec<_> = docs.into_iter().collect();
+        let mut bytes = Vec::new();
+        let mut cursor = Cursor::new(&mut bytes);
+        let mut io = &mut cursor;
+        // The count includes the unused ID zero.
+        io.write_u64(docs.len() as u64 + 1);
+        io.write_u64(docs.iter().map(|&(id, _)| id).max().unwrap_or(0));
+        io.write_u64(buckets as u64);
+        for &(id, deleted) in &docs {
+            io.write_buffer(b"key");
+            io.write_u64(id);
+            io.write_u64(u64::from(deleted));
+            // The largest term frequency, then the document length.
+            io.write_u64(1);
+            io.write_u64(1);
+            io.write_f32(1.0);
+        }
+        cursor.set_position(0);
+        let mut table = RecordTable::new(0, NonZeroUsize::MIN, false);
+        table
+            .load_legacy(&mut &mut cursor, LEGACY_COMPACTED_ENCODING, buckets)
+            .expect("the fixture is a valid legacy table");
 
         // SAFETY: a zeroed IndexSpec is valid for the document-table reads under test.
         let mut spec: ffi::IndexSpec = unsafe { mem::zeroed() };
-        spec.docs.maxDocId = documents.iter().map(|d| d.id).max().unwrap_or(0);
-        spec.docs.size = documents.iter().filter(|d| d.flags() == 0).count();
-        spec.docs.maxSize = buckets as DocId;
-        spec.docs.cap = buckets;
-        spec.docs.buckets = chains.as_mut_ptr();
-        Self {
-            spec,
-            _documents: documents,
-            _buckets: chains,
-        }
+        spec.docs = DocTable::new(table).into_ffi();
+        Self { spec }
     }
 
     const fn guard(&self) -> mem::ManuallyDrop<IndexSpecReadGuard<'_>> {
         // SAFETY: the table owns `spec` and does not change it while the guard lives.
         unsafe { IndexSpecReadGuard::from_locked(&self.spec) }
+    }
+}
+
+impl Drop for TestTable {
+    fn drop(&mut self) {
+        // SAFETY: The handle was created by `new` and nothing else accesses it.
+        unsafe { doc_table_ffi::DocTable_Free(std::ptr::from_mut(&mut self.spec.docs).cast()) };
     }
 }
 
@@ -132,7 +142,7 @@ fn a_window_too_wide_for_the_cap_is_kept_as_a_set() {
 /// A table's gone IDs are its gaps: the prefix below the first live doc, and the
 /// deleted docs above it, as bits or, past the cap, as a set.
 #[test]
-#[cfg_attr(miri, ignore = "walks the doc table through C")]
+#[cfg_attr(miri, ignore = "table records allocate their keys with C SDS")]
 fn a_table_is_gone_below_its_first_live_doc_and_in_its_gaps() {
     // Ten buckets chain ten docs each; the first 70 and every third are deleted, so
     // the first live doc sits past the first bitmap word.
@@ -148,7 +158,7 @@ fn a_table_is_gone_below_its_first_live_doc_and_in_its_gaps() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "walks the doc table through C")]
+#[cfg_attr(miri, ignore = "table records allocate their keys with C SDS")]
 fn a_table_with_a_maximum_past_the_bitmap_window_is_kept_as_its_live_ids() {
     // A window past the bitmap's cap, with a deleted doc chained among the live ones.
     const FAR: DocId = 600_000_000;
@@ -170,7 +180,7 @@ fn a_table_with_a_maximum_past_the_bitmap_window_is_kept_as_its_live_ids() {
 /// `insert_gone_in` adds exactly the gone IDs inside the range, from bits, from a
 /// set, and from a table's live IDs.
 #[test]
-#[cfg_attr(miri, ignore = "walks the doc table through C")]
+#[cfg_attr(miri, ignore = "table records allocate their keys with C SDS")]
 fn insert_gone_in_adds_the_gone_ids_inside_the_range() {
     let gone_ids = [3, 64, 65, 130, 1 << 20];
     let ranges = [
@@ -219,7 +229,7 @@ fn insert_gone_in_adds_the_gone_ids_inside_the_range() {
 /// A table with widely separated 64-bit IDs and few live ones is kept as its live
 /// IDs, whose size follows the index rather than its largest ID.
 #[test]
-#[cfg_attr(miri, ignore = "walks the doc table through C")]
+#[cfg_attr(miri, ignore = "table records allocate their keys with C SDS")]
 fn a_sparse_table_with_widely_separated_ids_is_kept_as_its_live_ids() {
     const FAR: DocId = 1 << 40;
     const FARTHER: DocId = 1 << 50;
@@ -256,7 +266,7 @@ fn a_sparse_table_with_widely_separated_ids_is_kept_as_its_live_ids() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "walks the doc table through C")]
+#[cfg_attr(miri, ignore = "table records allocate their keys with C SDS")]
 fn an_empty_table_has_every_id_up_to_its_max_gone() {
     let table = TestTable::new(4, (1..=8).map(|id| (id, true)));
     let set = GoneIds::of_table(&table.guard());
@@ -270,7 +280,7 @@ fn an_empty_table_has_every_id_up_to_its_max_gone() {
 /// every ID the way the table does, and its gone IDs come back as the complement up
 /// to the table's maximum.
 #[test]
-#[cfg_attr(miri, ignore = "walks the doc table through C")]
+#[cfg_attr(miri, ignore = "table records allocate their keys with C SDS")]
 fn a_sparse_table_kept_as_its_live_ids_matches_the_table() {
     const LAST: DocId = 1 << 20;
     let table = TestTable::new(10, [(3, false), (64, false), (65, true), (LAST, false)]);
@@ -293,7 +303,7 @@ fn a_sparse_table_kept_as_its_live_ids_matches_the_table() {
 /// every ID the way the table does, across a mixed container, an all-live one, one
 /// with no doc at all, and a last one cut short at the table's maximum.
 #[test]
-#[cfg_attr(miri, ignore = "walks the doc table through C")]
+#[cfg_attr(miri, ignore = "table records allocate their keys with C SDS")]
 fn a_dense_table_kept_as_its_gone_ids_matches_the_table() {
     const CONTAINER: DocId = 1 << 16;
     const LAST: DocId = 3 * CONTAINER + 1000;

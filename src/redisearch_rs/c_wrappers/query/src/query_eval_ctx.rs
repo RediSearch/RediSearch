@@ -15,6 +15,7 @@ use std::{
 };
 
 use c_trie::TermsTrie;
+use doc_table_ffi::{DocTable, RecordTable};
 use query_flags::QEFlags;
 use rlookup::{RLookupKey, RLookupKeyHandle, YieldRequest};
 use rqe_core::DocId;
@@ -506,10 +507,14 @@ impl QueryEvalContext {
         id
     }
 
-    /// The [`ffi::DocTable`] used to resolve document IDs from key names.
-    pub fn doc_table(&self) -> &ffi::DocTable {
-        // SAFETY: invariant (2) of `new`.
-        unsafe { &*self.as_ref().docTable }
+    /// The document table used to resolve document IDs from key names; `None`
+    /// when the spec has none.
+    pub fn doc_table(&self) -> Option<&RecordTable> {
+        // SAFETY: invariant (2) of `new` makes `docTable` a valid pointer.
+        let handle = unsafe { &*self.as_ref().docTable };
+        // SAFETY: invariant (2) of `new` makes it a valid handle, and evaluation
+        // holds the spec read lock, so no writer changes the table.
+        unsafe { DocTable::from_ffi(handle) }.table()
     }
 
     /// Raw mutable pointer to the [`ffi::DocTable`], for passing to C functions
@@ -522,14 +527,14 @@ impl QueryEvalContext {
     ///
     /// In search-on-disk mode (`spec.diskSpec` non-null) the value comes from
     /// the disk index; otherwise it is read from the in-memory
-    /// [`DocTable`](ffi::DocTable).
+    /// document table.
     pub fn max_doc_id(&self) -> DocId {
         // SAFETY: per invariant (1)/(2) of `new`, `spec.diskSpec` is either null
         // or a valid `RedisSearchDiskIndexSpec`.
         let disk = unsafe { SearchDiskHandle::new(self.spec().diskSpec) };
         match disk {
             Some(disk) => disk.max_doc_id(),
-            None => self.doc_table().maxDocId,
+            None => self.doc_table().map_or(0, RecordTable::max_id),
         }
     }
 

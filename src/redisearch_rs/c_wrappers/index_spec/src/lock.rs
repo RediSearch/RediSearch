@@ -10,7 +10,7 @@
 //! The spec's read and write locks, and the guards that give access under them.
 
 use std::{
-    ffi::{c_char, c_void},
+    ffi::c_char,
     ops::Deref,
     ptr,
     ptr::NonNull,
@@ -21,6 +21,7 @@ use std::{
 use c_trie::{SuffixTrie, TermsTrie};
 use deleted_docs::DeletedDocs;
 use dict::{Dict, KeysDictType, MissingFieldDictType};
+use doc_table_ffi::{DocTable, RecordTable};
 use field_spec::FieldSpec;
 use inverted_index::opaque::InvertedIndex;
 use schema_rule::SchemaRule;
@@ -55,11 +56,8 @@ impl<'lock> IndexSpecWriteGuard<'lock> {
     /// The doc table's record of deleted documents, for the in-process GC to
     /// prune after a cycle; `None` for a table that does not track deletions.
     /// See [`DeletedDocs`].
-    pub const fn deleted_docs_mut(&mut self) -> Option<&mut DeletedDocs> {
-        let docs = self.0.docs.deletedDocs.cast::<DeletedDocs>();
-        // SAFETY: a non-null pointer came from `DeletedDocs_New`, the table owns it until
-        // `DocTable_Free`, and the write lock makes this borrow unique.
-        unsafe { docs.as_mut() }
+    pub fn deleted_docs_mut(&mut self) -> Option<&mut DeletedDocs> {
+        self.doc_table_mut()?.deleted_ids_mut()
     }
 
     /// Creates a guard from an already-locked IndexSpec without acquiring the lock.
@@ -106,9 +104,11 @@ impl<'lock> IndexSpecWriteGuard<'lock> {
         self.0.monitorFieldExpiration = monitor;
     }
 
-    /// Returns a mutable reference to the spec's document table.
-    pub const fn doc_table_mut(&mut self) -> &mut ffi::DocTable {
-        &mut self.0.docs
+    /// The spec's document table; `None` while the spec has none.
+    pub const fn doc_table_mut(&mut self) -> Option<&mut RecordTable> {
+        // SAFETY: (1) An initialised spec's table handle is zeroed or live, and
+        // (2) the write lock (a guard invariant) excludes every other access to it.
+        unsafe { DocTable::from_ffi_mut(&mut self.0.docs) }.table_mut()
     }
 
     /// Return a mutable reference to the `existingDocs` inverted index, if present.
@@ -301,32 +301,19 @@ impl<'lock> IndexSpecReadGuard<'lock> {
     /// The doc table's record of deleted documents, for the in-process GC to
     /// take its snapshot from; `None` for a table that does not track deletions.
     /// See [`DeletedDocs`].
-    pub const fn deleted_docs(&self) -> Option<&DeletedDocs> {
-        let docs = self.0.docs.deletedDocs.cast::<DeletedDocs>();
-        // SAFETY: a non-null pointer came from `DeletedDocs_New`, the table owns it until
-        // `DocTable_Free`, and the read lock keeps writers out.
-        unsafe { docs.as_ref() }
+    pub fn deleted_docs(&self) -> Option<&DeletedDocs> {
+        self.doc_table()?.deleted_ids()
     }
 
     /// Check whether the document with the given id exists in this spec's document table.
     pub fn doc_exists(&self, id: rqe_core::DocId) -> bool {
-        // SAFETY: docs is a valid DocTable for a properly initialised IndexSpec.
-        unsafe { ffi::DocTable_Exists(&self.0.docs, id) }
+        self.doc_table().is_some_and(|table| table.exists(id))
     }
 
-    /// Call `f` once with the id of every document [`doc_exists`](Self::doc_exists)
-    /// reports, in no particular order.
-    pub fn for_each_live_doc<F: FnMut(rqe_core::DocId)>(&self, mut f: F) {
-        unsafe extern "C" fn call<F: FnMut(rqe_core::DocId)>(ctx: *mut c_void, id: ffi::t_docId) {
-            // SAFETY: `ctx` is the `&mut F` passed below, which outlives the walk.
-            let f = unsafe { &mut *ctx.cast::<F>() };
-            f(id);
-        }
-        // SAFETY: docs is a valid DocTable as above, and `ctx` points to `f`, which
-        // `call::<F>` reads back as an `F`.
-        unsafe {
-            ffi::DocTable_ForEachLiveId(&self.0.docs, Some(call::<F>), (&raw mut f).cast());
-        }
+    /// Whether readers may see the document: it exists and no pending slot
+    /// deletion hides it.
+    pub fn is_doc_visible(&self, id: rqe_core::DocId) -> bool {
+        self.doc_table().is_some_and(|table| table.is_visible(id))
     }
 
     /// Return the inverted index tracking all existing (live) document IDs, if present.
@@ -409,9 +396,11 @@ impl<'lock> IndexSpecReadGuard<'lock> {
         self.0 as *const ffi::IndexSpec as *mut ffi::IndexSpec
     }
 
-    /// Returns the document table.
-    pub const fn doc_table(&self) -> ffi::DocTable {
-        self.0.docs
+    /// The spec's document table; `None` while the spec has none.
+    pub const fn doc_table(&self) -> Option<&RecordTable> {
+        // SAFETY: (1) An initialised spec's table handle is zeroed or live, and
+        // (2) the read lock keeps writers out while the guard lives.
+        unsafe { DocTable::from_ffi(&self.0.docs) }.table()
     }
 
     /// Returns the number of strong references to this index spec.

@@ -51,7 +51,6 @@ class DocTableSlotsTest : public ::testing::Test {
 
   bool visible(t_docId id) {
     const RSDocumentMetadata *dmd = DocTable_Borrow(&dt, id);
-    EXPECT_EQ(DocTable_IsVisible(&dt, id), dmd != nullptr);
     DMD_Return(dmd);
     return dmd != nullptr;
   }
@@ -65,6 +64,14 @@ class DocTableSlotsTest : public ::testing::Test {
 };
 
 }  // namespace
+
+// Whether a pending deletion hides a record with this ID in this slot.
+static bool pendingFor(const DocTable *t, t_docId id, uint16_t slot) {
+  RSDocumentMetadata probe = {};
+  probe.id = id;
+  probe.slot = slot;
+  return DocTable_IsDocPendingDeletion(t, &probe);
+}
 
 TEST_F(DocTableSlotsTest, PutStoresClusterSlot) {
   const std::pair<const char *, uint16_t> cases[] = {
@@ -98,14 +105,16 @@ TEST_F(DocTableSlotsTest, RenameRecomputesSlot) {
 TEST_F(DocTableSlotsTest, PendingDeletionHidesOnlyOlderDocsInItsSlots) {
   t_docId inSlot = put("{a}1");
   t_docId otherSlot = put("{b}1");
-  EXPECT_FALSE(DocTable_HasPendingDeletions(&dt));
-  const size_t memsize = dt.memsize;
+  EXPECT_FALSE(pendingFor(&dt, 0, SLOT_A));
+  const size_t memsize = DocTable_MemoryUsage(&dt);
 
   PendingSlotDeletion *pending = addPending({{SLOT_A, SLOT_A}});
-  EXPECT_TRUE(DocTable_HasPendingDeletions(&dt));
-  const size_t pendingSize = dt.memsize - memsize;
+  EXPECT_TRUE(pendingFor(&dt, 0, SLOT_A));
+  const size_t pendingSize = DocTable_MemoryUsage(&dt) - memsize;
   EXPECT_GT(pendingSize, 0);
-  EXPECT_EQ(pending->maxDocId, otherSlot);
+  // The cutoff is the greatest ID assigned at the announcement.
+  EXPECT_TRUE(pendingFor(&dt, otherSlot, SLOT_A));
+  EXPECT_FALSE(pendingFor(&dt, otherSlot + 1, SLOT_A));
 
   // A doc added after the announcement belongs to the new owner of the slot.
   t_docId newInSlot = put("{a}2");
@@ -116,10 +125,10 @@ TEST_F(DocTableSlotsTest, PendingDeletionHidesOnlyOlderDocsInItsSlots) {
   // Hidden docs are still physically present until deleted.
   EXPECT_TRUE(DocTable_Exists(&dt, inSlot));
 
-  const size_t beforeRemove = dt.memsize;
+  const size_t beforeRemove = DocTable_MemoryUsage(&dt);
   DocTable_RemovePendingDeletion(&dt, pending);
-  EXPECT_FALSE(DocTable_HasPendingDeletions(&dt));
-  EXPECT_EQ(dt.memsize, beforeRemove - pendingSize);
+  EXPECT_FALSE(pendingFor(&dt, 0, SLOT_A));
+  EXPECT_EQ(DocTable_MemoryUsage(&dt), beforeRemove - pendingSize);
   EXPECT_TRUE(visible(inSlot));
 }
 
@@ -171,15 +180,13 @@ TEST_F(DocTableSlotsTest, KeyLookupRejectsPendingDeletionCandidates) {
   DocTableKeyMapIterator iter = {};
   ASSERT_TRUE(DocTable_BuildKeyMapBatch(&dt, &iter, SIZE_MAX));
 
-  EXPECT_FALSE(DocTable_KeyEquals(&dt, oldId, key.data(), key.size()));
   EXPECT_EQ(DocTable_GetIdByKey(&dt, key.data(), key.size()), 0u);
   EXPECT_EQ(DocTable_GetIdByKey(&dt, "{b}other", 8), unaffectedId);
 
   // Slot trim detaches Redis keys before asynchronous index cleanup. A recreated
   // key can therefore coexist with the hidden DMD until cleanup deletes the old ID.
   const t_docId replacementId = put(key);
-  ASSERT_GT(replacementId, pending->maxDocId);
-  EXPECT_TRUE(DocTable_KeyEquals(&dt, replacementId, key.data(), key.size()));
+  ASSERT_FALSE(pendingFor(&dt, replacementId, SLOT_A));
   EXPECT_EQ(DocTable_GetIdByKey(&dt, key.data(), key.size()), replacementId);
 
   // Rehashing can change which of the identical-key candidates is encountered first.

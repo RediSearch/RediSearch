@@ -7,7 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-use std::{num::NonZeroUsize, ptr::NonNull};
+use std::ptr::NonNull;
 
 use ffi::{QueryEvalCtx, QueryRequestLimits, RedisSearchCtx, SchemaRule};
 use field::FieldMaskOrIndex;
@@ -40,12 +40,9 @@ impl Drop for MockContext {
         // tag, but the memory's borrow stack may have been modified by SharedReadOnly
         // tags from the library code's reference creation.
         unsafe {
-            // If `verify_ttl_init` allocated a TTL table, reclaim and drop it before
-            // `self.spec` (which owns the pointer) is deallocated below.
-            let ttl = (*self.spec).docs.ttl;
-            if !ttl.is_null() {
-                drop(Box::from_raw(ttl as *mut ttl_table::TimeToLiveTable));
-            }
+            // Free the table, with any TTL entries, before `self.spec` (which owns
+            // the handle) is deallocated below.
+            doc_table_ffi::DocTable_Free(std::ptr::addr_of_mut!((*self.spec).docs).cast());
 
             std::alloc::dealloc(
                 self.rule as *mut u8,
@@ -108,17 +105,13 @@ impl MockContext {
             (*spec_ptr).rule = rule_ptr;
             (*spec_ptr).monitorDocumentExpiration = true; // Only depends on API availability, so always true
             (*spec_ptr).monitorFieldExpiration = true; // Only depends on API availability, so always true
-            (*spec_ptr).docs.maxDocId = max_doc_id;
-            (*spec_ptr).docs.size = if num_docs > 0 {
+            // The table holds no records, as they need C, but reports `max_doc_id`.
+            (*spec_ptr).docs = doc_table_ffi::DocTable::with_max_id(max_doc_id).into_ffi();
+            (*spec_ptr).stats.scoring.numDocuments = if num_docs > 0 {
                 num_docs
             } else {
                 max_doc_id as usize
             };
-            (*spec_ptr).stats.scoring.numDocuments = (*spec_ptr).docs.size;
-            // Sized so `verify_ttl_init` (used by `mark_index_expired`) has a
-            // non-zero capacity to build the TTL table with, even for a
-            // zero-document mock.
-            (*spec_ptr).docs.maxSize = max_doc_id.max(1);
 
             // Initialize RedisSearchCtx
             (*sctx_ptr).spec = spec_ptr;
@@ -224,22 +217,6 @@ impl MockContext {
         }
     }
 
-    /// Initialize the TTL table if not already initialized.
-    fn verify_ttl_init(&self) {
-        let mut guard = self.spec_write();
-        let docs = guard.doc_table_mut();
-
-        // Already initialized
-        if !docs.ttl.is_null() {
-            return;
-        }
-
-        let max_size = NonZeroUsize::new(docs.maxSize as usize)
-            .expect("doc table maxSize must be non-zero to initialize the TTL table");
-        let time_to_live_table = Box::into_raw(Box::new(ttl_table::TimeToLiveTable::new(max_size)));
-        docs.ttl = time_to_live_table as *mut ffi::TimeToLiveTable;
-    }
-
     /// Add a TTL entry for the given field in the given document.
     fn ttl_add(
         &self,
@@ -248,8 +225,6 @@ impl MockContext {
         expiration: ffi::t_expirationTimePoint,
     ) {
         use ttl_table::FieldExpiration;
-
-        self.verify_ttl_init();
 
         let fe = match field {
             FieldMaskOrIndex::Index(index) => {
@@ -280,12 +255,10 @@ impl MockContext {
         };
 
         let mut guard = self.spec_write();
-        let ttl = guard.doc_table_mut().ttl as *mut ttl_table::TimeToLiveTable;
-
-        // SAFETY: we initialized it above.
-        let ttl = unsafe { &mut *ttl };
-
-        ttl.add(doc_id, fe);
+        guard
+            .doc_table_mut()
+            .expect("the mock creates a table")
+            .update_fields(doc_id, fe);
     }
 
     /// Mark the given field of the given documents as expired.

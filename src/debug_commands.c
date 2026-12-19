@@ -2134,6 +2134,16 @@ void replyDumpHNSW(RedisModuleCtx *ctx, VecSimIndex *index, t_docId doc_id) {
   RedisModule_EndReply(&reply);
 }
 
+typedef struct {
+  RedisModuleCtx *ctx;
+  VecSimIndex *vecsimIndex;
+} DumpHNSWVisit;
+
+static void dumpHNSWVisit(void *ctx, const RSDocumentMetadata *dmd) {
+  const DumpHNSWVisit *visit = ctx;
+  replyDumpHNSW(visit->ctx, visit->vecsimIndex, dmd->id);
+}
+
 DEBUG_COMMAND(dumpHNSWData) {
   FieldSpec *fs;
   VecSimIndex *vecsimIndex;
@@ -2188,7 +2198,8 @@ DEBUG_COMMAND(dumpHNSWData) {
   }
   // Otherwise, dump neighbors for every document in the index.
   RedisModule_ReplyWithArray(ctx, REDISMODULE_POSTPONED_ARRAY_LEN);
-  DOCTABLE_FOREACH((&sctx->spec->docs), {replyDumpHNSW(ctx, vecsimIndex, dmd->id); len_num_docs++;})
+  len_num_docs = DocTable_VisitBuckets(&sctx->spec->docs, 0, SIZE_MAX, dumpHNSWVisit,
+                                       &(DumpHNSWVisit){.ctx = ctx, .vecsimIndex = vecsimIndex});
   RedisModule_ReplySetArrayLength(ctx, len_num_docs);
 
   cleanup:
@@ -4080,9 +4091,9 @@ DEBUG_COMMAND(DumpDeletedIds) {
       }
       rm_free(buffer);
     }
-  } else if (sctx->spec->docs.deletedDocs) {
+  } else if (DocTable_DeletedDocs(&sctx->spec->docs)) {
     // The THREAD GC policy tracks an in-memory index's deleted IDs until a cycle collects them.
-    const struct DeletedDocs *deleted = sctx->spec->docs.deletedDocs;
+    const struct DeletedDocs *deleted = DocTable_DeletedDocs(&sctx->spec->docs);
     RedisModule_ReplyWithArray(sctx->redisCtx, DeletedDocs_Len(deleted));
     DeletedDocs_ForEach(deleted, replyDeletedId, sctx->redisCtx);
   } else {

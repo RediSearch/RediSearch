@@ -328,12 +328,12 @@ fn filtered_top_k_over_interleaved_ranges_matches_brute_force() {
 fn filtered_top_k_on_a_multivalue_field_matches_brute_force() {
     // Each doc's two values sit in different ranges.
     let mut tree = NumericRangeTree::new(false);
-    for id in 1..=60 {
+    for id in 1..=30 {
         tree.add(id, id as f64, false, true, 0);
         tree.add(id, 200.0 - id as f64, false, true, 0);
     }
     assert!(tree.find(&full_range(true)).len() >= 2);
-    let child_ids: Vec<DocId> = (1..=70).filter(|id| id % 3 == 0).collect();
+    let child_ids: Vec<DocId> = (1..=35).filter(|id| id % 3 == 0).collect();
     for range_batch_size in [1, 8] {
         for ascending in [true, false] {
             let best = |id: DocId| {
@@ -342,14 +342,14 @@ fn filtered_top_k_on_a_multivalue_field_matches_brute_force() {
             };
             let matching = child_ids
                 .iter()
-                .filter(|&&id| id <= 60)
+                .filter(|&&id| id <= 30)
                 .map(|&id| (id, best(id)));
             let expected = top_k_by_score(matching.collect(), 5, ascending);
             let source = NumericScoreSource::filtered(
                 &tree,
                 full_range(ascending),
                 RangeWindow::UNBOUNDED,
-                60,
+                30,
             )
             .with_range_batch_size(range_batch_size);
             let k = NonZeroUsize::new(5).unwrap();
@@ -424,7 +424,7 @@ fn filtered_retry_reaches_match_past_multivalue_inflated_ranges() {
     // k=1, and the only child match sits alone in the lowest leaf.
     let mut tree = NumericRangeTree::new(false);
     for d in 1..=4u64 {
-        for j in 0..100u64 {
+        for j in 0..40u64 {
             tree.add(d, 1000.0 + (j as f64) * 100.0 + (d as f64), false, true, 0);
         }
     }

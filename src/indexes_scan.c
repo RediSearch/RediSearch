@@ -138,8 +138,12 @@ static void KeyMapBuild_Run(void *arg) {
 }
 
 void IndexSpec_ActivateKeyMap(IndexSpec *spec) {
-  // Only GIL-owning callers publish this pointer; the builder never replaces it.
-  if (SearchDisk_IsEnabled() || spec->docs.keyMap) return;
+  if (SearchDisk_IsEnabled()) return;
+  // A started map reports at least its own header, so the read lock suffices to skip the write.
+  IndexSpec_LockRead(spec);
+  const bool started = DocTable_KeyMapMemoryUsage(&spec->docs) != 0;
+  IndexSpec_Unlock(spec);
+  if (started) return;
   IndexSpec_LockWrite(spec);
   DocKeyMapActivation activation = DocTable_StartKeyMap(&spec->docs);
   IndexSpec_Unlock(spec);

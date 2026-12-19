@@ -16,9 +16,12 @@
 use std::ffi::CStr;
 use std::io::Cursor;
 use std::mem::{self, ManuallyDrop};
+use std::num::NonZeroUsize;
 
-use deleted_docs::DeletedDocs;
 use dict::{KeysDictType, MissingFieldDictType, OwnedDict};
+use doc_table::RecordFlags;
+use doc_table_ffi::{DocTable, RecordTable};
+use document::DocumentType;
 use field_spec::{FieldSpecBuilder, FieldSpecType};
 use index_gc::fork::wire::deserialize;
 use index_gc::scanners::sparse_vectors::{
@@ -91,8 +94,30 @@ impl TestSpec {
         spec.missing.indexes = missing_dict.as_mut_ptr();
         // SAFETY: `NewTrie` returns a fresh, valid, empty terms trie.
         spec.terms = unsafe { ffi::NewTrie(None, ffi::TrieSortMode_Trie_Sort_Lex) };
-        spec.docs.deletedDocs =
-            Box::into_raw(Box::new(DeletedDocs::from_ids(gone.iter().copied()))).cast();
+        // The table holds every ID the fixture uses and keeps the `gone` ones in the
+        // deleted set the thread GC consults.
+        let max_id = fields
+            .iter()
+            .flatten()
+            .flat_map(|docs| docs.iter().map(|&(id, _)| id))
+            .chain(gone.iter().copied())
+            .max()
+            .unwrap_or(1);
+        // SAFETY: Tests set the slot hook before creating any record.
+        unsafe {
+            redis_module::raw::RedisModule_ClusterKeySlotC =
+                Some(redis_mock::cluster::RedisModule_ClusterKeySlotC);
+        }
+        let max_size = NonZeroUsize::new(max_id as usize).expect("IDs start at one");
+        // Allocating every bucket up front keeps the table from growing, which logs.
+        let mut table = RecordTable::new(max_size.get(), max_size, true);
+        for _ in 1..=max_id {
+            table.put(b"key", 1.0, RecordFlags::empty(), None, DocumentType::Hash);
+        }
+        for &id in gone {
+            drop(table.delete(id));
+        }
+        spec.docs = DocTable::new(table).into_ffi();
 
         Self {
             spec,
@@ -187,12 +212,8 @@ impl Drop for TestSpec {
     fn drop(&mut self) {
         // SAFETY: `create` made this trie and boxed this set; nothing else frees them.
         unsafe { ffi::TrieType_Free(self.spec.terms.cast()) };
-        // SAFETY: as above.
-        unsafe {
-            drop(Box::from_raw(
-                self.spec.docs.deletedDocs.cast::<DeletedDocs>(),
-            ))
-        };
+        // SAFETY: `create` installed this handle, and nothing else frees it.
+        unsafe { doc_table_ffi::DocTable_Free(std::ptr::from_mut(&mut self.spec.docs).cast()) };
         for fs in &self.field_specs {
             let is_sparse = fs.types() & ffi::FieldType_INDEXFLD_T_SPARSE_VECTOR != 0;
             // SAFETY: read only for sparse fields, whose active member it is.

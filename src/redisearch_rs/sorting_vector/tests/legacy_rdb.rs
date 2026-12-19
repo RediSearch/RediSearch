@@ -115,11 +115,14 @@ fn strings_are_read_as_c_strings() {
         Element::RawString(b"ab\0cd\0".to_vec()),
         Element::RawString(b"\0".to_vec()),
         Element::RawString(Vec::new()),
+        Element::Number(2.5),
     ]);
 
     assert_eq!(vector[0].as_str_bytes(), Some(&b"ab"[..]));
     assert_eq!(vector[1].as_str_bytes(), Some(&b""[..]));
     assert!(vector[2].is_null_static());
+    // The empty string consumed exactly its own buffer.
+    assert!(matches!(*vector[3], Value::Number(n) if n == 2.5));
 }
 
 /// A length outside the supported range yields an empty vector, and the
