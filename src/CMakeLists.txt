@@ -64,7 +64,6 @@ add_subdirectory(geometry)
 add_subdirectory(vector_compare)
 add_subdirectory(buffer)
 add_subdirectory(iterators)
-add_subdirectory(index_result)
 add_subdirectory(util/mempool)
 add_subdirectory(util/dict)
 add_subdirectory(util/hash)
@@ -127,7 +126,6 @@ set(FINAL_OBJECTS
     $<TARGET_OBJECTS:buffer>
     $<TARGET_OBJECTS:dict>
     $<TARGET_OBJECTS:iterators>
-    $<TARGET_OBJECTS:index_result>
     $<TARGET_OBJECTS:mempool>
     $<TARGET_OBJECTS:rscore>
     $<TARGET_OBJECTS:rmutil>

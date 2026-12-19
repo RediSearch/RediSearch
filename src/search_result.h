@@ -12,7 +12,6 @@
 #include "score_explain.h"
 #include "redisearch.h"
 #include "rlookup.h"
-#include "index_result.h"
 #include "search_result_rs.h"
 #include "types_ffi.h"
 

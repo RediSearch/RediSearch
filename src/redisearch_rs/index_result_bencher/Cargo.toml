@@ -12,15 +12,8 @@ workspace = true
 name = "index_result"
 harness = false
 
-[build-dependencies]
-bindgen.workspace = true
-build_utils = { path = "../build_utils" }
-
 [dependencies]
 criterion.workspace = true
 index_result.workspace = true
-offset_vector_ffi = { path = "../c_entrypoint/offset_vector_ffi" }
-query_term_ffi = { path = "../c_entrypoint/query_term_ffi" }
-types_ffi = { path = "../c_entrypoint/types_ffi" }
 varint.workspace = true
 workspace_hack.workspace = true

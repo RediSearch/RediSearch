@@ -12,7 +12,6 @@
 
 #include "buffer/buffer.h"
 #include "inverted_index.h"
-#include "index_result.h"
 #include "query_parser/tokenizer.h"
 #include "spec.h"
 #include "tokenize.h"

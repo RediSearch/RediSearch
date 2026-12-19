@@ -225,14 +225,9 @@ typedef struct {
   char dummy;
 } RSVirtualRecord;
 
-
-#define RS_RESULT_NUMERIC (RSResultData_Numeric | RSResultData_Metric)
-
 #pragma pack()
 
 #include "offset_vector_ffi.h"
-
-int RSIndexResult_HasOffsets(const RSIndexResult *res);
 
 /* RS_SCORE_FILTEROUT is a special value (-inf) that should be returned by scoring functions in
  * order to completely filter out results and disregard them in the totals count */

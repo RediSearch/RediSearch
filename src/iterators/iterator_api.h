@@ -13,7 +13,7 @@
 #include <math.h>
 #include <stdint.h>
 #include "redisearch.h"
-#include "index_result.h" // IWYU pragma: keep
+#include "rmalloc.h" // IWYU pragma: keep
 #include "rqe_iterator_type.h"
 
 struct RLookupKey; // Forward declaration

@@ -141,27 +141,6 @@ RSIndexResult *AggregateResult_GetMutUnchecked(RSAggregateResult *agg, size_t in
 struct AggregateRecordsSlice AggregateResult_GetRecordsSlice(const RSAggregateResult *agg);
 
 /**
- * Get the result at the specified index in the aggregate result, without checking bounds.
- *
- * # Safety
- *
- * The following invariants must be upheld when calling this function:
- * 1. `agg` must point to a valid `RSAggregateResult` and cannot be NULL.
- * 2. `index` must be lower than the length of the aggregate result children vector.
- */
-const RSIndexResult *AggregateResult_GetUnchecked(const RSAggregateResult *agg, size_t index);
-
-/**
- * Get the kind mask of the aggregate result.
- *
- * # Safety
- *
- * The following invariants must be upheld when calling this function:
- * - `agg` must point to a valid `RSAggregateResult` and cannot be NULL.
- */
-uint8_t AggregateResult_KindMask(const RSAggregateResult *agg);
-
-/**
  * Create a new aggregate result with the specified capacity. This function will make the result
  * in Rust memory, but the ownership ends up being transferred to C's memory space. This ownership
  * should return to Rust to free up any heap memory using [`AggregateResult_Free`].
@@ -177,17 +156,6 @@ RSAggregateResult AggregateResult_New(size_t cap);
  * - `agg` must point to a valid `RSAggregateResult` and cannot be NULL.
  */
 size_t AggregateResult_NumChildren(const RSAggregateResult *agg);
-
-/**
- * Get the aggregate result reference if the result is an aggregate result. If the result is
- * not an aggregate, this function will return a `NULL` pointer.
- *
- * # Safety
- *
- * The following invariant must be upheld when calling this function:
- * - `result` must point to a valid `RSIndexResult` and cannot be NULL.
- */
-const RSAggregateResult *IndexResult_AggregateRef(const RSIndexResult *result);
 
 /**
  * Get a mutable aggregate result reference without performing a runtime check
@@ -280,6 +248,22 @@ RSIndexResult *IndexResult_DeepCopy(const RSIndexResult *source);
 void IndexResult_Free(RSIndexResult *result);
 
 /**
+ * Write up to `cap` borrowed term pointers and return the number written.
+ * See [`RSIndexResult::matched_terms`] for traversal order.
+ *
+ * # Safety
+ * 1. `result` must be non-null, aligned and [valid] as a shared reference to an initialized
+ *    [`RSIndexResult`] and its borrowed data throughout the call.
+ * 2. If `cap` is nonzero, `terms` must point to `cap` aligned, writable pointer slots in one
+ *    allocation, with total size at most `isize::MAX`. They may be uninitialized and must not
+ *    overlap the result or its borrowed data or be accessed elsewhere during the call.
+ * 3. The caller must stop using the returned pointers before their terms are freed or overwritten.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+size_t IndexResult_GetMatchedTerms(const RSIndexResult *result, const struct RSQueryTerm * *terms, size_t cap);
+
+/**
  * Check if the result is an aggregate result.
  *
  * # Safety
@@ -288,6 +272,17 @@ void IndexResult_Free(RSIndexResult *result);
  * - `result` must point to a valid `RSIndexResult` and cannot be NULL.
  */
 bool IndexResult_IsAggregate(const RSIndexResult *result);
+
+/**
+ * Return the result's scoring divisor. See [`RSIndexResult::min_offset_delta`].
+ *
+ * # Safety
+ * 1. `result` must be non-null, aligned and [valid] as a shared reference to an initialized
+ *    [`RSIndexResult`] and its borrowed data throughout the call.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+int IndexResult_MinOffsetDelta(const RSIndexResult *result);
 
 /**
  * Get the numeric value of the result if it is a numeric result. If the result is not numeric,
@@ -324,17 +319,6 @@ const struct RSQueryTerm *IndexResult_QueryTermRef(const RSIndexResult *result);
  * - `result` must point to a valid `RSIndexResult` and cannot be NULL.
  */
 void IndexResult_SetNumValue(RSIndexResult *result, double value);
-
-/**
- * Get the term offsets from a result if it is a term result. If the result is not a term, then
- * this function will return a `NULL` pointer.
- *
- * # Safety
- *
- * The following invariant must be upheld when calling this function:
- * - `result` must point to a valid `RSIndexResult` and cannot be NULL.
- */
-const RSOffsetSlice *IndexResult_TermOffsetsRef(const RSIndexResult *result);
 
 /**
  * Allocate a new hybrid result. This result should be freed using [`IndexResult_Free`].
@@ -407,17 +391,6 @@ bool NumericFilter_Match(const struct NumericFilter *filter, double value);
  * - `src` data should point to a valid array of `src.len` offsets.
  */
 void RSOffsetVector_CopyData(RSOffsetVector *dest, const RSOffsetSlice *src);
-
-/**
- * Retrieve the number of offsets in an offset vector.
- *
- * # Safety
- *
- * The following invariants must be upheld when calling this function:
- * - `offsets` must point to a valid offset vector (either [`RSOffsetSlice`] or [`RSOffsetVector`])
- *   and cannot be NULL.
- */
-uint32_t RSOffsetVector_Len(const RSOffsetSlice *offsets);
 
 #ifdef __cplusplus
 }  // extern "C"
