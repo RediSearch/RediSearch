@@ -333,3 +333,23 @@ def testSortkeyWithEmbeddedNul(env):
 
     res = env.cmd('FT.SEARCH', 'idx_nul', '*', 'SORTBY', 't', 'ASC', 'WITHSORTKEYS', 'NOCONTENT')
     env.assertEqual(res, [2, 'doc:nul:2', '$a\x00a', 'doc:nul:1', '$a\x00b'])
+
+
+def testSortbyRanksNaNLast(env):
+    """SORTBY ranks a NaN value after every finite one in both ASC and DESC.
+
+    NaN has no ordering, so comparing it as equal to its neighbours let the
+    doc-id tiebreak place it between finite values (GitHub #12933). It now
+    ranks last, like a missing value.
+    """
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'n', 'NUMERIC').ok()
+    # sqrt(-1) is NaN; the NaN doc is inserted between finite ones.
+    for key, n in [('doc:1', 4), ('doc:2', -1), ('doc:3', 9), ('doc:4', 0)]:
+        conn.execute_command('HSET', key, 'n', n)
+
+    for order, expected in [('ASC', ['0', '2', '3', 'nan']), ('DESC', ['3', '2', '0', 'nan'])]:
+        res = env.cmd('FT.AGGREGATE', 'idx', '*', 'LOAD', '1', '@n', 'APPLY', 'sqrt(@n)', 'AS', 's',
+                      'SORTBY', '2', '@s', order)
+        env.assertEqual([row[row.index('s') + 1] for row in res[1:]], expected,
+                        message=(order, res))

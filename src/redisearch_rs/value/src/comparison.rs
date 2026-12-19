@@ -80,7 +80,9 @@ pub fn compare_on_equality_only(v1: &Value, v2: &Value) -> bool {
 /// Bit `i` of `ascend_map` (LSB-first) selects the direction: set = ASC, clear = DESC.
 ///
 /// A `None` value always ranks "worst" regardless of direction; both-`None` is treated
-/// as equal and the next pair decides. Per-pair comparison — including the num-to-string
+/// as equal and the next pair decides. A NaN number has no ordering against other numbers,
+/// so it ranks "worst" the same way: after every non-NaN value, in both ASC and DESC, with
+/// two NaNs treated as equal. Per-pair comparison — including the num-to-string
 /// fallback and `qerr` recording — is delegated to [`compare_with_query_error`].
 ///
 /// Callers are responsible for any docid tiebreak when this function returns
@@ -93,6 +95,10 @@ pub fn cmp_fields<'a, 'b>(
 ) -> Ordering {
     for (i, (v1, v2)) in pairs.into_iter().enumerate() {
         let ascending = (ascend_map & (1u64 << i)) != 0;
+
+        // Fold NaN numbers into the "missing" case so they rank worst, like `None` below.
+        let v1 = v1.filter(|v| !is_nan_number(v));
+        let v2 = v2.filter(|v| !is_nan_number(v));
 
         match (v1, v2) {
             // Delegates to `compare_with_query_error` so we inherit its
@@ -110,6 +116,11 @@ pub fn cmp_fields<'a, 'b>(
         }
     }
     Ordering::Equal
+}
+
+/// Whether `value`, after unwrapping references, is a NaN number.
+fn is_nan_number(value: &Value) -> bool {
+    matches!(value.fully_dereferenced_ref(), Value::Number(n) if n.is_nan())
 }
 
 /// Compare two [`Value`]s, returning their [`Ordering`].

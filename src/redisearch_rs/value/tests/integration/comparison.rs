@@ -496,3 +496,40 @@ fn cmp_fields_without_qerr_uses_num_to_string_fallback() {
     let ord = cmp_fields(vec![(Some(&n), Some(&s))].into_iter(), 0b0, None);
     assert_eq!(ord, Ordering::Less);
 }
+
+#[test]
+fn cmp_fields_nan_ranks_last_regardless_of_asc() {
+    let nan = Value::Number(f64::NAN);
+    let finite = Value::Number(0.5);
+    for ascend_map in [0b0, 0b1] {
+        assert_eq!(
+            cmp_fields(vec![(Some(&finite), Some(&nan))], ascend_map, None),
+            Ordering::Greater,
+            "ascend_map = {ascend_map:#b}"
+        );
+        assert_eq!(
+            cmp_fields(vec![(Some(&nan), Some(&finite))], ascend_map, None),
+            Ordering::Less,
+            "ascend_map = {ascend_map:#b}"
+        );
+    }
+}
+
+#[test]
+fn cmp_fields_nan_behind_reference_ranks_last() {
+    let nan = Value::Ref(SharedValue::new(Value::Number(f64::NAN)));
+    let finite = Value::Number(0.5);
+    let ord = cmp_fields(vec![(Some(&finite), Some(&nan))], 0b1, None);
+    assert_eq!(ord, Ordering::Greater);
+}
+
+#[test]
+fn cmp_fields_nan_pair_falls_through_to_next_key() {
+    let nan1 = Value::Number(f64::NAN);
+    let nan2 = Value::Number(f64::NAN);
+    let a = Value::Number(1.0);
+    let b = Value::Number(2.0);
+    // First key: both NaN => continue. Second key: a < b, ascending => Greater.
+    let pairs = vec![(Some(&nan1), Some(&nan2)), (Some(&a), Some(&b))];
+    assert_eq!(cmp_fields(pairs, 0b11, None), Ordering::Greater);
+}
