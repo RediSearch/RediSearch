@@ -427,6 +427,51 @@ static void revertPendingRelabels(RSAddDocumentCtx *aCtx, const IndexSpec *spec,
   }
 }
 
+// Fields indexed per hold of the spec write lock while a new key is indexed. Releasing the lock
+// lets queries run between batches; batching keeps the unlock/relock cost small. The text
+// fields are written together by `indexText`, and all count toward the batch it ends.
+#define FIELDS_PER_WRITE_LOCK_HOLD 10
+
+// Releases and retakes the spec write lock every FIELDS_PER_WRITE_LOCK_HOLD fields, so a wide
+// document does not block queries for its whole indexing. Only used for a key with no previous
+// version: while the lock is released, queries discard the document as partially indexed (see
+// IndexSpec_GetPartiallyIndexedDocId), and an overwritten key would then be missing from results
+// altogether, its old version already retired by assignDocId.
+typedef struct {
+  bool enabled;
+  uint32_t fieldsSinceRelock;
+} WriteLockYield;
+
+#ifdef ENABLE_ASSERT
+static bool readLockTakenSince(void *arg) {
+  return SpecReadLocks_Get() != *(const uint32_t *)arg;
+}
+#endif
+
+static void WriteLockYield_Account(WriteLockYield *yield, IndexSpec *spec, uint32_t numFields) {
+  if (!yield->enabled) {
+    return;
+  }
+  yield->fieldsSinceRelock += numFields;
+  if (yield->fieldsSinceRelock < FIELDS_PER_WRITE_LOCK_HOLD) {
+    return;
+  }
+  yield->fieldsSinceRelock = 0;
+  // The GIL stays held, so no other indexing or schema change runs meanwhile; only lock-taking
+  // threads (queries, GC, slot cleanup) can. Nothing that points into the spec is kept across
+  // this gap: later fields look the document up again by its doc-id.
+  IndexSpec_Unlock(spec);
+#ifdef ENABLE_ASSERT
+  if (SyncPoint_IsArmed(SYNC_POINT_INDEXER_WRITE_LOCK_GAP)) {
+    uint32_t readLocksBefore = SpecReadLocks_Get();
+    SyncPoint_Signal(SYNC_POINT_BEFORE_SPEC_LOCK);
+    SyncPoint_WaitUntil(SYNC_POINT_INDEXER_WRITE_LOCK_GAP, readLockTakenSince, &readLocksBefore);
+    SyncPoint_Signal(SYNC_POINT_INDEXER_WRITE_LOCK_GAP);
+  }
+#endif
+  IndexSpec_LockWrite(spec);
+}
+
 /**
  * Memory-mode non-fulltext indexing: loop over indexable fields, calling
  * `IndexerBulkAdd` (writes inline) followed by `IndexerBulkApply` (in-memory
@@ -438,7 +483,7 @@ static void revertPendingRelabels(RSAddDocumentCtx *aCtx, const IndexSpec *spec,
  * appliers, so any pending relabel from `ii` onward is abandoned
  * instead of left stranded
  */
-static void bulkIndexFields(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
+static void bulkIndexFields(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx, WriteLockYield *yield) {
   if (aCtx->stateFlags & ACTX_F_ERRORED) {
     revertPendingRelabels(aCtx, sctx->spec, 0);
     return;
@@ -460,6 +505,7 @@ static void bulkIndexFields(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
       return;
     }
     IndexerBulkApply(aCtx, doc->fields + ii, fs, fdata);
+    WriteLockYield_Account(yield, sctx->spec, 1);
   }
 }
 
@@ -565,14 +611,34 @@ static void writeExistingDocs(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
  * Doc-table scoring-stat deltas + GC are applied inline in `assignDocId`, so
  * there is no `applyDocTable` step here.
  */
-static void indexDocumentMemory(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx,
-                                FieldExpirationSlice fes) {
+static void indexDocumentMemory(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx) {
+  IndexSpec *spec = ctx->spec;
+  const t_docId docId = aCtx->doc->docId;
+  WriteLockYield yield = {
+      .enabled = docId && !aCtx->oldDocId && !(aCtx->stateFlags & ACTX_F_ERRORED) &&
+                 aCtx->doc->numFields > FIELDS_PER_WRITE_LOCK_HOLD,
+  };
+  if (yield.enabled) {
+    RS_LOG_ASSERT(!IndexSpec_GetPartiallyIndexedDocId(spec),
+                  "indexing holds the GIL, so only one document is partially indexed");
+    IndexSpec_SetPartiallyIndexedDocId(spec, docId);
+  }
+
   if (aCtx->fwIdx && !(aCtx->stateFlags & ACTX_F_ERRORED)) {
     indexText(aCtx, ctx);
+    WriteLockYield_Account(&yield, spec, aCtx->numTextFields);
   }
-  bulkIndexFields(aCtx, ctx);
+  bulkIndexFields(aCtx, ctx, &yield);
   writeExistingDocs(aCtx, ctx);
+  // Read only now: the slice points into the doc table's expiration storage, which may move
+  // while the write lock is released between fields. `assignDocId` already moved
+  // `doc->fieldExpirations` there on success; on failure it stays on `doc` for `Document_Free`.
+  struct FieldExpirationSlice fes = DocTable_GetFieldExpirations(&spec->docs, docId);
   writeMissingFieldDocs(aCtx, ctx, fes);
+
+  if (yield.enabled) {
+    IndexSpec_SetPartiallyIndexedDocId(spec, 0);
+  }
 }
 
 /**
@@ -591,19 +657,12 @@ static void Indexer_Process(RSAddDocumentCtx *aCtx) {
     return;
   }
 
-  Document *doc = aCtx->doc;
-
   assignDocId(aCtx, &ctx);
 
   if (SearchDisk_IsEnabled()) {
     DiskIndexer_IndexDocument(aCtx, &ctx);
   } else {
-    // `doc->fieldExpirations` ownership has already been moved into the TTL
-    // table by `assignDocId` on success. On failure (e.g. `newDocumentId`
-    // returned NULL), the array stays attached to `doc` so `Document_Free`
-    // can release it.
-    struct FieldExpirationSlice fes = DocTable_GetFieldExpirations(&ctx.spec->docs, doc->docId);
-    indexDocumentMemory(aCtx, &ctx, fes);
+    indexDocumentMemory(aCtx, &ctx);
   }
 }
 
