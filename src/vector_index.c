@@ -15,6 +15,7 @@
 #if __has_include(<features.h>)
 #include <features.h>  // IWYU pragma: keep
 #endif
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h> // IWYU pragma: keep
@@ -181,11 +182,100 @@ bool VectorIndex_GetBlobSize(size_t dim, VecSimType type, size_t *size, QueryErr
   return true;
 }
 
+const char *VectorIndex_InvalidBlobReason(const void *blob, size_t dim, VecSimType type,
+                                          VecSimMetric metric) {
+  const char *bytes = blob;
+  bool allZero = true;
+  // Elements are copied out with memcpy because a Redis string gives no alignment guarantee.
+  switch (type) {
+    case VecSimType_FLOAT32:
+      for (size_t i = 0; i < dim; i++) {
+        float v;
+        memcpy(&v, bytes + i * sizeof(v), sizeof(v));
+        if (!isfinite(v)) return VECTOR_NON_FINITE_REASON;
+        allZero &= v == 0;
+      }
+      break;
+    case VecSimType_FLOAT64:
+      for (size_t i = 0; i < dim; i++) {
+        double v;
+        memcpy(&v, bytes + i * sizeof(v), sizeof(v));
+        if (!isfinite(v)) return VECTOR_NON_FINITE_REASON;
+        allZero &= v == 0;
+      }
+      break;
+    case VecSimType_FLOAT16:
+    case VecSimType_BFLOAT16: {
+      // NaN and infinity have every exponent bit set; zero (of either sign) has no other bit set.
+      const uint16_t exponentMask = type == VecSimType_FLOAT16 ? 0x7C00 : 0x7F80;
+      for (size_t i = 0; i < dim; i++) {
+        uint16_t v;
+        memcpy(&v, bytes + i * sizeof(v), sizeof(v));
+        if ((v & exponentMask) == exponentMask) return VECTOR_NON_FINITE_REASON;
+        allZero &= (v & 0x7FFF) == 0;
+      }
+      break;
+    }
+    case VecSimType_INT8:
+    case VecSimType_UINT8:
+      for (size_t i = 0; i < dim; i++) {
+        allZero &= bytes[i] == 0;
+      }
+      break;
+    default:
+      return NULL;
+  }
+  if (metric == VecSimMetric_Cosine && allZero) {
+    return VECTOR_ZERO_COSINE_REASON;
+  }
+  return NULL;
+}
+
+// Rejects a query vector that would give every candidate a NaN distance. A vector of the wrong
+// size is left to the size check, which reports it.
+static bool validateQueryVector(QueryError *status, const FieldSpec *fieldSpec,
+                                const VectorQuery *vq) {
+  const char *vector;
+  size_t vecLen;
+  switch (vq->type) {
+    case VECSIM_QT_KNN:
+      vector = vq->knn.vector;
+      vecLen = vq->knn.vecLen;
+      break;
+    case VECSIM_QT_RANGE:
+      vector = vq->range.vector;
+      vecLen = vq->range.vecLen;
+      break;
+    default:
+      return true;
+  }
+  VecSimType type;
+  size_t dim;
+  VecSimMetric metric;
+  VectorField_GetShape(fieldSpec, &type, &dim, &metric);
+  if (!vector || vecLen != dim * VecSimType_sizeof(type)) {
+    return true;
+  }
+  const char *reason = VectorIndex_InvalidBlobReason(vector, dim, type, metric);
+  if (reason) {
+    QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
+                                     "Error parsing vector similarity query: query vector %s",
+                                     reason);
+    return false;
+  }
+  return true;
+}
+
 QueryIterator *NewVectorIterator(QueryEvalCtx *q, VectorQuery *vq, QueryIterator *child_it) {
   RedisSearchCtx *ctx = q->sctx;
   // FieldSpec* captured back then could no longer be trusted.
   RS_ASSERT(vq->fieldIndex < ctx->spec->numFields);
   FieldSpec *fieldSpec = ctx->spec->fields + vq->fieldIndex;
+  // Validate before opening the index: it does not exist until a first vector is indexed, and
+  // whether the query errors must not depend on the data.
+  if (!validateQueryVector(q->status, fieldSpec, vq)) {
+    return NULL;
+  }
   VecSimIndex *vecsim = openVectorIndex(ctx->redisCtx, fieldSpec, DONT_CREATE_INDEX);
   if (!vecsim) {
     return NULL;
@@ -962,6 +1052,32 @@ bool VecSim_CallTieredIndexesGC(WeakRef spRef) {
   IndexSpec_Unlock(sctx.spec);
   StrongRef_Release(strong);
   return true;
+}
+
+void VectorField_GetShape(const FieldSpec *vectorField, VecSimType *type, size_t *dim,
+                          VecSimMetric *metric) {
+  RS_ASSERT(FIELD_IS(vectorField, INDEXFLD_T_VECTOR))
+  const VecSimParams *params = &vectorField->vectorOpts.vecSimParams;
+  if (params->algo == VecSimAlgo_TIERED) {
+    params = params->algoParams.tieredParams.primaryIndexParams;
+  }
+  switch (params->algo) {
+    case VecSimAlgo_BF:
+      *type = params->algoParams.bfParams.type;
+      *dim = params->algoParams.bfParams.dim;
+      break;
+    case VecSimAlgo_HNSWLIB:
+      *type = params->algoParams.hnswParams.type;
+      *dim = params->algoParams.hnswParams.dim;
+      break;
+    case VecSimAlgo_SVS:
+      *type = params->algoParams.svsParams.type;
+      *dim = params->algoParams.svsParams.dim;
+      break;
+    default:
+      RS_ABORT_ALWAYS("Unknown algorithm in vector index");
+  }
+  *metric = getVecSimMetricFromVectorField(vectorField);
 }
 
 VecSimMetric getVecSimMetricFromVectorField(const FieldSpec *vectorField) {

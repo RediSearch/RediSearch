@@ -16,6 +16,21 @@
 
 bool VectorIndex_GetBlobSize(size_t dim, VecSimType type, size_t *size, QueryError *status);
 
+#define VECTOR_NON_FINITE_REASON "contains a NaN or infinite value"
+#define VECTOR_ZERO_COSINE_REASON "is a zero vector, which has no direction under COSINE"
+
+/**
+ * Check that one vector blob of `dim` elements of `type` gives meaningful distances.
+ *
+ * A vector with a NaN or infinite element, or a zero vector under COSINE, has a NaN distance
+ * to every other vector, which leaves it with no position in the index.
+ *
+ * Returns NULL when the vector is valid, otherwise the reason it is not, phrased to follow
+ * "vector".
+ */
+const char *VectorIndex_InvalidBlobReason(const void *blob, size_t dim, VecSimType type,
+                                          VecSimMetric metric);
+
 #define VECSIM_TYPE_BFLOAT16 "BFLOAT16"
 #define VECSIM_TYPE_FLOAT16 "FLOAT16"
 #define VECSIM_TYPE_FLOAT32 "FLOAT32"
@@ -213,6 +228,10 @@ bool VecSim_IsLeanVecCompressionType(VecSimSvsQuantBits quantBits);
 bool isLVQSupported();
 
 VecSimMetric getVecSimMetricFromVectorField(const FieldSpec *vectorField);
+
+/** Read the element type, dimension and metric of a vector field. */
+void VectorField_GetShape(const FieldSpec *vectorField, VecSimType *type, size_t *dim,
+                          VecSimMetric *metric);
 
 void VecSimParams_Cleanup(VecSimParams *params);
 

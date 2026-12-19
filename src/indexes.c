@@ -931,7 +931,14 @@ static bool updateHashVectorFields(IndexSpec *spec, RedisModuleCtx *ctx, RedisMo
     size_t vecLen = 0;
     const char *blob = v ? RedisModule_StringPtrLen(v, &vecLen) : NULL;
     VecSimIndex *vecsim = NULL;
+    VecSimType type;
+    size_t dim;
+    VecSimMetric metric;
+    VectorField_GetShape(fs, &type, &dim, &metric);
+    // An invalid vector falls back to the full update below, which rejects the document the
+    // same way it rejects a new one.
     if (!blob || vecLen != fs->vectorOpts.expBlobSize ||
+        VectorIndex_InvalidBlobReason(blob, dim, type, metric) ||
         !(vecsim = openVectorIndex(ctx, fs, CREATE_INDEX)) ||
         VecSimIndex_UpdateVectors(vecsim, docId, blob, 1) != VecSimUpdate_OK) {
       success = false;

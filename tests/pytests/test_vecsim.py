@@ -3194,3 +3194,177 @@ def test_knn_large_k_grows_reducer_heaps(env):
     env.assertEqual(n_values, sorted(n_values))
     # Not asserted: that these are the K nearest. With SORTBY on another field the coordinator ranks
     # the KNN heap by the sort key instead of the distance, which predates the heap growth.
+
+
+@skip(cluster=True)
+def testRejectNonFiniteVectorOnIndexing(env):
+    """A vector with a NaN or infinite element fails indexing for every float type and algorithm.
+
+    Such a vector has a NaN distance to everything, which corrupts KNN results
+    (GitHub #12933), so it is counted as an indexing failure instead.
+    """
+    conn = getConnectionByEnv(env)
+    for data_type in VECSIM_DATA_TYPES:
+        for algo in ['FLAT', 'HNSW']:
+            idx = f'idx_{data_type}_{algo}'
+            prefix = f'{data_type}_{algo}:'
+            env.expect('FT.CREATE', idx, 'PREFIX', '1', prefix, 'SCHEMA', 'v', 'VECTOR', algo, '6',
+                       'TYPE', data_type, 'DIM', '4', 'DISTANCE_METRIC', 'L2').ok()
+            conn.execute_command('HSET', f'{prefix}ok', 'v',
+                                 create_np_array_typed([1, 2, 3, 4], data_type).tobytes())
+            for bad in [np.nan, np.inf, -np.inf]:
+                conn.execute_command('HSET', f'{prefix}{bad}', 'v',
+                                     create_np_array_typed([1, bad, 3, 4], data_type).tobytes())
+            msg = (data_type, algo)
+            env.assertEqual(index_info(env, idx)['num_docs'], 1, message=msg)
+            env.assertEqual(index_errors(env, idx)['last indexing error'],
+                            'SEARCH_QUERY_BAD Could not add vector: vector contains a NaN or '
+                            'infinite value', message=msg)
+
+
+@skip(cluster=True)
+def testRejectZeroVectorUnderCosineOnIndexing(env):
+    """A zero vector fails indexing under COSINE, where it has no direction, but not under L2."""
+    conn = getConnectionByEnv(env)
+    for data_type in VECSIM_DATA_TYPES + ['INT8', 'UINT8']:
+        for metric, expected_docs in [('COSINE', 1), ('L2', 2)]:
+            idx = f'idx_{data_type}_{metric}'
+            prefix = f'{data_type}_{metric}:'
+            env.expect('FT.CREATE', idx, 'PREFIX', '1', prefix, 'SCHEMA', 'v', 'VECTOR', 'HNSW', '6',
+                       'TYPE', data_type, 'DIM', '4', 'DISTANCE_METRIC', metric).ok()
+            conn.execute_command('HSET', f'{prefix}ok', 'v',
+                                 create_np_array_typed([1, 2, 3, 4], data_type).tobytes())
+            conn.execute_command('HSET', f'{prefix}zero', 'v',
+                                 create_np_array_typed([0, 0, 0, 0], data_type).tobytes())
+            if data_type in VECSIM_DATA_TYPES:
+                # Negative zero is a zero too.
+                conn.execute_command('HSET', f'{prefix}negzero', 'v',
+                                     create_np_array_typed([-0.0, 0, -0.0, 0], data_type).tobytes())
+                expected_docs += metric == 'L2'
+            env.assertEqual(index_info(env, idx)['num_docs'], expected_docs, message=(data_type, metric))
+            if metric == 'COSINE':
+                env.assertEqual(index_errors(env, idx)['last indexing error'],
+                                'SEARCH_QUERY_BAD Could not add vector: vector is a zero vector, '
+                                'which has no '
+                                'direction under COSINE', message=data_type)
+
+
+def testRejectInvalidQueryVector(env):
+    """KNN, range and FT.HYBRID queries reject a query vector that gives every candidate a NaN
+    distance, for every element type, also before any vector is indexed."""
+    conn = getConnectionByEnv(env)
+    queries = [
+        ['FT.SEARCH', 'idx', '*=>[KNN 1 @v $B]'],
+        ['FT.SEARCH', 'idx', '@v:[VECTOR_RANGE 0.5 $B]'],
+        ['FT.HYBRID', 'idx', 'SEARCH', '*', 'VSIM', '@v', '$B'],
+    ]
+    for data_type in VECSIM_DATA_TYPES + ['INT8', 'UINT8']:
+        cases = [([0, 0, 0, 0], 'is a zero vector, which has no direction under COSINE')]
+        if data_type in VECSIM_DATA_TYPES:
+            cases += [([np.nan, 0, 0, 1], 'contains a NaN or infinite value'),
+                      ([np.inf, 0, 0, 1], 'contains a NaN or infinite value')]
+        env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'HNSW', '6',
+                   'TYPE', data_type, 'DIM', '4', 'DISTANCE_METRIC', 'COSINE').ok()
+        # First on the empty index, whose vector index does not exist yet, then with a document.
+        for has_doc in [False, True]:
+            if has_doc:
+                conn.execute_command('HSET', 'doc:1', 'v',
+                                     create_np_array_typed([1, 2, 3, 4], data_type).tobytes())
+            for vec, reason in cases:
+                blob = create_np_array_typed(vec, data_type).tobytes()
+                for query in queries:
+                    env.expect(*query, 'PARAMS', '2', 'B', blob).error() \
+                        .contains(f'query vector {reason}')
+        env.expect('FT.DROPINDEX', 'idx', 'DD').ok()
+
+
+def testZeroQueryVectorAcceptedWithoutCosine(env):
+    """A zero query vector has well-defined L2 and IP distances, so only COSINE rejects it."""
+    conn = getConnectionByEnv(env)
+    zero = np.zeros(4, dtype=np.float32).tobytes()
+    for metric in ['L2', 'IP']:
+        env.expect('FT.CREATE', f'idx_{metric}', 'PREFIX', '1', f'{metric}:', 'SCHEMA', 'v', 'VECTOR',
+                   'HNSW', '6', 'TYPE', 'FLOAT32', 'DIM', '4', 'DISTANCE_METRIC', metric).ok()
+        conn.execute_command('HSET', f'{metric}:1', 'v',
+                             np.array([1, 2, 3, 4], dtype=np.float32).tobytes())
+        res = env.cmd('FT.SEARCH', f'idx_{metric}', '*=>[KNN 1 @v $B]', 'PARAMS', '2', 'B', zero,
+                      'NOCONTENT')
+        env.assertEqual(res, [1, f'{metric}:1'], message=metric)
+
+
+@skip(cluster=True)
+def testRejectInvalidVectorOnUpdate(env):
+    """Overwriting a valid vector with an invalid one removes the document from the index.
+
+    An HSET that changes only vector fields takes a fast path that updates the vector in place
+    (OPTIMIZE_PARTIAL_UPDATE); it must reject the vector like a full re-index does, and in both
+    cases the whole document leaves the index, its other fields included.
+    """
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT', 'v', 'VECTOR', 'HNSW', '6',
+               'TYPE', 'FLOAT32', 'DIM', '4', 'DISTANCE_METRIC', 'COSINE').ok()
+    cases = [([1, np.nan, 3, 4], 'contains a NaN or infinite value'),
+             ([1, np.inf, 3, 4], 'contains a NaN or infinite value'),
+             ([0, 0, 0, 0], 'is a zero vector, which has no direction under COSINE')]
+    try:
+        for optimize in ['true', 'false']:
+            env.expect(config_cmd(), 'SET', 'OPTIMIZE_PARTIAL_UPDATE', optimize).ok()
+            for vec, reason in cases:
+                msg = (optimize, vec)
+                conn.execute_command('HSET', 'doc:1', 't', 'hello',
+                                     'v', np.array([1, 2, 3, 4], dtype=np.float32).tobytes())
+                env.assertEqual(env.cmd('FT.SEARCH', 'idx', 'hello', 'NOCONTENT'), [1, 'doc:1'],
+                                message=msg)
+                conn.execute_command('HSET', 'doc:1', 'v', np.array(vec, dtype=np.float32).tobytes())
+                env.assertEqual(index_info(env, 'idx')['num_docs'], 0, message=msg)
+                env.assertEqual(env.cmd('FT.SEARCH', 'idx', 'hello', 'NOCONTENT'), [0], message=msg)
+                env.assertEqual(index_errors(env, 'idx')['last indexing error'],
+                                f'SEARCH_QUERY_BAD Could not add vector: vector {reason}', message=msg)
+    finally:
+        env.expect(config_cmd(), 'SET', 'OPTIMIZE_PARTIAL_UPDATE', 'true').ok()
+
+
+@skip(cluster=True)
+def testRejectInvalidVectorOnBackgroundScanAndReload(env):
+    """Documents written before FT.CREATE, or reloaded from RDB, are checked the same way."""
+    conn = getConnectionByEnv(env)
+    conn.execute_command('HSET', 'doc:ok', 'v', np.array([1, 2, 3, 4], dtype=np.float32).tobytes())
+    conn.execute_command('HSET', 'doc:nan', 'v',
+                         np.array([1, np.nan, 3, 4], dtype=np.float32).tobytes())
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'HNSW', '6',
+               'TYPE', 'FLOAT32', 'DIM', '4', 'DISTANCE_METRIC', 'L2').ok()
+    for phase in ['scan', 'reload']:
+        if phase == 'reload':
+            env.dumpAndReload()
+        waitForIndex(env, 'idx')
+        env.assertEqual(index_info(env, 'idx')['num_docs'], 1, message=phase)
+        env.assertEqual(index_errors(env, 'idx')['last indexing error'],
+                        'SEARCH_QUERY_BAD Could not add vector: vector contains a NaN or '
+                        'infinite value', message=phase)
+
+
+@skip(cluster=True, no_json=True)
+def testRejectMultiValueJsonVectorWithInvalidElement(env):
+    """A multi-value JSON vector field is rejected when any of its vectors is invalid."""
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'SCHEMA', '$.v[*]', 'AS', 'v', 'VECTOR', 'HNSW',
+               '6', 'TYPE', 'FLOAT32', 'DIM', '2', 'DISTANCE_METRIC', 'L2').ok()
+    conn.execute_command('JSON.SET', 'doc:ok', '$', '{"v": [[1, 2], [3, 4]]}')
+    # 1e39 overflows FLOAT32 to infinity; only the last vector is invalid.
+    conn.execute_command('JSON.SET', 'doc:bad', '$', '{"v": [[1, 2], [3, 4], [5, 1e39]]}')
+    env.assertEqual(index_info(env, 'idx')['num_docs'], 1)
+    env.assertEqual(index_errors(env, 'idx')['last indexing error key'], 'doc:bad')
+
+
+@skip(cluster=True, no_json=True)
+def testRejectJsonVectorOverflowingFloat16(env):
+    """A JSON number too large for FLOAT16 becomes infinite after conversion and fails indexing."""
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'SCHEMA', '$.v', 'AS', 'v', 'VECTOR', 'HNSW', '6',
+               'TYPE', 'FLOAT16', 'DIM', '2', 'DISTANCE_METRIC', 'L2').ok()
+    conn.execute_command('JSON.SET', 'doc:ok', '$', '{"v": [1, 2]}')
+    conn.execute_command('JSON.SET', 'doc:big', '$', '{"v": [1, 100000]}')
+    env.assertEqual(index_info(env, 'idx')['num_docs'], 1)
+    env.assertEqual(index_errors(env, 'idx')['last indexing error'],
+                    'SEARCH_QUERY_BAD Could not add vector: vector contains a NaN or infinite '
+                    'value')

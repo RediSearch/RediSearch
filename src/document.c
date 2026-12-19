@@ -636,6 +636,19 @@ FIELD_PREPROCESSOR(vectorPreprocessor) {
                            fs->vectorOpts.expBlobSize);
     return -1;
   }
+  VecSimType type;
+  size_t dim;
+  VecSimMetric metric;
+  VectorField_GetShape(fs, &type, &dim, &metric);
+  const char *vec = fdata->vector;
+  for (size_t i = 0; i < fdata->numVec; i++, vec += fdata->vecLen) {
+    const char *reason = VectorIndex_InvalidBlobReason(vec, dim, type, metric);
+    if (reason) {
+      QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
+                                       "Could not add vector: vector %s", reason);
+      return -1;
+    }
+  }
   return 0;
 }
 
