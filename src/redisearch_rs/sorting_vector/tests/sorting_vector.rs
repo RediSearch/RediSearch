@@ -116,3 +116,39 @@ fn case_folding_aka_normalization() -> Result<(), IndexOutOfBounds> {
     assert_eq!(vec[0].as_str_bytes(), Some("strasse".as_bytes()));
     Ok(())
 }
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "icu_casemap causes errors under miri, see <https://github.com/unicode-org/icu4x/issues/6723>"
+)]
+fn fold_string_is_what_normalization_stores() -> Result<(), IndexOutOfBounds> {
+    let mut vec: RSSortingVector = RSSortingVector::new(1);
+    for str in ["Straße", "ÀÉÎ", "already lower", "MiXeD 123"] {
+        vec.try_insert_string_normalize(0, str)?;
+        assert_eq!(
+            vec[0].as_str_bytes(),
+            Some(sorting_vector::fold_string(str).as_bytes())
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "icu_casemap causes errors under miri, see <https://github.com/unicode-org/icu4x/issues/6723>"
+)]
+fn fold_sort_value_stops_at_first_nul() {
+    assert_eq!(
+        sorting_vector::fold_sort_value("Straße".as_bytes()),
+        Some("strasse".to_owned())
+    );
+    // Like the C string the indexing path folds: the invalid UTF-8 after the NUL is never read.
+    assert_eq!(
+        sorting_vector::fold_sort_value(b"A\0\xff"),
+        Some("a".to_owned())
+    );
+    assert_eq!(sorting_vector::fold_sort_value(b"\xffa"), None);
+    assert_eq!(sorting_vector::fold_sort_value(b""), Some(String::new()));
+}
