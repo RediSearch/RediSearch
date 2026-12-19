@@ -577,7 +577,8 @@ static int numericIndexer(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx, const Fie
     return indexNumericOnDiskBatch(aCtx, ctx, fs, fdata, fieldType, status);
   }
 
-  NumericRangeTree *rt = openNumericOrGeoIndex(ctx->spec, &ctx->spec->fields[fs->index], CREATE_INDEX);
+  FieldSpec *liveField = &ctx->spec->fields[fs->index];
+  NumericRangeTree *rt = openNumericOrGeoIndex(ctx->spec, liveField, CREATE_INDEX);
   if (!rt) {
     QueryError_SetError(status, QUERY_ERROR_CODE_GENERIC, "Could not open numeric index for indexing");
     return -1;
