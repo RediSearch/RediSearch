@@ -25,6 +25,7 @@ import {
   passed,
   progressMark,
   addFindings,
+  amendmentsComment,
   runReport,
   replaceFindings,
   stopReason,
@@ -319,4 +320,24 @@ test('the run record counts assessments and findings, and ends in the retrospect
   };
   assert.match(run(), /- Mistake: Ported the parser twice\. Cost: 3 claims\. Prevention/);
   assert.match(run(), /- Improve checks: p Proposal: q/);
+});
+
+test('the amendments comment leaves out only the diffs that do not fit, and names them', () => {
+  const amendment = (reason: string, size: number) => ({
+    ...{ reason, parts: ['b'], fields: { b: ['body'] } },
+    diff: `+${'d'.repeat(size)}`,
+  });
+  const comment = amendmentsComment(
+    [amendment('Small, oldest', 100), amendment('Huge', 5000), amendment('Small, newest', 100)],
+    2000,
+  );
+  assert.ok(comment.length <= 2000);
+  assert.match(comment, /- Small, newest \(b: body\)[\s\S]*- Small, oldest \(b: body\)/);
+  assert.match(comment, /_Left out to fit the comment limit:_\n\n- Huge\n$/);
+  assert.doesNotMatch(comment, /d{5000}/);
+  // Reasons too long to name all of are cut too.
+  const long = Array.from({ length: 5 }, (_, i) => amendment(`${i} ${'r'.repeat(900)}`, 5000));
+  const cut = amendmentsComment(long, 2000);
+  assert.equal(cut.length, 2000);
+  assert.match(cut, /_Cut to fit the comment limit\._\n$/);
 });

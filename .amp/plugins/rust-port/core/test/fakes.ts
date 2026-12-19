@@ -43,6 +43,8 @@ export function fakeForge() {
   const remotes: Parameters<Forge['checkRemote']>[0][] = [];
   /** Each PR's head and merge, as the forge reports them; a PR not listed is at its publication. */
   const pulls = new Map<number, { head: string; merged?: string }>();
+  /** Each conversation comment's PR and current text, by ID. */
+  const comments = new Map<number, { pr: number; body: string }>();
   const forge: Forge = {
     checkRemote: async (o) => (remotes.push(o), []),
     async publish(o) {
@@ -56,8 +58,14 @@ export function fakeForge() {
       pulls.get(number) ?? { head: published.findLast((p) => p.number === number)!.candidate },
     replyToComment: async () => 1,
     resolveThread: async () => {},
+    bodyLimit: Infinity,
+    async comment(pr, body, existing) {
+      const id = existing ?? 1000 + comments.size;
+      comments.set(id, { pr, body });
+      return { id, url: `https://forge/pull/${pr}#issuecomment-${id}` };
+    },
   };
-  return { forge, published, linked, feedback, remotes, pulls };
+  return { forge, published, linked, feedback, remotes, pulls, comments };
 }
 
 /** Two stages, `a` and `b`, each needing a test check, reviewed by one reviewer. */

@@ -101,7 +101,9 @@ and changed-part diff. A claim under an unreviewed plan is refused. Each
 Evidence is an append-only assessment history. A claim reuses the latest assessment matching its
 stage, candidate, base and the hash of the header plus every stage up to that one. Amending a part
 invalidates it and every later admission, preserving earlier evidence and reviewer threads. Every
-PR records the reason and diff. Everything left to do is a finding; the worker closes
+PR lists each amendment's reason and changed fields; one plugin comment on it holds the full diffs
+of those that changed its stage, newest first. A body or comment over the forge's limit is cut
+to fit rather than refused. Everything left to do is a finding; the worker closes
 reviewer findings and comments, and failed checks and CI close themselves. A no-change of a
 confirmed reviewer finding goes to the reviewer that raised it; if that reviewer rejects it or
 cannot be asked, the finding blocks until an operator runs **rust-port: Settle a disputed
