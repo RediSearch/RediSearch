@@ -275,13 +275,15 @@ jobs:
           PERFORMANCE_RTS_AUTH: ${{ secrets.PERFORMANCE_RTS_AUTH }}
         # --architectures enables the multi-arch PR comment layout from
         # redisbench-admin 0.12.25+: one H2 section per arch covering
-        # branch-over-branch, plus a cross-arch delta section on the PR
-        # commit (x86_64 -> aarch64). Each matrix entry's compare call
-        # queries ALL arches from RTS; modules without aarch64 data (e.g.
-        # early in a run, before aarch64 jobs complete) render a warning
-        # block instead of an empty table, and the cross-arch section
-        # auto-suppresses. The last-to-finish upsert wins -- same behavior
-        # as today, but with the richer multi-arch body.
+        # branch-over-branch. Each matrix entry's compare call queries ALL
+        # arches from RTS; an arch without data yet (e.g. before the aarch64
+        # jobs complete) renders a warning block instead of an empty table.
+        # The last-to-finish upsert wins.
+        #
+        # --no-cross-arch drops the x86_64 -> aarch64 delta on the PR commit:
+        # it measures the hardware gap, not the change, and its large deltas
+        # were listed under "Performance Regressions" and read as caused by
+        # the PR.
         #
         # The baseline branch is decided by the caller (benchmark-trigger.yml):
         # normally the PR base branch, or master when the 'bench:vs-master'
@@ -309,6 +311,7 @@ jobs:
                 --comparison-branch "$COMPARISON_BRANCH" \
                 --baseline-branch "$BASELINE_BRANCH" \
                 --architectures x86_64,aarch64 \
+                --no-cross-arch \
                 --auto-approve \
                 --pull-request "$PULL_REQUEST" \
                 --redistimeseries_host "$PERFORMANCE_RTS_HOST" \
