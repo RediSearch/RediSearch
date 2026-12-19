@@ -121,6 +121,7 @@ configPair_t __configPairs[] = {
   {"OPTIMIZE_PARTIAL_UPDATE",         "search-optimize-partial-update"},
   {"BM25STD_TANH_FACTOR",             "search-bm25std-tanh-factor"},
   {"_BG_INDEX_OOM_PAUSE_TIME",         "search-_bg-index-oom-pause-time"},
+  {"_QUERY_OOM_HEADROOM_PCT",          "search-_query-oom-headroom-pct"},
   {"INDEXER_YIELD_EVERY_OPS",         "search-indexer-yield-every-ops"},
   {"BG_INDEX_SLEEP_DURATION_US",      "search-bg-index-sleep-duration-us"},
   {"ON_OOM",                          "search-on-oom"},
@@ -905,6 +906,24 @@ CONFIG_SETTER(setBgOOMpauseTimeForRetry) {
 CONFIG_GETTER(getBgOOMpauseTimeForRetry) {
   sds ss = sdsempty();
   return sdscatprintf(ss, "%u", config->bgIndexingOomPauseTimeBeforeRetry);
+}
+
+CONFIG_SETTER(setQueryOomHeadroomPct) {
+  uint32_t pct;
+  int acrc = AC_GetU32(ac, &pct, AC_F_GE0);
+  CHECK_RETURN_PARSE_ERROR(acrc);
+  if (pct > MAX_QUERY_OOM_HEADROOM_PCT) {
+    QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_LIMIT,
+      "_QUERY_OOM_HEADROOM_PCT must be between 0 and %d inclusive", MAX_QUERY_OOM_HEADROOM_PCT);
+    return REDISMODULE_ERR;
+  }
+  config->queryOomHeadroomPct = pct;
+  return REDISMODULE_OK;
+}
+
+CONFIG_GETTER(getQueryOomHeadroomPct) {
+  sds ss = sdsempty();
+  return sdscatprintf(ss, "%u", config->queryOomHeadroomPct);
 }
 
 /************************************ DEPRECATION CANDIDATES *************************************/
@@ -1984,6 +2003,12 @@ RSConfigOptions RSGlobalConfigOptions = {
                         "The default value is 5 seconds in Redis Enterprise, 0 in Redis OS.",
             .setValue = setBgOOMpauseTimeForRetry,
             .getValue = getBgOOMpauseTimeForRetry},
+        {.name = "_QUERY_OOM_HEADROOM_PCT",
+         .helpText = "Percent above a full memory limit at which queries are stopped for OOM. "
+                     "Evicting shards and a full Flex RAM tier sit slightly above the limit while healthy. "
+                     "The default is 50, the maximum 1000.",
+         .setValue = setQueryOomHeadroomPct,
+         .getValue = getQueryOomHeadroomPct},
         {.name = "INDEXER_YIELD_EVERY_OPS",
          .helpText = "The number of operations to perform before yielding to Redis during indexing while loading",
          .setValue = setIndexerYieldEveryOps,
@@ -2621,6 +2646,15 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
       REDISMODULE_CONFIG_DEFAULT | REDISMODULE_CONFIG_UNPREFIXED, 0,
       UINT32_MAX, get_uint_numeric_config, set_uint_numeric_config, NULL,
       (void *)&(RSGlobalConfig.bgIndexingOomPauseTimeBeforeRetry)
+    )
+  )
+
+  RM_TRY(
+    RedisModule_RegisterNumericConfig(
+      ctx, "search-_query-oom-headroom-pct", DEFAULT_QUERY_OOM_HEADROOM_PCT,
+      REDISMODULE_CONFIG_DEFAULT | REDISMODULE_CONFIG_UNPREFIXED, 0,
+      MAX_QUERY_OOM_HEADROOM_PCT, get_uint_numeric_config, set_uint_numeric_config, NULL,
+      (void *)&(RSGlobalConfig.queryOomHeadroomPct)
     )
   )
 

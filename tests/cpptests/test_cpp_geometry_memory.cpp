@@ -75,7 +75,7 @@ TEST_P(GeometryMemoryTest, NoPressureYieldsEveryMatch) {
 
 // 10 matches are far below the read interval, so only the read at buffer growth can see this.
 TEST_P(GeometryMemoryTest, PressureAtBufferGrowthYieldsNoIdsAndRequestsTheStop) {
-  QueryMemory_SetForcedRatio(1.0f);
+  QueryMemory_SetForcedRatio(2.0f);
   EXPECT_EQ(withinCount(), 0u);
   EXPECT_TRUE(QueryRequestLimits_IsMemoryStopped(&limits));
 }

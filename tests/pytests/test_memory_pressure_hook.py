@@ -73,10 +73,10 @@ def _forced_ratio_drives_entry_guard(env):
 
     try:
         allShards_change_oom_policy(env, 'fail')
-        memory_pressure(env, 'RATIO', '0.99')
+        memory_pressure(env, 'RATIO', '1.49')
         env.assertEqual(env.cmd(*search), found)
 
-        memory_pressure(env, 'RATIO', '1')
+        memory_pressure(env, 'RATIO', '1.5')
         env.expect(*search).error().contains(OOM_QUERY_ERROR)
         env.expect(*aggregate).error().contains(OOM_QUERY_ERROR)
 

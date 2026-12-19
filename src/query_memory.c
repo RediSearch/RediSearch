@@ -70,6 +70,10 @@ static bool isPressureAtThisCall(void) {
   return atomic_fetch_add_explicit(&checkpointCalls, 1, memory_order_relaxed) + 1 == at;
 }
 
+bool QueryMemory_RatioIsOom(float ratio) {
+  return ratio >= REDIS_MEMORY_OOM_RATIO + (float)RSGlobalConfig.queryOomHeadroomPct / 100.0f;
+}
+
 static float readRatio(void) {
   const float forced = QueryMemory_GetForcedRatio();
   return forced >= 0 ? forced : RedisMemory_GetUsedMemoryRatioEstimate();
@@ -84,7 +88,7 @@ static bool oomPolicyIsIgnore(void) {
 
 // The memory read of a checkpoint: requests the memory stop under pressure.
 static bool memoryStops(QueryRequestLimits *limits, bool forcedPressure) {
-  if (oomPolicyIsIgnore() || !(forcedPressure || readRatio() >= REDIS_MEMORY_OOM_RATIO)) {
+  if (oomPolicyIsIgnore() || !(forcedPressure || QueryMemory_RatioIsOom(readRatio()))) {
     return false;
   }
   if (limits) {

@@ -45,6 +45,8 @@ class QueryMemoryTest : public ::testing::Test {
   void SetUp() override {
     previousApi_ = RedisModule_GetUsedMemoryRatioEstimate;
     previousPolicy_ = RSGlobalConfig.requestConfigParams.oomPolicy;
+    // The tests below trip at a ratio of 1.0; headroom has its own tests.
+    RSGlobalConfig.queryOomHeadroomPct = 0;
     RedisModule_GetUsedMemoryRatioEstimate = FakeGetUsedMemoryRatioEstimate;
     RSGlobalConfig.requestConfigParams.oomPolicy = OomPolicy_Return;
     fakeRatio = 0;
@@ -57,6 +59,7 @@ class QueryMemoryTest : public ::testing::Test {
   void TearDown() override {
     RedisModule_GetUsedMemoryRatioEstimate = previousApi_;
     RSGlobalConfig.requestConfigParams.oomPolicy = previousPolicy_;
+    RSGlobalConfig.queryOomHeadroomPct = DEFAULT_QUERY_OOM_HEADROOM_PCT;
     QueryMemory_ResetFakePressure();
   }
 
@@ -89,6 +92,13 @@ TEST_F(QueryMemoryTest, EntryGuardReadsTheRamEstimate) {
 
   isFlex = previousFlex;
   RedisModule_GetUsedMemoryRatio = previousRatio;
+}
+
+TEST_F(QueryMemoryTest, RatioIsOomIncludesHeadroom) {
+  EXPECT_TRUE(QueryMemory_RatioIsOom(1.0f));
+  RSGlobalConfig.queryOomHeadroomPct = DEFAULT_QUERY_OOM_HEADROOM_PCT;
+  EXPECT_FALSE(QueryMemory_RatioIsOom(1.49f));
+  EXPECT_TRUE(QueryMemory_RatioIsOom(1.5f));
 }
 
 TEST_F(QueryMemoryTest, ReadsMemoryOncePerInterval) {

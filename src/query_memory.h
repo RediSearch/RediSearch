@@ -79,6 +79,12 @@ static inline bool QueryMemory_Checkpoint(QueryRequestLimits *limits) {
   return QueryMemory_ReadAndReset(limits, false);
 }
 
+/**
+ * Whether `ratio` is out of memory: REDIS_MEMORY_OOM_RATIO plus the `search-_query-oom-headroom-pct`
+ * headroom. Healthy evicting and Flex shards sit at or slightly above a ratio of 1.0.
+ */
+bool QueryMemory_RatioIsOom(float ratio);
+
 /** QueryMemory_Checkpoint as a linked symbol, for callers that cannot inline it (Rust). */
 bool QueryMemory_CheckpointExtern(QueryRequestLimits *limits);
 

@@ -238,10 +238,10 @@ static inline bool checkEnterpriseACL(RedisModuleCtx *ctx, IndexSpec *sp) {
 static inline bool estimateOOM(void) {
   const float forcedRatio = QueryMemory_GetForcedRatio();
   if (forcedRatio >= 0) {
-    return forcedRatio >= REDIS_MEMORY_OOM_RATIO;
+    return QueryMemory_RatioIsOom(forcedRatio);
   }
   // Queries build their results in RAM, and this is the ratio the in-query checkpoints read.
-  return RedisMemory_GetUsedMemoryRatioEstimate() >= REDIS_MEMORY_OOM_RATIO;
+  return QueryMemory_RatioIsOom(RedisMemory_GetUsedMemoryRatioEstimate());
 }
 
 // OOM guardrail for queries function
