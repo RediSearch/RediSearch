@@ -13,7 +13,7 @@ use rlookup::RLookupRow;
 use rqe_core::DocId;
 use std::ptr::NonNull;
 
-use document_metadata::{DocumentMetadata, OwnedDocumentMetadata};
+use document_metadata::OwnedDocumentMetadata;
 
 #[bitflags]
 #[repr(u8)]
@@ -184,12 +184,12 @@ impl<'index> SearchResult<'index> {
         self._score_explain = score_explain;
     }
 
-    /// Returns an immutable reference to the [`DocumentMetadata`] associated with this search result.
-    pub fn document_metadata(&self) -> Option<&DocumentMetadata> {
-        self._document_metadata.as_deref()
+    /// Returns the metadata handle retained by this search result.
+    pub const fn document_metadata(&self) -> Option<&OwnedDocumentMetadata> {
+        self._document_metadata.as_ref()
     }
 
-    /// Sets the [`DocumentMetadata`] associated with this search result.
+    /// Sets the metadata handle retained by this search result.
     pub fn set_document_metadata(&mut self, document_metadata: Option<OwnedDocumentMetadata>) {
         self._document_metadata = document_metadata;
     }

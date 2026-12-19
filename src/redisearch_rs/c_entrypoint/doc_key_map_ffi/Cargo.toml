@@ -9,7 +9,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-ahash.workspace = true
-hashbrown.workspace = true
+doc_table.workspace = true
 rqe_core.workspace = true
 workspace_hack.workspace = true

@@ -1,0 +1,30 @@
+[package]
+name = "doc_table_bencher"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[[bench]]
+name = "doc_table"
+harness = false
+
+[lints]
+workspace = true
+
+[build-dependencies]
+build_utils.workspace = true
+
+[dependencies]
+criterion.workspace = true
+doc_table.workspace = true
+document.workspace = true
+document_metadata.workspace = true
+ffi.workspace = true
+redis-module.workspace = true
+redis_mock.workspace = true
+redisearch_rs = { path = "../c_entrypoint/redisearch_rs", features = ["mock_allocator"] }
+workspace_hack.workspace = true

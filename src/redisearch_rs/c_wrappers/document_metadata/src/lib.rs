@@ -7,90 +7,89 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
+mod table_record;
+
+pub use table_record::{
+    NewRecord, OwnedByteOffsets, RecordEdit, RecordFlags, RecordHeader, RecordView,
+};
+
 use redis_module::RedisString;
+use sorting_vector::RSSortingVector;
 use std::{
-    fmt::{self, Debug},
+    marker::PhantomData,
     mem::offset_of,
-    ops::Deref,
     ptr::NonNull,
     sync::atomic::{AtomicU16, Ordering, fence},
 };
 
-/// A safe view over a borrowed [`ffi::RSDocumentMetadata`].
-///
-/// Always accessed through a reference (`&DocumentMetadata`); the lifetime of
-/// that reference tracks the validity of the underlying C struct. Holds no
-/// refcount of its own — see [`OwnedDocumentMetadata`] for the refcounted
-/// handle that owns a strong reference.
-#[repr(transparent)]
-pub struct DocumentMetadata(ffi::RSDocumentMetadata);
+/// A read-only view of a metadata record pinned by its caller's lock.
+#[derive(Clone, Copy, Debug)]
+pub struct DocumentMetadata<'record> {
+    /// A full record or a lean record ending before the payload pointer.
+    pointer: *const ffi::RSDocumentMetadata,
+    /// Keeps projected borrows within the caller's read scope.
+    lifetime: PhantomData<&'record ()>,
+}
 
-impl DocumentMetadata {
+impl<'record> DocumentMetadata<'record> {
     /// Borrow a [`DocumentMetadata`] from a raw pointer.
     ///
     /// # Safety
     ///
-    /// 1. `ptr` must be a [valid], non-null, properly aligned pointer to an
-    ///    [`ffi::RSDocumentMetadata`] that is properly initialized (including
-    ///    its subfields — `keyPtr` is a valid SDS, `sortVector` is initialized).
-    /// 2. The pointee must remain [valid] and must not be mutated for the
-    ///    entire lifetime `'a`.
+    /// 1. `ptr` must be non-null, aligned and [valid] for reads of the initialized
+    ///    metadata prefix through `sortVector`. The key must be a live SDS.
+    /// 2. The record, key, sorting vector and document type must stay [valid] for
+    ///    `'record`; the key, vector and type fields must not change in that scope.
     ///
     /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
-    pub unsafe fn from_ptr<'a>(ptr: *const ffi::RSDocumentMetadata) -> &'a Self {
+    pub unsafe fn from_ptr(ptr: *const ffi::RSDocumentMetadata) -> Self {
         debug_assert!(!ptr.is_null(), "DocumentMetadata ptr must be non-null");
         debug_assert!(ptr.is_aligned(), "DocumentMetadata ptr must be aligned");
 
-        // SAFETY: caller upholds (1) and (2); `repr(transparent)` makes the
-        // layout of `DocumentMetadata` identical to `ffi::RSDocumentMetadata`.
-        unsafe { &*ptr.cast::<DocumentMetadata>() }
+        Self {
+            pointer: ptr,
+            lifetime: PhantomData,
+        }
     }
 
-    /// Build a [`RedisString`] referencing the document's key (an SDS owned by C).
+    /// Copy the document's binary key into a [`RedisString`].
     pub fn key_name(&self, ctx: Option<NonNull<redis_module::RedisModuleCtx>>) -> RedisString {
-        // SAFETY: caller of `from_ptr` promised `keyPtr` is a valid SDS.
-        let key_name_len = unsafe { ffi::sdslen_rust(self.0.keyPtr) };
+        // SAFETY: (1, 2) The caller pins the initialized key field even on a lean record.
+        let key_field = unsafe { &raw const (*self.pointer).keyPtr };
+        // SAFETY: (1, 2) The key field is aligned, initialized and read-only for the borrow.
+        let key = unsafe { key_field.read() };
+        // SAFETY: (1, 2) The caller pins the live SDS throughout the call.
+        let key_name_len = unsafe { ffi::sdslen_rust(key) };
 
-        // SAFETY: caller of `from_ptr` promised `keyPtr` is a valid SDS that
-        // outlives this `DocumentMetadata` borrow.
-        unsafe { RedisString::from_raw_parts(ctx.map(|c| c.cast()), self.0.keyPtr, key_name_len) }
+        // SAFETY: (1, 2) The caller pins the initialized SDS bytes for the copy.
+        unsafe { RedisString::from_raw_parts(ctx.map(|c| c.cast()), key, key_name_len) }
     }
-}
 
-impl Deref for DocumentMetadata {
-    type Target = ffi::RSDocumentMetadata;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
+    /// The document's source format.
+    pub fn type_(&self) -> document::DocumentType {
+        // SAFETY: (1, 2) The type bitfield is initialized and stable under the caller's lock.
+        unsafe { ffi::RSDocumentMetadata::type__raw(self.pointer) }
     }
-}
 
-impl Debug for DocumentMetadata {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DocumentMetadata")
-            .field("id", &self.0.id)
-            .field("type", &self.0.type_())
-            .finish_non_exhaustive()
+    /// The vector of cached sort values, including the empty vector if none were indexed.
+    pub const fn sorting_vector(&self) -> &'record RSSortingVector {
+        // SAFETY: (1, 2) The initialized vector is in the common prefix.
+        let field = unsafe { &raw const (*self.pointer).sortVector };
+        // SAFETY: (1, 2) The caller pins the vector for `'record`; the adapter
+        // checks the layout shared by the C field and the Rust wrapper.
+        unsafe { field.cast::<RSSortingVector>().as_ref() }.expect("inline sorting vector")
     }
 }
 
 /// Reference counted handle to a [`ffi::RSDocumentMetadata`].
 ///
 /// Owns one strong reference: cloning bumps the refcount, dropping returns it
-/// (calling `DMD_Free` if the count reaches zero). Borrow access goes through
-/// the [`Deref`] target [`DocumentMetadata`].
+/// (calling `DMD_Free` if the count reaches zero). A strong reference pins the
+/// allocation, but the spec lock is needed to borrow editable fields.
 #[derive(Debug)]
 #[repr(transparent)]
 pub struct OwnedDocumentMetadata(
-    /// Raw pointer to an [`ffi::RSDocumentMetadata`].
-    ///
-    /// # Safety
-    ///
-    /// The caller needs to promise - when constructing this type - that the pointer
-    /// is a [valid] pointer to a [`ffi::RSDocumentMetadata`] that **stays** valid for the
-    /// entire lifetime of this struct.
-    ///
-    /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+    /// Lean or full allocation pinned by this handle's strong reference.
     NonNull<ffi::RSDocumentMetadata>,
 );
 
@@ -99,16 +98,24 @@ impl OwnedDocumentMetadata {
     ///
     /// # Safety
     ///
-    /// `ptr` must be a [valid] pointer to an [`ffi::RSDocumentMetadata`] and must
-    /// **stay** valid for the entire lifetime of the returned [`OwnedDocumentMetadata`].
-    /// Ownership of one refcount must be transferred to this wrapper — i.e.
-    /// the caller must have already incremented the refcount on its behalf.
+    /// 1. `ptr` must be aligned and [valid] for the initialized lean or full record,
+    ///    with the document ID immutable and the refcount accessed only atomically.
+    /// 2. The caller transfers one strong reference to a record that `DMD_Free`
+    ///    can release. The refcount must keep the record [valid] until its last release.
     ///
     /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
     pub unsafe fn from_raw(ptr: NonNull<ffi::RSDocumentMetadata>) -> Self {
         debug_assert!(ptr.is_aligned());
 
         Self(ptr)
+    }
+
+    /// The immutable internal ID, readable without the spec lock.
+    pub fn id(&self) -> u64 {
+        // SAFETY: (1, 2) The strong reference pins the immutable ID in the initialized prefix.
+        let id = unsafe { &raw const (*self.0.as_ptr()).id };
+        // SAFETY: (1, 2) The live field is initialized and aligned, and no writer can change it.
+        unsafe { id.read() }
     }
 
     #[inline]
@@ -122,17 +129,6 @@ impl OwnedDocumentMetadata {
                 .cast::<u16>()
                 .as_ptr()
         }
-    }
-}
-
-impl Deref for OwnedDocumentMetadata {
-    type Target = DocumentMetadata;
-
-    fn deref(&self) -> &Self::Target {
-        // SAFETY: The caller of `from_raw` promised the pointer is a valid,
-        // properly initialized `RSDocumentMetadata` that outlives `self`.
-        // Borrow lifetime is tied to `&self`, which keeps the refcount alive.
-        unsafe { DocumentMetadata::from_ptr(self.0.as_ptr()) }
     }
 }
 
