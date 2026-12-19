@@ -9,5 +9,7 @@
 
 mod aggregate;
 mod collect_loaded_terms;
+mod matched_terms;
 mod offset_iter;
+mod scoring_distance;
 mod to_owned;
