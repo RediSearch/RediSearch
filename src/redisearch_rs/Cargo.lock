@@ -457,19 +457,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cndict_loader_ffi"
-version = "0.0.1"
-dependencies = [
- "build_utils",
- "cndict_loader_ffi",
- "ffi",
- "friso",
- "redis_mock",
- "redisearch_rs",
- "workspace_hack",
-]
-
-[[package]]
 name = "console"
 version = "0.16.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2490,7 +2477,6 @@ version = "0.0.1"
 dependencies = [
  "buffer",
  "byte_offsets_ffi",
- "cndict_loader_ffi",
  "deleted_docs_ffi",
  "doc_key_map_ffi",
  "fnv_ffi",
@@ -2885,7 +2871,6 @@ version = "0.0.1"
 dependencies = [
  "build_utils",
  "byte_offsets_ffi",
- "cndict_loader_ffi",
  "criterion",
  "deleted_docs_ffi",
  "doc_key_map_ffi",
@@ -3810,7 +3795,6 @@ version = "0.0.1"
 dependencies = [
  "build_utils",
  "criterion",
- "ffi",
  "friso",
  "redis_mock",
  "redisearch_rs",
@@ -3825,6 +3809,7 @@ dependencies = [
  "build_utils",
  "cheadergen",
  "ffi",
+ "friso",
  "global_config",
  "language_ffi",
  "libc",
@@ -3835,6 +3820,7 @@ dependencies = [
  "stopwords",
  "stopwords_ffi",
  "tokenize",
+ "tokenize_cn",
  "tokenize_ffi",
  "workspace_hack",
 ]

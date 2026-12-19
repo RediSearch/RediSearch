@@ -14,7 +14,6 @@
 // which cascades through most of the archive.
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
 extern crate byte_offsets_ffi as _;
-extern crate cndict_loader_ffi as _;
 extern crate deleted_docs_ffi as _;
 extern crate doc_key_map_ffi as _;
 extern crate fnv_ffi as _;

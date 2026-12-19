@@ -118,6 +118,15 @@ def testMixedEscapes(env):
     env.assertEqual('doc3', r[1])
 
 @skip(cluster=True)
+def testNormalizedChineseEscapedSeparator(env):
+    """Match an escaped separator after full-width letters shrink on normalization."""
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'LANGUAGE', 'chinese',
+               'SCHEMA', 'txt', 'TEXT').ok()
+    conn = getConnectionByEnv(env)
+    conn.execute_command('HSET', 'fullwidth', 'txt', 'ＡＢ\\-x')
+    env.expect('FT.SEARCH', 'idx', 'ab\\-x', 'NOCONTENT').equal([1, 'fullwidth'])
+
+@skip(cluster=True)
 def testEscapedSeparatorsAtEnd(env):
     """Return an accumulated term even when only ignored punctuation follows it."""
     env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'LANGUAGE', 'chinese',

@@ -178,7 +178,7 @@ fn unicode_growth_transfers_only_the_expanded_allocation() {
 #[cfg(not(miri))]
 static CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-// Only the C backend tests install system allocator callbacks.
+// Tests that call native dependencies install system allocator callbacks.
 #[cfg(not(miri))]
 fn init_c_allocator() {
     static INSTALL: std::sync::Once = std::sync::Once::new();
@@ -194,6 +194,106 @@ fn init_c_allocator() {
     });
 }
 
+// Friso executes C code that Miri cannot interpret.
+#[cfg(not(miri))]
+#[test]
+fn chinese_callbacks_preserve_caller_owned_token_storage() {
+    init_c_allocator();
+    let _config = CONFIG_LOCK.lock().unwrap();
+    let mut text = b"  HeLLo\\ world\0".to_vec();
+    let start = text.as_mut_ptr();
+    let mut phonetics = *b"AB\0";
+    let phonetics_ptr = phonetics.as_mut_ptr().cast();
+    let mut output = MaybeUninit::<Token>::uninit();
+    let token = output.as_mut_ptr();
+    // SAFETY: NewChineseQueryTokenizer rule 1: allocator callbacks are installed and the test
+    // archive supplies the default configuration. RSTokenizer rules 1–5: the owner is
+    // exclusive, the terminated document and output are live, aligned and disjoint, and
+    // Chinese callbacks do not use phonetics even when requested. Rule 6: read borrowed
+    // bytes before the next callback; Free consumes the owner after the document drops.
+    unsafe {
+        let owner = NewChineseQueryTokenizer();
+        (&raw mut (*token).phoneticsPrimary).write(phonetics_ptr);
+        ((*owner).Start.unwrap())(owner, start.cast(), text.len() - 1, TOKENIZE_PHONETICS);
+        (*owner).ctx.lastOffset = 9;
+        assert_eq!(((*owner).Next.unwrap())(owner, token), 10);
+        assert_eq!((*token).pos, 10);
+        assert_eq!((*token).raw, start.add(2).cast());
+        assert_eq!((*token).rawLen, 12);
+        assert_eq!(
+            slice::from_raw_parts((*token).tok.cast::<u8>(), (*token).tokLen as usize),
+            b"hello world"
+        );
+        assert_eq!(
+            (*token).flags,
+            TokenFlags::CopyRaw as u32 | TokenFlags::CopyStem as u32
+        );
+        assert!((*token).stem.is_null());
+        assert_eq!((*token).stemLen, 0);
+        assert!((*token).allocatedTok.is_null());
+        assert_eq!((*token).phoneticsPrimary, phonetics_ptr);
+        assert_eq!(phonetics, *b"AB\0");
+        assert_eq!(((*owner).Next.unwrap())(owner, token), 0);
+        drop(text);
+        ((*owner).Free.unwrap())(owner);
+    }
+    ChineseTokenizer_ReleaseQueryEngine();
+}
+
+// Friso executes C code that Miri cannot interpret.
+#[cfg(not(miri))]
+#[test]
+fn chinese_reset_preserves_the_current_document_cursor() {
+    init_c_allocator();
+    let _config = CONFIG_LOCK.lock().unwrap();
+    let mut text = b"hello,world\0".to_vec();
+    let mut output = MaybeUninit::<Token>::uninit();
+    let token = output.as_mut_ptr();
+    // SAFETY: The initialized allocator, live NUL-terminated document, exclusive owner, and
+    // disjoint writable output satisfy NewChineseQueryTokenizer and RSTokenizer rules 1–5. Each
+    // token is read before reuse; Free consumes the owner before the document is dropped.
+    unsafe {
+        let owner = NewChineseQueryTokenizer();
+        ((*owner).Start.unwrap())(owner, text.as_mut_ptr().cast(), text.len() - 1, 0);
+        assert_eq!(((*owner).Next.unwrap())(owner, token), 1);
+        assert_eq!(
+            slice::from_raw_parts((*token).tok.cast::<u8>(), (*token).tokLen as usize),
+            b"hello"
+        );
+        ((*owner).Reset.unwrap())(owner, ptr::null_mut(), ptr::null_mut(), 0);
+        assert_eq!(((*owner).Next.unwrap())(owner, token), 1);
+        assert_eq!(
+            slice::from_raw_parts((*token).tok.cast::<u8>(), (*token).tokLen as usize),
+            b"world"
+        );
+        assert_eq!((*token).pos, 1);
+        ((*owner).Free.unwrap())(owner);
+    }
+    ChineseTokenizer_ReleaseQueryEngine();
+}
+
+// Query expansion calls native Friso, which Miri cannot interpret.
+#[cfg(not(miri))]
+#[test]
+fn query_tokenizers_can_be_freed_between_searches_and_released_at_shutdown() {
+    init_c_allocator();
+    let _config = CONFIG_LOCK.lock().unwrap();
+    let mut text = *b"hello\0";
+    for _ in 0..2 {
+        let mut output = MaybeUninit::<Token>::uninit();
+        // SAFETY: NewChineseQueryTokenizer rule 1: allocators and default config are initialized.
+        // RSTokenizer rules 1–6: the tokenizer is exclusive, text is writable and terminated,
+        // output is disjoint and aligned, and borrowed token bytes are not used after Free.
+        unsafe {
+            let owner = NewChineseQueryTokenizer();
+            ((*owner).Start.unwrap())(owner, text.as_mut_ptr().cast(), text.len() - 1, 0);
+            assert_eq!(((*owner).Next.unwrap())(owner, output.as_mut_ptr()), 1);
+            ((*owner).Free.unwrap())(owner);
+        }
+    }
+    ChineseTokenizer_ReleaseQueryEngine();
+}
+
 // The tokenizer pool executes C code that Miri cannot interpret.
 #[cfg(not(miri))]
 #[test]
@@ -204,6 +304,7 @@ fn pool_release_drops_stopwords_and_reuse_resets_filtering_and_positions() {
         fn mempool_free_global();
     }
     init_c_allocator();
+    let _config = CONFIG_LOCK.lock().unwrap();
     // SAFETY: 1 of Arc::from_raw: owned transfers the original Arc allocation's sole strong
     // reference, reconstructed once with its original type and allocator.
     let first = unsafe {
@@ -246,7 +347,8 @@ fn pool_release_drops_stopwords_and_reuse_resets_filtering_and_positions() {
         }
         assert_eq!(Arc::strong_count(words), 1);
     }
-    for _ in 0..2 {
+    let mut previous_chinese = ptr::null_mut();
+    for iteration in 0..2 {
         // SAFETY: GetTokenizer 1, 2 and Tokenizer_Release 1: only this test accesses the pools,
         // allocator callbacks are installed, and resources are null. RSTokenizer rules 1–5:
         // pooled owners are exclusive; Vec and MaybeUninit are aligned, disjoint and live;
@@ -256,6 +358,12 @@ fn pool_release_drops_stopwords_and_reuse_resets_filtering_and_positions() {
         unsafe {
             let simple = GetTokenizer(RSLanguage::English, ptr::null_mut(), ptr::null_mut());
             let chinese = GetTokenizer(RSLanguage::Chinese, ptr::null_mut(), ptr::null_mut());
+            if iteration == 1 {
+                assert_eq!(chinese, previous_chinese);
+                let mut output = MaybeUninit::<Token>::uninit();
+                assert_eq!(((*chinese).Next.unwrap())(chinese, output.as_mut_ptr()), 0);
+            }
+            previous_chinese = chinese;
             for (owner, copy_raw) in [(chinese, true), (simple, false)] {
                 let mut text = b"hello\0".to_vec();
                 let mut output = MaybeUninit::<Token>::uninit();

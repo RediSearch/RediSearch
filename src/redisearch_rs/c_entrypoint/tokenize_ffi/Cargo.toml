@@ -18,12 +18,14 @@ unittest = []
 [dependencies]
 cheadergen.workspace = true
 ffi.workspace = true
+friso.workspace = true
 global_config.workspace = true
 language_ffi = { path = "../language_ffi" }
 redis-module.workspace = true
 stemmer_ffi = { path = "../stemmer_ffi" }
 stopwords_ffi = { path = "../stopwords_ffi" }
 tokenize.workspace = true
+tokenize_cn.workspace = true
 workspace_hack.workspace = true
 
 [build-dependencies]

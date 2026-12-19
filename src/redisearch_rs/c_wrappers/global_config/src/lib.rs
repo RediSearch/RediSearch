@@ -30,7 +30,7 @@
 //! and Rust side to load them atomically.
 
 use std::{
-    ffi::{c_char, c_int},
+    ffi::{CStr, c_char, c_int},
     ptr::NonNull,
 };
 
@@ -100,4 +100,20 @@ pub fn default_scorer() -> Option<NonNull<c_char>> {
     // SAFETY: see this module's *Safety of these reads*. Only the pointer is read here;
     // the string it points at is not.
     NonNull::new(unsafe { ffi::RSGlobalConfig.defaultScorer }.cast_mut())
+}
+
+/// The optional path to the Chinese dictionary configuration (`FRISOINI`).
+/// This setting is immutable after module initialization, so the string remains live.
+#[inline]
+pub fn friso_ini() -> Option<&'static CStr> {
+    // SAFETY: The configuration is immutable after initialization. Its optional pointer
+    // refers to a NUL-terminated allocation retained for the module's lifetime.
+    let path = unsafe { ffi::RSGlobalConfig.frisoIni };
+    if path.is_null() {
+        None
+    } else {
+        // SAFETY: The immutable setting retains this NUL-terminated allocation for the
+        // module's lifetime, including every borrower of this reference.
+        Some(unsafe { CStr::from_ptr(path) })
+    }
 }

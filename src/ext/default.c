@@ -21,7 +21,6 @@
 #include "snowball/include/libstemmer.h"
 #include "default.h"
 #include "tokenize.h"
-#include "tokenize_cn.h"
 #include "rmutil/vector.h"
 #include "stemmer.h"
 #include "phonetic_manager.h"
@@ -563,7 +562,7 @@ static void expandCn(RSQueryExpanderCtx *ctx, RSToken *token) {
     dd->isCn = 1;
   }
   if (!dd->data.cn.tokenizer) {
-    tokenizer = dd->data.cn.tokenizer = NewChineseTokenizer(NULL, NULL, 0);
+    tokenizer = dd->data.cn.tokenizer = NewChineseQueryTokenizer();
     dd->data.cn.tokList = NewVector(char *, 4);
   }
 
