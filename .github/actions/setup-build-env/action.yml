@@ -31,7 +31,7 @@ inputs:
     required: false
     default: "false"
   san:
-    description: "Sanitizer ('' or 'address'). Gates the LLVM steps and is forwarded to build-redis."
+    description: "Sanitizer ('', 'address' or 'thread'). Gates the LLVM steps and is forwarded to build-redis."
     required: false
     default: ""
 
@@ -101,7 +101,7 @@ inputs:
 
   # --- LLVM for sanitizer ------------------------------------------------------
   sanitizer-setup:
-    description: "'true' to enable the LLVM install + configure steps (they additionally require san == 'address')."
+    description: "'true' to enable the LLVM install + configure steps (they additionally require san == 'address' or 'thread')."
     required: false
     default: "false"
   llvm-full-config:
@@ -213,7 +213,7 @@ runs:
         command: .install/test_deps/install_python_deps.sh $INSTALL_MODE
 
     - name: Install LLVM for sanitizer
-      if: ${{ inputs.sanitizer-setup == 'true' && inputs.san == 'address' && inputs.image-built != 'true' }}
+      if: ${{ inputs.sanitizer-setup == 'true' && (inputs.san == 'address' || inputs.san == 'thread') && inputs.image-built != 'true' }}
       env:
         INSTALL_MODE: ${{ inputs.install-mode }}
       uses: redislabsdev/redisearch-ci-common/.github/actions/retry-command@v1
@@ -222,7 +222,7 @@ runs:
         working_directory: .install
 
     - name: Configure LLVM for sanitizer
-      if: ${{ inputs.sanitizer-setup == 'true' && inputs.san == 'address' }}
+      if: ${{ inputs.sanitizer-setup == 'true' && (inputs.san == 'address' || inputs.san == 'thread') }}
       shell: bash -l -eo pipefail {0}
       env:
         LLVM_FULL_CONFIG: ${{ inputs.llvm-full-config }}
