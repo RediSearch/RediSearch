@@ -238,7 +238,8 @@ Public types, used by the later PRs:
   iterators the UNION opens. A `TimeoutChecker` (the `timeout` crate's trait, which query
   iterators already use) is checked on every child the walk considers, entered or not, so the
   query timeout bounds the work of a query that leaves a level open and matches little. Past
-  either one, the walk fails rather than returning a truncated, wrong result.
+  either one, the walk fails rather than returning a truncated, wrong result. A COMPOUND group passes no
+  terminal bound, so for it only the timeout applies.
 - **`num_terminals`**: a running count of terminals, so `FT.INFO` reads it without a walk. It
   changes in exactly two places: +1 when an insert creates a path, −1 when GC (fifth PR) removes
   one.
@@ -411,8 +412,8 @@ routing level, plus a constraint on the terminal:
 | Inner clause | Constraint |
 |---|---|
 | `@color:{red}`, `@color:{red\|blue}` | `TagIn([red, blue])` |
-| `-@color:{red}` | `TagNotIn([red])` |
-| `@color:{re*}` | `TagPrefix("re")` (TrieMap prefix walk, bounded as in step 3; unlike `MAXPREFIXEXPANSIONS` it fails instead of truncating) |
+| `-@color:{red}` | `TagNotIn([red])`: an element holding a color other than red. An element with no `color` was never indexed (§3, "Ingest path"), so it matches neither `@color:{red}` nor its negation, as `NOT` does on a SQL `NULL` |
+| `@color:{re*}` | `TagPrefix("re")`. A prefix shorter than `MINPREFIX` matches nothing, as on a TAG field. On a routing level it is a TrieMap prefix walk, bounded by the request timeout (step 3). On a tag terminal each matching value opens a reader; at most `MAXPREFIXEXPANSIONS` of them per prefix and branch, across the terminals reached, with the same warning as a TAG field |
 | no clause on the level | `Any` |
 | `@price:[lo hi]` (terminal NUMERIC), several ranges ANDed | terminal range `[lo, hi]` (intersected) |
 | `@price` absent | terminal range `[-inf, +inf]` |
@@ -421,8 +422,10 @@ An `|` across sub-fields inside the group (`@color:{red} | @size:{M}`) becomes *
 normal form**: each branch is its own conjunction, planned separately, and the branches are UNIONed.
 A group expands to at most 16 alternatives across sub-fields; `{red|blue|green}` on one
 sub-field counts once. Past it, the query fails with
-`COMPOUND group: the group expands to more than 16 alternatives`. A clause on something that
-isn't a sub-field of the group is a parse error.
+`COMPOUND group: the group expands to more than 16 alternatives`. A clause with a single branch
+extends every conjunction in place, so planning a long AND is linear in its clauses; only a clause
+with several branches copies the conjunctions, and the bound allows few of those. A clause on
+something that isn't a sub-field of the group is a parse error.
 
 ### Step 2: walk the tree to collect terminals
 
@@ -583,17 +586,56 @@ There is no feature gate, so PRs 3 to 5 land together, with no release branch cu
      `FT.ALTER`, corrupt RDB payloads and query safety.
    - Deferred: COMPOUND fields are not counted in `INFO MODULES` field statistics yet.
 4. **Read side: parser, planner and eval**:
-   - The `COMPOUND_MODIFIER` token, sub-field lookup scoped to the group, and `QN_COMPOUND`. A
-     group on a non-COMPOUND field must keep today's text meaning.
-   - Opening iterators on terminals: `NumericIteratorVariant::from_tree` on a numeric terminal's
-     tree, `TagIndex::open_reader` on a tag terminal, both needing `sctx` and the COMPOUND field's
-     index. Revalidation after GC must also detect a terminal freed by GC (see the follow-ups
-     below).
-   - `query_eval/src/nodes/compound.rs`: normalisation into `Constraint`s, DNF and its
-     16-alternative bound, the walk's bounds and the request timeout, the UNION of terminal
-     iterators, estimates, explain and profile output.
-   - Python correctness tests against a brute-force evaluator on random documents, for every
-     shape in the §5 table, standalone and in cluster.
+   - Parsing (DIALECT 2 and up). The lexer emits `COMPOUND_MODIFIER` for `@name` only when the
+     text goes on with `:(` and `name` is a COMPOUND field, so `@items:{red}` keeps the type error
+     of any non-TAG field and `@title:(…)` on a TEXT field is unchanged. The coordinator parses
+     queries that mention KNN without a spec; there a group is recognised because it names a
+     field inside its parentheses, which a text group never does. `compound_open ::=
+     COMPOUND_MODIFIER COLON LP` opens the sub-field scope on `QueryParseCtx` when it reduces,
+     before the first inner field name does; `expr ::= compound_open expr RP` closes it and
+     builds `QN_COMPOUND`. Inside the group a field name resolves only against the group's
+     sub-fields ("Unknown sub-field"), and the TAG and NUMERIC rules check the sub-field's type.
+     A group inside a group is rejected, and so is any clause a group does not support (text,
+     fuzzy, lexicographic ranges, `ISMISSING`, `~`, ...), naming the group rather than a field
+     type.
+   - AST. `QN_COMPOUND { fieldIndex, filters }` has the inner expression as its only child. Its
+     `QN_TAG` and `QN_NUMERIC` leaves carry the COMPOUND field's index, so every C pass that
+     indexes `spec->fields` reads a valid field, plus a `subField`, its position in the order
+     listed, read only under `QN_COMPOUND`. `FT.EXPLAIN` prints `@items.color`. Query expansion
+     and the SORTBY optimizer do not enter a group.
+   - Planning (`compound_field_index::query`). The inner expression becomes an `Expr` over
+     per-level `Clause`s, the level being the sub-field's position; NOTs are pushed down (a
+     negated range becomes the two ranges outside it) and ANDs distributed over ORs, bounded at
+     16 alternatives. Clauses on one level are merged, value lists first, then prefixes, then
+     negations, so the plan or the error does not depend on how the query orders them, with value
+     sets kept sorted so a merge is linear in their sizes: tag sets intersect, negations add up,
+     ranges intersect, prefixes narrow; a branch that can match nothing is dropped. A negated
+     prefix, or a prefix and a negation on one level, has no constraint and is rejected. A
+     property test checks that an element matches the expression exactly when it matches one of
+     the planned branches.
+   - Eval (`query_eval/src/nodes/compound.rs`). Each branch walks the routing levels with
+     `collect_terminals`, sharing the request timeout across branches, with no cap on terminals
+     or posting lists. The timeout is read every 100 nodes entered. The walk runs before any
+     document is read, so past the timeout the query answers as for any timeout before the first
+     read: an error under `FAIL`, otherwise no results with a timeout warning. The whole iterator
+     tree is replaced by an empty one, since a tree built in part could answer a NOT with
+     documents that do not match. A numeric terminal opens `NumericIteratorVariant::from_tree`
+     with a filter the `QN_COMPOUND` node owns, so it lives as long as the AST; a tag terminal
+     opens `TagIndex::open_reader` per value, listing the terminal's values for `Any`, `TagNotIn`
+     and prefixes. The group is their UNION, which `FT.PROFILE` shows as a `UNION` of query type
+     `COMPOUND`; its estimate is the union's.
+   - Terminals own their tree or tag index through the pointer `Box::into_raw` returned, and hand
+     it out (`Terminal::numeric_ptr`, `Terminal::tag_ptr`), as the numeric `RangeSource` and the
+     tag `TrieLookup` require. Iterators revalidate as on top-level fields: a tag reader
+     re-finds its value, and a numeric reader aborts when its tree changes shape, ending a
+     cursor's results early exactly as on a top-level NUMERIC field. Terminals are only freed
+     with the field until GC (5).
+   - Tests: flow tests, standalone and in cluster, for every shape in the §5 table, tag
+     terminals, `KEY` sub-fields, case folding, PARAMS, composition with top-level fields, KNN, a
+     cursor read across writes, updates and deletes, `FT.EXPLAIN`, `FT.PROFILE` and errors, plus
+     150 random groups against a brute-force evaluator on 60 random documents; Rust tests of the
+     planner (with a property test) and of the evaluator.
+   - Deferred: benchmarks; `terminals_visited` and `levels_fixed` in `FT.PROFILE`.
 5. **GC**: the compound scanner, fork-GC deltas keyed by path, and removing each emptied
    terminal by its path. Tests for update and delete churn followed by GC, checking that terminal
    and memory counts drop.
@@ -606,8 +648,8 @@ There is no feature gate, so PRs 3 to 5 land together, with no release branch cu
 |---|---|
 | An insert under a tag level does three trie lookups (find, insert, find). Add an entry-style API to `TrieMap`, or route an element with one trie walk per level | After the stack, where ingest cost is measured |
 | Float compression is fixed when a `CompoundFieldIndex` is created, from `TerminalKind`. A top-level NUMERIC field reads the global setting when its tree is first created. Decide whether COMPOUND follows the field rule (read the setting per new terminal) or the index rule (fix it at `FT.CREATE`) | Write side (3) |
-| Reading tag terminals is the first production use of the Rust `TagIndex` reader and iterator, `open_reader` and `TrieLookup`. Budget test coverage for it | Read side (4) |
-| A suspended query holds iterators on terminals, and GC can free a whole terminal while it is suspended, a use-after-free. Revalidation must detect it, for example with a revision counter on the compound index that GC bumps when it drops a terminal, checked before an iterator touches its terminal | Read side (4), with GC (5) bumping the counter |
+| Reading tag terminals is the first production use of the Rust `TagIndex` reader and iterator, `open_reader` and `TrieLookup`. Covered by the read side's tag-terminal flow tests; unit tests of a suspended tag terminal reader still to add | GC (5), with revalidation |
+| A suspended query holds iterators on terminals, and GC can free a whole terminal while it is suspended, a use-after-free. Until GC (5) nothing frees a terminal before its field. GC must make revalidation detect it, for example with a revision counter on the compound index that GC bumps when it drops a terminal, checked before an iterator touches its terminal | GC (5) |
 | Whether to support a second numeric attribute (§2, "Numeric attributes: only the terminal"): an adaptive numeric routing level or a filter attribute | Driven by workloads with two numeric attributes |
-| Only postings are reported (in `inverted_sz_mb`); the routing layer's tries and the terminals' own overhead are not in `FT.INFO` or the index memory total yet | Read side (4), with `FT.PROFILE` and memory reporting |
+| Only postings are reported (in `inverted_sz_mb`); the routing layer's tries and the terminals' own overhead are not in `FT.INFO` or the index memory total yet | After the stack, with memory reporting |
 | `CompoundFieldIndex::num_records` must be decremented when GC removes postings | GC (5) |
