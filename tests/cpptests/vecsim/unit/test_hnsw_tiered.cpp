@@ -8204,6 +8204,11 @@ TEST_F(HNSWNumericSlotTest, NumericSlotsFollowBufferedAndCompactedLabels) {
     filter.second = {7, 1, 2, false, true};
     scan(SIZE_MAX, {labels[2]});
     scan(labels[1], {});
+    filter.isUnion = true;
+    filter.second = {7, 3, 3, true, true};
+    scan(SIZE_MAX, {labels[1], labels[2], labels[3]});
+    filter.isUnion = false;
+    filter.second = {7, 1, 2, false, true};
     VecSim_SetStopCallbackFunction([](void *) { return 1; });
     auto *stopped = VecSimIndex_HNSWFilteredKnn(index, query, 4, &filter, SIZE_MAX, nullptr);
     VecSim_SetStopCallbackFunction([](void *) { return 0; });

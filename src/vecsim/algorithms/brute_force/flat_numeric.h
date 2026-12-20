@@ -11,6 +11,7 @@
 #include "vecsim/containers/data_blocks_container.h"
 #include "vecsim/vec_sim.h"
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <limits>
@@ -119,21 +120,35 @@ public:
             return lower && upper;
         }
 
-        // An exact intersection visits every slot. Read consecutive doubles in
-        // small runs so neither column needs a block lookup per candidate.
-        // The caller never requests a run that crosses a block boundary.
-        void intersect(size_t start, size_t count, bool *hits) const {
+        // Read adjacent values from one block at a time for the inline cases.
+        // The caller limits the run to the remainder of the current block.
+        void matchRun(size_t start, size_t count, bool *hits) const {
+            auto load = [](const char *base, size_t j) {
+                double value;
+                std::memcpy(&value, base + j * sizeof(value), sizeof(value));
+                return value;
+            };
             const char *a = first->getElement(start);
-            const char *b = second->getElement(start);
             const auto boundsA = filter->first;
+            if (!second) {
+                for (size_t j = 0; j < count; ++j) {
+                    hits[j] = inRange(boundsA, load(a, j));
+                }
+                return;
+            }
+            const char *b = second->getElement(start);
             const auto boundsB = filter->second;
-            for (size_t j = 0; j < count; ++j) {
-                double x, y;
-                std::memcpy(&x, a + j * sizeof(x), sizeof(x));
-                std::memcpy(&y, b + j * sizeof(y), sizeof(y));
-                const bool left = inRange(boundsA, x);
-                const bool right = inRange(boundsB, y);
-                hits[j] = left && right;
+            auto combine = [&](auto op) {
+                for (size_t j = 0; j < count; ++j) {
+                    const bool left = inRange(boundsA, load(a, j));
+                    const bool right = inRange(boundsB, load(b, j));
+                    hits[j] = op(left, right);
+                }
+            };
+            if (filter->isUnion) {
+                combine(std::logical_or<bool>{});
+            } else {
+                combine(std::logical_and<bool>{});
             }
         }
 

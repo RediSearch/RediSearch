@@ -352,13 +352,13 @@ public:
             }
             offer(label, back->calcDistanceForQuery(back->getDataByInternalId(i), processed.get()));
         };
-        if (graph.second && !filter.isUnion &&
-            graph.first->blockSize() == graph.second->blockSize()) {
+        if (graph.first &&
+            (!graph.second || graph.first->blockSize() == graph.second->blockSize())) {
             const auto width = graph.first->blockSize();
             bool hits[64];
             for (size_t i = 0; i < m;) {
                 const auto count = std::min({std::size(hits), m - i, width - i % width});
-                graph.intersect(i, count, hits);
+                graph.matchRun(i, count, hits);
                 for (size_t j = 0; j < count; ++j) {
                     if (VECSIM_STOP(stopCtx)) {
                         return stop();

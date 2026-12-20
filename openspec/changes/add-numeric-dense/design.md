@@ -47,7 +47,7 @@ For BATCHES, check the predicate while the buffer or graph still knows the physi
 
 A rejected node can still be a useful neighbor. It participates in navigation, candidate queues, tier merging and the ordinary batch budget. Only after choosing the original batch does VecSim remove rejected results and decode the retained IDs. Progress counts the whole batch even if zero hits survive. This prevents the filter from changing graph reachability, policy decisions or EF. The usual visibility checks still run on returned IDs. A full batch can be returned unfiltered if a column loses coverage.
 
-For an exact intersection of two ranges, the graph scan reads up to 64 consecutive slots from both columns within the current storage block. It keeps the decisions in a temporary stack buffer and checks cancellation before consuming each slot. All other filters and the write buffer use single-slot checks.
+For exact scans with one range or a pair joined by AND or OR, the graph scan reads up to 64 consecutive slots per column within the current storage block. It keeps the decisions in a temporary stack buffer and checks cancellation before consuming each slot. All other filters and the write buffer use single-slot checks.
 
 The full-width fallback resolves groups of up to 64 IDs via the existing label maps. An iterator can retain the main graph guard across batches. This fallback only tries the frontend guard without waiting, then acquires the label and graph data guards. If any slot cannot be read, retry the original group through postings.
 
