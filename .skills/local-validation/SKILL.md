@@ -30,8 +30,8 @@ Scope by `git diff --name-only $(git merge-base origin/master HEAD)`, following
 | `tests/cpptests/` | Spellcheck + C/C++ unit |
 | Anything else | Everything |
 
-"Everything" is spellcheck → lint → C/C++ unit → Rust unit → flow standalone →
-flow coordinator. If `.github/` changed, also run `zizmor` on it.
+"Everything" is spellcheck → lint → build → C/C++ unit → VecSim unit → Rust unit
+→ flow standalone → flow coordinator. If `.github/` changed, also run `zizmor` on it.
 
 ## Setup
 
@@ -54,7 +54,7 @@ Add Redis at the ref CI tests against, which is the `pinned-ref` default in
 
 ```bash
 docker build --build-arg BASE_IMAGE=ubuntu:latest -t redisearch-validate-base .
-REDIS_REF=$(sed -n 's/^ *default: *\([0-9a-f]\{40\}\) *$/\1/p' .github/workflows/task-get-redis-tag.yml)
+REDIS_REF=$(awk '/pinned-ref:/{f=1} f && /default:/{print $2; exit}' .github/workflows/task-get-redis-tag.yml | tr -d "'\"")
 docker run --name redisearch-validate-base -e REDIS_REF="$REDIS_REF" redisearch-validate-base bash -lc '
 set -eo pipefail
 git init -q /opt/redis
@@ -105,13 +105,15 @@ After a reboot, `docker start` the container.
 | Suite | `<command>` |
 |---|---|
 | Spellcheck | `codespell --config .codespell/.codespellrc $(git diff --name-only --diff-filter=d "$(git merge-base origin/master HEAD)")` |
-| Lint, x86_64 | `make lint && git diff --exit-code && make license-check && make fmt CHECK=1` |
+| Lint, x86_64 | `make lint && git diff --exit-code && make license-check && make fmt CHECK=1 && python3 scripts/check_links.py . --local-only` |
 | Lint, arm64 | the same, with `make lint` replaced as shown below |
 | Lint, when `Cargo.toml` or `Cargo.lock` is in the diff | the advisory, licence and workspace-hack steps of `.github/workflows/task-lint.yml` |
-| C/C++ unit | `./build.sh RUN_UNIT_TESTS ENABLE_ASSERT=1` |
-| Rust unit | `./build.sh RUN_RUST_TESTS ENABLE_ASSERT=1` |
-| Flow, standalone | `./build.sh RUN_PYTEST ENABLE_ASSERT=1 QUICK=1 REDIS_STANDALONE=1` |
-| Flow, coordinator | `./build.sh RUN_PYTEST ENABLE_ASSERT=1 QUICK=1 REDIS_STANDALONE=0` |
+| Build | `ENABLE_ASSERT=1 make build TESTS=1` |
+| C/C++ unit | `ENABLE_ASSERT=1 make unit-tests` |
+| VecSim unit | `make vecsim-tests` |
+| Rust unit | `ENABLE_ASSERT=1 make rust-tests` |
+| Flow, standalone | `ENABLE_ASSERT=1 REQUIRE_MEMORY_API=1 REDIS_STANDALONE=1 make pytest QUICK=1` |
+| Flow, coordinator | `ENABLE_ASSERT=1 REQUIRE_MEMORY_API=1 REDIS_STANDALONE=0 make pytest QUICK=1` |
 | Flow, selected files | either flow command plus `TEST="test_a test_b"` |
 
 On arm64 (Apple Silicon), plain `make lint` fails on code the diff never
@@ -149,15 +151,16 @@ Expensive Commands* in [AGENTS.md](../../AGENTS.md).
   `RedisJSON module built and is available at <path>`; export that as
   `REJSON_PATH` afterwards. One worktree's module serves the others.
 - **While fixing a failure, rerun only that test**
-  (`TEST="test_file:test_name"`, `rstest --gtest_filter=...`, `cargo nextest run
-  -p <crate> <test>`), then the whole suite once at the end.
+  (`TEST="test_file:test_name"` on a flow command, `make rust-tests
+  TEST=<test name>`, `rstest --gtest_filter=...`), then the whole suite once at
+  the end.
 - **Worktrees validating at the same time share the cores.** Set `PARALLEL` so
   the flow suites together stay near the core count.
 - Docker Desktop: give the VM most of the host's cores and 16 GB or more.
 
 For planning: on a 14-core Apple Silicon host the per-machine step took about
-8 minutes and a first full run about 25, of which lint 4, C/C++ unit with the
-build 4, Rust unit 4, standalone flow 3 and coordinator flow 8.
+6 minutes and a first full run about 45, of which lint 8, build 8, VecSim unit
+5, Rust unit 8, standalone flow 5 and coordinator flow 13.
 
 ## When a suite fails
 
@@ -191,6 +194,7 @@ Commit `<sha>` · `ubuntu:latest` · `<arch>` · Redis `<ref>`
 | Spellcheck | pass |
 | Lint | pass |
 | C/C++ unit | `<n>` passed |
+| VecSim unit | `<n>` passed |
 | Rust unit | `<n>` passed |
 | Flow, standalone | `<n>` passed, `<n>` skipped |
 | Flow, coordinator | `<n>` passed, `<n>` skipped |
