@@ -27,7 +27,7 @@ inline unsigned turboQuantBits(VecSimQuantType type) {
 }
 
 // The codec owns the stored-vector and prepared-query layouts. Stored vectors and prepared queries
-// are identical for FP32 and FP64 input; only the input width differs.
+// share one layout whether the input is FP32 or FP64.
 template <typename DataType>
     requires std::same_as<DataType, float> || std::same_as<DataType, double>
 class TurboQuantPreprocessor : public PreprocessorInterface {

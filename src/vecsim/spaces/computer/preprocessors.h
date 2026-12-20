@@ -265,8 +265,7 @@ static inline T from_fp32(float x) {
     }
 }
 
-// Element types the tiered mean training accepts: FP32/FP16 for SQ8 and TurboQuant, plus FP64
-// for TurboQuant only (the factory rejects FP64 SQ8).
+// Element types the tiered mean training accepts: FP32/FP16 for SQ8, FP32/FP64 for TurboQuant.
 template <typename T>
 concept TrainingInput = QuantInput<T> || std::same_as<T, double>;
 

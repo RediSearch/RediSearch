@@ -54,7 +54,6 @@ static inline bool IsQuantizationSupported(const TieredIndexParams *params) {
     }
 
     if constexpr (std::is_same_v<DataType, double> && std::is_same_v<DistType, double>) {
-        // FP64 SQ8 stays unsupported in RAM.
         return isTurboQuant(hnsw_params.quantType);
     } else if constexpr (!QuantInput<DataType> || !std::is_same_v<DistType, float>) {
         return false;

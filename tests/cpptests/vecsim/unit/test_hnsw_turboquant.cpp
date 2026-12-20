@@ -57,6 +57,9 @@ protected:
             throw std::runtime_error("Expected a TurboQuant index");
         return *codec;
     }
+    static size_t scaleOffset(const TurboQuant &codec) {
+        return codec.storedFieldOffset(TurboQuant::SCALE);
+    }
     template <typename DataType>
     static void runTieredTrainingSequence(unsigned bits, VecSimWriteMode mode, VecSimMetric metric,
                                           std::vector<float> &fitted);
@@ -320,8 +323,7 @@ TEST_P(TurboQuantTest, Fp64HugeFiniteInputEncodesWithAFiniteScale) {
     huge[3] = -1e300;
     std::vector<unsigned char> stored(codec->storageBytes());
     codec->encode<double>(huge.data(), stored.data()); // must not trip the debug assert
-    // The scale is the first FP64 field, right after the packed codes.
-    const double scale = unalignedDouble(stored.data(), (dim * GetParam() + 7) / 8);
+    const double scale = unalignedDouble(stored.data(), scaleOffset(*codec));
     EXPECT_TRUE(std::isfinite(scale));
     EXPECT_GT(scale, 0);
 }
@@ -555,6 +557,7 @@ TEST_P(TurboQuantTest, Fp64IndexMatchesFp32IndexOnTheSameValues) {
     IndexOwner index64(VecSimIndex_New(&params64), VecSimIndex_Free);
     ASSERT_NE(index32, nullptr);
     ASSERT_NE(index64, nullptr);
+    EXPECT_GE(VecSimIndex_EstimateInitialSize(&params64), index64->getAllocationSize());
     for (size_t i = 0; i < rows; ++i) {
         const auto row = gaussianVector(dim, 500 + i);
         const std::vector<double> wide(row.begin(), row.end());
@@ -584,6 +587,12 @@ TEST_P(TurboQuantTest, Fp64IndexMatchesFp32IndexOnTheSameValues) {
     EXPECT_EQ(VecSimIndex_EstimateElementSize(&params32),
               VecSimIndex_EstimateElementSize(&params64));
     EXPECT_NE(VecSimIndex_EstimateInitialSize(&params64), SIZE_MAX);
+
+    auto *hnsw64 = dynamic_cast<HNSWIndex<double, double> *>(index64.get());
+    ASSERT_NE(hnsw64, nullptr);
+    const auto filename = ::testing::TempDir() + "vecsim_tq64_" + std::to_string(GetParam());
+    EXPECT_THROW(hnsw64->saveIndex(filename), std::runtime_error);
+    std::remove(filename.c_str());
 }
 
 TEST_P(TurboQuantTest, Fp64CosineRequiresNormalizedInputOptIn) {
@@ -823,6 +832,41 @@ TEST_P(TurboQuantTest, TrainingMeanOutsideFp32RangeIsClamped) {
         EXPECT_EQ(value, FLT_MAX);
     for (size_t i = 4; i < 8; ++i)
         EXPECT_EQ(VecSimIndex_AddVector(base, huge.data(), i), 1);
+    while (!pool.jobQ.empty())
+        pool.thread_iteration();
+    EXPECT_EQ(backend->indexSize(), 8);
+}
+
+TEST_P(TurboQuantTest, TrainingMeanNanCoordinateBecomesZero) {
+    WriteModeGuard mode_guard;
+    VecSim_SetWriteMode(VecSim_WriteInPlace);
+    TestPool pool;
+    constexpr size_t dim = 64;
+    auto hp = parameters(GetParam(), dim);
+    hp.type = VecSimType_FLOAT64;
+    auto primary = CreateParams(hp);
+    auto *base = newTiered(pool, primary, 4);
+    ASSERT_NE(base, nullptr);
+    auto *backend = backendOf<double, double>(base);
+    constexpr double inf = std::numeric_limits<double>::infinity();
+    // Coordinate 0 sums +inf and -inf to NaN; coordinate 1 stays below -FLT_MAX.
+    for (size_t i = 0; i < 4; ++i) {
+        std::vector<double> row(dim, 0.5);
+        row[0] = i % 2 == 0 ? inf : -inf;
+        row[1] = -1e300;
+        EXPECT_EQ(VecSimIndex_AddVector(base, row.data(), i), 1);
+    }
+    while (!pool.jobQ.empty())
+        pool.thread_iteration();
+    ASSERT_EQ(backend->indexSize(), 4);
+    const auto mean = codecOf<double, double>(backend).biasMean();
+    EXPECT_EQ(mean[0], 0.0f);
+    EXPECT_EQ(mean[1], -FLT_MAX);
+    EXPECT_EQ(mean[2], 0.5f);
+    for (size_t i = 4; i < 8; ++i) {
+        const std::vector<double> row(dim, 0.25);
+        EXPECT_EQ(VecSimIndex_AddVector(base, row.data(), i), 1);
+    }
     while (!pool.jobQ.empty())
         pool.thread_iteration();
     EXPECT_EQ(backend->indexSize(), 8);

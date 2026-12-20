@@ -232,8 +232,9 @@ public:
         double residual_scale = 1.0;
         if constexpr (std::same_as<InputT, double>) {
             if (!std::isfinite(squared_norm)) {
-                // Keep NaN or infinite input on the plain path. For finite residuals, divide by
-                // the largest one so the squares stay bounded and the unit vector stays finite.
+                // Only infinite residuals stay on the plain path (NaN yields NaN on either path).
+                // For finite residuals, divide by the largest one so the squares stay bounded
+                // and the unit vector stays finite.
                 double max_abs = 0;
                 for (size_t i = 0; i < dim_; ++i) {
                     const double value = load_unaligned<InputT>(input_bytes + i * sizeof(InputT));

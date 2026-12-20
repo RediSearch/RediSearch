@@ -60,7 +60,8 @@ public:
         vecsim_stl::vector<float> mean(runningSumVec.size(), runningSumVec.getAllocator());
         for (size_t i = 0; i < runningSumVec.size(); ++i) {
             const double value = runningSumVec[i] / static_cast<double>(count);
-            // FP64 rows can average beyond the FP32 range; the NaN check must precede the clamp.
+            // FP64 rows can average beyond the FP32 range; the NaN check must precede the clamp
+            // because std::clamp passes NaN through (every comparison with NaN is false).
             mean[i] = std::isnan(value) ? 0.0f
                                         : static_cast<float>(std::clamp<double>(
                                               value, -std::numeric_limits<float>::max(),
