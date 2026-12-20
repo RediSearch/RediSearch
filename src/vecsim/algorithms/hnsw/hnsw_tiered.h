@@ -342,18 +342,42 @@ public:
         }
         const auto graph = back->numericColumns->reader(filter);
         const size_t m = back->indexSize();
-        for (size_t i = 0; i < m; ++i) {
-            if (VECSIM_STOP(stopCtx)) {
-                return stop();
-            }
-            if (!graph.matches(i) || back->isMarkedDeleted(i)) {
-                continue;
+        auto score = [&](size_t i) {
+            if (back->isMarkedDeleted(i)) {
+                return;
             }
             auto label = back->getExternalLabel(i);
             if (label > maxLabel || (n && this->frontendIndex->isLabelExists(label))) {
-                continue;
+                return;
             }
             offer(label, back->calcDistanceForQuery(back->getDataByInternalId(i), processed.get()));
+        };
+        if (graph.second && !filter.isUnion &&
+            graph.first->blockSize() == graph.second->blockSize()) {
+            const auto width = graph.first->blockSize();
+            bool hits[64];
+            for (size_t i = 0; i < m;) {
+                const auto count = std::min({std::size(hits), m - i, width - i % width});
+                graph.intersect(i, count, hits);
+                for (size_t j = 0; j < count; ++j) {
+                    if (VECSIM_STOP(stopCtx)) {
+                        return stop();
+                    }
+                    if (hits[j]) {
+                        score(i + j);
+                    }
+                }
+                i += count;
+            }
+        } else {
+            for (size_t i = 0; i < m; ++i) {
+                if (VECSIM_STOP(stopCtx)) {
+                    return stop();
+                }
+                if (graph.matches(i)) {
+                    score(i);
+                }
+            }
         }
         std::sort_heap(heap.begin(), heap.end(), better);
         return reply;

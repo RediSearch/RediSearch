@@ -113,14 +113,34 @@ public:
             return static_cast<const Column *>(column)->read(slot);
         }
 
+        static bool inRange(const VecSimNumericRange &r, double value) {
+            const bool lower = r.includeMin ? value >= r.min : value > r.min;
+            const bool upper = r.includeMax ? value <= r.max : value < r.max;
+            return lower && upper;
+        }
+
+        // An exact intersection visits every slot. Read consecutive doubles in
+        // small runs so neither column needs a block lookup per candidate.
+        // The caller never requests a run that crosses a block boundary.
+        void intersect(size_t start, size_t count, bool *hits) const {
+            const char *a = first->getElement(start);
+            const char *b = second->getElement(start);
+            const auto boundsA = filter->first;
+            const auto boundsB = filter->second;
+            for (size_t j = 0; j < count; ++j) {
+                double x, y;
+                std::memcpy(&x, a + j * sizeof(x), sizeof(x));
+                std::memcpy(&y, b + j * sizeof(y), sizeof(y));
+                const bool left = inRange(boundsA, x);
+                const bool right = inRange(boundsB, y);
+                hits[j] = left && right;
+            }
+        }
+
         bool matches(idType slot) const {
             if (bound) {
                 return filter->test(filter->context, bound->data(), slot, read);
             }
-            auto inRange = [](const VecSimNumericRange &r, double value) {
-                return (value > r.min || (r.includeMin && value == r.min)) &&
-                       (value < r.max || (r.includeMax && value == r.max));
-            };
             const double value = first->read(slot);
             bool hit = inRange(filter->first, value);
             if (second && hit != filter->isUnion) {

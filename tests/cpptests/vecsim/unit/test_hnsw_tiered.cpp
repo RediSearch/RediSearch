@@ -8199,6 +8199,11 @@ TEST_F(HNSWNumericSlotTest, NumericSlotsFollowBufferedAndCompactedLabels) {
         pool.thread_iteration();
         check();
     }
+    // The intersection spans two blocks. The two ranges share a column.
+    filter.hasSecond = true;
+    filter.second = {7, 1, 2, false, true};
+    scan(SIZE_MAX, {labels[2]});
+    scan(labels[1], {});
     VecSim_SetStopCallbackFunction([](void *) { return 1; });
     auto *stopped = VecSimIndex_HNSWFilteredKnn(index, query, 4, &filter, SIZE_MAX, nullptr);
     VecSim_SetStopCallbackFunction([](void *) { return 0; });
@@ -8213,6 +8218,9 @@ TEST_F(HNSWNumericSlotTest, NumericSlotsFollowBufferedAndCompactedLabels) {
     const size_t remaining[] = {labels[3], labels[2], labels[0]};
     ASSERT_TRUE(VecSimIndex_HNSWNumericMask(index, &filter, remaining, 3, &mask));
     EXPECT_EQ(mask, 0b010);
+    scan(SIZE_MAX, {labels[2]});
+    // The final block is now partial.
+    filter.hasSecond = false;
     scan(SIZE_MAX, {labels[2]});
     for (size_t label : remaining) {
         VecSimIndex_DeleteVector(index, label);
