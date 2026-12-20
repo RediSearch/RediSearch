@@ -61,7 +61,6 @@
 #include "search_disk_types.h"
 #include "search_result_rs.h"
 #include "shard_window_ratio.h"
-#include "slot_ranges.h"
 #include "slots_tracker_ffi.h"
 #include "spec.h"
 #include "util/dict/dict.h"
@@ -1100,6 +1099,10 @@ typedef struct {
 
   ScoreThresholdMode scoreThreshold;
 
+  // For a field sorter whose only, descending key is the score the scorer writes, that key: the
+  // heap is then ordered by the score, so its minimum is a threshold too.
+  const RLookupKey *scoreFieldKey;
+
   // Whether the stop warning needs to be propagated down the downstream
   bool stopped;
 } RPSorter;
@@ -1190,13 +1193,18 @@ static bool keepsScoreThreshold(const ResultProcessor *rp) {
  * through processors that keep it valid. A RAM root reports no bounds, so its index processor
  * never reads it and the sorter does not publish it at all.
  */
-static bool chainKeepsScoreThreshold(const ResultProcessor *rp) {
+static bool chainKeepsScoreThreshold(const ResultProcessor *rp, const RLookupKey *scoreFieldKey) {
+  // A field sorter's key must be the one the scorer in the chain writes.
+  bool sortedByScore = !scoreFieldKey;
   for (; rp && rp->type != RP_INDEX; rp = rp->upstream) {
     if (!keepsScoreThreshold(rp)) {
       return false;
     }
+    if (rp->type == RP_SCORER && ((const RPScorer *)rp)->scoreKey == scoreFieldKey) {
+      sortedByScore = true;
+    }
   }
-  return rp && ((const RPQueryIterator *)rp)->readsScoreThreshold;
+  return sortedByScore && rp && ((const RPQueryIterator *)rp)->readsScoreThreshold;
 }
 
 /**
@@ -1209,7 +1217,8 @@ static inline int pullCandidate(RPSorter *self) {
   if (self->scoreThreshold != ScoreThreshold_Off && self->pq->count == self->maxResults) {
     if (self->scoreThreshold == ScoreThreshold_Undecided) {
       self->scoreThreshold =
-          chainKeepsScoreThreshold(upstream) ? ScoreThreshold_Publish : ScoreThreshold_Off;
+          chainKeepsScoreThreshold(upstream, self->scoreFieldKey) ? ScoreThreshold_Publish
+                                                                  : ScoreThreshold_Off;
     }
     if (self->scoreThreshold == ScoreThreshold_Publish) {
       self->base.parent->minCompetitiveScore = SearchResult_GetScore(mmh_peek_min(self->pq));
@@ -1355,6 +1364,15 @@ ResultProcessor *RPSorter_NewByFields(size_t maxresults, const RLookupKey **keys
   ret->base.Free = rpsortFree;
   ret->base.type = RP_SORTER;
   return &ret->base;
+}
+
+void RPSorter_PublishScoreFieldThreshold(ResultProcessor *rp, const RLookupKey *scoreKey) {
+  RS_ASSERT(rp->type == RP_SORTER);
+  RPSorter *self = (RPSorter *)rp;
+  RS_ASSERT(self->fieldcmp.nkeys == 1 && self->fieldcmp.keys[0] == scoreKey &&
+            !SORTASCMAP_GETASC(self->fieldcmp.ascendMap, 0));
+  self->scoreFieldKey = scoreKey;
+  self->scoreThreshold = ScoreThreshold_Undecided;
 }
 
 ResultProcessor *RPSorter_NewByScore(size_t maxresults, const RLookupKey *scoreTieBreakKey,
@@ -1832,12 +1850,12 @@ static int rpSafeLoaderNext_Yield(ResultProcessor *rp, SearchResult *result_outp
 /*********************************************************************************/
 
 static int rpSafeLoaderNext_Accumulate(ResultProcessor *rp, SearchResult *res) {
-  RS_LOG_ASSERT(rp->parent->resultLimit > 0, "Result limit should be greater than 0");
   RPSafeLoader *self = (RPSafeLoader *)rp;
 
   // Keep fetching results from the upstream result processor until EOF is reached
   RedisSearchCtx *sctx = self->sctx;
-  int result_status;
+  // A zero result limit (WINDOW resolved to 0 under MAXSEARCHRESULTS 0) reads nothing.
+  int result_status = RS_RESULT_EOF;
   uint32_t bufferLimit = rp->parent->resultLimit;
   SearchResult resToBuffer = SearchResult_New();
   SearchResult *currBlock = NULL;
@@ -2579,6 +2597,9 @@ static void RPSafeDepleter_DepleteFromUpstream(RPSafeDepleter *self) {
       break;
     }
   }
+  // A non-OK upstream may still have written to `r` (e.g. a Counter fills and
+  // clears it, which keeps the row's capacity), so destroy rather than just free.
+  SearchResult_Destroy(r);
   rm_free(r);
 
   // Save the last return code from the upstream.

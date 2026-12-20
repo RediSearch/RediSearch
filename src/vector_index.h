@@ -60,6 +60,7 @@ bool VectorIndex_GetBlobSize(size_t dim, VecSimType type, size_t *size, QueryErr
 #define VECSIM_COMPRESSION "COMPRESSION"
 #define VECSIM_NO_COMPRESSION "NO_COMPRESSION"
 #define VECSIM_SQ8 "SQ8"
+#define VECSIM_SQ4 "SQ4"
 #define VECSIM_TQ2 "TQ2"
 #define VECSIM_TQ3 "TQ3"
 // TQ2/TQ3 use a block Hadamard rotation that needs DIM to be a multiple of this.
@@ -157,6 +158,7 @@ typedef enum {
 // Created upon creating a new vecsim index
 typedef struct VecSimLogCtx {
     const char *index_field_name;  // should point to the field_spec name string.
+    t_fieldIndex field_index;      // Names the field when user data is hidden from logs.
 } VecSimLogCtx;
 
 VecSimIndex *openVectorIndex(RedisModuleCtx *ctx, FieldSpec *fs, bool create_if_missing);
@@ -218,11 +220,13 @@ void VecSim_RdbSave(RedisModuleIO *rdb, VecSimParams *vecsimParams);
 int VecSim_RdbLoad(RedisModuleIO *rdb, VecSimParams *vecsimParams);
 int VecSim_RdbLoad_v2(RedisModuleIO *rdb, VecSimParams *vecsimParams); // includes multi flag
 int VecSim_RdbLoad_v3(RedisModuleIO *rdb, VecSimParams *vecsimParams, StrongRef spec,
-                      const char *field_name); // includes tiered index
+                      const char *field_name, t_fieldIndex field_index);  // includes tiered index
 int VecSim_RdbLoad_v4(RedisModuleIO *rdb, VecSimParams *vecsimParams, StrongRef spec,
-                      const char *field_name); // includes SVS algorithm support
+                      const char *field_name,
+                      t_fieldIndex field_index);  // includes SVS algorithm support
 int VecSim_RdbLoad_v5(RedisModuleIO *rdb, VecSimParams *vecsimParams, StrongRef spec,
-                      const char *field_name);  // includes HNSW quantization parameters
+                      const char *field_name,
+                      t_fieldIndex field_index);  // includes HNSW quantization parameters
 
 void VecSim_TieredParams_Init(TieredIndexParams *params, StrongRef sp_ref);
 void VecSimLogCallback(void *ctx, const char *level, const char *message);

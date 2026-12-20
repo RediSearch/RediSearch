@@ -1559,7 +1559,7 @@ TEST_F(RdbMockTest, testHnswSq8ParamsRdbRoundtripAndLegacyDefaults) {
   legacyIo->read_pos = 0;
 
   VecSimParams legacyParams = {};
-  ASSERT_EQ(REDISMODULE_OK, VecSim_RdbLoad_v4(legacyIo, &legacyParams, originalRef, "v"));
+  ASSERT_EQ(REDISMODULE_OK, VecSim_RdbLoad_v4(legacyIo, &legacyParams, originalRef, "v", 0));
   const HNSWParams *legacyHnsw =
       &legacyParams.algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams;
   EXPECT_EQ(VecSimQuant_NONE, legacyHnsw->quantType);
@@ -1633,9 +1633,9 @@ TEST_F(RdbMockTest, testHnswSq8ValidatesRdbParameters) {
     bool disk = false;
     int expectedResult = REDISMODULE_ERR;
   };
-  const std::array<TestParams, 21> cases{{
+  const std::array<TestParams, 27> cases{{
       {VecSimQuant_NONE, 0, VecSimType_FLOAT32, 0, SIZE_MAX / 4 + 2},
-      {2, 0, VecSimType_FLOAT32, 0},
+      {5, 0, VecSimType_FLOAT32, 0},
       {(uint64_t{1} << 32) + VecSimQuant_SQ8, 0, VecSimType_FLOAT32, 0},
       {VecSimQuant_SQ8, HNSW_QUANT_MAX_TRAINING_THRESHOLD + 1, VecSimType_FLOAT32, 0},
       {VecSimQuant_SQ8, uint64_t{1} << 32, VecSimType_FLOAT32, 0},
@@ -1648,6 +1648,11 @@ TEST_F(RdbMockTest, testHnswSq8ValidatesRdbParameters) {
       {VecSimQuant_SQ8, 0, VecSimType_FLOAT32, 0, 64, VecSimMetric_L2, true, REDISMODULE_OK},
       {VecSimQuant_SQ8, 4, VecSimType_FLOAT32, 0, 64, VecSimMetric_L2, true, REDISMODULE_OK},
       {VecSimQuant_NONE, 0, VecSimType_FLOAT64, 0, 64, VecSimMetric_L2, true, REDISMODULE_OK},
+      {VecSimQuant_SQ4, 0, VecSimType_FLOAT32, 0, 64, VecSimMetric_L2, true, REDISMODULE_OK},
+      {VecSimQuant_SQ4, 4, VecSimType_FLOAT32, 0, 64, VecSimMetric_L2, true, REDISMODULE_OK},
+      {VecSimQuant_SQ4, 0, VecSimType_FLOAT16, 0, 64, VecSimMetric_L2, true},
+      {VecSimQuant_SQ4, HNSW_QUANT_MAX_TRAINING_THRESHOLD + 1, VecSimType_FLOAT32, 0, 64,
+       VecSimMetric_L2, true},
       // TQ2/TQ3: FLOAT32, IP or Cosine, and DIM a multiple of 64.
       {VecSimQuant_TQ2, 4, VecSimType_FLOAT32, 0, 65600, VecSimMetric_IP, false, REDISMODULE_OK},
       {VecSimQuant_TQ3, 0, VecSimType_FLOAT32, 0, 65600, VecSimMetric_Cosine, false,
@@ -1655,8 +1660,10 @@ TEST_F(RdbMockTest, testHnswSq8ValidatesRdbParameters) {
       {VecSimQuant_TQ2, 4, VecSimType_FLOAT16, 0, 64, VecSimMetric_IP},
       {VecSimQuant_TQ3, 4, VecSimType_FLOAT32, 0, 64, VecSimMetric_L2},
       {VecSimQuant_TQ2, 4, VecSimType_FLOAT32, 0, 96, VecSimMetric_IP},
-      {VecSimQuant_TQ2, 4, VecSimType_FLOAT32, 0, 64, VecSimMetric_IP, true},
-      {VecSimQuant_TQ3, 0, VecSimType_FLOAT32, 0, 128, VecSimMetric_Cosine, true},
+      {VecSimQuant_TQ2, 4, VecSimType_FLOAT32, 0, 64, VecSimMetric_IP, true, REDISMODULE_OK},
+      {VecSimQuant_TQ2, 4, VecSimType_FLOAT32, 0, 1'000'064, VecSimMetric_IP, true, REDISMODULE_OK},
+      {VecSimQuant_TQ3, 0, VecSimType_FLOAT32, 0, 128, VecSimMetric_Cosine, true, REDISMODULE_OK},
+      {VecSimQuant_TQ3, 4, VecSimType_FLOAT32, 0, 1'000'064, VecSimMetric_IP, true, REDISMODULE_OK},
   }};
   for (const auto &test : cases) {
     SCOPED_TRACE(::testing::Message()
@@ -1683,10 +1690,13 @@ TEST_F(RdbMockTest, testHnswSq8ValidatesRdbParameters) {
     RSGlobalConfig.simulateInFlex = test.disk;
     const bool previousSq8Gate = RSGlobalConfig.diskSq8Enabled;
     RSGlobalConfig.diskSq8Enabled = false;
+    const bool previousTurboQuantGate = RSGlobalConfig.diskTurboQuantEnabled;
+    RSGlobalConfig.diskTurboQuantEnabled = false;
     const bool previousFloat64Gate = RSGlobalConfig.diskFloat64Enabled;
     RSGlobalConfig.diskFloat64Enabled = false;
-    const int result = VecSim_RdbLoad_v5(io, &loaded, specRef, "v");
+    const int result = VecSim_RdbLoad_v5(io, &loaded, specRef, "v", 0);
     RSGlobalConfig.diskSq8Enabled = previousSq8Gate;
+    RSGlobalConfig.diskTurboQuantEnabled = previousTurboQuantGate;
     RSGlobalConfig.diskFloat64Enabled = previousFloat64Gate;
     RSGlobalConfig.simulateInFlex = previousFlex;
     EXPECT_EQ(test.expectedResult, result);
@@ -1721,7 +1731,7 @@ TEST_F(RdbMockTest, testSvsQuantBitsRdbLoad) {
     VecSim_RdbSave(io, &spec->fields[0].vectorOpts.vecSimParams);
     memcpy(io->buffer.data() + io->buffer.size() - quantBitsOffsetFromEnd, &quantBits,
            sizeof(quantBits));
-    const int result = VecSim_RdbLoad_v5(io, loaded, specRef, "v");
+    const int result = VecSim_RdbLoad_v5(io, loaded, specRef, "v", 0);
     RMCK_FreeRdbIO(io);
     return result;
   };
@@ -1780,7 +1790,7 @@ TEST_F(RdbMockTest, testSvsLeanVecReduceAboveDimIsClampedOnRdbLoad) {
     VecSim_RdbSave(io, params);
 
     VecSimParams loaded = {};
-    ASSERT_EQ(REDISMODULE_OK, VecSim_RdbLoad_v5(io, &loaded, specRef, "v"));
+    ASSERT_EQ(REDISMODULE_OK, VecSim_RdbLoad_v5(io, &loaded, specRef, "v", 0));
     EXPECT_EQ(0, RMCK_IsIOError(io));
     EXPECT_EQ(dim,
               loaded.algoParams.tieredParams.primaryIndexParams->algoParams.svsParams.leanvec_dim);
@@ -2233,6 +2243,126 @@ TEST_F(RdbMockTest, DiskTagCountsRestoreSuffixBeforeStorageBinding) {
   EXPECT_EQ(reinterpret_cast<uintptr_t>(count), 1u);
   EXPECT_EQ(TrieMapIterator_Next(iter, &key, &len, &count), 0);
   TrieMapIterator_Free(iter);
+}
+
+namespace {
+using IoPtr = std::unique_ptr<RedisModuleIO, void (*)(RedisModuleIO *)>;
+
+constexpr bool kMulti = true;
+constexpr bool kFlat = true;
+
+// Only a JSON path yields a multi-value vector, so flip the flag on a HASH spec.
+class ScopedVectorSpec {
+ public:
+  explicit ScopedVectorSpec(bool multi, bool flat = false, const char *name = "reqcaps_idx");
+  ~ScopedVectorSpec();
+  ScopedVectorSpec(const ScopedVectorSpec &) = delete;
+  ScopedVectorSpec &operator=(const ScopedVectorSpec &) = delete;
+
+ private:
+  StrongRef ref;
+};
+
+ScopedVectorSpec::ScopedVectorSpec(bool multi, bool flat, const char *name) {
+  const char *algo = flat ? "FLAT" : "HNSW";
+  std::array args = {"ON",   "HASH",    "SCHEMA", "vec", "VECTOR",          algo, "6",
+                     "TYPE", "FLOAT32", "DIM",    "4",   "DISTANCE_METRIC", "L2",
+                     "t",    "TEXT"};
+  QueryError err = QueryError_Default();
+  ref = IndexSpec_ParseC(nullptr, name, args.data(), args.size(), &err);
+  if (QueryError_HasError(&err)) {
+    ADD_FAILURE() << QueryError_GetUserError(&err);
+    QueryError_ClearError(&err);
+    return;
+  }
+
+  auto *sp = static_cast<IndexSpec *>(StrongRef_Get(ref));
+  VecSimParams *params = &sp->fields[0].vectorOpts.vecSimParams;
+  if (flat) {
+    params->algoParams.bfParams.multi = multi;
+  } else {
+    params->algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams.multi = multi;
+  }
+  Spec_AddToDict(ref.rm);
+}
+
+ScopedVectorSpec::~ScopedVectorSpec() {
+  if (ref.rm) {
+    Indexes_RemoveSpecFromGlobals(ref, false);
+  }
+}
+
+IoPtr SaveReqCaps(bool flex) {
+  IoPtr io(RMCK_CreateRdbIO(), &RMCK_FreeRdbIO);
+  const bool savedFlex = isFlex;
+  isFlex = flex;
+  Indexes_ReqCapsAuxSave2(io.get(), REDISMODULE_AUX_BEFORE_RDB);
+  isFlex = savedFlex;
+  return io;
+}
+
+IoPtr IoWithCaps(uint64_t caps) {
+  IoPtr io(RMCK_CreateRdbIO(), &RMCK_FreeRdbIO);
+  RMCK_SaveUnsigned(io.get(), caps);
+  return io;
+}
+}  // namespace
+
+TEST_F(RdbMockTest, ReqCapsNotWrittenForRamMultiVector) {
+  ScopedVectorSpec spec(true);
+  EXPECT_TRUE(SaveReqCaps(false)->buffer.empty());
+}
+
+TEST_F(RdbMockTest, ReqCapsNotWrittenForSingleValueVector) {
+  ScopedVectorSpec spec(false);
+  EXPECT_TRUE(SaveReqCaps(true)->buffer.empty());
+}
+
+TEST_F(RdbMockTest, ReqCapsNotWrittenForFlatMultiVector) {
+  ScopedVectorSpec spec(kMulti, kFlat);
+  EXPECT_TRUE(SaveReqCaps(true)->buffer.empty());
+}
+
+TEST_F(RdbMockTest, ReqCapsNotWrittenWithoutIndexes) {
+  EXPECT_TRUE(SaveReqCaps(true)->buffer.empty());
+}
+
+TEST_F(RdbMockTest, ReqCapsWrittenForFlexMultiVectorAndAccepted) {
+  ScopedVectorSpec spec(true);
+  const IoPtr io = SaveReqCaps(true);
+  ASSERT_EQ(io->buffer.size(), sizeof(uint64_t));
+
+  EXPECT_EQ(RMCK_LoadUnsigned(io.get()), REQCAP_DISK_MULTI_VECTOR);
+  io->read_pos = 0;
+  EXPECT_EQ(REDISMODULE_OK,
+            Indexes_ReqCapsAuxLoad(io.get(), REQCAPS_ENCVER, REDISMODULE_AUX_BEFORE_RDB));
+  EXPECT_EQ(0, RMCK_IsIOError(io.get()));
+}
+
+TEST_F(RdbMockTest, ReqCapsWrittenOnceForSeveralFlexMultiVectorIndexes) {
+  ScopedVectorSpec first(kMulti, !kFlat, "reqcaps_idx1");
+  ScopedVectorSpec second(kMulti, !kFlat, "reqcaps_idx2");
+  const IoPtr io = SaveReqCaps(true);
+  ASSERT_EQ(io->buffer.size(), sizeof(uint64_t));
+
+  EXPECT_EQ(RMCK_LoadUnsigned(io.get()), REQCAP_DISK_MULTI_VECTOR);
+}
+
+TEST_F(RdbMockTest, ReqCapsRegisterFailsOnDuplicateType) {
+  EXPECT_EQ(REDISMODULE_ERR, Indexes_RegisterType(ctx));
+}
+
+TEST_F(RdbMockTest, ReqCapsRejectsUnknownBit) {
+  const IoPtr io = IoWithCaps(REQCAP_DISK_MULTI_VECTOR | ~REQCAPS_KNOWN);
+  EXPECT_EQ(REDISMODULE_ERR,
+            Indexes_ReqCapsAuxLoad(io.get(), REQCAPS_ENCVER, REDISMODULE_AUX_BEFORE_RDB));
+}
+
+TEST_F(RdbMockTest, ReqCapsRejectsNewerEncverWithoutReading) {
+  const IoPtr io = IoWithCaps(REQCAP_DISK_MULTI_VECTOR);
+  EXPECT_EQ(REDISMODULE_ERR,
+            Indexes_ReqCapsAuxLoad(io.get(), REQCAPS_ENCVER + 1, REDISMODULE_AUX_BEFORE_RDB));
+  EXPECT_EQ(io->read_pos, 0u);
 }
 
 // A HiddenString whose buffer holds one more non-NUL byte past its length, so that saving it (which

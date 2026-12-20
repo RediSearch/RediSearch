@@ -12,7 +12,8 @@ from common import getConnectionByEnv, get_results_from_hybrid_response, to_dict
 
 
 def test_large_window_preserves_results(env):
-    """Huge WINDOW values keep the same results without allocating for absent documents."""
+    """The largest accepted WINDOW keeps the same results without allocating for absent
+    documents, and a WINDOW above min(MAX_HYBRID_WINDOW, MAXSEARCHRESULTS) is rejected."""
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'text', 'TEXT',
                'vector', 'VECTOR', 'FLAT', '6', 'TYPE', 'FLOAT32', 'DIM', '2',
                'DISTANCE_METRIC', 'L2').ok()
@@ -28,4 +29,7 @@ def test_large_window_preserves_results(env):
         env.assertEqual(list(results), ['{doc}:1'])
         expected = to_dict(expected)
         expected['execution_time'] = ANY
-        env.assertEqual(to_dict(env.cmd(*query, '2147483647', *params)), expected)
+        # The default MAXSEARCHRESULTS (1000000) is below MAX_HYBRID_WINDOW, so it caps WINDOW.
+        env.assertEqual(to_dict(env.cmd(*query, '1000000', *params)), expected)
+        env.expect(*query, '1000001', *params).error().contains('WINDOW: Value above maximum')
+        env.expect(*query, '2147483647', *params).error().contains('WINDOW: Value above maximum')

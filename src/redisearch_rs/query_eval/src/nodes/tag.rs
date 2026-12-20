@@ -32,10 +32,15 @@ use trie_rs::{
     iter::{PatternLendingIter, PatternMode, RangeBoundary, RangeFilter, RangeLendingIter},
 };
 
+use search_disk::SearchDiskHandle;
+
 use super::wildcard_query::below_min_term_prefix;
 use crate::{
-    Config, Evaluated, QueryEvalContext, QueryNodeMut, expansion::memory_stop, index_load,
-    into_child_iterator,
+    Config, Evaluated, QueryEvalContext, QueryNodeMut,
+    constant_leaf_bound::ConstantLeaf,
+    disk::{constant_bound_for, with_constant_bound_c},
+    expansion::memory_stop,
+    index_load, into_child_iterator,
 };
 
 /// Run a TAG walk with a stop callback that cannot outlive the evaluation context.
@@ -117,6 +122,12 @@ pub(crate) fn eval<'index>(
     // SAFETY: the tag index belongs to the field; the query's spec read lock keeps
     // it alive and excludes writers, so it is not restructured during evaluation.
     let index = unsafe { TagIndexRef::new(index, yield_request_idx) };
+    // SAFETY: `ctx.spec().diskSpec` is either null or a valid
+    // `RedisSearchDiskIndexSpec` that stays valid for `'index`
+    // (`QueryEvalContext` invariants 1/2).
+    let leaf_bound = unsafe { SearchDiskHandle::new(ctx.spec().diskSpec) }
+        .and_then(|disk| constant_bound_for(ctx, config, &disk, ConstantLeaf::Tag));
+    let index = index.with_leaf_bound(leaf_bound);
 
     let weight = node.opts().weight;
     let min_term_prefix = ctx.config().min_term_prefix as usize;
@@ -168,6 +179,7 @@ pub(crate) fn eval<'index>(
         config.min_union_iter_heap,
         QueryNodeType::Tag,
         weight,
+        crate::bound_composition(ctx, config),
     );
     Some(Evaluated::RustCompound(iter))
 }
@@ -378,6 +390,7 @@ fn eval_prefix<'index>(
             QueryNodeType::Prefix,
             q_str,
             effective_weight,
+            crate::bound_composition(ctx, config),
         )
     };
     Some(Evaluated::RustCompound(iter))
@@ -439,6 +452,7 @@ fn eval_lex_range<'index>(
                 QueryNodeType::LexRange,
                 q_str,
                 effective_weight,
+                crate::bound_composition(ctx, config),
             )
         },
         None => build_union(
@@ -447,6 +461,7 @@ fn eval_lex_range<'index>(
             config.min_union_iter_heap,
             QueryNodeType::LexRange,
             effective_weight,
+            crate::bound_composition(ctx, config),
         ),
     };
     Some(Evaluated::RustCompound(iter))
@@ -616,6 +631,7 @@ fn eval_wildcard<'index>(
             QueryNodeType::WildcardQuery,
             q_str,
             effective_weight,
+            crate::bound_composition(ctx, config),
         )
     };
     Some(Evaluated::RustCompound(iter))
@@ -785,7 +801,7 @@ fn open_reader(
     // SAFETY: `index` is live by its type invariant, `ctx` supplies a live
     // search context and status, and `value` is length-delimited and readable
     // for the call. A non-null `trie_value` comes from the live entry for `value`.
-    NonNull::new(unsafe {
+    let reader = NonNull::new(unsafe {
         ffi::TagIndex_OpenReader(
             index.as_ptr(),
             ctx.sctx_ptr(),
@@ -798,7 +814,10 @@ fn open_reader(
             field_index,
             ctx.status_ptr(),
         )
-    })
+    })?;
+    // SAFETY: `TagIndex_OpenReader` returns an owning query iterator with all
+    // the callbacks `CRQEIterator` requires.
+    Some(unsafe { with_constant_bound_c(reader, index.leaf_bound) })
 }
 
 /// Open an expansion's reader over one tag value as a union child.
@@ -835,6 +854,9 @@ fn next_yield_target(ctx: &mut QueryEvalContext, index: TagIndexRef) -> Option<Y
 struct TagIndexRef {
     index: NonNull<ffi::TagIndex>,
     yield_request_idx: Option<u32>,
+    /// The bound every reader opened on the index reports, from
+    /// [`constant_bound_for`], or `None` for readers that report none.
+    leaf_bound: Option<f64>,
 }
 
 impl TagIndexRef {
@@ -849,7 +871,13 @@ impl TagIndexRef {
         Self {
             index,
             yield_request_idx,
+            leaf_bound: None,
         }
+    }
+
+    /// The same index, whose readers report `leaf_bound`.
+    const fn with_leaf_bound(self, leaf_bound: Option<f64>) -> Self {
+        Self { leaf_bound, ..self }
     }
 
     /// The raw pointer to the tag index.

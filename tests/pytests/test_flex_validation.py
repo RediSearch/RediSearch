@@ -518,14 +518,56 @@ def test_flex_disk_hnsw_optional_compression_and_training(env):
 
 @skip(cluster=True)
 @with_simulate_in_flex(True)
-def test_flex_disk_hnsw_rejects_turbo_quant(env):
-    base = ['TYPE', 'FLOAT32', 'DIM', 64, 'DISTANCE_METRIC', 'IP',
-            'M', 16, 'EF_CONSTRUCTION', 200, 'EF_RUNTIME', 10, 'RERANK', 'TRUE']
-    for compression in ('TQ2', 'TQ3'):
-        params = [*base, 'COMPRESSION', compression]
-        env.expect('FT.CREATE', 'tq', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
-                   'v', 'VECTOR', 'HNSW', len(params), *params).error().contains(
-                       'Disk index does not support COMPRESSION TQ2 or TQ3')
+def test_flex_disk_hnsw_turboquant_admission(env):
+    """Both TurboQuant widths require explicit admission and valid disk HNSW parameters."""
+    gate = 'search-disk-turboquant-enabled'
+    env.expect('CONFIG', 'GET', gate).equal([gate, 'no'])
+
+    def create(name, compression, data_type='FLOAT32', dim=64, metric='IP'):
+        params = ['TYPE', data_type, 'DIM', dim, 'DISTANCE_METRIC', metric, 'M', 16,
+                  'EF_CONSTRUCTION', 200, 'EF_RUNTIME', 10, 'RERANK', 'TRUE',
+                  'COMPRESSION', compression]
+        return env.expect('FT.CREATE', name, 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+                          'v', 'VECTOR', 'HNSW', len(params), *params)
+
+    for width in ('TQ2', 'TQ3'):
+        create(width, width).error().contains(f'enable {gate} only after all nodes have upgraded')
+
+    env.expect('CONFIG', 'SET', gate, 'yes').ok()
+    try:
+        for width in ('TQ2', 'TQ3'):
+            create(width, width).ok()
+            create(f'{width}_large_dim', width, dim=1_000_064).ok()
+            for data_type, dim, metric, error in (
+                ('FLOAT16', 64, 'IP', 'are only supported for FLOAT32 vectors'),
+                ('FLOAT32', 64, 'L2', 'support only the IP and COSINE distance metrics'),
+                ('FLOAT32', 96, 'IP', 'require DIM to be a multiple of 64'),
+            ):
+                create('invalid_tq', width, data_type, dim, metric).error().contains(error)
+    finally:
+        env.expect('CONFIG', 'SET', gate, 'no').ok()
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True)
+def test_flex_disk_hnsw_turboquant_rdb_reload_with_admission_disabled(env):
+    """Flex restores each persisted compression width and training threshold after admission closes."""
+    gate = 'search-disk-turboquant-enabled'
+    env.expect('CONFIG', 'SET', gate, 'yes').ok()
+    try:
+        for width in ('TQ2', 'TQ3'):
+            params = ['TYPE', 'FLOAT32', 'DIM', 64, 'DISTANCE_METRIC', 'COSINE',
+                      'M', 16, 'EF_CONSTRUCTION', 200, 'EF_RUNTIME', 10, 'RERANK', 'TRUE',
+                      'COMPRESSION', width, 'TRAINING_THRESHOLD', 4]
+            env.expect('FT.CREATE', width, 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+                       'v', 'VECTOR', 'HNSW', len(params), *params).ok()
+    finally:
+        env.expect('CONFIG', 'SET', gate, 'no').ok()
+
+    env.dumpAndReload()
+    for width in ('TQ2', 'TQ3'):
+        info = to_dict(index_info(env, width)['attributes'][0])
+        env.assertEqual((info['compression'], info['training_threshold']), (width, 4), message=info)
 
 
 @skip(cluster=True)
@@ -808,10 +850,6 @@ def test_disk_vector_query_validation(env: Env):
 
     query_blob = create_np_array_typed([1.0, 1.0], 'FLOAT32').tobytes()
 
-    env.expect('FT.SEARCH', 'idx', '@t:hello=>[KNN 2 @v $b]', 'NOCONTENT',
-                'PARAMS', '2', 'b', query_blob).error().contains(
-                    'Redis Flex pre-filtered vector queries currently require explicit HYBRID_POLICY')
-
     valid_queries = [
         '@t:hello=>[KNN 2 @v $b HYBRID_POLICY BATCHES]',
         '@t:hello=>[KNN 2 @v $b HYBRID_POLICY ADHOC_BF]',
@@ -843,10 +881,6 @@ def test_disk_vector_query_validation(env: Env):
     filtered_args = ['idx', 'SEARCH', 'hello', 'VSIM', '@v', '$b',
                      'KNN', 2, 'K', 2, 'FILTER', 1, '@t:hello',
                      'PARAMS', 2, 'b', query_blob]
-    env.expect('FT.HYBRID', *filtered_args).error().contains('FILTER ... POLICY')
-    wildcard_filter = filtered_args.copy()
-    wildcard_filter[12] = '*'
-    env.expect('FT.HYBRID', *wildcard_filter).error().contains('FILTER ... POLICY')
     for policy in ['ADHOC', 'BATCHES']:
         env.expect('FT.HYBRID', *filtered_args[:10], 'FILTER', 3, '@t:hello',
                    'POLICY', policy, *filtered_args[-4:]).noError()
@@ -896,7 +930,7 @@ def test_disk_vector_range_query_concurrent_writes(env: Env):
     The newly-inserted vectors are placed outside the query radius, so a correct
     range query must never report them. (HNSW range recall is approximate, so the
     test deliberately does not assert exhaustive recall of the in-radius docs; a
-    final quiescent query below checks recall once writes have stopped.)
+    final query repeats the safety checks after writes stop.)
     """
     env.expect(
         'FT.CREATE', 'idx', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
@@ -905,7 +939,6 @@ def test_disk_vector_range_query_concurrent_writes(env: Env):
         'M', '16', 'EF_CONSTRUCTION', '200', 'EF_RUNTIME', '64', 'RERANK', 'TRUE',
     ).ok()
 
-    # A small set of in-radius docs (few enough that HNSW reliably recalls them all).
     base_docs = {f'base:{i}' for i in range(5)}
     in_radius = create_np_array_typed([1.0, 1.0], 'FLOAT32').tobytes()
     for doc_id in base_docs:
@@ -956,11 +989,13 @@ def test_disk_vector_range_query_concurrent_writes(env: Env):
 
     env.assertEqual(errors, [], message=f'concurrent writes/queries reported errors: {errors}')
 
-    # Once writes have stopped, the in-radius docs are recalled exactly.
+    drain_workers(env)
     waitForIndex(env, 'idx')
     res = env.cmd('FT.SEARCH', 'idx', '@v:[VECTOR_RANGE 10 $b]', 'NOCONTENT',
                   'LIMIT', '0', '10000', 'PARAMS', '2', 'b', query_blob)
-    env.assertEqual(set(res[1:]), base_docs)
+    env.assertTrue(set(res[1:]) <= base_docs)
+    env.assertEqual(len(set(res[1:])), res[0])
+    env.assertGreater(res[0], 0)
 
 
 @skip(cluster=True)

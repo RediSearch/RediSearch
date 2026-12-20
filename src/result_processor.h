@@ -24,7 +24,7 @@
 #include "vector_normalization.h"
 #include "result_processor_ffi.h"
 #include "search_result.h"
-#include "slot_ranges.h"
+#include "slots_tracker_ffi.h"
 #include "rmutil/rm_assert.h"
 
 typedef struct RLookupKey RLookupKey;
@@ -243,11 +243,19 @@ ResultProcessor *RPYieldedValuesLoader_New(const RLookupKey **keys, const uint32
 ResultProcessor *RPSorter_NewByFields(size_t maxresults, const RLookupKey **keys, size_t nkeys, uint64_t ascendingMap);
 
 /**
+ * Let a field sorter built with the single descending key `scoreKey` publish its heap minimum as
+ * the pipeline's `minCompetitiveScore`, as a score sorter does. The caller guarantees that no
+ * earlier plan step writes `scoreKey`. The sorter still publishes only once the chain to the index
+ * keeps the threshold valid and holds the scorer writing `scoreKey` as the row's score.
+ */
+void RPSorter_PublishScoreFieldThreshold(ResultProcessor *rp, const RLookupKey *scoreKey);
+
+/**
  * Creates a sorter result processor that sorts by score.
  * @param scoreTieBreakKey if non-NULL, score ties break by this key's value, not the doc id.
  * @param scoreSkipping whether a full heap may publish its minimum as the pipeline's
- * `minCompetitiveScore`: the request's `diskScoreSkippingQuery`, taken when the request was
- * created.
+ * `minCompetitiveScore`. Documents skipped under it are never counted, so it must be false when
+ * the reply counts every match (WITHCOUNT), whatever the request's `diskScoreSkippingQuery`.
  */
 ResultProcessor *RPSorter_NewByScore(size_t maxresults, const RLookupKey *scoreTieBreakKey,
                                      bool scoreSkipping);
