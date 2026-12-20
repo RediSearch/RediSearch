@@ -75,6 +75,28 @@ def testSpellCheckOnExistingTerm(env):
     waitForIndex(env, 'idx')
     env.expect('ft.spellcheck', 'idx', 'name').equal([])
 
+def testSpellCheckOptionKeywordsAsQuery(env):
+    """Option keywords in the query are spellchecked in standalone and on shards."""
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SCHEMA', 'body', 'TEXT', 'NOSTEM').ok()
+    with env.getClusterConnectionIfNeeded() as conn:
+        conn.execute_command('HSET', '{spellcheck}:1', 'body', 'distance terms fullscoreinfo')
+
+    for query in ('distance', 'DISTANCE', 'terms', 'fullscoreinfo'):
+        env.expect('FT.SPELLCHECK', 'idx', query).equal([])
+    env.expect('FT.SPELLCHECK', 'idx', 'distance', 'DISTANCE', 2).equal([])
+    env.expect('FT.SPELLCHECK', 'idx', 'distance', 'DISTANCE').error().contains(
+        'DISTANCE arg is given but no DISTANCE comes after')
+    env.expect('FT.SPELLCHECK', 'idx', 'distan', 'DISTANCE', 2).equal(
+        [['TERM', 'distan', [['1', 'distance']]]])
+
+def testSpellCheckOptionKeywordAsIndex(env):
+    """An index named after an option is still a positional argument."""
+    env.expect('FT.CREATE', 'distance', 'ON', 'HASH', 'SCHEMA', 'body', 'TEXT').ok()
+    with env.getClusterConnectionIfNeeded() as conn:
+        conn.execute_command('HSET', '{spellcheck}:1', 'body', 'hello')
+
+    env.expect('FT.SPELLCHECK', 'distance', 'hello').equal([])
+
 def testSpellCheckWithIncludeDict(env):
     env.cmd('ft.dictadd', 'dict', 'name3', 'name4', 'name5')
     env.cmd('ft.create', 'idx', 'ON', 'HASH', 'SCHEMA', 'name', 'TEXT', 'body', 'TEXT')
@@ -230,3 +252,34 @@ def test_spell_check_with_params(env:Env):
     res1 = env.cmd('ft.spellcheck', 'idx', '%hell%', 'DIALECT', '2')
     res2 = env.cmd('ft.spellcheck', 'idx', '%$tok%', 'PARAMS', '2', 'tok', 'hell', 'DIALECT', '2')
     compare_lists(env, res1, res2)
+
+def testSpellCheckRejectsTermShorterThanMinPrefix(env):
+    """A query term shorter than MINPREFIX fails with a clear error instead of getting suggestions."""
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SCHEMA', 'body', 'TEXT').ok()
+    env.expect('FT.DICTADD', 'dict', 'y', 'qy', 'qzy').equal(3)
+    with env.getClusterConnectionIfNeeded() as conn:
+        conn.execute_command('HSET', '{spellcheck}:1', 'body', 'controlword')
+    waitForIndex(env, 'idx')
+
+    # MINPREFIX defaults to 2: a single character is rejected.
+    env.expect('FT.SPELLCHECK', 'idx', 'x', 'TERMS', 'INCLUDE', 'dict').error().contains(
+        'shorter than the minimum length').contains('MINPREFIX')
+    # One short term fails the whole query, even next to a valid one.
+    env.expect('FT.SPELLCHECK', 'idx', 'controlwrd x').error().contains('shorter than the minimum length')
+    # A term of exactly MINPREFIX characters is still spell-checked.
+    env.expect('FT.SPELLCHECK', 'idx', 'qx', 'TERMS', 'INCLUDE', 'dict').equal(
+        [['TERM', 'qx', [['0', 'qy']]]])
+
+def testSpellCheckMinPrefixIsConfigurable(env):
+    """The minimum follows MINPREFIX."""
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SCHEMA', 'body', 'TEXT').ok()
+    with env.getClusterConnectionIfNeeded() as conn:
+        conn.execute_command('HSET', '{spellcheck}:1', 'body', 'controlword')
+    waitForIndex(env, 'idx')
+
+    run_command_on_all_shards(env, config_cmd(), 'SET', 'MINPREFIX', 4)
+    try:
+        env.expect('FT.SPELLCHECK', 'idx', 'qzx').error().contains('shorter than the minimum length')
+        env.expect('FT.SPELLCHECK', 'idx', 'qzxy').equal([['TERM', 'qzxy', []]])
+    finally:
+        run_command_on_all_shards(env, config_cmd(), 'SET', 'MINPREFIX', 2)

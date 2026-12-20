@@ -20,7 +20,10 @@ use std::ptr::NonNull;
 use inverted_index::NumericFilter;
 use query_term::RSQueryTerm;
 use rqe_core::{DocId, FieldIndex, FieldMask};
-use rqe_iterators::{RQEIteratorPrintable, SEARCH_ENTERPRISE_ITERATORS};
+use rqe_iterators::{
+    SEARCH_ENTERPRISE_ITERATORS, TermScoringContext, TypeErasedRQEIterator,
+    disk_numeric_ranges::DiskNumericRanges,
+};
 
 /// A handle to a search-on-disk index ([`ffi::RedisSearchDiskIndexSpec`]).
 ///
@@ -54,6 +57,25 @@ impl SearchDiskHandle {
         unsafe { ffi::SearchDisk_GetMaxDocId(self.0.as_ptr()) }
     }
 
+    /// The index's maximum document score, as `IndexDiskAPI.maxDocScore` in `search_disk_api.h`
+    /// defines it.
+    pub fn max_doc_score(&self) -> f64 {
+        // SAFETY: by the invariant established in `new`, the wrapped pointer is
+        // a valid `RedisSearchDiskIndexSpec`, which is exactly what
+        // `SearchDisk_GetMaxDocScore` requires.
+        unsafe { ffi::SearchDisk_GetMaxDocScore(self.0.as_ptr()) }
+    }
+
+    /// Whether the disk index has deleted `doc_id`. Reads the deletion set in
+    /// RAM, not disk, and always reflects the current state rather than a
+    /// query's read view.
+    pub fn doc_id_deleted(&self, doc_id: DocId) -> bool {
+        // SAFETY: by the invariant established in `new`, the wrapped pointer is
+        // a valid `RedisSearchDiskIndexSpec`, which is exactly what
+        // `SearchDisk_DocIdDeleted` requires.
+        unsafe { ffi::SearchDisk_DocIdDeleted(self.0.as_ptr(), doc_id) }
+    }
+
     /// Build a numeric filter iterator backed by this on-disk index.
     ///
     /// Consumes the handle and delegates to the registered enterprise numeric
@@ -74,7 +96,7 @@ impl SearchDiskHandle {
         filter: &NumericFilter,
         field_index: FieldIndex,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
-    ) -> Result<Box<dyn RQEIteratorPrintable<'index> + 'index>, Box<dyn std::error::Error>> {
+    ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>> {
         // SAFETY: precondition (2) — a disk-backed spec always has the
         // enterprise iterators registered.
         let api = SEARCH_ENTERPRISE_ITERATORS
@@ -87,6 +109,35 @@ impl SearchDiskHandle {
         let disk_spec = unsafe { &mut *self.0.as_ptr() };
 
         api.new_numeric_on_disk(disk_spec, filter, field_index, view)
+    }
+
+    /// Value-ordered access to a numeric field of this on-disk index, for the
+    /// numeric top-k optimizer.
+    ///
+    /// Consumes the handle and delegates to the registered enterprise
+    /// [`numeric_ranges_on_disk`](rqe_iterators::SearchEnterpriseIterators::numeric_ranges_on_disk).
+    ///
+    /// # Safety
+    ///
+    /// The preconditions of [`new_numeric_iterator`](Self::new_numeric_iterator).
+    pub unsafe fn numeric_ranges<'index>(
+        self,
+        field_index: FieldIndex,
+        filter: &NumericFilter,
+        view: NonNull<ffi::RedisSearchDiskQueryView>,
+    ) -> Result<Box<dyn DiskNumericRanges<'index> + 'index>, Box<dyn std::error::Error>> {
+        // SAFETY: precondition (2) — a disk-backed spec always has the
+        // enterprise iterators registered.
+        let api = SEARCH_ENTERPRISE_ITERATORS
+            .get()
+            .expect("SEARCH_ENTERPRISE_ITERATORS not initialized");
+
+        // SAFETY: `new`'s invariant guarantees `self.0` points to a valid
+        // `RedisSearchDiskIndexSpec`; preconditions (1)/(4) uphold the `'index`
+        // lifetime and exclusive access of the returned reference.
+        let disk_spec = unsafe { &mut *self.0.as_ptr() };
+
+        api.numeric_ranges_on_disk(disk_spec, field_index, filter, view)
     }
 
     /// Build a geo-radius filter iterator backed by this on-disk index.
@@ -113,7 +164,7 @@ impl SearchDiskHandle {
         gf: &'index mut ffi::GeoFilter,
         field_index: ffi::t_fieldIndex,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
-    ) -> Result<Box<dyn RQEIteratorPrintable<'index> + 'index>, Box<dyn std::error::Error>> {
+    ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>> {
         // SAFETY: precondition (2) — a disk-backed spec always has the
         // enterprise iterators registered.
         let api = SEARCH_ENTERPRISE_ITERATORS
@@ -140,7 +191,7 @@ impl SearchDiskHandle {
         self,
         field_index: FieldIndex,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
-    ) -> Result<Box<dyn RQEIteratorPrintable<'index> + 'index>, Box<dyn std::error::Error>> {
+    ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>> {
         let api = SEARCH_ENTERPRISE_ITERATORS
             .get()
             .expect("SEARCH_ENTERPRISE_ITERATORS not initialized");
@@ -160,9 +211,9 @@ impl SearchDiskHandle {
     /// scorers that don't need term positions).
     ///
     /// `query_term` carries its own scoring metadata (`idf`/`bm25_idf`), which
-    /// the caller is expected to populate before the call. `num_docs` is the
-    /// document count those were derived from; the iterator reports it as its
-    /// estimate.
+    /// the caller is expected to populate before the call; `scoring` must be
+    /// derived from that same term. `num_docs` is the document count those were
+    /// derived from; the iterator reports it as its estimate.
     ///
     /// # Safety
     ///
@@ -177,11 +228,11 @@ impl SearchDiskHandle {
         self,
         query_term: Box<RSQueryTerm>,
         field_mask: FieldMask,
-        weight: f64,
+        scoring: TermScoringContext,
         num_docs: usize,
         needs_offsets: bool,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
-    ) -> Result<Box<dyn RQEIteratorPrintable<'index> + 'index>, Box<dyn std::error::Error>> {
+    ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>> {
         // SAFETY: precondition (2) — a disk-backed spec always has the
         // enterprise iterators registered.
         let api = SEARCH_ENTERPRISE_ITERATORS
@@ -195,11 +246,11 @@ impl SearchDiskHandle {
 
         if needs_offsets {
             api.new_term_on_disk_with_offsets(
-                disk_spec, query_term, field_mask, weight, num_docs, view,
+                disk_spec, query_term, field_mask, scoring, num_docs, view,
             )
         } else {
             api.new_term_on_disk_without_offsets(
-                disk_spec, query_term, field_mask, weight, num_docs, view,
+                disk_spec, query_term, field_mask, scoring, num_docs, view,
             )
         }
     }

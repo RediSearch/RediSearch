@@ -23,19 +23,6 @@ pub enum SchemaError {
     },
 }
 
-/// Inserting a path, or a batch of them, would give a node more children than its level's
-/// [`max_cardinality`](crate::TagLevel::max_cardinality). Returned by
-/// [`CompoundIndex::get_or_insert_with`](crate::CompoundIndex::get_or_insert_with) and
-/// [`CompoundIndex::check_paths`](crate::CompoundIndex::check_paths); nothing is inserted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("level {level} already holds its maximum of {max} distinct values under this path")]
-pub struct CardinalityExceeded {
-    /// The position of the level.
-    pub level: usize,
-    /// The level's limit.
-    pub max: usize,
-}
-
 /// Why a [`CompoundIndex::collect_terminals`](crate::CompoundIndex::collect_terminals) walk
 /// failed. It never returns part of the terminals.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

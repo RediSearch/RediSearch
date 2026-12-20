@@ -18,12 +18,12 @@ use rqe_iterators::{ExpirationChecker, RQEIterator, c2rust::CRQEIterator, utils:
 use top_k::{ChildReduction, RuntimeOrder, TopKHeap, reduce_child};
 
 use crate::{
-    DocValidity, NumericOptimizerMode, NumericScoreSource, NumericTopKIterator, assemble,
-    range_iterator::NumericTreeRef, source::estimate_limit,
+    DocValidity, NumericOptimizerMode, NumericRangeIndex, NumericScoreSource, NumericTopKIterator,
+    assemble, range_index::FilteredTree, range_iterator::NumericTreeRef, source::estimate_limit,
 };
 
-/// Error of [`new_numeric_top_k`]: the heap for `k` results could not be
-/// reserved.
+/// Error of [`new_numeric_top_k`]: the heap's initial, capped reservation
+/// failed.
 pub struct HeapReserveError {
     /// Why the reservation failed.
     pub error: TryReserveError,
@@ -53,8 +53,8 @@ impl std::fmt::Debug for HeapReserveError {
 ///
 /// # Errors
 ///
-/// Returns [`HeapReserveError`] when the heap for `k` results cannot be
-/// reserved; C's `NewOptimizerIterator` likewise rejects such a `LIMIT`.
+/// Returns [`HeapReserveError`] when the heap's initial, capped reservation
+/// fails; `k` alone does not cause it, as the heap grows towards `k` on demand.
 #[expect(clippy::too_many_arguments, reason = "one parameter per query input")]
 pub fn new_numeric_top_k<'index, V, E, T>(
     tree: impl Into<NumericTreeRef<'index>>,
@@ -72,17 +72,57 @@ where
     E: ExpirationChecker + 'index,
     T: TimeoutContext + 'index,
 {
+    new_numeric_top_k_over(
+        FilteredTree::new(tree, filter),
+        k,
+        num_docs,
+        mode,
+        validity,
+        expiration,
+        timeout,
+        child,
+    )
+}
+
+/// What [`new_numeric_top_k_over`] builds: the iterator, [`None`] when the
+/// query can yield nothing, or the heap reservation failure.
+pub type NumericTopKBuild<'index, V, E, T, R> =
+    Result<Option<NumericTopKIterator<'index, V, E, T, CRQEIterator, R>>, HeapReserveError>;
+
+/// [`new_numeric_top_k`] over any [`NumericRangeIndex`].
+///
+/// # Errors
+///
+/// Returns [`HeapReserveError`] when the heap for `k` results cannot be
+/// reserved.
+#[expect(clippy::too_many_arguments, reason = "one parameter per query input")]
+pub fn new_numeric_top_k_over<'index, V, E, T, R>(
+    index: R,
+    k: usize,
+    num_docs: usize,
+    mode: NumericOptimizerMode,
+    validity: V,
+    expiration: E,
+    timeout: T,
+    child: Option<CRQEIterator>,
+) -> NumericTopKBuild<'index, V, E, T, R>
+where
+    V: DocValidity + 'index,
+    E: ExpirationChecker + 'index,
+    T: TimeoutContext + 'index,
+    R: NumericRangeIndex<'index> + 'index,
+{
     let Some(k) = NonZeroUsize::new(k) else {
         return Ok(None);
     };
-    let heap = match TopKHeap::try_new(k, RuntimeOrder::new(filter.ascending)) {
+    let heap = match TopKHeap::try_new(k, RuntimeOrder::new(index.filter().ascending)) {
         Ok(heap) => heap,
         Err(error) => return Err(HeapReserveError { error, child }),
     };
 
     let (source, child) = match reduce_child(child) {
         ChildReduction::Empty => return Ok(None),
-        ChildReduction::Unfiltered => (NumericScoreSource::unfiltered(tree, filter), None),
+        ChildReduction::Unfiltered => (NumericScoreSource::unfiltered_over(index), None),
         ChildReduction::Filtered(child) => {
             let child_estimate = child.num_estimated();
             // Size the initial window from the child's selectivity, so the range
@@ -92,7 +132,7 @@ where
                 offset: 0,
                 limit: estimate_limit(num_docs, child_estimate, k.get()),
             };
-            let source = NumericScoreSource::filtered(tree, filter, window, num_docs);
+            let source = NumericScoreSource::filtered_over(index, window, num_docs);
             (source, Some(child))
         }
     };

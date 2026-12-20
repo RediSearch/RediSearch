@@ -38,6 +38,7 @@
 #include "dictionary.h"
 #include "rmutil/rm_assert.h"
 #include "notifications.h"
+#include "disk_events.h"
 #include "search_disk.h"
 #include "rmalloc.h"
 #include "config.h"
@@ -67,7 +68,7 @@
 #include "rlookup_ffi.h"
 #include "rqe_core.h"
 #include "search_ctx.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "search_result_rs.h"
 #include "ttl_table.h"
 #include "ttl_table_rs.h"
@@ -107,6 +108,13 @@ IndexSpec *Indexes_CreateNewSpec(RedisModuleCtx *ctx, RedisModuleString **argv, 
                              QueryError *status) {
   size_t rawSpecNameLen = 0;
   const char *rawSpecName = RedisModule_StringPtrLen(argv[1], &rawSpecNameLen);
+  // Index lookups take the name as a C string, so a name holding a NUL could never be reached.
+  // Older versions accepted such names, so a replay of their FT.CREATE must still succeed.
+  if (memchr(rawSpecName, '\0', rawSpecNameLen) && !IsReplayedCommand(ctx)) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                        "Index name must not contain NUL bytes");
+    return NULL;
+  }
   if (checkIfSpecExists(rawSpecName, rawSpecNameLen)) {
     QueryError_SetCode(status, QUERY_ERROR_CODE_INDEX_EXISTS);
     return NULL;
@@ -171,7 +179,7 @@ void Indexes_RemoveSpecFromGlobals(StrongRef spec_ref, bool removeActive) {
   // is already in flight, which frees it itself. GCContext_BeginDrop tells us which.
   GCContext *gc = spec->gc;
   const bool ownGCAfterUnlink = gc && GCContext_BeginDrop(gc);
-  if (spec->diskSpec) SearchDisk_CloseIndexOnMainThread(RSDummyContext, spec);
+  SearchDisk_CloseSpec(RSDummyContext, spec, false);
   // Remove spec from the global index registry (by name and by specId)
   dictDelete(specDict_g, spec->specName);
   dictDelete(specIdDict_g, (void *)(uintptr_t)spec->specId);
@@ -192,13 +200,18 @@ void Indexes_RemoveSpecFromGlobals(StrongRef spec_ref, bool removeActive) {
 // StrongRef is a borrow; NULL payload if the index does not exist).
 StrongRef Indexes_LoadIndexSpecUnsafeEx(IndexLoadOptions *options) {
   const char *ixname = NULL;
+  size_t ixlen = 0;
   if (options->flags & INDEXSPEC_LOAD_KEY_RSTRING) {
-    ixname = RedisModule_StringPtrLen(options->nameR, NULL);
+    ixname = RedisModule_StringPtrLen(options->nameR, &ixlen);
+    if (!(options->flags & INDEXSPEC_LOAD_EXACT_NAME)) {
+      ixlen = strlen(ixname);
+    }
   } else {
     ixname = options->nameC;
+    ixlen = strlen(ixname);
   }
 
-  HiddenString *specNameOrAlias = NewHiddenString(ixname, strlen(ixname), false);
+  HiddenString *specNameOrAlias = NewHiddenString(ixname, ixlen, false);
   StrongRef spec_ref = {dictFetchValue(specDict_g, specNameOrAlias)};
   IndexSpec *sp = StrongRef_Get(spec_ref);
   if (!sp && !(options->flags & INDEXSPEC_LOAD_NOALIAS)) {
@@ -258,14 +271,8 @@ void Indexes_Free(RedisModuleCtx *ctx, dict *d, bool deleteDiskData) {
 
   for (size_t i = 0; i < array_len(specs); ++i) {
     IndexSpec *spec = StrongRef_Get(specs[i]);
-    if (spec && spec->diskSpec) {
-      // Main-thread teardown must always precede close (which may run on a
-      // background thread when Indexes_RemoveSpecFromGlobals triggers the
-      // StrongRef destructor).
-      SearchDisk_CloseIndexOnMainThread(ctx, spec);
-      if (deleteDiskData) {
-        SearchDisk_MarkIndexForDeletion(spec->diskSpec);
-      }
+    if (spec) {
+      SearchDisk_CloseSpec(ctx, spec, deleteDiskData);
     }
     Indexes_RemoveSpecFromGlobals(specs[i], false);
   }
@@ -420,6 +427,65 @@ static void Indexes_RdbSave2(RedisModuleIO *rdb, int when) {
   }
 }
 
+static bool fieldIsMultiVector(const FieldSpec *fs) {
+  if (!FIELD_IS(fs, INDEXFLD_T_VECTOR)) {
+    return false;
+  }
+
+  // On disk a vector field is always tiered HNSW.
+  const VecSimParams *params = &fs->vectorOpts.vecSimParams;
+  if (params->algo == VecSimAlgo_TIERED) {
+    params = params->algoParams.tieredParams.primaryIndexParams;
+  }
+  return params->algo == VecSimAlgo_HNSWLIB && params->algoParams.hnswParams.multi;
+}
+
+static uint64_t requiredCaps(void) {
+  if (!SearchDisk_IsEnabled()) {
+    return 0;
+  }
+
+  uint64_t caps = 0;
+  dictIterator *iter = dictGetIterator(specDict_g);
+  dictEntry *entry = NULL;
+  while (caps != REQCAPS_KNOWN && (entry = dictNext(iter))) {
+    const IndexSpec *sp = StrongRef_Get(dictGetRef(entry));
+    for (uint16_t i = 0; i < sp->numFields; ++i) {
+      if (fieldIsMultiVector(&sp->fields[i])) {
+        caps |= REQCAP_DISK_MULTI_VECTOR;
+        break;
+      }
+    }
+  }
+  dictReleaseIterator(iter);
+  return caps;
+}
+
+void Indexes_ReqCapsAuxSave2(RedisModuleIO *rdb, int when __attribute__((unused))) {
+  const uint64_t caps = requiredCaps();
+  if (caps) {
+    RedisModule_SaveUnsigned(rdb, caps);
+  }
+}
+
+int Indexes_ReqCapsAuxLoad(RedisModuleIO *rdb, int encver, int when __attribute__((unused))) {
+  if (encver > REQCAPS_ENCVER) {
+    RedisModule_LogIOError(rdb, "warning",
+                           "RDB Load: snapshot needs a newer Search (ft_reqcap encver %d)", encver);
+    return REDISMODULE_ERR;
+  }
+
+  const uint64_t caps = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR);
+  if (caps & ~REQCAPS_KNOWN) {
+    // ~REQCAPS_KNOWN is unsigned long long, so the expression is too.
+    RedisModule_LogIOError(rdb, "warning", "RDB Load: snapshot needs unknown capabilities 0x%llx",
+                           caps & ~REQCAPS_KNOWN);
+    return REDISMODULE_ERR;
+  }
+
+  return REDISMODULE_OK;
+}
+
 // Per-key rdb_load callback for the IndexSpecType module type: load a single
 // spec (legacy or current) and resolve its registry-dependent state. Used for
 // serialization/deserialization and ASM migration; does not register the spec
@@ -450,6 +516,19 @@ static void *IndexSpecType_RdbLoad(RedisModuleIO *rdb, int encver) {
 // registry (Indexes_RdbLoad/Save), while its per-key callbacks serialize a single
 // spec (defined in spec.c); wiring them together is a registry-layer concern.
 int Indexes_RegisterType(RedisModuleCtx *ctx) {
+  // Before ft_index0: Redis saves AUX in registration order, so an older module
+  // refuses the snapshot before it loads any index schema.
+  RedisModuleTypeMethods reqcapTm = {
+      .version = REDISMODULE_TYPE_METHOD_VERSION,
+      .aux_load = Indexes_ReqCapsAuxLoad,
+      .aux_save2 = Indexes_ReqCapsAuxSave2,
+      .aux_save_triggers = REDISMODULE_AUX_BEFORE_RDB,
+  };
+  if (RedisModule_CreateDataType(ctx, "ft_reqcap", REQCAPS_ENCVER, &reqcapTm) == NULL) {
+    RedisModule_Log(ctx, "warning", "Could not create required capabilities type");
+    return REDISMODULE_ERR;
+  }
+
   RedisModuleTypeMethods tm = {
       .version = REDISMODULE_TYPE_METHOD_VERSION,
       .rdb_load = IndexSpecType_RdbLoad,       // We don't store the index spec in the key space,
@@ -1361,89 +1440,4 @@ void Indexes_EndRDBLoadingEvent(RedisModuleCtx *ctx) {
 
 void Indexes_EndLoading() {
   g_isLoading = false;
-}
-
-// Replica-side SST replication: Open with the pending RDB State every spec
-// that was staged in this round.
-void Indexes_FinishSSTReplication(RedisModuleCtx *ctx) {
-  RS_ASSERT(SearchDisk_IsEnabled());
-  // Safe iterator: the loop body may look up specDict_g, and an unsafe
-  // iterator lets those lookups advance a pending rehash, which makes the
-  // iterator skip specs or return them twice.
-  dictIterator *iter = dictGetSafeIterator(specDict_g);
-  dictEntry *entry = NULL;
-  while ((entry = dictNext(iter))) {
-    StrongRef spec_ref = dictGetRef(entry);
-    IndexSpec *sp = StrongRef_Get(spec_ref);
-    RS_ASSERT(sp);
-    RS_ASSERT(sp->pendingDiskRdbState);
-    RS_ASSERT(sp->diskSpec == NULL);
-    RS_ASSERT(!sp->diskRegistered);
-    bool ok = IndexSpec_SSTRdbOpenAndApply(ctx, sp);
-    RS_LOG_ASSERT_ALWAYS(ok, "SST replication: failed to open disk index for spec during LOADING_ENDED");
-    // The spec was published while diskSpec was still NULL, so its usage was
-    // not activated then.
-    SearchDisk_ActivateUsage(sp);
-    // GC start was deferred by IndexSpec_StoreAfterRdbLoad for the SST path
-    // (diskSpec was NULL there); start it now that the disk handle exists.
-    IndexSpec_StartGC(spec_ref, sp, GCPolicy_Disk);
-    IndexSpec_ResumeDiskSlotTrims(sp);
-
-    // If the source node was still background-indexing when the snapshot was
-    // taken, the on-disk index is only partially populated. Restart the async
-    // scan to backfill the remaining documents. Redelivery of an already
-    // indexed document is a no-op (DocIdMeta skip / ADD_REPLACE), so this is a
-    // safe backfill rather than a duplicate insert.
-    if (sp->resume_bg_indexing) {
-      sp->resume_bg_indexing = false;
-      // Reset any persisted OOM failure so the restarted scan runs clean and
-      // FT.INFO reflects it correctly while it progresses.
-      RS_AtomicBoolStoreRelaxed(&sp->scan_failed_OOM, false);
-      IndexSpec_ScanAndReindex(ctx, spec_ref);
-    }
-  }
-  dictReleaseIterator(iter);
-}
-
-// Replica-side SST replication: abort the in-progress replication round.
-//
-// Drops every spec that was built or staged in this round, freeing any
-// pending disk RDB state and closing or unregistering+closing the disk index
-// as appropriate. Specs at every replication phase are torn down — the
-// replica is left as if replication had never started, and Flex will retry
-// from scratch on the next attempt.
-void Indexes_AbortSSTReplicationLoading(RedisModuleCtx *ctx) {
-  RS_ASSERT(SearchDisk_IsEnabled());
-  if (dictSize(specDict_g) == 0) return;
-
-  RedisModule_Log(ctx, "warning",
-                  "SST replication aborted; tearing down %lu staged index(es)",
-                  (unsigned long)dictSize(specDict_g));
-
-  // Snapshot the refs first since Indexes_RemoveSpecFromGlobals mutates specDict_g.
-  arrayof(StrongRef) specs = array_new(StrongRef, dictSize(specDict_g));
-  dictIterator *iter = dictGetIterator(specDict_g);
-  dictEntry *entry = NULL;
-  while ((entry = dictNext(iter))) {
-    array_append(specs, (StrongRef)dictGetRef(entry));
-  }
-  dictReleaseIterator(iter);
-
-  for (size_t i = 0; i < array_len(specs); ++i) {
-    IndexSpec *spec = StrongRef_Get(specs[i]);
-    if (!spec) continue;
-    // Run the main-thread teardown here (not in the destructor) because the
-    // destructor may run on a background thread when the last StrongRef drops,
-    // and the teardown needs the main-thread RedisModuleCtx. Must precede the
-    // close that IndexSpec_FreeUnlinkedData performs.
-    // SearchDisk_CloseIndexOnMainThread is idempotent, so it safely handles
-    // specs aborted before LOADING_ENDED finalised them.
-    if (spec->diskSpec) {
-      SearchDisk_CloseIndexOnMainThread(ctx, spec);
-    }
-    // pendingDiskRdbState and diskSpec are freed by IndexSpec_FreeUnlinkedData
-    // once the last StrongRef is dropped below.
-    Indexes_RemoveSpecFromGlobals(specs[i], false);
-  }
-  array_free(specs);
 }

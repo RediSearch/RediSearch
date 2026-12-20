@@ -8,6 +8,19 @@
 from common import *
 import threading
 import time
+import json
+
+@skip(cluster=True)
+def testGcForceInvokeTimeoutArg(env):
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TAG').ok()
+    # Keep scheduled cycles from competing with the forced cycle under test.
+    env.expect(debug_cmd(), 'GC_STOP_SCHEDULE', 'idx').ok()
+    env.cmd(debug_cmd(), 'GC_WAIT_FOR_JOBS')
+    env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', '30000').equal('DONE')
+    env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', 'notanumber').error().contains('Invalid TIMEOUT value')
+    env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', '-1').error().contains('Invalid TIMEOUT value')
+    env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', '30000', '30000').error().contains(
+        'wrong number of arguments')
 
 class TestDebugCommands(object):
 
@@ -30,13 +43,6 @@ class TestDebugCommands(object):
     def testDebugNoIndex(self):
         self.env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'invalid_idx').error().contains('SEARCH_INDEX_NOT_FOUND')
         self.env.expect(debug_cmd(), 'SET_MONITOR_EXPIRATION', 'invalid_idx').error().contains('SEARCH_INDEX_NOT_FOUND')
-
-    def testGcForceInvokeTimeoutArg(self):
-        self.env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', '30000').equal('DONE')
-        self.env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', 'notanumber').error().contains('Invalid TIMEOUT value')
-        self.env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', '-1').error().contains('Invalid TIMEOUT value')
-        self.env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', '30000', '30000').error().contains(
-            'wrong number of arguments')
 
     def testGcForceInvokeCompactAllNeedsDiskIndex(self):
         """COMPACT_ALL compacts disk storage, so on a RAM index it is an error."""
@@ -136,6 +142,7 @@ class TestDebugCommands(object):
             'DUMP_SCHEMA',
             'VECSIM_MOCK_TIMEOUT',
             'MEMORY_PRESSURE',
+            'FORCE_TIMEOUT',
             'MOCK_REVALIDATE_TIMEOUT',
             'GET_MAX_DOC_ID',
             'DUMP_DELETED_IDS',
@@ -436,6 +443,7 @@ def testDumpHNSW(env):
     env.cmd(*['JSON.SET', '_doc2', '$', '{\"v_HNSW\":[3, 3], \"v_HNSW_multi\":[[3, 3], [4, 4]], \"v_flat\":[3, 3]}'])
     env.cmd(*['JSON.SET', '_doc3', '$', '{\"v_HNSW_multi\":[[5, 5], [6, 6]], \"v_flat\":[5, 5]}'])
     env.expect(index_info(env, 'temp-idx')['num_docs'], 3)
+    drain_workers(env)
 
     # Test error handling
     env.expect(debug_cmd(), 'DUMP_HNSW', 'temp-idx').error() \
@@ -452,6 +460,7 @@ def testDumpHNSW(env):
         .contains("The given key does not exist in index")
 
     # Test valid scenarios - with and without specifying a specific document (dump for all if doc is not provided).
+    drain_workers(env)
     env.expect(debug_cmd(), 'DUMP_HNSW', 'temp-idx', 'v_HNSW', '_doc1').\
         equal(['Doc id', 1, ['Neighbors in level 0', 2]])
 
@@ -663,6 +672,22 @@ def testPauseOnScannedDocs(env: Env):
     # Get count of indexed documents
     docs_in_index = env.cmd('FT.SEARCH', 'idx2', '*')[0]
     env.assertEqual(docs_in_index, num_docs)
+
+@skip(cluster=True)
+def testEnableDebugAfterScanQueued(env: Env):
+    """Enabling debug mode must not turn a queued normal scanner into a debug scanner."""
+    env.expect('HSET', 'doc', 'name', 'hello').equal(1)
+    # EXEC holds the GIL until debug mode is enabled, after the normal scanner is allocated.
+    env.expect('MULTI').ok()
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'name', 'TEXT').equal('QUEUED')
+    env.expect(bgScanCommand(), 'SET_PAUSE_BEFORE_SCAN', 'true').equal('QUEUED')
+    try:
+        env.expect('EXEC').equal(['OK', 'OK'])
+        waitForIndex(env, 'idx')
+        env.expect('FT.SEARCH', 'idx', 'hello', 'NOCONTENT').equal([1, 'doc'])
+    finally:
+        env.cmd(bgScanCommand(), 'SET_PAUSE_BEFORE_SCAN', 'false')
+
 
 @skip(cluster=True)
 def testPauseBeforeScan(env: Env):
@@ -1176,6 +1201,102 @@ def test_hideUserDataFromLogs(env):
     env.expect('CONFIG', 'SET', 'hide-user-data-from-log', 'no').ok()
     value = env.cmd(debug_cmd(), 'GET_HIDE_USER_DATA_FROM_LOGS')
     env.assertEqual(value, 0)
+
+
+# A value given at startup raises no config-change event, so the module has to read it on load.
+@skip(cluster=True, enterprise=True)
+def test_hideUserDataFromLogs_setAtStartup():
+    env = Env(redisConfigFile=redis_config_file({'hide-user-data-from-log': 'yes'}))
+    env.assertEqual(env.cmd(debug_cmd(), 'GET_HIDE_USER_DATA_FROM_LOGS'), 1)
+
+
+# VecSim logs through a per-field callback that prefixes the field name.
+@skip(cluster=True, enterprise=True)
+def test_hideUserDataFromLogs_vecsimLogs():
+    env = Env(freshEnv=True)
+    # Set at runtime: RLTest's --log-level overrides a config-file value.
+    env.expect('CONFIG', 'SET', 'loglevel', 'verbose').ok()
+    vector = create_np_array_typed([1.0, 2.0]).tobytes()
+
+    def index_one_vector(index, field):
+        env.expect('FT.CREATE', index, 'PREFIX', 1, f'{index}:', 'SCHEMA',
+                   field, 'VECTOR', 'FLAT', 6, 'TYPE', 'FLOAT32', 'DIM', 2,
+                   'DISTANCE_METRIC', 'L2').ok()
+        # The first vector grows the empty FLAT index, which VecSim logs.
+        env.cmd('HSET', f'{index}:1', field, vector)
+
+    env.expect('CONFIG', 'SET', 'hide-user-data-from-log', 'yes').ok()
+    index_one_vector('idx_hidden', 'SECRETVEC')
+    env.expect('CONFIG', 'SET', 'hide-user-data-from-log', 'no').ok()
+    index_one_vector('idx_visible', 'VISIBLEVEC')
+
+    with open(log_file_path(env), encoding='utf-8', errors='replace') as f:
+        log = f.read()
+    env.assertNotContains('SECRETVEC', log)
+    env.assertContains("vector index 'Field@0' - Resizing FLAT index", log)
+    env.assertContains("vector index 'VISIBLEVEC' - Resizing FLAT index", log)
+
+
+def _check_rule_log(env, on, option, value, hidden_msg, visible_msg):
+    """Index a document whose `option` value is invalid, once with user data
+    hidden and once visible; only the visible warning may name the key or field."""
+    path = '' if on == 'HASH' else '$.'
+
+    def index_one_doc(name):
+        key, field = f'{name}KEY', f'{name}FIELD'
+        env.expect('FT.CREATE', f'idx_{name}', 'ON', on, 'PREFIX', 1, key,
+                   option, path + field, 'SCHEMA', 't', 'TEXT').ok()
+        if on == 'HASH':
+            env.cmd('HSET', key, field, value)
+        else:
+            env.cmd('JSON.SET', key, '$', json.dumps({field: value}))
+
+    env.expect('CONFIG', 'SET', 'hide-user-data-from-log', 'yes').ok()
+    index_one_doc('SECRET')
+    env.expect('CONFIG', 'SET', 'hide-user-data-from-log', 'no').ok()
+    index_one_doc('VISIBLE')
+
+    with open(log_file_path(env), encoding='utf-8', errors='replace') as f:
+        log = f.read()
+    env.assertNotContains('SECRET', log)
+    env.assertContains(hidden_msg, log)
+    env.assertContains(visible_msg, log)
+
+
+# Hash values are always strings, so only an unsupported language reaches the log.
+@skip(cluster=True, enterprise=True)
+def test_hideUserDataFromLogs_hashLang():
+    _check_rule_log(Env(freshEnv=True), 'HASH', 'LANGUAGE_FIELD', 'klingon',
+                    'invalid language for key Key',
+                    'invalid language for key VISIBLEKEY')
+
+
+@skip(cluster=True, enterprise=True)
+def test_hideUserDataFromLogs_hashScore():
+    _check_rule_log(Env(freshEnv=True), 'HASH', 'SCORE_FIELD', 'notanumber',
+                    'invalid score for key Key',
+                    'invalid score for key VISIBLEKEY')
+
+
+@skip(cluster=True, enterprise=True, no_json=True)
+def test_hideUserDataFromLogs_jsonLangNotString():
+    _check_rule_log(Env(freshEnv=True), 'JSON', 'LANGUAGE_FIELD', 1,
+                    'invalid field LANGUAGE_FIELD for key Key: not a string',
+                    'invalid field $.VISIBLEFIELD for key VISIBLEKEY: not a string')
+
+
+@skip(cluster=True, enterprise=True, no_json=True)
+def test_hideUserDataFromLogs_jsonLangUnsupported():
+    _check_rule_log(Env(freshEnv=True), 'JSON', 'LANGUAGE_FIELD', 'klingon',
+                    'invalid language for key Key',
+                    'invalid language for key VISIBLEKEY')
+
+
+@skip(cluster=True, enterprise=True, no_json=True)
+def test_hideUserDataFromLogs_jsonScore():
+    _check_rule_log(Env(freshEnv=True), 'JSON', 'SCORE_FIELD', 'notanumber',
+                    'invalid field SCORE_FIELD for key Key',
+                    'invalid field $.VISIBLEFIELD for key VISIBLEKEY')
 
 
 def testIndexObfuscatedInfo(env: Env):

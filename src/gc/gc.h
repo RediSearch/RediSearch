@@ -30,6 +30,7 @@ typedef enum {
   GC_SCHED_NONE = 0x00,
   GC_SCHED_RUN_PENDING = 0x01,  // a run is queued on the GC pool, or executing
   GC_SCHED_PAUSED = 0x02,       // a disk consistency window is open
+  GC_SCHED_TASK_QUEUED = 0x04,  // the run is on the GC pool's queue, not yet picked up
 } GCSchedFlags;
 
 typedef struct InfoGCStats {
@@ -57,7 +58,7 @@ typedef enum {
   GC_FORCED_RUN_OK = 0,
   // No child process could be created, so nothing was collected.
   GC_FORCED_RUN_NO_FORK,
-  // The disk cycle failed recoverably; pending changes remain eligible for retry.
+  // The disk cycle was interrupted; uncollected IDs remain pending.
   GC_DISK_FORCED_RUN_RETRY_REQUIRED,
   // `compactAll` was asked for but did not complete: the cycle was skipped (e.g. background
   // work was paused before it started), the index disappeared, or compaction was cancelled.
@@ -116,6 +117,8 @@ static inline GCForcedRun GCForcedRun_New(long long forkWaitMs, long long retryI
 }
 
 typedef struct GCCallbacks {
+  // Optional. Called on the main thread before a pass is published to the worker.
+  void (*prepareRun)(void* gcCtx);
   // Returns true if the GC should be rescheduled, false if the GC should be stopped.
   // `forced` is non-NULL only for a demanded collection, which must really happen: it skips
   // the clean threshold and may wait on resources a scheduled cycle would skip over.
@@ -126,6 +129,7 @@ typedef struct GCCallbacks {
   void (*onWrite)(void* ctx);
   void (*onUpdate)(void* ctx);
   void (*onTerm)(void* ctx);
+  // Must run on the main thread for disk GC.
   long long (*getIntervalMs)(void* ctx);
   void (*getStats)(void* gcCtx, InfoGCStats* out);
 } GCCallbacks;
@@ -134,12 +138,13 @@ typedef struct GCContext {
   void* gcCtx;
   GCCallbacks callbacks;
   RedisModuleTimerID timerID;  // a live timer, or 0. Never a sentinel. Guarded by the GIL
-  // Captured by the pass that posted the re-arm; a queued GC_FORCEINVOKE can overwrite the
-  // GC's retryIntervalMs before the one-shot drains, so it is not re-read there.
+  // RAM GC publishes its next interval with the worker's re-arm callback.
   long long pendingIntervalMs;
-  // Main thread only in the real path; the atomic covers the RS_IsMock fallback, where the GC
-  // thread clears it. A bit set so a bit added later can be tested against RUN_PENDING in one
-  // read-modify-write; separate relaxed accesses would not be ordered.
+  // The main thread sets every bit; the GC thread clears only TASK_QUEUED when it picks the run
+  // up (and RUN_PENDING in the RS_IsMock fallback, which has no event loop). Each bit is changed
+  // by its own atomic read-modify-write, so those writers never lose each other's update. A bit
+  // set so a bit added later can be tested against RUN_PENDING in one read-modify-write;
+  // separate relaxed accesses would not be ordered.
   RS_Atomic(unsigned) schedFlags;
   bool enabled;  // periodic collection wanted. Guarded by the GIL
   bool diskGC;   // a disk index's context, whatever GC_POLICY says
@@ -178,6 +183,15 @@ bool GCContext_BeginDrop(GCContext* gc);
 // that discovers the drop and frees the context.
 void GCContext_FinishDrop(GCContext* gc);
 bool GCContext_IsEnabled(const GCContext* gc);
+// Whether `gc` has GC_SCHED_TASK_QUEUED set. Safe from any thread.
+bool GCContext_HasQueuedTask(const GCContext* gc);
+#ifdef ENABLE_ASSERT
+// Makes the next run submitted to the GC pool fail, as a failed job allocation would, which a test
+// cannot otherwise cause.
+void GC_FailNextSubmitForTests(void);
+#endif
+// On the main thread, a pending pass prevents pausing its storage workers.
+bool GCContext_RunPending(const GCContext* gc);
 // Suspend/resume scheduling for a disk consistency window, leaving `enabled` untouched so a
 // GC stopped by a debug command stays stopped across one. Both require the GIL.
 void GCContext_PauseScheduling(GCContext* gc);
@@ -189,6 +203,12 @@ static inline void InfoGCStats_Add(InfoGCStats* dst, const InfoGCStats* src) {
   dst->totalTime += src->totalTime;
 }
 
+struct IndexSpec;
+// Require the fixed threshold and the configured fraction of live documents,
+// rounded down. For example, 1,000 ppm adds a minimum of 1,000 changes for
+// one million live documents. A zero ratio disables the relative threshold.
+// The caller keeps sp alive.
+bool GC_MeetsCleanThreshold(struct IndexSpec* sp, size_t changes, size_t threshold, size_t ppm);
 // The delay, in ms, before the timer `gc` arms for `intervalMs` fires.
 long long GCContext_NextPeriodMs(const GCContext* gc, long long intervalMs);
 

@@ -29,8 +29,8 @@
 static_assert(std::is_same_v<labelType, size_t>,
               "labelType must be size_t for C API compatibility");
 
-extern "C" void VecSim_SetTimeoutCallbackFunction(timeoutCallbackFunction callback) {
-    VecSimIndex::setTimeoutCallbackFunction(callback);
+extern "C" void VecSim_SetStopCallbackFunction(stopCallbackFunction callback) {
+    VecSimIndex::setStopCallbackFunction(callback);
 }
 
 extern "C" void VecSim_SetLogCallbackFunction(logCallbackFunction callback) {
@@ -537,6 +537,12 @@ extern "C" void VecSim_SetMemoryFunctions(VecSimMemoryFunctions memoryfunctions)
 extern "C" bool VecSimIndex_PreferAdHocSearch(VecSimIndex *index, size_t subsetSize, size_t k,
                                               bool initial_check) {
     return index->preferAdHocSearch(subsetSize, k, initial_check);
+}
+
+extern "C" bool VecSimIndex_PreferAdHocSearchOverBatch(VecSimIndex *index, size_t subsetSize,
+                                                       size_t k, bool initial_check,
+                                                       size_t nextBatchSize, size_t found) {
+    return index->preferAdHocSearchOverBatch(subsetSize, k, initial_check, nextBatchSize, found);
 }
 
 // Ad-hoc Brute Force Context API - delegates to virtual methods on the index/context

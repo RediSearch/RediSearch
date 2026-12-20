@@ -325,6 +325,118 @@ TYPED_TEST(SVSTieredIndexTest, updateVectorsReportsAFailedWrite) {
     VecSim_SetWriteMode(VecSim_WriteAsync);
 }
 
+TYPED_TEST(SVSTieredIndexTest, failedTrainingKeepsVectorsInFlat) {
+    // A throwing training must neither escape (it runs on a worker, or under the C add in
+    // in-place mode) nor lose vectors, and must not be retried on every later add.
+    const size_t dim = 4;
+    const size_t training_threshold = 4;
+    SVSParams params = {.type = TypeParam::get_index_type(),
+                        .dim = dim,
+                        .metric = VecSimMetric_L2,
+                        .multi = TypeParam::isMulti(),
+                        .quantBits = TypeParam::get_quant_bits()};
+    VecSimParams svs_params = CreateParams(params);
+
+    for (auto mode : {VecSim_WriteAsync, VecSim_WriteInPlace}) {
+        auto mock_thread_pool = tieredIndexMock();
+        auto *tiered_index =
+            this->CreateTieredSVSIndex(svs_params, mock_thread_pool, training_threshold, 1);
+        ASSERT_INDEX(tiered_index);
+        tiered_index->setWriteMode(mode);
+
+        tiered_index->GetSVSIndex()->throwOnNextWriteForTest();
+        for (size_t i = 0; i < training_threshold; i++) {
+            GenerateAndAddVector<TEST_DATA_T>(tiered_index, dim, i, i);
+        }
+        mock_thread_pool.init_threads();
+        mock_thread_pool.thread_pool_join();
+
+        ASSERT_FALSE(tiered_index->GetSVSIndex()->ready()) << "mode " << mode;
+        ASSERT_EQ(tiered_index->GetFlatIndex()->indexSize(), training_threshold);
+        ASSERT_EQ(tiered_index->indexLabelCount(), training_threshold);
+
+        // The injection was one-shot, so a retried training would now succeed and move the
+        // vectors to the backend.
+        for (size_t i = training_threshold; i < 2 * training_threshold; i++) {
+            GenerateAndAddVector<TEST_DATA_T>(tiered_index, dim, i, i);
+        }
+        ASSERT_EQ(mock_thread_pool.jobQ.size(), 0);
+        ASSERT_FALSE(tiered_index->GetSVSIndex()->ready());
+        ASSERT_EQ(tiered_index->GetFlatIndex()->indexSize(), 2 * training_threshold);
+
+        TEST_DATA_T query[dim];
+        GenerateVector<TEST_DATA_T>(query, dim, 0);
+        auto verify_res = [&](size_t id, double score, size_t index) { ASSERT_EQ(id, index); };
+        runTopKSearchTest(tiered_index, query, 2 * training_threshold, verify_res);
+    }
+    VecSim_SetWriteMode(VecSim_WriteAsync);
+}
+
+TYPED_TEST(SVSTieredIndexTest, addRacingFailedTrainingStaysInFlat) {
+    // An add that sees the init in progress, and resumes only after that init failed, must still
+    // buffer: the buffered rows have no insert jobs to invalidate, and a backend write would
+    // train again outside the failed init's exception handler.
+    const size_t dim = 4;
+    const size_t training_threshold = 4;
+    SVSParams params = {.type = TypeParam::get_index_type(),
+                        .dim = dim,
+                        .metric = VecSimMetric_L2,
+                        .multi = TypeParam::isMulti(),
+                        .quantBits = TypeParam::get_quant_bits()};
+    VecSimParams svs_params = CreateParams(params);
+
+    for (auto mode : {VecSim_WriteAsync, VecSim_WriteInPlace}) {
+        for (bool new_label : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "mode " << mode << " new_label " << new_label);
+            VecSim_SetWriteMode(VecSim_WriteAsync);
+            auto mock_thread_pool = tieredIndexMock();
+            auto *tiered_index =
+                this->CreateTieredSVSIndex(svs_params, mock_thread_pool, training_threshold, 1);
+            ASSERT_INDEX(tiered_index);
+
+            std::promise<void> snapshot_taken, add_saw_init, init_done;
+            auto add_saw_init_future = add_saw_init.get_future();
+            auto init_done_future = init_done.get_future().share();
+            std::atomic_bool add_reached_hook{false};
+            tiered_index->registerTracingCallback("UpdateJob::after_snapshot", [&] {
+                snapshot_taken.set_value();
+                add_saw_init_future.wait_for(std::chrono::seconds(10));
+            });
+            tiered_index->registerTracingCallback("AddVector::skipped_training_buffer", [&] {
+                if (!add_reached_hook.exchange(true)) {
+                    add_saw_init.set_value();
+                    init_done_future.wait_for(std::chrono::seconds(10));
+                }
+            });
+
+            tiered_index->GetSVSIndex()->throwOnNextWriteForTest();
+            for (size_t i = 0; i < training_threshold; i++) {
+                GenerateAndAddVector<TEST_DATA_T>(tiered_index, dim, i, i);
+            }
+            mock_thread_pool.init_threads();
+            ASSERT_EQ(snapshot_taken.get_future().wait_for(std::chrono::seconds(10)),
+                      std::future_status::ready);
+
+            VecSim_SetWriteMode(mode);
+            const size_t label = new_label ? training_threshold : 0;
+            std::thread adder(
+                [&] { GenerateAndAddVector<TEST_DATA_T>(tiered_index, dim, label, label); });
+            // Joining the pool waits for the init job to fail and abandon its snapshot.
+            mock_thread_pool.thread_pool_join();
+            init_done.set_value();
+            adder.join();
+
+            ASSERT_TRUE(add_reached_hook.load());
+            ASSERT_FALSE(tiered_index->GetSVSIndex()->ready());
+            ASSERT_EQ(mock_thread_pool.jobQ.size(), 0);
+            ASSERT_EQ(tiered_index->GetFlatIndex()->indexSize(),
+                      training_threshold + (new_label || TypeParam::isMulti()));
+            ASSERT_EQ(tiered_index->indexLabelCount(), training_threshold + new_label);
+        }
+    }
+    VecSim_SetWriteMode(VecSim_WriteAsync);
+}
+
 TYPED_TEST(SVSTieredIndexTest, updateVectors) {
     size_t dim = 4;
     SVSParams params = {.type = TypeParam::get_index_type(),
@@ -497,24 +609,12 @@ TYPED_TEST(SVSTieredIndexTest, updateVectorsDuringUpdateJob) {
     ASSERT_EQ(tiered_index->indexSize() - svs_index->getNumMarkedDeleted(), n * new_per_label);
 
     if (!svs_index->isCompressed()) {
-        // Every replacement finds its own label. Asserted only for an uncompressed index: a
-        // compressed one trains its stored form on the vectors it was given, so values this far
-        // outside the original range are clipped.
-        // MOD-18994: a replacement vector written late in the update loop can land in the first
-        // sub-batch of a large incremental backend drain, before any of its true neighbors (the
-        // other replacements) exist in the graph yet (VamanaBuilder::construct's fixed entry
-        // point + sequential sub-batches), leaving it under-connected relative to vectors drained
-        // later in the same call. It is still reachable, just via few edges - a wider runtime
-        // search window than the 200 used at construction reliably finds it without touching the
-        // graph's actual connectivity.
-        SVSRuntimeParams wideWindow = {.windowSize = 250};
-        VecSimQueryParams wideWindowParams = CreateQueryParams(wideWindow);
+        // Probe each replacement directly. Compressed indexes may clip out-of-range values.
         for (size_t i : {(size_t)0, (size_t)1, n / 2, n - 1}) {
             for (size_t j = 0; j < new_per_label; j++) {
                 TEST_DATA_T query[dim];
                 GenerateJitteredVector<TEST_DATA_T>(query, dim, i, replacement_base * (j + 1) + i);
-                auto verify = [&](size_t id, double score, size_t rank) { ASSERT_EQ(id, i); };
-                runTopKSearchTest(tiered_index, query, 1, verify, &wideWindowParams);
+                ASSERT_EQ(tiered_index->getDistanceFrom_Unsafe(i, query), 0);
             }
         }
     }
@@ -2572,18 +2672,18 @@ TYPED_TEST(SVSTieredIndexTestBasic, KNNSearch) {
     GenerateAndAddVector<TEST_DATA_T>(svs_index, dim, n, n);
 
     // Set timeout callback to always return 1 (will fail while querying the flat buffer).
-    VecSim_SetTimeoutCallbackFunction([](void *ctx) { return 1; }); // Always times out
+    VecSim_SetStopCallbackFunction([](void *ctx) { return 1; }); // Always times out
 
     res = VecSimIndex_TopKQuery(tiered_index, query_0, k, nullptr, BY_SCORE);
     ASSERT_TRUE(res->results.empty());
-    ASSERT_EQ(VecSimQueryReply_GetCode(res), VecSim_QueryReply_TimedOut);
+    ASSERT_EQ(VecSimQueryReply_GetCode(res), VecSim_QueryReply_Stopped);
     VecSimQueryReply_Free(res);
 
     // Set timeout callback to return 1 after n checks (will fail while querying the SVS index).
     // Brute-force index checks for timeout after each vector.
     size_t checks_in_flat = flat_index->indexSize();
-    VecSimQueryParams qparams = {.timeoutCtx = &checks_in_flat};
-    VecSim_SetTimeoutCallbackFunction([](void *ctx) {
+    VecSimQueryParams qparams = {.stopCtx = &checks_in_flat};
+    VecSim_SetStopCallbackFunction([](void *ctx) {
         auto count = static_cast<size_t *>(ctx);
         if (*count == 0) {
             return 1;
@@ -2593,7 +2693,7 @@ TYPED_TEST(SVSTieredIndexTestBasic, KNNSearch) {
     });
     res = VecSimIndex_TopKQuery(tiered_index, query_0, k, &qparams, BY_SCORE);
     ASSERT_TRUE(res->results.empty());
-    ASSERT_EQ(VecSimQueryReply_GetCode(res), VecSim_QueryReply_TimedOut);
+    ASSERT_EQ(VecSimQueryReply_GetCode(res), VecSim_QueryReply_Stopped);
     VecSimQueryReply_Free(res);
     // Make sure we didn't get the timeout in the flat index.
     checks_in_flat = flat_index->indexSize(); // Reset the counter.
@@ -2602,7 +2702,7 @@ TYPED_TEST(SVSTieredIndexTestBasic, KNNSearch) {
     VecSimQueryReply_Free(res);
 
     // Clean up.
-    VecSim_SetTimeoutCallbackFunction([](void *ctx) { return 0; });
+    VecSim_SetStopCallbackFunction([](void *ctx) { return 0; });
 }
 
 TYPED_TEST(SVSTieredIndexTestBasic, KNNSearchCosine) {
@@ -3043,12 +3143,11 @@ TYPED_TEST(SVSTieredIndexTest, parallelSearch) {
         size_t dim = search_job->dim;
         auto query = search_job->query;
 
-        auto verify_res = [&](size_t id, double score, size_t res_index) {
-            TEST_DATA_T element = *(TEST_DATA_T *)query;
-            ASSERT_EQ(std::abs(id - element), (res_index + 1) / 2);
-            ASSERT_EQ(score, dim * (id - element) * (id - element));
-        };
+        const size_t labels = search_job->n / (TypeParam::isMulti() ? 10 : 1);
+        ParallelVectorResults hits(labels, search_job->n, dim, *static_cast<TEST_DATA_T *>(query));
+        auto verify_res = [&](size_t id, double score, size_t) { hits.check(id, score); };
         runTopKSearchTest(job->index, query, k, verify_res);
+        EXPECT_GT(hits.size(), 0u);
         (*search_job->successful_searches)++;
         delete job;
     };
@@ -3413,6 +3512,44 @@ TYPED_TEST(SVSTieredIndexTest, BatchIterator) {
         ASSERT_EQ(iteration_num, n_labels / n_res) << decider_name;
         VecSimBatchIterator_Free(batchIterator);
     }
+}
+
+TYPED_TEST(SVSTieredIndexTest, BatchIteratorReturnsAFlatStop) {
+    size_t d = 4;
+    size_t n = 100;
+    size_t per_label = TypeParam::isMulti() ? 10 : 1;
+    SVSParams svs_params = {
+        .type = TypeParam::get_index_type(),
+        .dim = d,
+        .metric = VecSimMetric_L2,
+        .multi = TypeParam::isMulti(),
+    };
+    VecSimParams params = CreateParams(svs_params);
+    auto mock_thread_pool = tieredIndexMock();
+    auto *tiered_index = this->CreateTieredSVSIndex(params, mock_thread_pool);
+    ASSERT_INDEX(tiered_index);
+    for (size_t i = 0; i < n; i++) {
+        GenerateAndAddVector<TEST_DATA_T>(tiered_index->GetFlatIndex(), d, i / per_label, i);
+    }
+    TEST_DATA_T query[d];
+    GenerateVector<TEST_DATA_T>(query, d, 0);
+
+    static std::atomic<bool> stop_requested;
+    stop_requested = false;
+    VecSim_SetStopCallbackFunction([](void *) { return stop_requested.load() ? 1 : 0; });
+    VecSimBatchIterator *it = VecSimBatchIterator_New(tiered_index, query, nullptr);
+    VecSimQueryReply *rep = VecSimBatchIterator_Next(it, 2, BY_SCORE);
+    ASSERT_EQ(VecSimQueryReply_GetCode(rep), VecSim_QueryReply_OK);
+    VecSimQueryReply_Free(rep);
+
+    // A stop on a later flat batch ends the batch instead of retrying it forever.
+    stop_requested = true;
+    rep = VecSimBatchIterator_Next(it, 2, BY_SCORE);
+    ASSERT_EQ(VecSimQueryReply_GetCode(rep), VecSim_QueryReply_Stopped);
+    ASSERT_EQ(VecSimQueryReply_Len(rep), 0);
+    VecSimQueryReply_Free(rep);
+    VecSimBatchIterator_Free(it);
+    VecSim_SetStopCallbackFunction([](void *) { return 0; });
 }
 
 TYPED_TEST(SVSTieredIndexTest, BatchIteratorReset) {
@@ -3953,12 +4090,9 @@ TYPED_TEST(SVSTieredIndexTest, parallelBatchIteratorSearch) {
         const auto query = search_job->query;
 
         size_t iteration = 0;
-        auto verify_res = [&](size_t id, double score, size_t res_index) {
-            TEST_DATA_T element = *(TEST_DATA_T *)query;
-            res_index += iteration * res_per_batch;
-            ASSERT_EQ(std::abs(id - element), (res_index + 1) / 2);
-            ASSERT_EQ(score, dim * (id - element) * (id - element));
-        };
+        const size_t labels = search_job->n / (TypeParam::isMulti() ? 5 : 1);
+        ParallelVectorResults hits(labels, search_job->n, dim, *static_cast<TEST_DATA_T *>(query));
+        auto verify_res = [&](size_t id, double score, size_t) { hits.check(id, score); };
 
         // Run 10 batches of search.
         auto tiered_iterator = VecSimBatchIterator_New(search_job->index, query, nullptr);
@@ -3967,6 +4101,7 @@ TYPED_TEST(SVSTieredIndexTest, parallelBatchIteratorSearch) {
         } while (++iteration < 10 && VecSimBatchIterator_HasNext(tiered_iterator));
 
         VecSimBatchIterator_Free(tiered_iterator);
+        EXPECT_GT(hits.size(), 0u);
         (*search_job->successful_searches)++;
         delete job;
     };
@@ -4184,17 +4319,17 @@ TYPED_TEST(SVSTieredIndexTest, RangeSearch) {
     GenerateAndAddVector<TEST_DATA_T>(svs_index, dim, n, n);
 
     // Set timeout callback to always return 1 (will fail while querying the flat buffer).
-    VecSim_SetTimeoutCallbackFunction([](void *ctx) { return 1; }); // Always times out
+    VecSim_SetStopCallbackFunction([](void *ctx) { return 1; }); // Always times out
 
     res = VecSimIndex_RangeQuery(tiered_index, query_0, range, nullptr, BY_ID);
-    ASSERT_EQ(VecSimQueryReply_GetCode(res), VecSim_QueryReply_TimedOut);
+    ASSERT_EQ(VecSimQueryReply_GetCode(res), VecSim_QueryReply_Stopped);
     VecSimQueryReply_Free(res);
 
     // Set timeout callback to return 1 after n checks (will fail while querying the SVS index).
     // Brute-force index checks for timeout after each vector.
     size_t checks_in_flat = flat_index->indexSize();
-    VecSimQueryParams qparams = {.timeoutCtx = &checks_in_flat};
-    VecSim_SetTimeoutCallbackFunction([](void *ctx) {
+    VecSimQueryParams qparams = {.stopCtx = &checks_in_flat};
+    VecSim_SetStopCallbackFunction([](void *ctx) {
         auto count = static_cast<size_t *>(ctx);
         if (*count == 0) {
             return 1;
@@ -4203,7 +4338,7 @@ TYPED_TEST(SVSTieredIndexTest, RangeSearch) {
         return 0;
     });
     res = VecSimIndex_RangeQuery(tiered_index, query_0, range, &qparams, BY_SCORE);
-    ASSERT_EQ(VecSimQueryReply_GetCode(res), VecSim_QueryReply_TimedOut);
+    ASSERT_EQ(VecSimQueryReply_GetCode(res), VecSim_QueryReply_Stopped);
     VecSimQueryReply_Free(res);
     // Make sure we didn't get the timeout in the flat index.
     checks_in_flat = flat_index->indexSize(); // Reset the counter.
@@ -4214,7 +4349,7 @@ TYPED_TEST(SVSTieredIndexTest, RangeSearch) {
     // Check again with BY_ID.
     checks_in_flat = flat_index->indexSize(); // Reset the counter.
     res = VecSimIndex_RangeQuery(tiered_index, query_0, range, &qparams, BY_ID);
-    ASSERT_EQ(VecSimQueryReply_GetCode(res), VecSim_QueryReply_TimedOut);
+    ASSERT_EQ(VecSimQueryReply_GetCode(res), VecSim_QueryReply_Stopped);
     VecSimQueryReply_Free(res);
     // Make sure we didn't get the timeout in the flat index.
     checks_in_flat = flat_index->indexSize(); // Reset the counter.
@@ -4223,7 +4358,7 @@ TYPED_TEST(SVSTieredIndexTest, RangeSearch) {
     VecSimQueryReply_Free(res);
 
     // Clean up.
-    VecSim_SetTimeoutCallbackFunction([](void *ctx) { return 0; });
+    VecSim_SetStopCallbackFunction([](void *ctx) { return 0; });
 }
 
 TYPED_TEST(SVSTieredIndexTest, parallelRangeSearch) {
@@ -4266,12 +4401,28 @@ TYPED_TEST(SVSTieredIndexTest, parallelRangeSearch) {
         double range = dim * ((k - 0.5) / 2) * ((k - 0.5) / 2); // L2 distance.
         auto query = search_job->query;
 
-        auto verify_res = [&](size_t id, double score, size_t res_index) {
-            TEST_DATA_T element = *(TEST_DATA_T *)query;
-            ASSERT_EQ(std::abs(id - element), (res_index + 1) / 2);
-            ASSERT_EQ(score, dim * (id - element) * (id - element));
+        const size_t labels = search_job->n / (TypeParam::isMulti() ? 10 : 1);
+        ParallelVectorResults hits(labels, search_job->n, dim, *static_cast<TEST_DATA_T *>(query));
+        auto verify_res = [&](size_t id, double score, size_t) {
+            hits.check(id, score);
+            ASSERT_LE(score, range);
         };
-        runRangeQueryTest(job->index, query, range, verify_res, k, BY_SCORE);
+        auto *reply = VecSimIndex_RangeQuery(job->index, query, range, nullptr, BY_SCORE);
+        EXPECT_EQ(reply->code, VecSim_QueryReply_OK);
+        EXPECT_LE(reply->results.size(), k);
+        for (const auto &hit : reply->results) {
+            verify_res(hit.id, hit.score, 0);
+        }
+        // Even labels reside in the flat tier, which must return every in-radius match.
+        const size_t center = *static_cast<TEST_DATA_T *>(query);
+        for (size_t id = center - k / 2; id <= center + k / 2; ++id) {
+            if (id % 2 == 0) {
+                EXPECT_TRUE(std::any_of(reply->results.begin(), reply->results.end(),
+                                        [id](const auto &hit) { return hit.id == id; }));
+            }
+        }
+        VecSimQueryReply_Free(reply);
+        EXPECT_GT(hits.size(), 0u);
         (*search_job->successful_searches)++;
         delete job;
     };

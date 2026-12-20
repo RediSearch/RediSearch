@@ -502,11 +502,11 @@ def testProfileVector(env):
   env.assertEqual(to_dict(env.cmd(debug_cmd(), "VECSIM_INFO", "idx", "v"))['LAST_SEARCH_MODE'], 'HYBRID_BATCHES_TO_ADHOC_BF')
 
   # Ask explicitly to run in batches mode, without asking for a certain batch size.
-  # First batch size is 4, and every batch should be double in its size from its previous one. We go over the entire
-  # index after the 13th batch.
+  # First batch size is 4, and every batch should be double in its size from its previous one, until it is capped at
+  # the index size. We go over the entire index after the 13th batch.
   actual_res = conn.execute_command('ft.profile', 'idx', 'search', 'query', '(@t:hello other)=>[KNN 2 @v $vec HYBRID_POLICY BATCHES]',
                                     'SORTBY', '__v_score', 'PARAMS', '2', 'vec', '????????', 'nocontent')
-  expected_iterators_res = ['Type', 'VECTOR', 'Number of reading operations', 0, 'Vector search mode', 'HYBRID_BATCHES', 'Batches number', 13, 'Largest batch size', 20001, 'Largest batch iteration (zero based)', 12, 'Child iterator',
+  expected_iterators_res = ['Type', 'VECTOR', 'Number of reading operations', 0, 'Vector search mode', 'HYBRID_BATCHES', 'Batches number', 13, 'Largest batch size', 20000, 'Largest batch iteration (zero based)', 12, 'Child iterator',
                              ['Type', 'INTERSECT', 'Number of reading operations', 12, 'Child iterators', [
                               ['Type', 'TEXT', 'Term', 'hello', 'Number of reading operations', 25, 'Estimated number of matches', 10000],
                               ['Type', 'TEXT', 'Term', 'other', 'Number of reading operations', 13, 'Estimated number of matches', 10000]]]]
@@ -2057,3 +2057,39 @@ def test_strict_profile_empty_channel_resp2():
 @skip(cluster=False)
 def test_strict_profile_empty_channel_resp3():
   _test_strict_profile_pending_shards(3, 2)
+
+
+@skip(cluster=True)
+def test_profile_lists_union_children_surviving_an_aborted_sibling(env):
+  """A union child whose term GC removed aborts when the query resumes; FT.PROFILE must still
+  list the children inserted after it.
+
+  The internal cursor keeps the iterator tree suspended between reads, so deleting the only
+  `aaa` document and running GC in between drops that term's index, and the next read resumes
+  the union without its first child.
+  """
+  conn = getConnectionByEnv(env)
+  env.expect('DEBUG', 'MARK-INTERNAL-CLIENT').ok()
+  env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+  conn.execute_command('HSET', 'doc1', 't', 'aaa')
+  conn.execute_command('HSET', 'doc2', 't', 'bbb')
+  conn.execute_command('HSET', 'doc3', 't', 'bbb')
+
+  res, cid, _ = env.cmd('_FT.PROFILE', 'idx', 'AGGREGATE', 'QUERY', 'aaa|bbb',
+                        'LOAD', 1, '@__key',
+                        '_SLOTS_INFO', generate_slots(), 'WITHCURSOR', 'COUNT', '1')
+  env.assertEqual(res, [1, ['__key', 'doc1']])
+  env.assertNotEqual(cid, 0)
+
+  env.assertEqual(conn.execute_command('DEL', 'doc1'), 1)
+  forceInvokeGC(env)
+
+  res, _, _ = env.cmd('_FT.CURSOR', 'READ', 'idx', cid)
+  env.assertEqual(res, [1, ['__key', 'doc2']],
+                  message='the surviving child keeps serving results')
+  profile = env.cmd('_FT.CURSOR', 'PROFILE', 'idx', cid)
+
+  shard = to_dict(profile[2][1][0])
+  union = to_dict(shard['Iterators profile'])
+  terms = [to_dict(child)['Term'] for child in union['Child iterators']]
+  env.assertEqual(terms, ['bbb'], message=union)

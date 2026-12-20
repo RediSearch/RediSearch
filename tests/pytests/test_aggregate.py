@@ -1101,6 +1101,37 @@ def testContains(env):
                                                                  ['t', 'abba'], \
                                                                  ['t', 'abbabb']]))
 
+@skip(cluster=True)
+def testStringFunctionsWithEmbeddedNul(env):
+    """Search and compare complete HASH values, including NUL bytes in either argument."""
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'marker', 'TAG').ok()
+    cases = [
+        (b'a\x00b', b'b', 1, 0),
+        (b'a\x00b', b'a\x00c', 0, 0),
+        (b'ab', b'ab\x00c', 0, 0),
+        (b'a\x00b', b'a\x00b', 1, 1),
+        (b'a\x00b', b'a\x00', 1, 1),
+        (b'a\x00ba\x00b', b'a\x00b', 2, 1),
+        (b'a\x00b', b'\x00b', 1, 0),
+        (b'\x00\x00\x00', b'\x00\x00', 2, 1),
+        (b'a\x00b\x00', b'\x00', 2, 0),
+        (b'ab', b'ab\x00', 0, 0),
+        (b'a\x00b', b'', 4, 1),
+        (b'', b'\x00', 0, 0),
+        (b'', b'', 1, 1),
+        (b'aaaa', b'aa', 3, 1),
+    ]
+    for value, needle, count, prefix in cases:
+        conn.execute_command('HSET', 'doc', 'marker', 'test', 'value', value, 'needle', needle)
+        res = env.cmd('FT.AGGREGATE', 'idx', '*', 'LOAD', 2, '@value', '@needle',
+                      'APPLY', 'contains(@value,@needle)', 'AS', 'count',
+                      'APPLY', 'startswith(@value,@needle)', 'AS', 'prefix',
+                      'GROUPBY', 2, '@count', '@prefix')
+        env.assertEqual(res, [1, ['count', str(count), 'prefix', str(prefix)]],
+                        message=repr((value, needle)))
+
+
 def testStrLen(env):
     conn = getConnectionByEnv(env)
     env.cmd('ft.create', 'idx', 'SCHEMA', 't', 'TEXT', 'SORTABLE')
@@ -1306,6 +1337,24 @@ def testLoadPosition(env):
         env.expect('ft.aggregate', 'idx', '*', 'LOAD', '1', 't1',
                    'APPLY', '@t2', 'AS', 'load_error',
                    'LOAD', '1', 't2').error().contains('not loaded nor in pipeline')
+
+
+@skip(cluster=True)
+def testQuantileStream(env):
+    """QUANTILE skips non-numeric values and reads both scalar and array inputs."""
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'value', 'TEXT').ok()
+    for i, value in enumerate(['1', '3', '7', '9', 'not-a-number']):
+        conn.execute_command('HSET', f'doc{i}', 'value', value)
+    scalar = ['FT.AGGREGATE', 'idx', '*', 'LOAD', 1, '@value']
+    array = scalar + ['GROUPBY', 0, 'REDUCE', 'TOLIST', 1, '@value', 'AS', 'value']
+    for prefix in [scalar, array]:
+        quantile = prefix + ['GROUPBY', 0, 'REDUCE', 'QUANTILE', 3, '@value']
+        for q, expected in [(0, '1'), (0.5, '3'), (1, '9')]:
+            env.expect(*quantile, q, 500, 'AS', 'q').equal([1, ['q', expected]])
+        for q in [-0.1, 1.1]:
+            env.expect(*quantile, q, 2).error().contains('Percentage must be between 0.0 and 1.0')
+        env.expect(*quantile, 0.5, 0).error().contains('Invalid resolution')
 
 
 def testAggregateGroup0Field(env):
@@ -1613,6 +1662,29 @@ def testWithKNN(env):
                             'PARAMS', '2', 'blob', create_np_array_typed([0] * dim).tobytes(), 'DIALECT', 2)
     env.assertEqual(res[1:], expected_res)
 
+
+@skip(cluster=False)
+def testKnnCursorPreservesScoreAlias(env):
+    """The coordinator uses the same KNN score alias on every cursor page."""
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'FLAT', 6,
+               'TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2').ok()
+    for i, tag in enumerate((1, 3, 1), start=1):
+        conn.execute_command('HSET', f'doc{i}{{{tag}}}', 'v', create_np_array_typed([i, 0]).tobytes())
+
+    page, cursor = env.cmd(
+        'FT.AGGREGATE', 'idx', '*=>[KNN 3 @v $blob AS $score]',
+        'PARAMS', 4, 'blob', create_np_array_typed([0, 0]).tobytes(), 'score', 'dist',
+        'WITHCURSOR', 'COUNT', 1, 'DIALECT', 2)
+    env.assertEqual(page[1:], [['dist', '1']])
+    for distance in ('4', '9'):
+        env.assertNotEqual(cursor, 0, message=page)
+        page, cursor = env.cmd('FT.CURSOR', 'READ', 'idx', cursor)
+        env.assertEqual(page[1:], [['dist', distance]])
+    if cursor:
+        env.assertEqual(env.cmd('FT.CURSOR', 'READ', 'idx', cursor), [[0], 0])
+
+
 def setup_missing_values_index(index_missing):
     env = Env(moduleArgs="DEFAULT_DIALECT 2 ON_TIMEOUT FAIL")
     conn = getConnectionByEnv(env)
@@ -1787,6 +1859,17 @@ def testAggregateBadLoadArgs(env):
     # before the pipeline gets a chance to validate them.
     env.expect('FT.AGGREGATE', 'idx', '*', 'LOAD', '2', '@title', 'AS').error() \
         .contains("LOAD path AS name - must be accompanied with NAME")
+    for alias in ('AS', 'as', 'As'):
+        env.expect('FT.AGGREGATE', 'idx', '*', 'LOAD', '3', '@title', 'AS', alias).error() \
+            .contains("Alias for LOAD cannot be `AS`")
+
+def testAggregateLoadAliasWithASPrefix(env):
+    """Tests that a LOAD alias merely starting with `AS` is not mistaken for the reserved `AS`"""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'title', 'TEXT').ok()
+    conn = getConnectionByEnv(env)
+    conn.execute_command('HSET', '{doc}:1', 'title', 'hello')
+    env.expect('FT.AGGREGATE', 'idx', '*', 'LOAD', '3', '@title', 'AS', 'AS_title').equal(
+        [1, ['AS_title', 'hello']])
 
 def testeAggregateBadApplyFunction(env):
     """Tests that we get a proper error message when passing a bad function to APPLY"""
@@ -1798,6 +1881,23 @@ def testeAggregateBadApplyFunction(env):
     env.expect('FT.AGGREGATE', 'idx', '*', 'APPLY', '!!unexisting_function(@title)').error() \
         .contains("Unknown function name 'unexisting_function'")
 
+
+def testAggregateManyReplyFields(env):
+    """Tests that FT.AGGREGATE replies with every field of a row that has many
+    APPLY fields, in order."""
+    n_fields = 200
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+    conn = getConnectionByEnv(env)
+    conn.execute_command('HSET', 'doc:1', 't', 'x')
+
+    apply_args = []
+    expected_row = []
+    for i in range(n_fields):
+        apply_args += ['APPLY', str(i), 'AS', f'f{i}']
+        expected_row += [f'f{i}', str(i)]
+
+    res = env.cmd('FT.AGGREGATE', 'idx', '*', *apply_args)
+    env.assertEqual(res, [1, expected_row])
 
 def testWithoutCountWithSortBy(env):
     """Tests that we sort correctly when using WITHOUTCOUNT and SORTBY"""

@@ -14,53 +14,62 @@ import type { Forge, Host, PR, Profile } from '../ports.ts';
 export function fakeHost(
   reply: (thread: string, message: string) => string = () => '{"findings": []}',
 ) {
-  const started: { id: string; parent: string; labels: string[]; role?: string }[] = [];
+  const started: { id: string; parent: string; labels: string[]; role: string }[] = [];
   const sent: { thread: string; message: string }[] = [];
   const host: Host = {
     threadUrl: (thread) => `https://host/${thread}`,
+    notify: async () => {},
     toolName: (operation) => `port_${operation}`,
-    async startThread(o) {
+    reviewerTokens: async () => 0,
+    async startReviewer(o) {
       const id = `T-${started.length + 1}`;
       started.push({ id, ...o });
       return id;
     },
-    async sendMessage(thread, message) {
-      sent.push({ thread, message });
-    },
-    async ask(thread, message) {
-      sent.push({ thread, message });
-      return reply(thread, message);
-    },
+    sendMessage: async (thread, message) => void sent.push({ thread, message }),
+    ask: async (thread, message, { validate }) => (
+      sent.push({ thread, message }),
+      validate(JSON.parse(reply(thread, message)))
+    ),
   };
   return { host, started, sent };
 }
 
-/** A forge that records publications and reports `feedback` per PR number. */
+/** A forge that records remote checks, publications and stack links, and reports `feedback` per PR number. */
 export function fakeForge() {
   const published: (Parameters<Forge['publish']>[0] & { number: number })[] = [];
+  const linked: Parameters<Forge['linkStack']>[0][] = [];
   const feedback = new Map<number, { findings: NewFinding[]; pending: boolean }>();
+  const remotes: Parameters<Forge['checkRemote']>[0][] = [];
+  /** Each PR's head and merge, as the forge reports them; a PR not listed is at its publication. */
+  const pulls = new Map<number, { head: string; merged?: string }>();
   const forge: Forge = {
-    checkRemote: async () => [],
+    checkRemote: async (o) => (remotes.push(o), []),
     async publish(o) {
       const number = o.existing?.number ?? published.length + 1;
       published.push({ ...o, number });
       return { number, url: `https://forge/pull/${number}`, head: o.candidate } satisfies PR;
     },
+    linkStack: async (o) => void linked.push(o),
     fetchFeedback: async ({ number }) => feedback.get(number) ?? { findings: [], pending: false },
+    pull: async (number) =>
+      pulls.get(number) ?? { head: published.findLast((p) => p.number === number)!.candidate },
     replyToComment: async () => 1,
     resolveThread: async () => {},
   };
-  return { forge, published, feedback };
+  return { forge, published, linked, feedback, remotes, pulls };
 }
 
 /** Two stages, `a` and `b`, each needing a test check, reviewed by one reviewer. */
 export const profile: Profile = {
   name: 'port',
+  checkGroups: [['test'], ['bench']],
   stages: [
     { name: 'a', checks: { test: [] } },
     { name: 'b', checks: { test: [] } },
   ],
   languages: { from: 'Old', to: 'New' },
+  sizeSources: () => ['module.c', 'module.h'],
   classify: (path) => (/(^|\/)tests\//.test(path) ? 'test' : 'source'),
   disabledTestPattern: /@skip/,
   rules: [],
@@ -87,7 +96,7 @@ export const plan: Plan = {
       {
         deliverable: `${s} deliverable`,
         paths: [`${s}/`],
-        checks: [{ kind: 'test', command: 'echo pins' }],
+        checks: [[{ kind: 'test', command: 'echo pins' }]],
         title: `t ${s}`,
         body: `b ${s}`,
       },

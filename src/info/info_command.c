@@ -288,6 +288,7 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
                 "training_threshold",
                 algo_params.tieredParams.specificParams.tieredHnswParams.QuantNormalizationSetSize);
           }
+          REPLY_KVNUM("alpha", hnsw_params.alpha);
           if (fs->vectorOpts.diskCtx.indexName) {
             REPLY_KVSTR("rerank", fs->vectorOpts.diskCtx.rerank ? "true" : "false");
           }
@@ -349,65 +350,53 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     RedisModule_Reply_MapOrArrayEnd(reply); // >>field
   }
 
-  RedisModule_Reply_ArrayEnd(reply); // >attributes
+  RedisModule_Reply_ArrayEnd(reply);  // >attributes
 
+  const bool isDisk = sp->diskSpec != NULL;
   REPLY_KVINT("num_docs", sp->stats.scoring.numDocuments);
-  t_docId maxDocId = sp->diskSpec ? SearchDisk_GetMaxDocId(sp->diskSpec) : sp->docs.maxDocId;
+  t_docId maxDocId = isDisk ? SearchDisk_GetMaxDocId(sp->diskSpec) : sp->docs.maxDocId;
   REPLY_KVINT("max_doc_id", maxDocId);
   REPLY_KVINT("num_terms", sp->stats.scoring.numTerms);
 
-  const bool isDisk = sp->diskSpec != NULL;
   size_t num_records = isDisk ? SearchDisk_GetNumRecords(sp->diskSpec) : sp->stats.numRecords;
   // Vector indexes (e.g. HNSW) remain in memory even when the rest of the
   // index is stored on disk, so their memory must always be reported.
   // VecSim_GetSharedMemory() returns process-wide vector-related allocations not
   // tied to any single index (e.g. the shared SVS thread pool singleton).
-  size_t vector_indexes_size = IndexSpec_VectorIndexesSize(specForOpeningIndexes) +
-                               VecSim_GetSharedMemory();
+  VectorIndexStats vector_stats = IndexSpec_GetVectorIndexesStats(specForOpeningIndexes);
+  size_t vector_indexes_size = vector_stats.memory + VecSim_GetSharedMemory();
   // FT.INFO reports the per-spec block count. `INFO modules` aggregates the same per-spec
   // counter across all specs in `IndexesInfo_TotalInfo`.
   size_t total_ii_blocks = IndexSpec_TotalBlockCount(sp);
   size_t offset_vecs_size = isDisk ? 0 : sp->stats.offsetVecsSize;
+  // Legacy disk size fields are compatibility placeholders. The doc_table map
+  // reports the actual memtable and storage usage separately.
+  size_t doc_table_size = isDisk ? 0 : sp->docs.memsize + DocTable_DeletedDocsMemoryUsage(&sp->docs);
   size_t sortables_size = isDisk ? 0 : sp->docs.sortablesSize;
-  size_t tags_overhead = isDisk ? 0 : IndexSpec_collect_tags_overhead(sp);
+  size_t key_table_size = isDisk ? 0 : DocTable_KeyMapMemoryUsage(&sp->docs);
+  size_t tags_overhead = IndexSpec_collect_tags_overhead(sp);
   size_t text_overhead = IndexSpec_collect_text_overhead(sp);
-  size_t total_memory = IndexSpec_TotalMemUsage(specForOpeningIndexes, tags_overhead,
-    text_overhead, vector_indexes_size);
-  size_t inverted_size = isDisk ? SearchDisk_GetInvertedIndexTotalMemory(sp->diskSpec) :
-    sp->stats.invertedSize;
-  size_t doc_table_size = isDisk ? SearchDisk_GetDocTableTotalMemory(sp->diskSpec) :
-    sp->docs.memsize + DocTable_DeletedDocsMemoryUsage(&sp->docs);
+  size_t total_memory = IndexSpec_TotalMemUsage(specForOpeningIndexes, tags_overhead, text_overhead,
+                                                vector_indexes_size);
+  size_t inverted_size =
+      isDisk ? SearchDisk_GetInvertedIndexTotalMemory(sp->diskSpec) : sp->stats.invertedSize;
   size_t geoshapes_size = isDisk ? 0 : geom_idx_sz;
   size_t offset_vec_records = isDisk ? 0 : sp->stats.offsetVecRecords;
 
   REPLY_KVINT("num_records", num_records);
+  // The flag is only ever set on disk indexes, so only they report it.
+  if (isDisk) {
+    REPLY_KVINT("disk_score_skipping", !!(sp->flags & Index_DiskScoreSkipping));
+  }
   REPLY_KVNUM("inverted_sz_mb", inverted_size / (float)0x100000);
   REPLY_KVNUM("vector_index_sz_mb", vector_indexes_size / (float)0x100000);
-  // Only indexes with a sparse field report it, so FT.INFO of every other index is unchanged
-  // while the feature is unstable (SPARSE_VECTOR_UNSTABLE_ERR). Already counted in
-  // `inverted_sz_mb`: sparse posting lists are inverted indexes.
-  if (sp->flags & Index_HasSparseVec) {
-    REPLY_KVNUM("sparse_vector_index_sz_mb",
-                IndexSpec_GetSparseVectorIndexesStats(sp).memory / (float)0x100000);
-  }
   REPLY_KVINT("total_inverted_index_blocks", total_ii_blocks);
   REPLY_KVNUM("offset_vectors_sz_mb", offset_vecs_size / (float)0x100000);
   REPLY_KVNUM("doc_table_size_mb", doc_table_size / (float)0x100000);
   REPLY_KVNUM("sortable_values_size_mb", sortables_size / (float)0x100000);
-  REPLY_KVNUM("key_table_size_mb", DocTable_KeyMapMemoryUsage(&sp->docs) / (float)0x100000);
+  REPLY_KVNUM("key_table_size_mb", key_table_size / (float)0x100000);
   REPLY_KVNUM("tag_overhead_sz_mb", tags_overhead / (float)0x100000);
-  if (isDisk) {
-    TextResourceMetrics text = SearchDisk_CollectInfoIndexMetrics(sp->diskSpec).text;
-    REPLY_KVMAP("column_families");
-    REPLY_KVMAP("text");
-    REPLY_KVINT("ram_metadata_bytes", text_overhead);
-    REPLY_KVINT("memtable_bytes", text.memtable_bytes);
-    REPLY_KVINT("storage_bytes", text.storage_bytes);
-    REPLY_MAP_END;
-    REPLY_MAP_END;
-  } else {
-    REPLY_KVNUM("text_overhead_sz_mb", text_overhead / (float)0x100000);
-  }
+  REPLY_KVNUM("text_overhead_sz_mb", text_overhead / (float)0x100000);
   REPLY_KVNUM("total_index_memory_sz_mb", total_memory / (float)0x100000);
   REPLY_KVNUM("geoshapes_sz_mb", geoshapes_size / (float)0x100000);
   REPLY_KVNUM("records_per_doc_avg",
@@ -447,11 +436,23 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
 
   Cursors_RenderStats(&g_CursorsList, &g_CursorsListCoord, sp, reply);
 
+  CachedIndexMetrics resources = {0};
+  if (isDisk) {
+    resources = SearchDisk_CollectInfoIndexMetrics(sp->diskSpec);
+  }
+  SparseVectorIndexStats sparse_stats = {0};
+  if (sp->flags & Index_HasSparseVec) {
+    sparse_stats = IndexSpec_GetSparseVectorIndexesStats(sp);
+  }
+
   // Unlock spec
   IndexSpec_Unlock(sctx->spec);
 
   if (sp->flags & Index_HasCustomStopwords) {
-    ReplyWithStopWordsList(reply, sp->stopwords);
+    RedisModule_Reply_SimpleString(reply, "stopwords_list");
+    ReplyWithStopWordsList(reply->ctx, sp->stopwords);
+    // The Rust function emits the array directly through ctx, bypassing the reply wrapper.
+    RedisModule_Reply_ExternalElement(reply);
   }
 
   REPLY_KVMAP("dialect_stats");
@@ -475,6 +476,80 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     FieldSpecInfo_Clear(&info);
   }
   REPLY_ARRAY_END; // >Field statistics
+
+  // Only indexes with a sparse field report it, so FT.INFO of every other index is unchanged
+  // while the feature is unstable (SPARSE_VECTOR_UNSTABLE_ERR). Already counted in
+  // `inverted_sz_mb`: sparse posting lists are inverted indexes.
+  if (sp->flags & Index_HasSparseVec) {
+    REPLY_KVNUM("sparse_vector_index_sz_mb",
+                sparse_stats.memory / (float)0x100000);
+  }
+  if (isDisk) {
+    TextResourceMetrics text = resources.text;
+    REPLY_KVMAP("column_families");
+    REPLY_KVMAP("text");
+    REPLY_KVINT("memtable_bytes", text.memtable_bytes);
+    REPLY_KVINT("storage_bytes", text.storage_bytes);
+    REPLY_KVINT("active_memtable_bytes", text.active_memtable_bytes);
+    REPLY_KVINT("immutable_memtable_count", text.immutable_memtable_count);
+    REPLY_KVINT("immutable_memtable_entry_count", text.immutable_memtable_entry_count);
+    REPLY_KVINT("flush_pending_column_family_count", text.flush_pending_column_family_count);
+    REPLY_KVINT("live_version_count", text.live_version_count);
+    REPLY_KVINT("compaction_cycles_total", text.compaction_cycles_total);
+    REPLY_KVINT("compaction_duration_ms_total", text.compaction_duration_ms_total);
+    REPLY_MAP_END;
+    REPLY_KVMAP("doc_table");
+    REPLY_KVINT("memtable_bytes", resources.doc_table.memtable_bytes);
+    REPLY_KVINT("storage_bytes", resources.doc_table.storage_bytes);
+    REPLY_KVINT("deleted_ids_count", resources.doc_table.deleted_ids_count);
+    REPLY_MAP_END;
+    REPLY_KVMAP("missing");
+    REPLY_KVINT("memtable_bytes", resources.missing.memtable_bytes);
+    REPLY_KVINT("storage_bytes", resources.missing.storage_bytes);
+    REPLY_KVINT("active_memtable_bytes", resources.missing.active_memtable_bytes);
+    REPLY_KVINT("immutable_memtable_count", resources.missing.immutable_memtable_count);
+    REPLY_KVINT("immutable_memtable_entry_count", resources.missing.immutable_memtable_entry_count);
+    REPLY_KVINT("flush_pending_column_family_count",
+                resources.missing.flush_pending_column_family_count);
+    REPLY_KVINT("live_version_count", resources.missing.live_version_count);
+    REPLY_KVINT("compaction_cycles_total", resources.missing.compaction_cycles_total);
+    REPLY_KVINT("compaction_duration_ms_total", resources.missing.compaction_duration_ms_total);
+    REPLY_MAP_END;
+    REPLY_KVMAP("tag");
+    REPLY_KVINT("memtable_bytes", resources.tag.memtable_bytes);
+    REPLY_KVINT("storage_bytes", resources.tag.storage_bytes);
+    REPLY_KVINT("active_memtable_bytes", resources.tag.active_memtable_bytes);
+    REPLY_KVINT("immutable_memtable_count", resources.tag.immutable_memtable_count);
+    REPLY_KVINT("immutable_memtable_entry_count", resources.tag.immutable_memtable_entry_count);
+    REPLY_KVINT("flush_pending_column_family_count",
+                resources.tag.flush_pending_column_family_count);
+    REPLY_KVINT("live_version_count", resources.tag.live_version_count);
+    REPLY_KVINT("compaction_cycles_total", resources.tag.compaction_cycles_total);
+    REPLY_KVINT("compaction_duration_ms_total", resources.tag.compaction_duration_ms_total);
+    REPLY_MAP_END;
+    REPLY_KVMAP("numeric");
+    REPLY_KVINT("memtable_bytes", resources.numeric.memtable_bytes);
+    REPLY_KVINT("storage_bytes", resources.numeric.storage_bytes);
+    REPLY_MAP_END;
+    REPLY_KVMAP("geo");
+    REPLY_KVINT("memtable_bytes", resources.geo.memtable_bytes);
+    REPLY_KVINT("storage_bytes", resources.geo.storage_bytes);
+    REPLY_MAP_END;
+    REPLY_KVMAP("vector");
+    REPLY_KVINT("frontend_ram_bytes", vector_stats.ram.frontend_ram_bytes);
+    REPLY_KVINT("backend_ram_bytes", vector_stats.ram.backend_ram_bytes);
+    REPLY_KVINT("management_ram_bytes", vector_stats.ram.management_ram_bytes);
+    REPLY_KVINT("memtable_bytes", resources.vector.memtable_bytes);
+    REPLY_KVINT("storage_bytes", resources.vector.storage_bytes);
+    REPLY_KVINT("active_memtable_bytes", resources.vector.active_memtable_bytes);
+    REPLY_KVINT("immutable_memtable_count", resources.vector.immutable_memtable_count);
+    REPLY_KVINT("immutable_memtable_entry_count", resources.vector.immutable_memtable_entry_count);
+    REPLY_KVINT("flush_pending_column_family_count",
+                resources.vector.flush_pending_column_family_count);
+    REPLY_KVINT("live_version_count", resources.vector.live_version_count);
+    REPLY_MAP_END;
+    REPLY_MAP_END;
+  }
 
   RedisModule_Reply_MapEnd(reply); // top
 }

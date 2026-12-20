@@ -28,7 +28,7 @@ use ffi::{
     VecSimMetric_VecSimMetric_L2, VecSimParams, VecSimQuantType_VecSimQuant_NONE,
     VecSimQueryParams, VecSimType_VecSimType_FLOAT32, t_docId,
 };
-use rqe_iterators::{ExpirationChecker, IdList, NoOpChecker, RQEIterator};
+use rqe_iterators::{ExpirationChecker, IdList, NoOpChecker, RQEIterator, TypeErasedRQEIterator};
 use top_k::Ascending;
 
 use crate::VectorScoreSource;
@@ -112,6 +112,7 @@ impl TestIndex {
                     epsilon: 0.0,
                     quantType: VecSimQuantType_VecSimQuant_NONE,
                     quantParams: ptr::null(),
+                    alpha: 0.0,
                 },
             },
             logCtx: ptr::null_mut(),
@@ -315,8 +316,8 @@ fn flat_params(dim: usize, metric: VecSimMetric, n: usize) -> VecSimParams {
 }
 
 /// A filter child yielding `ids`, backed by a sorted [`IdList`].
-pub fn make_child<'index>(ids: Vec<t_docId>) -> Box<dyn RQEIterator<'index> + 'index> {
-    Box::new(IdList::<true>::new(ids))
+pub fn make_child<'index>(ids: Vec<t_docId>) -> TypeErasedRQEIterator<'index> {
+    TypeErasedRQEIterator::new(Box::new(IdList::<true>::new(ids)))
 }
 
 /// Drain an iterator into the doc ids it yields, in read order.
@@ -325,7 +326,7 @@ pub fn collect_ids<'index, I: RQEIterator<'index>>(it: &mut I) -> Vec<t_docId> {
 }
 
 unsafe extern "C" {
-    fn VecSim_SetTimeoutCallbackFunction(cb: Option<unsafe extern "C" fn(*mut c_void) -> c_int>);
+    fn VecSim_SetStopCallbackFunction(cb: Option<unsafe extern "C" fn(*mut c_void) -> c_int>);
 }
 
 unsafe extern "C" fn always_timed_out(_ctx: *mut c_void) -> c_int {
@@ -348,7 +349,7 @@ impl MockTimeout {
     /// Install the always-timed-out callback.
     pub fn enable() -> Self {
         // SAFETY: the fn pointer is valid for the whole program.
-        unsafe { VecSim_SetTimeoutCallbackFunction(Some(always_timed_out)) };
+        unsafe { VecSim_SetStopCallbackFunction(Some(always_timed_out)) };
         MockTimeout(())
     }
 }
@@ -356,6 +357,6 @@ impl MockTimeout {
 impl Drop for MockTimeout {
     fn drop(&mut self) {
         // SAFETY: the fn pointer is valid for the whole program.
-        unsafe { VecSim_SetTimeoutCallbackFunction(Some(never_timed_out)) };
+        unsafe { VecSim_SetStopCallbackFunction(Some(never_timed_out)) };
     }
 }

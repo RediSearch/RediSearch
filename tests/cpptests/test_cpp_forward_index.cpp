@@ -206,7 +206,8 @@ TEST_F(ForwardIndexTest, documentContextPoolFreesContextsPastItsCap) {
       Document_Init(&docs[i], RedisModule_CreateString(NULL, key.c_str(), key.size()), 1, RS_LANG_ENGLISH, DocumentType_Hash);
       docs[i].flags = DOCUMENT_F_OWNSTRINGS;
       Document_AddFieldC(&docs[i], "t", "hello world", strlen("hello world"), INDEXFLD_T_FULLTEXT);
-      RSAddDocumentCtx *aCtx = NewAddDocumentCtx(sp, &docs[i], &err);
+      docs[i].fields[0].schemaIndex = sp->fields[0].index;
+      RSAddDocumentCtx *aCtx = NewAddDocumentCtx(sp, &docs[i]);
       ASSERT_NE(aCtx, nullptr) << QueryError_GetUserError(&err);
       aCtx->stateFlags |= ACTX_F_NOFREEDOC;
       ctxs.push_back(aCtx);

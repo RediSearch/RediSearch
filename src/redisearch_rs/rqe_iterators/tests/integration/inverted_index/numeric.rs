@@ -16,8 +16,7 @@ use inverted_index::{
 };
 use rqe_core::{DocId, RS_INVALID_FIELD_INDEX};
 use rqe_iterators::{
-    IteratorType, NoOpChecker, RQEIterator, RQEValidateStatus, SkipToOutcome,
-    inverted_index::Numeric,
+    IteratorType, NoOpChecker, RQEIterator, SkipToOutcome, inverted_index::Numeric,
 };
 
 use crate::inverted_index::utils::BaseTest;
@@ -161,12 +160,14 @@ fn numeric_type() {
 #[test]
 /// test reading from Numeric iterator
 fn numeric_read() {
-    let test = NumericBaseTest::new(100);
+    let n_docs = if cfg!(miri) { 8 } else { 100 };
+    let test = NumericBaseTest::new(n_docs);
+    assert_eq!(test.test.ii.number_of_blocks(), 2);
     let mut it = ContractChecker::new(test.create_iterator());
     test.test.read(&mut it, test.test.docs_ids_iter());
 
     // same but using a passthrough filter
-    let test = NumericBaseTest::new(100);
+    let test = NumericBaseTest::new(n_docs);
     let filter = NumericFilter::default();
     let reader = test.test.ii.reader();
     let reader = FilterNumericReader::new(filter, reader);
@@ -371,31 +372,8 @@ fn numeric_reader_accessor() {
     assert_eq!(it.reader().unique_docs(), 2);
 }
 
-/// Test revalidation does not abort when no range source is provided.
-#[test]
-fn numeric_no_range_tree_revalidate() {
-    let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
-    let mut ii =
-        InvertedIndex::<inverted_index::numeric::Numeric>::new(IndexFlags_Index_StoreNumeric);
-    let _ = ii.add_record(&RSIndexResult::build_numeric(1.0).doc_id(1).build());
-    let _ = ii.add_record(&RSIndexResult::build_numeric(2.0).doc_id(3).build());
-
-    // Build without a range source — revalidation has nothing to abort on.
-    let mut it = ContractChecker::new(NumericBuilder::new(ii.reader()).build());
-
-    // Read one doc to advance the iterator.
-    let record = it.read().expect("read failed").expect("expected a result");
-    assert_eq!(record.doc_id, 1);
-
-    // Revalidate should succeed (not abort) even though there is no range tree.
-    let status = it
-        .revalidate(&*mock_ctx.spec_read())
-        .expect("revalidate failed");
-    assert_eq!(status, RQEValidateStatus::Ok);
-}
-
-/// Resume sibling of [`numeric_no_range_tree_revalidate`]: with no range source
-/// there is nothing to abort on, so a suspend/resume cycle promotes the iterator
+/// With no range source there is nothing to abort on, so a suspend/resume
+/// cycle promotes the iterator
 /// back to `Active` (`Ok`) and the position is preserved.
 #[test]
 fn numeric_no_range_tree_resume() {
@@ -426,9 +404,15 @@ fn numeric_no_range_tree_resume() {
         .expect_ok();
 }
 
-/// A [`GeoFilter`] with a non-null address so `is_numeric_filter()` returns `false`.
-/// `numericFilters` is null — tests using this stub must not reach code paths
-/// that dereference it.
+fn geo_radius(metres: f64) -> geo::RadiusFilter {
+    let filter = GeoFilter {
+        radius: metres,
+        ..geo_filter_stub()
+    };
+    rqe_iterators::validate_geo_radius(&filter, &mut Default::default()).unwrap()
+}
+
+/// A valid [`GeoFilter`] with no attached numeric ranges.
 pub fn geo_filter_stub() -> GeoFilter {
     GeoFilter {
         fieldIndex: RS_INVALID_FIELD_INDEX,
@@ -445,7 +429,7 @@ mod from_tree {
     use inverted_index::NumericFilter;
     use numeric_range_tree::NumericRangeTree;
     use rqe_core::DocId;
-    use rqe_iterators::{NumericIteratorVariant, RQEIterator, RQEValidateStatus};
+    use rqe_iterators::{NumericIteratorVariant, RQEIterator, RQESuspendedIterator, ResumeOutcome};
     use rqe_iterators_test_utils::{ContractChecker, MockContext};
 
     fn make_field_ctx() -> FieldFilterContext {
@@ -491,6 +475,7 @@ mod from_tree {
                 ctx.sctx(),
                 &filter,
                 &field_ctx,
+                None,
             )
         };
     }
@@ -515,6 +500,7 @@ mod from_tree {
                 ctx.sctx(),
                 &filter,
                 &field_ctx,
+                None,
             )
         };
 
@@ -539,6 +525,7 @@ mod from_tree {
                 ctx.sctx(),
                 &filter,
                 &field_ctx,
+                None,
             )
         };
 
@@ -553,12 +540,11 @@ mod from_tree {
 
     #[test]
     fn filtered_when_range_partially_overlaps_filter_bounds() {
-        // Range [1, 15] extends outside the filter [5, 10], so per-record checks are needed.
         let tree = build_tree(&[(1, 1.0), (2, 8.0), (3, 15.0)]);
         let ctx = MockContext::new(0, 0);
         let filter = NumericFilter {
             min: 5.0,
-            max: 10.0,
+            max: 16.0,
             min_inclusive: true,
             max_inclusive: true,
             ..Default::default()
@@ -572,6 +558,7 @@ mod from_tree {
                 ctx.sctx(),
                 &filter,
                 &field_ctx,
+                None,
             )
         };
 
@@ -588,25 +575,17 @@ mod from_tree {
     fn geo_variant_for_geo_filter() {
         let tree = build_tree(&[(1, 1.0)]);
         let ctx = MockContext::new(0, 0);
-        let geo_filter = super::geo_filter_stub();
-        let filter = NumericFilter {
-            geo_filter: &geo_filter as *const _ as *const _,
-            min: f64::NEG_INFINITY,
-            max: f64::INFINITY,
-            min_inclusive: true,
-            max_inclusive: true,
-            ..Default::default()
-        };
+        let filter = passthrough_filter();
         let field_ctx = make_field_ctx();
 
         // SAFETY: `ctx` keeps sctx/spec alive past `iters`; field is Index.
-        // `geo_filter` is stack-allocated and outlives `filter`.
         let iters = unsafe {
             NumericIteratorVariant::from_tree(
                 std::ptr::NonNull::from(&tree),
                 ctx.sctx(),
                 &filter,
                 &field_ctx,
+                Some(super::geo_radius(1.0)),
             )
         };
 
@@ -633,6 +612,7 @@ mod from_tree {
                 ctx.sctx(),
                 &filter,
                 &field_ctx,
+                None,
             )
         };
 
@@ -650,21 +630,12 @@ mod from_tree {
         assert_eq!(doc_ids, vec![1, 3, 5]);
     }
 
-    #[test]
-    fn resolved_field_index_enables_revalidation() {
+    /// Build the iterator `from_tree` produces for `filter`, read once, bump the tree's revision
+    /// while suspended, and report what the resume makes of it.
+    fn resume_after_tree_modified(filter: &NumericFilter) -> ResumeOutcomeKind {
         let tree_ptr: *mut NumericRangeTree =
             Box::into_raw(Box::new(build_tree(&[(1, 1.0), (2, 2.0)])));
         let ctx = MockContext::new(0, 0);
-        // Any resolved (non-sentinel) field_index makes from_tree store the tree
-        // for revalidation.
-        let filter = NumericFilter {
-            field_index: 0,
-            min: f64::NEG_INFINITY,
-            max: f64::INFINITY,
-            min_inclusive: true,
-            max_inclusive: true,
-            ..Default::default()
-        };
         let field_ctx = make_field_ctx();
 
         // SAFETY: `tree_ptr` and `ctx` both outlive `iters`; field is Index.
@@ -672,34 +643,56 @@ mod from_tree {
             NumericIteratorVariant::from_tree(
                 std::ptr::NonNull::new(tree_ptr).unwrap(),
                 ctx.sctx(),
-                &filter,
+                filter,
                 &field_ctx,
+                None,
             )
         };
         assert!(!iters.is_empty());
 
-        let mut it = ContractChecker::new(iters.remove(0));
+        let mut it = Box::new(iters.remove(0));
         let _ = it.read().expect("initial read failed");
+        let suspended = it.suspend();
 
         // SAFETY: iterators store a NonNull (no live `&` to the tree), so this
         // write does not violate aliasing rules.
         unsafe { (*tree_ptr).increment_revision() };
 
-        let status = it.revalidate(&*ctx.spec_read()).expect("revalidate failed");
-        assert_eq!(status, RQEValidateStatus::Aborted);
-        // SAFETY: `tree_ptr` was created by `Box::into_raw` above; `iters` is dropped
-        // before this point and holds only a `NonNull` (not ownership), so no double-free.
+        let outcome = match suspended.resume(&ctx.spec_read()).expect("resume failed") {
+            ResumeOutcome::Ok(_) => ResumeOutcomeKind::Ok,
+            ResumeOutcome::Moved(_) => ResumeOutcomeKind::Moved,
+            ResumeOutcome::Aborted => ResumeOutcomeKind::Aborted,
+        };
+        drop(iters);
+        // SAFETY: `tree_ptr` was created by `Box::into_raw` above; every iterator built over it
+        // is dropped by now and held only a `NonNull` (not ownership), so no double-free.
         unsafe { drop(Box::from_raw(tree_ptr)) };
+        outcome
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum ResumeOutcomeKind {
+        Ok,
+        Moved,
+        Aborted,
+    }
+
+    #[test]
+    fn resolved_field_index_enables_revalidation() {
+        // Any resolved (non-sentinel) field_index makes from_tree store the tree
+        // for revalidation.
+        let filter = NumericFilter {
+            field_index: 0,
+            ..passthrough_filter()
+        };
+        assert_eq!(
+            resume_after_tree_modified(&filter),
+            ResumeOutcomeKind::Aborted
+        );
     }
 }
 
-/// Tests for [`rqe_iterators::NumericIteratorVariant`] variant selection logic.
-///
-/// These tests verify that [`NumericIteratorVariant::new`] selects the correct
-/// concrete reader variant based on the provided filter:
-/// - `None` → [`NumericIteratorVariant::Unfiltered`]
-/// - `Some(f)` where `f.is_numeric_filter()` → [`NumericIteratorVariant::Filtered`]
-/// - `Some(f)` where `!f.is_numeric_filter()` → [`NumericIteratorVariant::Geo`]
+/// Tests for numeric reader selection with and without a filter.
 mod variant {
     use ffi::IndexFlags_Index_StoreNumeric;
     use field::{FieldExpirationPredicate, FieldFilterContext, FieldMaskOrIndex};
@@ -788,40 +781,9 @@ mod variant {
         assert_eq!(variant.range_max(), 5.0);
         assert_eq!(variant.flags(), IndexFlags_Index_StoreNumeric);
     }
-
-    #[test]
-    /// Non-null `geo_filter` → `Geo` variant; accessors reflect construction parameters.
-    fn variant_geo() {
-        let ctx = MockContext::new(0, 0);
-        let idx = make_index();
-        let geo_filter = super::geo_filter_stub();
-        // A non-null geo_filter pointer makes is_numeric_filter() return false.
-        let filter = NumericFilter {
-            geo_filter: &geo_filter as *const _ as *const _,
-            ..Default::default()
-        };
-        // SAFETY: nothing writes to the index while the iterator lives.
-        let variant = unsafe {
-            NumericIteratorVariant::new(
-                idx.reader(),
-                Some(&filter),
-                make_expiration_checker(&ctx),
-                None,
-                1.0,
-                5.0,
-            )
-        };
-        assert!(
-            matches!(variant, NumericIteratorVariant::Geo(_)),
-            "expected Geo variant for geo filter"
-        );
-        assert_eq!(variant.range_min(), 1.0);
-        assert_eq!(variant.range_max(), 5.0);
-        assert_eq!(variant.flags(), IndexFlags_Index_StoreNumeric);
-    }
 }
 
-/// Suspend/resume coverage for `NumericIteratorVariant` — the `RQEIteratorBoxed`
+/// Suspend/resume coverage for `NumericIteratorVariant` — the `RQEIterator`
 /// and `RQESuspendedIterator` impls on the variant enum itself, as opposed to the
 /// `Numeric` leaf instantiation that `NumericBuilder` produces.
 ///
@@ -845,14 +807,13 @@ mod variant {
 mod variant_resume {
     use std::ptr::{self, NonNull};
 
-    use ffi::{GeoFilter, IndexFlags_Index_StoreNumeric};
+    use ffi::IndexFlags_Index_StoreNumeric;
     use index_result::RSIndexResult;
     use inverted_index::{DecodedBy, Encoder, InvertedIndex, NumericFilter, RepairContext};
     use numeric_range_tree::{NodeIndex, NumericIndex, NumericIndexReader, NumericRangeTree};
-    use rqe_core::{DocId, RS_INVALID_FIELD_INDEX};
+    use rqe_core::DocId;
     use rqe_iterators::{
-        NumericIteratorVariant, RQEIterator, RQEIteratorBoxed, RQESuspendedIterator,
-        RQEValidateStatus, RangeSource, ResumeOutcome,
+        NumericIteratorVariant, RQEIterator, RQESuspendedIterator, RangeSource, ResumeOutcome,
     };
     use rqe_iterators_test_utils::MockContext;
 
@@ -891,29 +852,11 @@ mod variant_resume {
         }
     }
 
-    /// Encode a WGS-84 point the way the geo indexer does, so `isWithinRadius`
-    /// decodes the stored value back to `(lon, lat)`.
+    /// Encode a WGS-84 point the way the geo indexer does.
     fn geo_score(lon: f64, lat: f64) -> f64 {
         let coords =
             geo::hash::WGS84Coordinates::from_f64(lon, lat).expect("coordinates must be in bounds");
         geo::hash::encode_wgs84(coords, geo::hash::GEO_STEP_MAX).bits as f64
-    }
-
-    /// A [`GeoFilter`] centred on the null island, with a radius that accepts the
-    /// points a fraction of a degree away that the fixtures below use — and
-    /// rejects the deliberate outlier in
-    /// [`geo_moved_after_current_document_deleted`]. Unlike
-    /// [`super::geo_filter_stub`] this one is meant to be *matched against*, not
-    /// just to select the `Geo` arm.
-    fn wide_geo_filter() -> GeoFilter {
-        GeoFilter {
-            fieldIndex: RS_INVALID_FIELD_INDEX,
-            lat: 0.0,
-            lon: 0.0,
-            radius: 1_000_000.0,
-            unitType: ffi::GeoDistance_GEO_DISTANCE_M,
-            numericFilters: ptr::null_mut(),
-        }
     }
 
     /// Remove `doc_id` from `idx` through a GC scan+apply cycle, the same way
@@ -1174,84 +1117,10 @@ mod variant_resume {
     }
 
     #[test]
-    /// `Geo` survives a suspend/resume cycle.
-    ///
-    /// This one deliberately round-trips *before* the first read, so it can run
-    /// under Miri: `FilterGeoReader`'s radius check calls the C `isWithinRadius`,
-    /// which Miri cannot execute. The post-read continuation is covered by
-    /// [`geo_round_trip_after_read`].
-    fn geo_round_trip() {
-        let ctx = MockContext::new(0, 0);
-        let geo_filter = super::geo_filter_stub();
-        let filter = NumericFilter {
-            geo_filter: ptr::from_ref(&geo_filter).cast(),
-            ..Default::default()
-        };
-        let idx = make_index(&[(1, 1.0), (3, 3.0)]);
-
-        // SAFETY: nothing writes to the index while the iterator lives.
-        let variant = unsafe {
-            NumericIteratorVariant::new(
-                idx.reader(),
-                Some(&filter),
-                make_expiration_checker(&ctx),
-                None,
-                1.0,
-                5.0,
-            )
-        };
-        assert!(
-            matches!(&variant, NumericIteratorVariant::Geo(_)),
-            "a geo filter must select the Geo arm"
-        );
-
-        let flags = variant.flags();
-        let num_estimated = variant.num_estimated();
-
-        let active = Box::new(variant);
-        let address = ptr::from_ref(&*active).addr();
-
-        let suspended = active.suspend();
-        assert_eq!(ptr::from_ref(&*suspended).addr(), address);
-        // Nothing was read yet, so the position is still the initial one.
-        assert_eq!(RQESuspendedIterator::last_doc_id(&*suspended), 0);
-        assert_eq!(
-            RQESuspendedIterator::num_estimated(&*suspended),
-            num_estimated
-        );
-        assert_eq!(suspended.range_min(), 1.0);
-        assert_eq!(suspended.range_max(), 5.0);
-        assert_eq!(suspended.flags(), flags);
-
-        let guard = ctx.spec_read();
-        let active = match suspended.resume(&guard).expect("resume failed") {
-            ResumeOutcome::Ok(it) => it,
-            ResumeOutcome::Moved(_) => panic!("an untouched index cannot move the iterator"),
-            ResumeOutcome::Aborted => panic!("an untouched index cannot abort the iterator"),
-        };
-        assert_eq!(ptr::from_ref(&*active).addr(), address);
-        assert!(
-            matches!(&*active, NumericIteratorVariant::Geo(_)),
-            "the resumed value must be the same arm it was suspended from"
-        );
-        assert_eq!(active.flags(), flags);
-    }
-
-    #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "FilterGeoReader's radius check calls the C `isWithinRadius`, which Miri cannot \
-                  execute"
-    )]
     /// A positioned `Geo` iterator resumes onto the same arm and keeps reading
     /// where an uninterrupted run would have.
     fn geo_round_trip_after_read() {
         let ctx = MockContext::new(0, 0);
-        let geo_filter = wide_geo_filter();
-        let filter = NumericFilter {
-            geo_filter: ptr::from_ref(&geo_filter).cast(),
-            ..Default::default()
-        };
         let idx = make_index(&[
             (1, geo_score(0.0, 0.0)),
             (3, geo_score(0.1, 0.1)),
@@ -1259,16 +1128,17 @@ mod variant_resume {
         ]);
 
         // SAFETY: nothing writes to the index while the iterator lives.
-        let mut variant = unsafe {
-            NumericIteratorVariant::new(
+        let mut variant = Box::new(unsafe {
+            NumericIteratorVariant::new_geo(
                 idx.reader(),
-                Some(&filter),
+                super::geo_radius(1_000_000.0),
                 make_expiration_checker(&ctx),
                 None,
                 1.0,
                 5.0,
             )
-        };
+        });
+        let address = ptr::from_ref(&*variant).addr();
         assert_eq!(
             variant
                 .read()
@@ -1277,10 +1147,12 @@ mod variant_resume {
                 .doc_id,
             1
         );
-        let last_doc_id = variant.last_doc_id();
-
-        let suspended = Box::new(variant).suspend();
-        assert_eq!(RQESuspendedIterator::last_doc_id(&*suspended), last_doc_id);
+        let suspended = variant.suspend();
+        assert_eq!(ptr::from_ref(&*suspended).addr(), address);
+        assert_eq!(RQESuspendedIterator::last_doc_id(&*suspended), 1);
+        assert_eq!(RQESuspendedIterator::num_estimated(&*suspended), 3);
+        assert_eq!((suspended.range_min(), suspended.range_max()), (1.0, 5.0));
+        assert_eq!(suspended.flags(), IndexFlags_Index_StoreNumeric);
 
         let guard = ctx.spec_read();
         let mut active = match suspended.resume(&guard).expect("resume failed") {
@@ -1288,7 +1160,9 @@ mod variant_resume {
             ResumeOutcome::Moved(_) => panic!("an untouched index cannot move the iterator"),
             ResumeOutcome::Aborted => panic!("an untouched index cannot abort the iterator"),
         };
+        assert_eq!(ptr::from_ref(&*active).addr(), address);
         assert!(matches!(&*active, NumericIteratorVariant::Geo(_)));
+        assert_eq!(active.flags(), IndexFlags_Index_StoreNumeric);
         assert_eq!(
             active
                 .read()
@@ -1391,24 +1265,16 @@ mod variant_resume {
     }
 
     #[test]
-    /// The `Geo` arm aborts — and deallocates — cleanly. Its payload is the
-    /// largest of the three, since `FilterGeoReader` owns a boxed `GeoFilter` the
-    /// other two readers do not have, so it is the arm a mis-sized deallocation
-    /// or a leaked `Box` would show up on first.
+    /// The `Geo` arm aborts and deallocates cleanly after a tree revision changes.
     fn geo_aborts_after_range_tree_modified() {
         let tree = TreeFixture::new(&[(1, 1.0), (3, 3.0)]);
         let ctx = MockContext::new(0, 0);
-        let geo_filter = super::geo_filter_stub();
-        let filter = NumericFilter {
-            geo_filter: ptr::from_ref(&geo_filter).cast(),
-            ..Default::default()
-        };
 
         // SAFETY: `tree.source()` locates the range `tree.reader()` reads.
         let variant = unsafe {
-            NumericIteratorVariant::new(
+            NumericIteratorVariant::new_geo(
                 tree.reader(),
-                Some(&filter),
+                super::geo_radius(1.0),
                 make_expiration_checker(&ctx),
                 Some(tree.source()),
                 1.0,
@@ -1469,36 +1335,6 @@ mod variant_resume {
                 panic!("a compacted tree must abort the resume")
             }
         }
-    }
-
-    #[test]
-    /// The in-place twin of [`aborts_after_compaction_without_trimming`].
-    fn aborts_in_place_after_compaction_without_trimming() {
-        let tree = TreeFixture::new(&[(1, 1.0), (3, 3.0)]);
-        let ctx = MockContext::new(0, 0);
-        // SAFETY: `tree.source()` locates the range `tree.reader()` reads.
-        let mut variant = unsafe {
-            NumericIteratorVariant::new(
-                tree.reader(),
-                None,
-                make_expiration_checker(&ctx),
-                Some(tree.source()),
-                1.0,
-                3.0,
-            )
-        };
-        let _ = variant.read().expect("read failed");
-
-        tree.empty_and_compact();
-
-        let guard = ctx.spec_read();
-        assert!(
-            matches!(
-                variant.revalidate(&guard).expect("revalidate failed"),
-                RQEValidateStatus::Aborted
-            ),
-            "a compacted tree must abort the revalidation"
-        );
     }
 
     // ---- D: the `Moved` path ----
@@ -1562,70 +1398,6 @@ mod variant_resume {
         assert_eq!(active.last_doc_id(), 5);
         assert_eq!(
             active
-                .read()
-                .expect("read failed")
-                .expect("expected a doc")
-                .doc_id,
-            7
-        );
-    }
-
-    #[test]
-    /// The in-place twin of [`unfiltered_moved_after_current_document_deleted`]:
-    /// an iterator revalidated without being suspended must stop reading through
-    /// the pointer it held across the GC pass just the same.
-    fn unfiltered_moved_in_place_after_current_document_deleted() {
-        let ctx = MockContext::new(0, 0);
-        // Owned by hand: the iterator must keep reading the range while GC
-        // rewrites it.
-        let tree = TreeFixture::new(&[(1, 1.0), (3, 3.0), (5, 5.0), (7, 7.0)]);
-
-        // SAFETY: `tree.source()` locates the range `tree.reader()` reads.
-        let mut variant = unsafe {
-            NumericIteratorVariant::new(
-                tree.reader(),
-                None,
-                make_expiration_checker(&ctx),
-                Some(tree.source()),
-                1.0,
-                7.0,
-            )
-        };
-        assert_eq!(
-            variant
-                .read()
-                .expect("read failed")
-                .expect("expected a doc")
-                .doc_id,
-            1
-        );
-        assert_eq!(
-            variant
-                .read()
-                .expect("read failed")
-                .expect("expected a doc")
-                .doc_id,
-            3
-        );
-
-        remove_document(tree.entries_mut(), 3);
-
-        let guard = ctx.spec_read();
-        match variant.revalidate(&guard).expect("revalidate failed") {
-            RQEValidateStatus::Moved {
-                current: Some(current),
-            } => assert_eq!(current.doc_id, 5),
-            RQEValidateStatus::Moved { current: None } => {
-                panic!("the deleted document has a successor to land on")
-            }
-            RQEValidateStatus::Ok => panic!("deleting the current document must report Moved"),
-            RQEValidateStatus::Aborted => {
-                panic!("GC left the range on its node, so nothing can abort")
-            }
-        }
-        assert_eq!(variant.last_doc_id(), 5);
-        assert_eq!(
-            variant
                 .read()
                 .expect("read failed")
                 .expect("expected a doc")
@@ -1717,11 +1489,6 @@ mod variant_resume {
     }
 
     #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "FilterGeoReader's radius check calls the C `isWithinRadius`, which Miri \
-                  cannot execute"
-    )]
     /// `Geo` moves over a point outside the radius — the geo twin of
     /// [`filtered_moved_after_current_document_deleted`], and worth its own test
     /// for the same reason: `FilterGeoReader::seek_record` has its own
@@ -1729,11 +1496,6 @@ mod variant_resume {
     /// in place while it runs.
     fn geo_moved_after_current_document_deleted() {
         let ctx = MockContext::new(0, 0);
-        let geo_filter = wide_geo_filter();
-        let filter = NumericFilter {
-            geo_filter: ptr::from_ref(&geo_filter).cast(),
-            ..Default::default()
-        };
         // Doc 5 sits some 3000km from the filter's centre — outside its radius —
         // so the re-seek aimed at the deleted doc 3 has to skip it.
         // Owned by hand: the iterator must keep reading the range while GC
@@ -1748,9 +1510,9 @@ mod variant_resume {
 
         // SAFETY: `tree.source()` locates the range `tree.reader()` reads.
         let mut variant = unsafe {
-            NumericIteratorVariant::new(
+            NumericIteratorVariant::new_geo(
                 tree.reader(),
-                Some(&filter),
+                super::geo_radius(1_000_000.0),
                 make_expiration_checker(&ctx),
                 Some(tree.source()),
                 1.0,
@@ -1847,9 +1609,12 @@ mod not_miri {
     use super::*;
     use crate::inverted_index::utils::{
         ExpirationTest, MockExpirationChecker, RevalidateIndexType, RevalidateTest,
+        revalidate_at_eof, revalidate_basic, revalidate_numeric_after_document_deleted,
+        revalidate_numeric_at_eof_after_gc,
     };
     use numeric_range_tree::NumericIndexReader;
-    use rqe_iterators::RQEValidateStatus;
+    use rqe_iterators::{ResumeOutcome, TypeErasedRQEIterator};
+    use rqe_iterators_test_utils::{ResumeOutcomeExt, revalidate_via_resume};
 
     struct NumericExpirationTest {
         test: ExpirationTest,
@@ -2015,30 +1780,6 @@ mod not_miri {
         assert_eq!(it.read().expect("read failed"), None);
     }
 
-    /// Test that revalidation with `last_doc_id == 0` returns Ok even when
-    /// the underlying index has been modified (needs_revalidation is true).
-    /// Exercises the `last_doc_id == 0` early return in `revalidate`.
-    #[test]
-    fn numeric_revalidate_needs_revalidation_before_reads() {
-        let test = NumericRevalidateTest::new(10);
-        let mut it = ContractChecker::new(test.create_iterator());
-        let ii = test.test.context.numeric_inverted_index();
-
-        // Trigger GC on the index so needs_revalidation() returns true.
-        test.test.remove_document_numeric(ii, 1);
-
-        // Revalidate before any reads. last_doc_id is 0, so even though
-        // needs_revalidation is true, we should get Ok.
-        let status = it
-            .revalidate(&*test.test.context.spec_read())
-            .expect("revalidate failed");
-        assert_eq!(status, RQEValidateStatus::Ok);
-
-        // The iterator should still work — doc 1 was removed, so first doc is 3.
-        let record = it.read().expect("read failed").expect("expected a result");
-        assert_eq!(record.doc_id, 3);
-    }
-
     struct NumericRevalidateTest {
         test: RevalidateTest,
     }
@@ -2070,145 +1811,99 @@ mod not_miri {
         }
     }
 
+    /// The suspended form can no longer read the live count, so it reports the
+    /// one cached at its last resume: an index that grew while the iterator was
+    /// suspended must not see its estimate fall back to the construction-time count.
+    #[test]
+    fn numeric_suspend_keeps_the_estimate_the_active_iterator_last_reported() {
+        use rqe_iterators::RQESuspendedIterator;
+
+        let test = NumericRevalidateTest::new(10);
+        let it = Box::new(test.create_iterator());
+        let constructed = it.num_estimated();
+        let suspended = it.suspend();
+
+        // The lock is released while the iterator is suspended, so the index may grow.
+        // Doc ids in this fixture are odd and end at 2 * n_docs + 1; append a
+        // fresh, larger one.
+        test.test
+            .context
+            .numeric_inverted_index()
+            .add_record(&NumericRevalidateTest::expected_record(23));
+
+        let guard = test.test.context.spec_read();
+        let ResumeOutcome::Ok(it) = suspended
+            .resume(&guard)
+            .expect("resume should not fail in this test")
+        else {
+            panic!("resume should find the iterator where it was");
+        };
+        assert_eq!(it.num_estimated(), constructed + 1);
+
+        let suspended = it.suspend();
+        assert_eq!(
+            RQESuspendedIterator::num_estimated(&*suspended),
+            constructed + 1
+        );
+    }
+
     #[test]
     fn numeric_revalidate_basic() {
         let test = NumericRevalidateTest::new(10);
-        let mut it = ContractChecker::new(test.create_iterator());
-        test.test.revalidate_basic(&mut it);
+        let it = test.create_iterator();
+        revalidate_basic(&test.test, Box::new(it));
     }
 
     #[test]
     fn numeric_revalidate_at_eof() {
         let test = NumericRevalidateTest::new(10);
-        let mut it = ContractChecker::new(test.create_iterator());
-        test.test.revalidate_at_eof(&mut it);
+        let it = test.create_iterator();
+        revalidate_at_eof(&test.test, Box::new(it));
     }
 
     #[test]
     fn numeric_revalidate_at_eof_after_gc() {
         let test = NumericRevalidateTest::new(10);
-        let mut it = ContractChecker::new(test.create_iterator());
+        let it = test.create_iterator();
         let ii = test.test.context.numeric_inverted_index();
 
-        test.test.revalidate_numeric_at_eof_after_gc(&mut it, ii);
-    }
-
-    #[test]
-    fn numeric_revalidate_after_index_disappears() {
-        let test = NumericRevalidateTest::new(10);
-        let mut it = ContractChecker::new(test.create_iterator());
-
-        // First, verify the iterator works normally and read at least one document
-        let status = it
-            .revalidate(&*test.test.context.spec_read())
-            .expect("revalidate failed");
-        assert_eq!(status, RQEValidateStatus::Ok);
-        assert!(it.read().expect("failed to read").is_some());
-        let status = it
-            .revalidate(&*test.test.context.spec_read())
-            .expect("revalidate failed");
-        assert_eq!(status, RQEValidateStatus::Ok);
-
-        // For numeric iterators, we can simulate index disappearance by
-        // manipulating the revision ID. check_abort() compares the stored
-        // revision ID with the current one from the NumericRangeTree.
-        let context = &test.test.context;
-        // Simulate the range tree being modified by incrementing its revision ID
-        // This simulates a scenario where the tree was modified (e.g., node split, removal)
-        // while the iterator was suspended.
-        {
-            let rt = context.numeric_range_tree_mut();
-            rt.increment_revision();
-        }
-
-        // Now Revalidate should return Aborted because the revision IDs don't match
-        let status = it
-            .revalidate(&*test.test.context.spec_read())
-            .expect("revalidate failed");
-        assert_eq!(status, RQEValidateStatus::Aborted);
+        revalidate_numeric_at_eof_after_gc(&test.test, Box::new(it), ii);
     }
 
     #[test]
     fn numeric_revalidate_after_document_deleted() {
         let test = NumericRevalidateTest::new(10);
-        let mut it = ContractChecker::new(test.create_iterator());
+        let it = test.create_iterator();
         let ii = test.test.context.numeric_inverted_index();
-
-        test.test
-            .revalidate_numeric_after_document_deleted(&mut it, ii);
+        revalidate_numeric_after_document_deleted(&test.test, Box::new(it), ii);
     }
 
-    /// Resume-flavored siblings of the `revalidate` tests above: the same
-    /// scenarios driven through a suspend/resume cycle
-    /// ([`revalidate_via_resume`]) rather than in-place [`RQEIterator::revalidate`].
-    mod via_resume {
-        use super::*;
-        use crate::inverted_index::utils::via_resume::{
-            revalidate_at_eof, revalidate_basic, revalidate_numeric_after_document_deleted,
-            revalidate_numeric_at_eof_after_gc,
-        };
-        use rqe_iterators::{ResumeOutcome, TypeErasedRQEIterator};
-        use rqe_iterators_test_utils::{ResumeOutcomeExt, revalidate_via_resume};
+    /// A range-tree revision bump while suspended (simulating a GC node
+    /// split/removal) must abort the resume, since the cached revision id no
+    /// longer matches.
+    #[test]
+    fn numeric_revalidate_after_range_tree_modified() {
+        let test = NumericRevalidateTest::new(10);
+        let it = Box::new(test.create_iterator());
+        let guard = test.test.context.spec_read();
 
-        #[test]
-        fn numeric_revalidate_basic() {
-            let test = NumericRevalidateTest::new(10);
-            let it = test.create_iterator();
-            revalidate_basic(&test.test, Box::new(it));
+        // A clean resume cycle works before any modification; read one doc so
+        // the iterator holds a non-trivial position.
+        let mut it = revalidate_via_resume(TypeErasedRQEIterator::new(it), &guard)
+            .expect("resume should not fail in this test")
+            .expect_ok();
+        assert!(it.read().expect("failed to read").is_some());
+
+        // Bump the range tree's revision id (interior mutability via raw
+        // pointer, so it does not conflict with the read guard).
+        {
+            let rt = test.test.context.numeric_range_tree_mut();
+            rt.increment_revision();
         }
 
-        #[test]
-        fn numeric_revalidate_at_eof() {
-            let test = NumericRevalidateTest::new(10);
-            let it = test.create_iterator();
-            revalidate_at_eof(&test.test, Box::new(it));
-        }
-
-        #[test]
-        fn numeric_revalidate_at_eof_after_gc() {
-            let test = NumericRevalidateTest::new(10);
-            let it = test.create_iterator();
-            let ii = test.test.context.numeric_inverted_index();
-
-            revalidate_numeric_at_eof_after_gc(&test.test, Box::new(it), ii);
-        }
-
-        #[test]
-        fn numeric_revalidate_after_document_deleted() {
-            let test = NumericRevalidateTest::new(10);
-            let it = test.create_iterator();
-            let ii = test.test.context.numeric_inverted_index();
-            revalidate_numeric_after_document_deleted(&test.test, Box::new(it), ii);
-        }
-
-        /// Resume sibling of [`numeric_revalidate_after_index_disappears`]: a
-        /// range-tree revision bump while suspended (simulating a GC node
-        /// split/removal) must abort the resume, since the cached revision id no
-        /// longer matches.
-        #[test]
-        fn numeric_revalidate_after_range_tree_modified() {
-            let test = NumericRevalidateTest::new(10);
-            let it = Box::new(test.create_iterator());
-            let guard = test.test.context.spec_read();
-
-            // A clean resume cycle works before any modification; read one doc so
-            // the iterator holds a non-trivial position.
-            let mut it = revalidate_via_resume(TypeErasedRQEIterator::new(it), &guard)
-                .expect("resume should not fail in this test")
-                .expect_ok();
-            assert!(it.read().expect("failed to read").is_some());
-
-            // Bump the range tree's revision id (interior mutability via raw
-            // pointer, so it does not conflict with the read guard).
-            {
-                let rt = test.test.context.numeric_range_tree_mut();
-                rt.increment_revision();
-            }
-
-            // The cached revision no longer matches, so resume must abort.
-            let outcome =
-                revalidate_via_resume(it, &guard).expect("resume should not fail in this test");
-            assert!(matches!(outcome, ResumeOutcome::Aborted));
-        }
+        // The cached revision no longer matches, so resume must abort.
+        let outcome =
+            revalidate_via_resume(it, &guard).expect("resume should not fail in this test");
+        assert!(matches!(outcome, ResumeOutcome::Aborted));
     }
 }

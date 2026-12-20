@@ -1,0 +1,593 @@
+# COMPOUND fields: a multi-level index on JSON arrays and objects (TAG + NUMERIC)
+
+Status: in progress, landing as a stack of PRs (§7). The first PR adds this document and the
+routing layer, the `compound_index` crate.
+
+This is the design behind the COMPOUND field type. The user-facing contract (syntax, errors,
+output) is the product requirements document; this document describes how it is built. Where
+they disagree, the requirements win and this document is fixed.
+
+Scope: TAG and NUMERIC attributes only, JSON documents only, RAM mode. §4 sketches how Flex
+could be supported later. There is no `ENABLE_UNSTABLE_FEATURES` gate: COMPOUND is a new field
+type, and nothing changes for an index without one.
+
+---
+
+## 1. What it is
+
+A COMPOUND field indexes each **element** of a JSON array, or each member of a JSON object, as
+one unit, so that a query can require several conditions to hold on the same element. Its
+sub-fields are routing levels, in the order they are listed, and each sub-field's type decides
+what the level below it looks like:
+
+```
+$.items[*] AS items COMPOUND 3  $.color AS color TAG  $.size AS size TAG  $.price AS price NUMERIC
+
+color   TAG      → TrieMap: value → child
+size    TAG      → TrieMap: value → child
+price   NUMERIC  → NumericRangeTree → leaves → postings (docId, value)
+```
+
+Every element follows exactly one path from the root to a terminal, and its doc id is posted at
+that terminal. A doc id in a terminal therefore means "this doc has an element with exactly
+these values on every level above". That makes the pairing correct by construction, whichever
+levels the query fixes.
+
+### Running example
+
+```json
+items:C1  {"items":[{"color":"red","size":"M","price":20},{"color":"blue","size":"L","price":90}]}
+items:C2  {"items":[{"color":"red","size":"L","price":45}]}
+items:C3  {"items":[{"color":"red","size":"M","price":35},{"color":"red","size":"M","price":15}]}
+items:C4  {"items":[{"color":"blue","size":"M","price":25}]}
+```
+
+Doc ids 1 to 4. The index contents:
+
+```
+color
+ ├─ "red"
+ │   └─ size
+ │       ├─ "M" → price tree: (d1,20) (d3,35) (d3,15)      ← d3 twice: two red/M elements
+ │       └─ "L" → price tree: (d2,45)
+ └─ "blue"
+     └─ size
+         ├─ "L" → price tree: (d1,90)
+         └─ "M" → price tree: (d4,25)
+```
+
+`@items:( @color:{red} @size:{L} @price:[(40 +inf] )` → one terminal (red → L), range read →
+{d2}. With today's flat indexes (`color` TAG, `size` TAG, `price` NUMERIC over `[*]`) the same
+conditions give red {1,2,3} ∩ L {1,2} ∩ price>40 {1,2} = **{d1, d2}**. d1 matches through its
+*blue* L item priced 90, because flat postings only share the doc id.
+
+---
+
+## 2. Creating the index
+
+### Syntax
+
+```
+<path> AS <name> COMPOUND <n> <sub-field> ...
+
+<sub-field> := { <relative-path> | KEY } AS <sub-name> { TAG [CASESENSITIVE] | NUMERIC }
+```
+
+The sub-fields route in the order they are listed. There is no separate clause to choose the
+order: a user who wants another order lists the sub-fields in it.
+
+An array of objects, routing on color then size, a price range at the terminal:
+
+```
+FT.CREATE idx:orders ON JSON PREFIX 1 order: SCHEMA
+  $.items[*] AS items COMPOUND 3
+    $.color AS color TAG
+    $.size  AS size  TAG CASESENSITIVE
+    $.price AS price NUMERIC
+```
+
+An object of members, routing on the member name. `KEY` is the member's name and `$` its value:
+
+```
+FT.CREATE idx:companies ON JSON PREFIX 1 company: SCHEMA
+  $.metrics AS metrics COMPOUND 2
+    KEY AS label TAG
+    $   AS value NUMERIC
+```
+
+### Element sources
+
+- **Array of objects**: the field path is `$.items[*]` or `$.items`. Each array item is one
+  element. A single object that is not in an array is one element.
+- **Object of members** (a `KEY` sub-field): the field path names an object. Each member is one
+  element: `KEY` takes the member's name, and the other sub-fields' paths are evaluated on the
+  member's value, which may be a scalar (so `$` is the value itself).
+
+### Rules checked at `FT.CREATE`
+
+Errors start with `Bad COMPOUND definition:` and name the rule broken.
+
+| Rule | Why |
+|---|---|
+| `<n>` is 2 to 4 sub-fields: up to `MAX_LEVELS` (3, a constant of the `compound_index` crate) TAG sub-fields, then one last sub-field, TAG or NUMERIC | Bounds recursion and planner fan-out |
+| Every sub-field but the last is TAG. A NUMERIC sub-field must be last, so there is at most one | A TAG level is an equality map with stable children. A NUMERIC level would need range nodes that own subtrees and redistribute them on a split, and nothing below it stores its value to split or filter on (see "Numeric attributes" below) |
+| The last sub-field is NUMERIC (range tree) or TAG (posting list per value) | These are the two terminal kinds |
+| A sub-field's source is a path starting with `$`, relative to the element, or `KEY` | Sub-paths are compiled once and evaluated per element |
+| At most one `KEY` sub-field. It must be TAG and may sit at any level | A member has one name |
+| The only sub-field option is `CASESENSITIVE` on TAG. Any other option (`SEPARATOR`, `SORTABLE`, `NOINDEX`, `INDEXMISSING`, `INDEXEMPTY`, `WITHSUFFIXTRIE`, ...) is not part of the grammar and fails as an unknown argument | A separator splits one string into several tags, which gives an element several values on one level: the cross product of §3, "Limits and costs". The other options keep ingest and GC simple |
+| A COMPOUND field counts as **one** field toward the schema's field limit | Many attributes per entity is the reason the feature exists |
+| Not supported `ON HASH` | A hash field is a single flat value, with no arrays or objects to hold elements |
+
+`FT.ALTER ... SCHEMA ADD` accepts a COMPOUND field and indexes existing documents in the
+background, as for any added field. Changing an existing field's sub-fields is not supported
+(drop and recreate the index).
+
+### Numeric attributes: only the terminal
+
+The full `NumericRangeTree`, with ranges that split as data arrives and exact filtering of
+partial leaves, exists only at the **terminal**. Its leaves are posting lists of
+`(docId, value)`, and each entry carries the value the tree splits and filters on. A routing
+level has no such value below it: its children own whole subtrees, and nothing under them stores
+the routing level's value, so a numeric routing level could neither redistribute elements on a
+split nor filter a range that cuts one of its children.
+
+So a field routes on tags and puts its one numeric attribute last, as in `color, size, price`
+or the keyed `(label, value)` case. To also narrow by a second number, such as a year, store a
+label for the range it falls in (`"year_band": "2022-2023"`) and route on it as a TAG:
+`@year_band:{2022-2023 | 2024-2025}`. The application picks the bands, and a query names whole
+bands, which is all a fixed-boundary numeric level could offer.
+
+Ways to support a second numeric attribute later:
+
+1. **An adaptive numeric routing level**: a range tree whose leaves own subtrees. Every terminal
+   entry also stores the routing level's value (8 more bytes per element per numeric routing
+   level). A split rebuilds the two halves of the subtree from those values, and a range that
+   cuts a leaf is filtered on them. This needs a reader that filters on two values.
+2. **A filter attribute**: store the value in terminal entries without routing on it. Ranges on
+   it are exact and need no splits, but a query narrowing only by it still reads every terminal.
+
+### Code
+
+- `src/field_spec.h`: add `INDEXFLD_T_COMPOUND = 0x80`, extend `INDEXTYPE_TO_POS` and
+  `INDEXFLD_NUM_TYPES`, and add a `compoundOpts` member. `FieldSpec.types` is an 8-bit bitfield,
+  so 0x80 is its last free bit: the next field type after this one has to widen it.
+  ```c
+  struct {
+    arrayof(CompoundSubField) subFields; // name, source (compiled path or KEY), type, tag flags;
+                                         // listed order is routing order, terminal last
+    struct CompoundIndex *index;         // Rust-owned, opaque to C
+  } compoundOpts;
+  ```
+  Sub-fields are **not** `FieldSpec`s. They get no field bit, no field index and no top-level
+  name. They are only reachable inside `@items:( ... )` and the bracket shorthand (§5).
+- `src/spec.c`: `parseFieldSpec` gets an `AC_AdvanceIfMatch(ac, SPEC_COMPOUND_STR)` branch that
+  reads `<n>` sub-field definitions on a sub-cursor. Paths are compiled once with
+  `japi->pathParse`.
+- `FT.INFO` lists the field with `type: COMPOUND`, its `sub_fields` (`identifier`, `attribute`,
+  `type`, `case_sensitive`) in routing order, and `terminals`, the number of distinct routing
+  paths on the shard. `num_records` counts elements. Obfuscated output hides sub-field names.
+
+---
+
+## 3. Indexing the data
+
+### Data structure
+
+The index has two layers:
+
+- **The routing layer**: the `compound_index` crate
+  ([lib.rs](../../src/redisearch_rs/compound_index/src/lib.rs)), added by the first PR.
+  `CompoundIndex<T>` holds the routing levels and owns one terminal of type `T` per distinct
+  path. It knows nothing about what a terminal stores. It provides:
+  - the routing levels, each a `TagLevel`: a TrieMap per node;
+  - `get_or_insert_with(path, init)`, which returns `&mut T`, creating the path and its
+    terminal if the path is new. It cannot fail. This is the first half of **route, then
+    post**: the index routes an element to its terminal and the caller posts the doc id there,
+    so the routing layer never handles doc ids;
+  - `collect_terminals(constraints, max_terminals, timeout)`, the planner's walk (§5), which
+    fails instead of truncating past `max_terminals`, and stops when the query times out.
+
+  Removing terminals comes with GC (fifth PR), which removes each emptied terminal by its path.
+- **The terminals** (second PR), reusing existing structures unchanged:
+  ```rust
+  enum Terminal {
+      /// Last sub-field NUMERIC: an ordinary range tree.
+      Numeric(NumericRangeTree),
+      /// Last sub-field TAG: one doc-id posting list per value, as a TAG field's index.
+      Tag(TagIndex<InMemoryMode>),
+  }
+  ```
+  `Terminal` owns the post half of route, then post: one method adds a doc id with the element's
+  terminal value to whichever structure it wraps, and ingest (§3) calls it on the `&mut Terminal`
+  that `get_or_insert_with` returns.
+  Each terminal is read by the iterators that exist today, which keeps the query side cheap.
+  The per-terminal stats the planner needs (`unique_docs`, `entries`) come from these structures.
+
+Keeping the routing layer generic over `T` is also what makes the Flex design in §4 possible: only
+the terminal type changes.
+
+### Main types of the routing layer
+
+Every tag value is valid on every level, so neither a write nor a query has anything to reject
+in the routing layer. The only errors are a bad list of levels at creation and, for a walk, its
+terminal bound and the query timeout.
+
+Public types, used by the later PRs:
+
+- **`CompoundIndex<T>`**: the tree. It holds the routing levels, one root node, and a terminal of
+  type `T` at the end of each distinct path. It is generic over `T` so the routing logic does not
+  depend on how postings are stored: a range tree or tag postings in RAM (second PR), postings on
+  disk for Flex (§4).
+- **`TagLevel`**: one routing level, fixed at creation in listed order. Each node keeps its
+  children keyed by exact value in a `TrieMap`, the structure the TAG index uses.
+- **A path** is one tag value (`&[u8]`) per level. Ingest builds it from an element's attributes,
+  already normalised (case folding). A path of another length is a caller's bug and panics: C
+  builds one value per level, and the FFI checks the rows it receives.
+- **`Constraint`**: what a query asks of one level: `Any`, `TagIn`, `TagNotIn` or `TagPrefix`. The
+  planner (fourth PR) turns `@items:( ... )` into one `Constraint` per level (§5, step 1). The
+  terminal attribute's own condition, such as a price range, is not a `Constraint`: the terminal
+  applies it.
+- **`TagSet`**: the values of `TagIn` and `TagNotIn`, sorted and without repeats by
+  construction, so the walk looks each value up once and binary-searches a negation.
+- **The walk's bounds**: `max_terminals` bounds how many terminals it returns, so the number of
+  iterators the UNION opens. A `TimeoutChecker` (the `timeout` crate's trait, which query
+  iterators already use) is checked on every child the walk considers, entered or not, so the
+  query timeout bounds the work of a query that leaves a level open and matches little. Past
+  either one, the walk fails rather than returning a truncated, wrong result.
+- **`num_terminals`**: a running count of terminals, so `FT.INFO` reads it without a walk. It
+  changes in exactly two places: +1 when an insert creates a path, −1 when GC (fifth PR) removes
+  one.
+- **Errors**: `SchemaError` (levels) and `CollectError` (the terminal bound and the timeout).
+
+### Ingest path
+
+A bad element rejects the whole document, so it is never half indexed. Every check is made on
+all of the document's elements before the index is touched, and inserting a checked row cannot
+fail.
+
+1. **Load** (`document_basic.c`): `JSON_GetWithCompiledPath(root, path)` returns the elements.
+   For an array, each item is an element; for a `KEY` field, each member of the object is one,
+   with the member's name as the `KEY` value. For each element, evaluate every compiled sub-path
+   with `japi->getWithPath(element, subPath)`. That produces a row of `(value₁ ... valueₙ)` per
+   element. Store the rows in the `DocumentField` (a new `FLD_VAR_T_COMPOUND_ROWS` variant).
+2. **Preprocess** (`document.c`, `preprocessorMap[IXFLDPOS_COMPOUND]`): validate the types and
+   normalise TAG values (case folding unless `CASESENSITIVE`; no separator split, see §2). The
+   rules, as in the requirements:
+
+   | Input | Result |
+   |---|---|
+   | Element missing a sub-field, or `null` | element not indexed, so it never matches, not even a negation; the document is indexed |
+   | Element not an object (without `KEY`), or the `KEY` path not an object | document rejected |
+   | TAG value not a string or boolean, or holding a NUL byte | document rejected; booleans index as `"true"`/`"false"`, `""` indexes as an empty value |
+   | NUMERIC value not a number | document rejected |
+   | Sub-path yielding several values in one element | document rejected |
+
+   A rejected document has none of its fields indexed and counts in `FT.INFO` index errors, with
+   a message naming the sub-field, such as ``COMPOUND NUMERIC sub-field `price` must hold a
+   number``. There is no cap on elements per document or on distinct values per level, as for
+   multi-value fields today.
+3. **Bulk add** (`IndexerBulkAdd`, new `case IXFLDPOS_COMPOUND`): under the spec write lock, for
+   each row, call `get_or_insert_with` on the routing values and insert into the terminal:
+   - NUMERIC terminal: `NumericRangeTree::add(doc_id, value, is_multivalued = true, ...)`.
+   - TAG terminal: append `doc_id` to that value's posting list.
+   - Rows are inserted in element order. A doc's rows can hit the same terminal several times
+     (C3 above). That's the multi-value case the numeric tree already handles
+     ([insert.rs](../../src/redisearch_rs/numeric_range_tree/src/tree/insert.rs)): the leaf gets
+     `Index_HasMultiValue`, and the reader skips repeats (`read_skip_multi`). For TAG terminals,
+     insert each `(terminal, value, doc_id)` only once per doc.
+4. **Apply** (`IndexerBulkApply`): update stats along each touched path.
+
+Doc ids are monotonic per terminal because every add or update of a document gets a new doc id.
+This is the invariant every posting list in the codebase already relies on.
+
+### Updates, deletes, GC
+
+- An update is a delete followed by an add, as today. Old entries become garbage under the old doc
+  id.
+- GC: add a scanner `index_gc/src/scanners/compound.rs`. It walks the tree depth-first and, at each
+  terminal, reuses the numeric and inverted-index GC routines. The fork-GC delta message carries
+  the **path** (`value₁ ... valueₙ₋₁`) plus the existing per-terminal delta, so the parent finds the
+  same terminal. After the deltas are applied, each emptied terminal is removed by its path, with
+  the TrieMap entries left without children, so a value that no element uses any more doesn't
+  leak a subtree.
+
+### Limits and costs
+
+- **Cross product**: if a multi-valued attribute were allowed (`"color": ["red","white"]`, or
+  `"red,white"` with a `SEPARATOR`), one element would post under every combination. It is
+  rejected at `FT.CREATE` (no `SEPARATOR`) and at ingest (a sub-path yielding more than one value
+  rejects the document).
+- **Memory**: a terminal costs about one range tree root, or one TrieMap entry plus one inverted
+  index. Many sparse prefixes mean many small terminals, a fixed cost per distinct path at every
+  level. `FT.INFO` reports `terminals`. There is no cap on distinct paths, as there is none on
+  distinct TAG values: `FT.INFO` gives visibility without a new way for ingest to fail.
+
+---
+
+## 4. Persistence
+
+### RDB
+
+In RAM mode the RDB stores only the **spec** (`IndexSpec_RdbSave` → `FieldSpec_RdbSave`,
+[spec.c](../../src/spec.c)). Inverted indexes and numeric trees are rebuilt after load by a full
+rescan (`IndexSpec_ScanAndReindex`, [indexes.c](../../src/indexes.c)). The compound index follows
+the same rule: only its definition is saved, and the tree is rebuilt by the rescan.
+
+An index with a COMPOUND field saves at a new encoding version, `INDEX_COMPOUND_VERSION`: the
+next free version on master when the write side lands. Older versions refuse to load it. An index
+without a COMPOUND field keeps saving at the version it uses today, so nothing changes for it.
+The block below is read only when `encver >= INDEX_COMPOUND_VERSION`. The field's `types` already
+round-trips as an unsigned, so older loaders never see `INDEXFLD_T_COMPOUND`.
+
+```
+FieldSpec (existing header: name, path, types, options, sortIdx)
+if types & COMPOUND:
+  u64  compound_format        = 1
+  u64  num_sub_fields                         (in routing order, terminal last)
+  repeat: string name, string source (relative path, or "KEY"), u64 type, u64 tag_flags
+```
+
+On load, re-run the §2 validation on the decoded definition (level types, the terminal kind,
+at most one `KEY`) and fail `IndexSpec_RdbLoad` with `REDISMODULE_ERR` on any mismatch.
+
+### Flex (later)
+
+Flex is designed separately and is not covered here. A possible design: keep the **compound
+structure in memory** (the routing levels, the range trees' inner nodes and leaf bounds, and the
+stats), and store only the **posting lists** on disk. Each terminal, or each numeric leaf, gets a
+stable posting id, and its doc ids live in the disk engine under that id, the way
+`SearchDisk_IndexTags` and `SearchDisk_IndexNumeric` store postings today. The in-memory routing
+structure then has to be serialized. The routing layer and the planner's walk (§5) are unchanged.
+Only the terminal type and its iterators switch to disk.
+
+---
+
+## 5. Query planning: from `@items:( ... )` to iterators
+
+### Syntax and parsing
+
+A **group** `@items:( @color:{red} @size:{M} @price:[-inf (30] )` matches a document when one
+element satisfies everything inside it. Queries need DIALECT 2 or later.
+
+- Inside a group: TAG values and prefixes, NUMERIC ranges, AND, OR, `-` (an element that does
+  not match) and params. Text, fuzzy, `ismissing()`, `~` and groups inside groups are rejected.
+  Any sub-field can be left out, and then matches any value.
+- Outside, a group composes like any other clause in `FT.SEARCH` and `FT.AGGREGATE`, including
+  `-@items:( ... )` for "no element matches", `~` and KNN prefilters.
+- Grammar ([parser.y](../../src/query_parser/v2/parser.y)): today `modifier COLON text_expr`, with
+  `text_expr ::= LP text_expr RP`, owns `@field:( ... )`. A group needs a full `expr` (tags and
+  ranges) inside the parentheses, which is an LALR conflict. When the lexer emits a `MODIFIER`
+  whose field resolves to COMPOUND, it emits `COMPOUND_MODIFIER` instead, and a new rule
+  `expr ::= COMPOUND_MODIFIER COLON LP expr RP` takes it. While the inner `expr` is parsed, field
+  lookups go to the field's sub-fields (a scope pushed on `QueryParseCtx`), so `@color` means
+  `items.color`. Without a spec (coordinator-side parse), it falls back to text semantics, so
+  the coordinator forwards the query unchanged and the shards parse it.
+- AST: a new `QN_COMPOUND { const FieldSpec *fs; QueryNode *inner; }`. Inner leaves are the
+  existing `QN_TAG` and `QN_NUMERIC` nodes, each with a sub-field reference instead of a
+  `FieldSpec`.
+- Eval: a new `query_eval/src/nodes/compound.rs`, next to `tag.rs` and `numeric.rs`.
+
+### Bracket shorthand
+
+`@field[v1]...[vk]:[lo hi]` is the group with one TAG value per routing level, in routing order,
+and the range on a NUMERIC terminal:
+
+```
+@metrics[revenue_fy2024]:[(1000000000 +inf]
+≡ @metrics:( @label:{revenue_fy2024} @value:[(1000000000 +inf] )
+
+@items[red][M]:[-inf (30]
+≡ @items:( @color:{red} @size:{M} @price:[-inf (30] )
+```
+
+It needs one bracket per routing level, takes `$params`, and escapes values as `{...}` does. The
+parser builds the same `QN_COMPOUND` node, so everything below applies to it unchanged. A wrong
+bracket count, an empty or two-word bracket, a TAG terminal, a field that is not COMPOUND, and
+brackets inside a group are rejected.
+
+### Step 1: normalise the inner expression into per-level constraints
+
+Flatten ANDs and push NOTs down. Each conjunction becomes one `compound_index::Constraint` per
+routing level, plus a constraint on the terminal:
+
+| Inner clause | Constraint |
+|---|---|
+| `@color:{red}`, `@color:{red\|blue}` | `TagIn([red, blue])` |
+| `-@color:{red}` | `TagNotIn([red])` |
+| `@color:{re*}` | `TagPrefix("re")` (TrieMap prefix walk, bounded as in step 3; unlike `MAXPREFIXEXPANSIONS` it fails instead of truncating) |
+| no clause on the level | `Any` |
+| `@price:[lo hi]` (terminal NUMERIC), several ranges ANDed | terminal range `[lo, hi]` (intersected) |
+| `@price` absent | terminal range `[-inf, +inf]` |
+
+An `|` across sub-fields inside the group (`@color:{red} | @size:{M}`) becomes **disjunctive
+normal form**: each branch is its own conjunction, planned separately, and the branches are UNIONed.
+A group expands to at most 16 alternatives across sub-fields; `{red|blue|green}` on one
+sub-field counts once. Past it, the query fails with
+`COMPOUND group: the group expands to more than 16 alternatives`. A clause on something that
+isn't a sub-field of the group is a parse error.
+
+### Step 2: walk the tree to collect terminals
+
+`CompoundIndex::collect_terminals` walks the routing levels with one constraint each:
+
+```
+TagIn(set)       → for v in set: if let Some(c) = node.children.find(v) { walk(c) }
+TagPrefix(p)     → for (_, c) in node.children.prefixed_iter(p): walk(c)
+TagNotIn(set)    → for (v, c) in node.children.iter(): if v ∉ set { walk(c) }
+Any              → for every child c: walk(c)
+at the terminal depth: return the terminal
+```
+
+For each terminal returned, build an existing iterator:
+
+- **Numeric terminal**: `build_numeric_filter_iterator` over **that** terminal's tree, which is
+  already a union of the overlapping leaves
+  ([numeric.rs](../../src/redisearch_rs/rqe_iterators/src/inverted_index/numeric.rs)).
+- **Tag terminal**: one inverted-index iterator per allowed value, or a UNION of them.
+
+Then **UNION all terminal iterators** (`union_opaque::build_union`, heap mode when many). The
+UNION and `read_skip_multi` remove duplicate doc ids, so each doc comes out once. The group's
+iterator is the result, in doc-id order, so it composes with outer INTERSECT, UNION, NOT and
+OPTIONAL with no change to them.
+
+### Why every shape is correct, not only the full prefix
+
+A doc id in a terminal stands for an element whose values on every level are exactly that path.
+If the walk only enters children that satisfy each level's constraint, and the terminal's
+iterator applies the last constraint, every doc returned has an element satisfying **all** the
+group's conditions. Skipping a level (`Any`) makes the walk wider, never less correct. So unlike
+a prefix-only compound index, **no fallback to a different matcher is needed**: every sub-field
+is a routing level or the terminal. The crate's property test checks this walk against a
+brute-force filter over the inserted elements.
+
+### The shapes a query can take
+
+Using the running example's routing order, `color size price`:
+
+| Query group | Walk | Terminals read |
+|---|---|---|
+| `color=red, size=M, price<30` | 2 lookups, 1 range | 1 |
+| `color={red\|blue}, size=M` | 2 × 1 lookup, full range | 2 |
+| `color=red, price<30` (size skipped) | 1 lookup, then all sizes under red | sizes(red) |
+| `size=M, price<30` (color skipped) | all colors, then 1 lookup each | colors |
+| `color=re*` | prefix walk | children under the matching colors |
+| `color≠red` | all colors but red | colors − 1 |
+| `price<30` only | every terminal | all |
+| `@color:{red} \| @size:{M}` | DNF: 2 walks, UNION | union of both |
+| `-@items:( color=red )` | the group as above, then the outer NOT | the group's (doc level: no red element) |
+
+Partial queries are correct but slower than a dedicated field: the group unions every path under
+the levels it leaves open, so `@items:( @size:{XL} )` visits every color. A condition on one
+attribute alone needs no element matching; if it is frequent, the user also declares a plain
+field on that path, such as `$.items[*].size AS size TAG`.
+
+### Matched value, `$as`
+
+A whole group, or a shorthand, with a NUMERIC terminal can load the matched element's number as
+a field, as `$as` already does on NUMERIC clauses:
+
+```
+FT.AGGREGATE idx:companies
+  "@metrics[headcount_2026_06]:[100 +inf]=>{$as: headcount}"
+  SORTBY 2 @headcount DESC
+  DIALECT 2
+```
+
+The group reserves its alias before it opens the terminals' numeric readers, and wraps their
+UNION with the existing index-loading iterator, so the value comes from the posting that
+matched. When several elements match, the value is one of theirs, unspecified; the document is
+returned once. `~group=>{$as: x}` is optional: with no match, `x` is absent and sorts last.
+`$as` is rejected on a TAG terminal, on one condition inside the group
+(`@items:( @price:[0 9]=>{$as: p} )`) and under negation. It is the only way to read a
+sub-field's value: `RETURN`, `SORTBY` and `GROUPBY` cannot name sub-fields directly.
+
+### Step 3: estimates and guardrails
+
+- **Estimate**: the group's `num_estimated` is the sum of the visited terminals' `unique_docs`.
+  The outer INTERSECT uses this to order its children, so a selective group drives the
+  intersection.
+- **Bounds**: a group is bounded like any query, by the query timeout (`ON_TIMEOUT`) and the
+  memory guardrail (`ON_OOM`). The walk fails the query instead of truncating; silent truncation,
+  as prefix expansion does today, would return wrong results.
+  - A level the query leaves open is entered through every child even when nothing matches below
+    it: `@items:( @size:{XL} )` enters every color to find no XL. The walk runs while the
+    iterator tree is built, before any result processor checks the timeout, so it checks the
+    timeout itself on every child it considers, entered or not, as the prefix and wildcard
+    expansions check it during their trie walks.
+  - The 16-alternative bound of step 1 is the only fixed, user-visible limit.
+- **Explain**: `FT.EXPLAIN` shows the group with its sub-fields qualified:
+  ```
+  COMPOUND:@items {
+    INTERSECT {
+      TAG:@items.color { red }
+      NUMERIC {1.000000 <= @items.price <= 2.000000}
+    }
+  }
+  ```
+- **Profile**: `FT.PROFILE` shows the group as a `UNION` of query type `COMPOUND`, with one child
+  per routing path read.
+
+### Later: making wide walks cheaper
+
+Two options, both deferred until measurements show a need:
+
+1. **Level postings**: an internal node optionally keeps a deduplicated doc-id posting of
+   everything below it. `@items:( color=red )` with every later level `Any` then reads one list
+   instead of unioning every size's terminal. It costs memory roughly equal to one TAG index per
+   materialised level.
+2. **Several routing orders per field** with a cost-based choice: the planner picks the order
+   with the longest constrained prefix, then the smallest estimated terminals. This is MongoDB's
+   model. Today a field has one routing order, so the planner only ever chooses between walks,
+   never between indexes. This would need new syntax to declare the extra orders.
+
+---
+
+## 6. What this design does not cover
+
+- HASH documents.
+- Sub-field types other than TAG and NUMERIC: TEXT, GEO, GEOSHAPE, VECTOR.
+- Several values for one attribute of an element, such as `"color": ["red", "white"]` or a TAG
+  `SEPARATOR`, and arrays nested inside elements.
+- More than one NUMERIC attribute per element (§2, "Numeric attributes: only the terminal").
+- Returning only the elements that matched: `RETURN` or `LOAD` of `$.items` gives the whole
+  array.
+- A defined choice (min, max, first) of which matching element `$as` returns.
+- Flex (§4).
+
+---
+
+## 7. PR stack
+
+Each PR builds on the one before it. PRs 1 and 2 are Rust only. PR 3 is the write side and PR 4
+the read side, each testable end to end on its own. PR 5 reclaims memory: queries already skip
+deleted doc ids, so it is not needed for correctness, but it must land before the feature ships.
+There is no feature gate, so PRs 3 to 5 land together, with no release branch cut between them.
+
+1. **Design and routing layer**: this document and the `compound_index` crate: tag levels, path
+   insert, and the constraint walk with its terminal bound and timeout check. Pure Rust, tested
+   under `miri`, with property tests against brute-force filters.
+2. **Terminals**: the `compound_field_index` crate. `Terminal` is a `NumericRangeTree`, the tree
+   top-level NUMERIC fields use, or the Rust `TagIndex<InMemoryMode>`. Top-level TAG fields still
+   use the C tag index, so reading tag terminals in the read side (4) is the first production use
+   of the Rust `TagIndex` reader and iterator. `CompoundFieldIndex` pairs the routing layer with its
+   terminal kind, and `index_document` checks every element of a document (value type, NaN)
+   before writing any of them. Rust tests linked against the C bundle. Opening iterators on
+   terminals needs the search context and a revalidation design, so it moves to the read side
+   (4).
+3. **Write side: schema and ingest**:
+   - `INDEXFLD_T_COMPOUND`, `compoundOpts`, and the FFI crate.
+   - `FT.CREATE` and `FT.ALTER` parsing and validation (`COMPOUND`, sub-fields in routing order,
+     `KEY`, `CASESENSITIVE`), and `FT.INFO`.
+   - The spec RDB block with `INDEX_COMPOUND_VERSION`.
+   - Ingest: element rows (array items or object members) in `document_basic.c`, the
+     preprocessor that checks the whole document, then bulk add and apply. Error cases: the
+     §3 table.
+   - Python tests: create and reject cases, indexing documents and checking `FT.INFO`, and a
+     `DEBUG RELOAD` round-trip.
+4. **Read side: parser, planner and eval**:
+   - The `COMPOUND_MODIFIER` token, sub-field lookup scoped to the group, and `QN_COMPOUND`. A
+     group on a non-COMPOUND field must keep today's text meaning.
+   - Opening iterators on terminals: `NumericIteratorVariant::from_tree` on a numeric terminal's
+     tree, `TagIndex::open_reader` on a tag terminal, both needing `sctx` and the COMPOUND field's
+     index. Revalidation after GC must also detect a terminal freed by GC (see the follow-ups
+     below).
+   - `query_eval/src/nodes/compound.rs`: normalisation into `Constraint`s, DNF and its
+     16-alternative bound, the walk's bounds and the request timeout, the UNION of terminal
+     iterators, estimates, explain and profile output.
+   - Python correctness tests against a brute-force evaluator on random documents, for every
+     shape in the §5 table, standalone and in cluster.
+5. **GC**: the compound scanner, fork-GC deltas keyed by path, and removing each emptied
+   terminal by its path. Tests for update and delete churn followed by GC, checking that terminal
+   and memory counts drop.
+6. **Matched value**: `$as` on a whole group with a NUMERIC terminal (§5).
+7. **Bracket shorthand** (§5).
+
+### Follow-ups tracked from review
+
+| Follow-up | Owner |
+|---|---|
+| An insert under a tag level does three trie lookups (find, insert, find). Add an entry-style API to `TrieMap`, or route an element with one trie walk per level | After the stack, where ingest cost is measured |
+| Float compression is fixed when a `CompoundFieldIndex` is created, from `TerminalKind`. A top-level NUMERIC field reads the global setting when its tree is first created. Decide whether COMPOUND follows the field rule (read the setting per new terminal) or the index rule (fix it at `FT.CREATE`) | Write side (3) |
+| Reading tag terminals is the first production use of the Rust `TagIndex` reader and iterator, `open_reader` and `TrieLookup`. Budget test coverage for it | Read side (4) |
+| A suspended query holds iterators on terminals, and GC can free a whole terminal while it is suspended, a use-after-free. Revalidation must detect it, for example with a revision counter on the compound index that GC bumps when it drops a terminal, checked before an iterator touches its terminal | Read side (4), with GC (5) bumping the counter |
+| Whether to support a second numeric attribute (§2, "Numeric attributes: only the terminal"): an adaptive numeric routing level or a filter attribute | Driven by workloads with two numeric attributes |
