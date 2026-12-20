@@ -98,20 +98,19 @@ void Indexes_FinishSSTReplication(RedisModuleCtx *ctx) {
   dictReleaseIterator(iter);
 }
 
-// Replica-side SST replication: abort the in-progress replication round.
+// Abort an in-progress load on Flex.
 //
-// Drops every spec that was built or staged in this round, freeing any
-// pending disk RDB state and closing or unregistering+closing the disk index
-// as appropriate. Specs at every replication phase are torn down — the
-// replica is left as if replication had never started, and Flex will retry
-// from scratch on the next attempt.
-void Indexes_AbortSSTReplicationLoading(RedisModuleCtx *ctx) {
+// Drops every spec that was built or staged by the load, freeing any pending
+// disk RDB state and closing or unregistering+closing the disk index as
+// appropriate. Specs at every load phase are torn down, so the node is left as
+// if the load had never started and the next attempt starts from scratch.
+void Indexes_AbortSSTReplicationLoading(RedisModuleCtx *ctx, bool useSst) {
   RS_ASSERT(SearchDisk_IsEnabled());
   if (dictSize(specDict_g) == 0) return;
 
   RedisModule_Log(ctx, "warning",
-                  "SST replication aborted; tearing down %lu staged index(es)",
-                  (unsigned long)dictSize(specDict_g));
+                  "%s load aborted; tearing down %lu staged index(es)",
+                  useSst ? "SST" : "Non-SST", (unsigned long)dictSize(specDict_g));
 
   // Snapshot the refs first since Indexes_RemoveSpecFromGlobals mutates specDict_g.
   arrayof(StrongRef) specs = array_new(StrongRef, dictSize(specDict_g));
@@ -131,7 +130,10 @@ void Indexes_AbortSSTReplicationLoading(RedisModuleCtx *ctx) {
     // close that IndexSpec_FreeUnlinkedData performs.
     // SearchDisk_CloseIndexOnMainThread is idempotent, so it safely handles
     // specs aborted before LOADING_ENDED finalised them.
-    SearchDisk_CloseSpec(ctx, spec, false);
+    // A non-SST load opened this index under a fresh specId, so no later load
+    // reopens its storage path. An SST load's files belong to the SST round and
+    // are kept.
+    SearchDisk_CloseSpec(ctx, spec, !useSst);
     // pendingDiskRdbState and diskSpec are freed by IndexSpec_FreeUnlinkedData
     // once the last StrongRef is dropped below.
     Indexes_RemoveSpecFromGlobals(specs[i], false);
