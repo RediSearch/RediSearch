@@ -72,7 +72,8 @@ Redo this when `.install/` or the Redis ref changes.
 ```bash
 MAIN=$(cd "$(git rev-parse --git-common-dir)/.." && pwd)
 C=redisearch-validate-$(basename "$PWD")
-docker run -d --name "$C" --init -v "$MAIN":"$MAIN" redisearch-validate sleep infinity
+docker run -d --name "$C" --init -v "$MAIN":"$MAIN" -v "$C-bin":"$PWD/bin" \
+  redisearch-validate sleep infinity
 docker exec -w "$PWD" "$C" bash -lc '
 set -eo pipefail
 git config --global --add safe.directory "*"
@@ -88,8 +89,20 @@ own `-v` in the same form; a checkout that is a submodule needs its
 superproject's root mounted instead.
 
 `install_python_deps.sh` recreates `.venv` in the worktree, replacing one made
-on the host. `docker rm -f "$C"` when the worktree is retired; build outputs
-live in the worktree, so a recreated container still builds incrementally.
+on the host.
+
+`bin/`, where every build output goes, is a named volume rather than part of
+the shared checkout. Compiling through the file share is slow, and on Apple
+Silicon cargo there fails with `can't find crate for <X>` on a different crate
+each run. The volume keeps the build incremental when the container is
+recreated. The cost is that build output counts against Docker's disk limit and
+is not visible on the host; `docker cp` what is needed out.
+
+When the worktree is retired:
+
+```bash
+docker rm -f "$C" && docker volume rm "$C-bin"
+```
 
 ## Running
 
@@ -144,12 +157,11 @@ Expensive Commands* in [AGENTS.md](../../AGENTS.md).
 - **Spellcheck and lint first.** They fail in minutes.
 - **Install `sccache` in the base image.** `build.sh` uses it for C/C++ when it
   is on `PATH`; [/build](../build/SKILL.md) has the Rust side.
-- **Do not mix native macOS builds and container builds in one worktree.** The
-  cargo target directory and `.venv` are shared between the two and each side
-  invalidates the other's.
+- **Do not mix native macOS runs and container runs in one worktree.** `.venv`
+  is shared between the two and each side invalidates the other's.
 - **Reuse the RedisJSON build.** The first flow run builds RedisJSON and prints
   `RedisJSON module built and is available at <path>`; export that as
-  `REJSON_PATH` afterwards. One worktree's module serves the others.
+  `REJSON_PATH` afterwards.
 - **While fixing a failure, rerun only that test**
   (`TEST="test_file:test_name"` on a flow command, `make rust-tests
   TEST=<test name>`, `rstest --gtest_filter=...`), then the whole suite once at
@@ -159,15 +171,15 @@ Expensive Commands* in [AGENTS.md](../../AGENTS.md).
 - Docker Desktop: give the VM most of the host's cores and 16 GB or more.
 
 For planning: on a 14-core Apple Silicon host the per-machine step took about
-6 minutes and a first full run about 45, of which lint 8, build 8, VecSim unit
-5, Rust unit 8, standalone flow 5 and coordinator flow 13.
+6 minutes and a first full run about 25, of which lint 2, build 3, VecSim unit
+3.5, Rust unit 2, standalone flow 4 and coordinator flow 10.
 
 ## When a suite fails
 
-- **Cargo `can't find crate for <X>` in a dependency, gone on the next run.** A
-  known flake when the target directory is a macOS bind mount. Rerun; if it
-  keeps happening, set `CARGO_BUILD_JOBS=1`.
-
+- **Cargo `can't find crate for <X>` in a dependency, gone on the next run.**
+  `bin/` is on the file share instead of its volume: check `mount` in the
+  container against the per-worktree `docker run`. Rerunning the same command
+  resumes where it stopped.
 - **Coordinator tests time out.** Each worker starts its own multi-shard
   cluster, and the default is one worker per core. Rerun the failed tests
   alone; if they pass, set `PARALLEL=<half the cores>` for the next full run
@@ -177,7 +189,8 @@ For planning: on a 14-core Apple Silicon host the per-machine step took about
   alone twice. If it still fails, report it as failing; do not waive it.
 - **`failed to write compressed diff` or `No space left on device`.** The Docker
   disk or the host disk is full. Check `docker system df`. The image is about
-  8 GB and a worktree's build tree about 23 GB after a full run.
+  8 GB and a worktree's build volume about 45 GB after a full run, all inside
+  Docker's disk. On Docker Desktop raise its limit under Settings → Resources.
 - Server logs for each flow test are under `tests/pytests/logs/`.
 
 ## Report
