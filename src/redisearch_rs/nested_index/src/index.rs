@@ -7,7 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-use compound_index::{CardinalityExceeded, CompoundIndex, SchemaError, TagLevel};
+use compound_index::{CompoundIndex, SchemaError, TagLevel};
 use rqe_core::DocId;
 
 use crate::{IndexError, Terminal, TerminalKind, TerminalValue};
@@ -86,8 +86,8 @@ impl NestedIndex {
     ///
     /// `doc_id` must be greater than every doc id indexed before, as for any posting list; the
     /// doc table guarantees it. Everything else is checked first: each element's value must have
-    /// the terminal's type and not be NaN, and all the document's paths must fit the cardinality
-    /// limits together. Only then is anything written, so an error leaves the index unchanged.
+    /// the terminal's type and not be NaN. Only then is anything written, so an error leaves the
+    /// index unchanged.
     ///
     /// Several elements of one document may share a path; their values all land in the same
     /// terminal.
@@ -111,13 +111,6 @@ impl NestedIndex {
                 return Err(IndexError::NotANumber { element: position });
             }
         }
-        let paths: Vec<&[&[u8]]> = elements.iter().map(|element| element.path).collect();
-        self.routing
-            .check_paths(&paths)
-            .map_err(
-                |CardinalityExceeded { level, max }| IndexError::CardinalityExceeded { level, max },
-            )?;
-
         let kind = self.terminal_kind;
         let mut delta = IndexDelta::default();
         for element in elements {
@@ -127,8 +120,7 @@ impl NestedIndex {
                 .get_or_insert_with(element.path, || {
                     created = true;
                     Terminal::new(kind)
-                })
-                .expect("check_paths accepted every path of the document together");
+                });
             if created {
                 delta.new_terminals += 1;
             }

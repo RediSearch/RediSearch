@@ -10,17 +10,18 @@
 //! [`VectorScoreSource`] — [`ScoreSource`] implementation backed by VecSim.
 
 use std::{
+    borrow::Cow,
     ffi::c_void,
     num::NonZeroUsize,
     ptr::{self, NonNull},
 };
 
 use ffi::{
-    QueryRequestLimits, RS_VecSimCheckTimeout, VecSearchMode, VecSearchMode_HYBRID_BATCHES,
-    VecSimIndex, VecSimQueryParams,
+    QueryRequestLimits, RS_VecSimCheckMemory, RS_VecSimCheckMemoryEvery, RS_VecSimCheckTimeout,
+    VecSearchMode, VecSearchMode_HYBRID_BATCHES, VecSimIndex, VecSimQueryParams,
 };
 use index_result::RSIndexResult;
-use rlookup::{KeyHandleSlot, RLookupKey};
+use rlookup::{KeyHandleSlot, RLookupKey, RLookupKeyHandle};
 use rqe_core::DocId;
 use rqe_iterators::{ExpirationChecker, RQEIteratorError};
 use top_k::{BatchStrategy, ScoreSource, ScoredResult};
@@ -62,8 +63,7 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     /// caller keeps the index alive for at least `'index`, which outlives this
     /// struct.
     index: IndexRef<'index>,
-    /// Query vector, length-checked against [`index`](Self::index) at
-    /// construction. Owned by `self` and reused by every query path.
+    /// Query vector reused by every query path.
     query_vector: QueryVector<'index>,
     query_params: VecSimQueryParams,
     k: usize,
@@ -90,7 +90,7 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     /// on rewind.
     ///
     /// Both lifetime slots are `'index`: the iterator borrows the index and may read the
-    /// request-owned timeout referenced by [`VecSimQueryParams::timeoutCtx`]. The
+    /// request-owned timeout referenced by [`VecSimQueryParams::stopCtx`]. The
     /// [`VectorScoreSource::new`] contract guarantees that both outlive this iterator.
     batch_iter: Option<BatchIterator<'index, 'index>>,
     /// Number of batches consumed over the whole evaluation.
@@ -118,27 +118,27 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     /// the timeout context and could spuriously fail). A timed-out query
     /// leaves this clear so a retry re-issues it. Reset by `rewind`.
     unfiltered_consumed: bool,
+    /// Highest doc id a candidate may have to take a heap slot. Set by
+    /// [`with_max_doc_id`](Self::with_max_doc_id).
+    max_doc_id: DocId,
 
-    /// Score key for this iterator's metric output. The metrics loader writes
-    /// through the address returned by [`interop::own_key_ref`]. Boxed so that
-    /// address stays stable across iterator moves (e.g. the rebox performed
+    /// Score key for this iterator's yielded value. The yielded values loader writes
+    /// through the address returned by [`key_mut_ref`](Self::key_mut_ref). Boxed so
+    /// that address stays stable across iterator moves (e.g. the rebox performed
     /// during `FT.PROFILE`), keeping the key handle valid. Holds a null pointer
     /// until the loader sets it.
-    ///
-    /// [`interop::own_key_ref`]: crate::interop::own_key_ref
-    pub own_key: Box<*mut RLookupKey<'index>>,
+    own_key: Box<*mut RLookupKey<'index>>,
     /// Back-reference to the handle that points to [`own_key`](Self::own_key),
     /// so dropping this source, or replacing the handle, marks the key slot
-    /// dead. Empty until [`interop::set_key_handle`] installs one.
-    ///
-    /// [`interop::set_key_handle`]: crate::interop::set_key_handle
-    pub key_handle: KeyHandleSlot<'index>,
+    /// dead. Empty until [`set_handle`](Self::set_handle) installs one.
+    key_handle: KeyHandleSlot<'index>,
 }
 
 // SAFETY: VectorScoreSource is used from a single thread (the query execution
 // thread). The `index`, `timeout`, `own_key` and `key_handle` pointers are non-owning; the
 // constructor contract requires the first two to outlive the source, and the caller keeps the
-// key pointers valid for as long. Everything else is owned and managed by the struct itself.
+// key pointers valid for as long. The query vector is owned or immutably borrowed for the
+// source's lifetime.
 unsafe impl<E: ExpirationChecker + Send> Send for VectorScoreSource<'_, E> {}
 
 impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
@@ -152,9 +152,7 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
     ///
     /// 1. `index` must remain valid for `'index`, which outlives the returned
     ///    `VectorScoreSource<'index>`.
-    /// 2. `query_vector` must satisfy the [`QueryVector`] length invariant for
-    ///    `index`, which VecSim reads in full on every query path (a shorter
-    ///    blob is read out of bounds).
+    /// 2. `query_vector` must satisfy the requirements of [`QueryVector::new`] for `index`.
     /// 3. `timeout` must remain valid for the returned source's lifetime. Its active source may
     ///    change only while no operation on the returned source is running. Operations on one
     ///    source must remain serialized because clock checks mutate the request-owned counter;
@@ -163,7 +161,7 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
     #[expect(clippy::too_many_arguments)]
     pub unsafe fn new(
         index: NonNull<VecSimIndex>,
-        query_vector: Vec<u8>,
+        query_vector: impl Into<Cow<'index, [u8]>>,
         query_params: VecSimQueryParams,
         k: usize,
         timeout: NonNull<QueryRequestLimits>,
@@ -173,8 +171,7 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
     ) -> Self {
         // SAFETY: caller-upheld: `index` is valid for the struct's lifetime.
         let index = unsafe { IndexRef::from_raw(index) };
-        // SAFETY: caller-upheld: `query_vector` satisfies the `QueryVector`
-        // length invariant for `index`, the layout VecSim reads on every query path.
+        // SAFETY: 2 guarantees the input length and layout.
         let query_vector = unsafe { QueryVector::new(index, query_vector) };
         let is_disk = index.is_disk();
         let should_rerank = index.disk_rerank(&query_params) == Some(true);
@@ -204,13 +201,47 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
             k_remaining: k,
             expiration,
             unfiltered_consumed: false,
+            max_doc_id: DocId::MAX,
             own_key: Box::new(ptr::null_mut()),
             key_handle: KeyHandleSlot::new(),
         }
     }
 
+    /// Reject candidates above `max_doc_id`, so documents added after the
+    /// caller's view of the index cannot take one of the k places.
+    pub fn with_max_doc_id(mut self, max_doc_id: DocId) -> Self {
+        self.max_doc_id = max_doc_id;
+        self
+    }
+
+    /// Return the slot holding this source's vector-score [`RLookupKey`],
+    /// initially null. Its address survives moves of the source.
+    pub fn key_mut_ref(&mut self) -> &mut *mut RLookupKey<'index> {
+        &mut self.own_key
+    }
+
+    /// Attach the [`RLookupKeyHandle`] tracking the
+    /// [`key_mut_ref`](Self::key_mut_ref) slot, invalidating any different
+    /// previously attached handle. [`None`] detaches it.
+    ///
+    /// # Safety
+    ///
+    /// 1. `key_handle` is [`None`], or points to an initialized [`RLookupKeyHandle`]
+    ///    that remains alive until this source is dropped or the handle is
+    ///    replaced.
+    /// 2. The `is_valid` field of the previously attached handle, if it differs
+    ///    from `key_handle`, must be writable exclusively during this call.
+    /// 3. The `is_valid` field of `key_handle` must be writable exclusively whenever
+    ///    this source invalidates it: when the source is dropped or the handle
+    ///    is replaced.
+    pub unsafe fn set_handle(&mut self, key_handle: Option<NonNull<RLookupKeyHandle<'index>>>) {
+        // SAFETY: (1), (2) and (3) are [`KeyHandleSlot::set`]'s (1), (2) and (3) for
+        // the slot this source owns.
+        unsafe { self.key_handle.set(key_handle) };
+    }
+
     /// Return the request-owned timeout as the opaque context expected by VecSim.
-    fn timeout_ctx_ptr(&self) -> *mut c_void {
+    fn stop_ctx_ptr(&self) -> *mut c_void {
         self.timeout.as_ptr().cast()
     }
 
@@ -219,10 +250,32 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         self.index.size()
     }
 
-    /// Ask VecSim whether adhoc-BF is preferred over batches for the given
-    /// filter-subset size and k.
-    pub fn prefer_adhoc(&self, subset_size: usize, k: usize, initial_check: bool) -> bool {
-        self.index.prefer_adhoc(subset_size, k, initial_check)
+    /// Whether a query starts in adhoc-BF, given the filter-subset size and k.
+    ///
+    /// The index's heuristic decides. It is told the batch the query would
+    /// start with.
+    pub fn starts_in_adhoc(&self, subset_size: usize, k: usize) -> bool {
+        let next_batch_size = self.expected_batch_size(k, subset_size);
+        self.index
+            .prefer_adhoc_over_batch(subset_size, k, true, next_batch_size, 0)
+    }
+
+    /// Whether a query running in batches switches to adhoc-BF after a batch
+    /// that left `heap_count` of the `k` results collected.
+    ///
+    /// Call it once `batch_strategy` has brought
+    /// [`k_remaining`](Self::k_remaining) and
+    /// [`child_num_estimated`](Self::child_num_estimated) up to date with that
+    /// batch: the index's heuristic judges the batch they call for next.
+    fn switches_to_adhoc(&self, heap_count: usize, k: usize) -> bool {
+        let next_batch_size = self.expected_batch_size(self.k_remaining, self.child_num_estimated);
+        self.index.prefer_adhoc_over_batch(
+            self.child_num_estimated,
+            k,
+            false,
+            next_batch_size,
+            heap_count,
+        )
     }
 
     /// The hybrid search policy the user pinned explicitly via the
@@ -234,21 +287,34 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         self.query_params.searchMode
     }
 
-    /// Returns the estimated size of the next batch.
+    /// Returns the size to request for the next batch, capped at the index
+    /// size and never below 1.
     fn compute_next_batch_size(&self) -> NonZeroUsize {
-        if let Some(fixed) = NonZeroUsize::new(self.fixed_batch_size) {
-            return fixed;
-        }
-        let index_size = self.index_size();
+        let requested = if self.fixed_batch_size != 0 {
+            self.fixed_batch_size
+        } else {
+            self.expected_batch_size(self.k_remaining, self.child_num_estimated)
+        };
+        // An index cannot return more than it holds, and a backend may reserve
+        // result memory for the full requested size up front. The floor keeps
+        // the size non-zero for an empty index.
+        NonZeroUsize::new(requested.min(self.index_size())).unwrap_or(NonZeroUsize::MIN)
+    }
+
+    /// Number of vectors a batch has to ask the index for to be expected to
+    /// hold `k_remaining` results, when `child_est` of the index's vectors pass
+    /// the filter.
+    ///
+    /// It follows from the filter alone: neither a pinned `BATCH_SIZE` nor the
+    /// index size bounds it.
+    fn expected_batch_size(&self, k_remaining: usize, child_est: usize) -> usize {
         // `max(1)` guards the divide; `k_remaining` can reach MAX_KNN_K, so form
         // the ratio in floating point first to keep the product from overflowing
         // `usize` before the divide brings it back down.
-        let child_est = self.child_num_estimated.max(1);
-        let estimate = self.k_remaining as f64 * (index_size as f64 / child_est as f64);
-        // Saturating cast clamps an oversized estimate into `usize`; `+ 1`
-        // guarantees a non-zero size.
-        let estimate = (estimate as usize).saturating_add(1);
-        NonZeroUsize::new(estimate).unwrap()
+        let child_est = child_est.max(1);
+        let estimate = k_remaining as f64 * (self.index_size() as f64 / child_est as f64);
+        // Saturating cast clamps an oversized estimate into `usize`.
+        (estimate as usize).saturating_add(1)
     }
 }
 
@@ -260,7 +326,7 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         if self.unfiltered_consumed {
             return Ok(None);
         }
-        self.query_params.timeoutCtx = self.timeout_ctx_ptr();
+        self.query_params.stopCtx = self.stop_ctx_ptr();
         let reply = self
             .index
             .top_k_query(
@@ -269,7 +335,7 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
                 &mut self.query_params,
                 ReplyOrder::ByScore,
             )
-            .map_err(|QueryError::TimedOut| RQEIteratorError::TimedOut)?;
+            .map_err(|QueryError::Stopped| RQEIteratorError::Stopped)?;
         // Mark consumed only after the query succeeds: a timeout above propagates
         // with the flag still clear, so a retry re-issues the query instead of
         // taking the fast path and returning EOF.
@@ -280,16 +346,17 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
     }
 
     fn next_batch(&mut self) -> Result<Option<Self::Batch>, RQEIteratorError> {
-        // Timeout is propagated via self.query_params.timeoutCtx. VecSim checks it
-        // internally and returns VecSim_QueryReply_TimedOut from Next/New.
+        // The stop context is propagated via self.query_params.stopCtx. VecSim checks it
+        // internally and returns VecSim_QueryReply_Stopped from Next/New.
 
+        let further_batch = self.batch_iter.is_some();
         // Lazily create the batch iterator on first call.
         if self.batch_iter.is_none() {
             if self.initial_child_num_estimated == 0 {
                 return Ok(None);
             }
-            // Pass timeout context via query params so VecSim handles it.
-            self.query_params.timeoutCtx = self.timeout_ctx_ptr();
+            // Pass the stop context via query params so VecSim handles it.
+            self.query_params.stopCtx = self.stop_ctx_ptr();
             // Raw pointer rather than `&mut self.query_params`: the iterator is
             // stored back into `self`, so a `'params` borrow of our own field
             // would be self-referential. `batch_iterator_unchecked` lets us pick
@@ -298,7 +365,7 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
             // SAFETY:
             // - `params` points to `self.query_params`, valid for this call.
             // - The returned iterator's `'params` is unified with `'index`. The constructor
-            //   contract guarantees that the request-owned timeout referenced by `timeoutCtx`
+            //   contract guarantees that the request-owned timeout referenced by `stopCtx`
             //   outlives the iterator despite the widened `'index`.
             self.batch_iter = unsafe {
                 self.index
@@ -322,6 +389,14 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
             return Ok(None);
         }
 
+        // A further batch of this scan is more VecSim work, and what the batch iterator retains
+        // across batches can reach the index size under a weak filter.
+        // SAFETY: the constructor contract keeps the request timeout valid; the callee reads its
+        // flags, may request a stop atomically, and does not retain the pointer.
+        if further_batch && unsafe { RS_VecSimCheckMemory(self.timeout.as_ptr()) } != 0 {
+            return Err(RQEIteratorError::Stopped);
+        }
+
         let batch_size = self.compute_next_batch_size();
         self.num_iterations += 1;
 
@@ -336,10 +411,14 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         let batch_iter = self.batch_iter.as_mut().expect("just initialised above");
         let reply = batch_iter
             .next(batch_size, ReplyOrder::ById)
-            .map_err(|QueryError::TimedOut| RQEIteratorError::TimedOut)?;
+            .map_err(|QueryError::Stopped| RQEIteratorError::Stopped)?;
         Ok(reply
             .and_then(|r| r.into_results())
             .map(VecSimScoreBatch::new))
+    }
+
+    fn accept_candidate(&mut self, doc_id: DocId, _score: f64) -> Result<bool, RQEIteratorError> {
+        Ok(doc_id <= self.max_doc_id)
     }
 
     fn lookup_score(&mut self, doc_id: DocId) -> Option<f64> {
@@ -366,10 +445,9 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
                     "begin_adhoc called twice without end_adhoc"
                 );
                 // SAFETY: discharges `acquire_shared_locks`' conditions for the
-                // guard's lifetime, which `begin_adhoc`/`end_adhoc` bound:
-                // `query_vector` is owned by `self`, so its heap buffer stays
-                // allocated (1) at a stable address across moves (2), and it is
-                // never mutated while the guard is held (3).
+                // guard's lifetime, which `begin_adhoc`/`end_adhoc` bound. The
+                // blob is either immutably borrowed or owned in a heap allocation,
+                // and we neither replace nor mutate it while the guard is held.
                 *guard = Some(unsafe { self.index.acquire_shared_locks(&self.query_vector) });
             }
             AdhocPathState::Disk { ctx } => {
@@ -470,38 +548,38 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
             // set up before reading any results and keeps alive for at least `'r`. The cast
             // is valid because `RLookupKey<'idx>` starts with a `#[repr(C)]` `ffi::RLookupKey`.
             let key: &'r ffi::RLookupKey = unsafe { &*(*self.own_key as *const ffi::RLookupKey) };
-            result.metrics.push_with_key(key, score);
+            result.yielded_values.push_with_key(key, score);
         }
         result
     }
 
-    fn attach_score_metric<'r>(&self, result: &mut RSIndexResult<'r>, score: f64)
+    fn attach_yielded_score<'r>(&self, result: &mut RSIndexResult<'r>, score: f64)
     where
         Self: 'r,
     {
         if (*self.own_key).is_null() {
             return;
         }
-        // SAFETY: `own_key` is set by `getAdditionalMetricsRP` in pipeline_construction.c
+        // SAFETY: `own_key` is set by `getYieldedValuesLoaderRP` in pipeline_construction.c
         // before any reads occur, and the key lives in the query's RLookup structure for
         // at least `'index` (the query lifetime).
         let key: &'r ffi::RLookupKey = unsafe { &*(*self.own_key as *const ffi::RLookupKey) };
 
         // The child reuses one storage slot across yields, so an entry from a
         // previous yield may already exist for our key. Update in place when
-        // present; push otherwise. Any non-matching metrics from the child's
+        // present; push otherwise. Any non-matching yielded values from the child's
         // own subtree are left untouched.
-        if let Some(entry) = result.metrics.find_by_key_mut(key) {
+        if let Some(entry) = result.yielded_values.find_by_key_mut(key) {
             entry.set_value(score);
         } else {
-            result.metrics.push_with_key(key, score);
+            result.yielded_values.push_with_key(key, score);
         }
     }
 
     fn yields_child_record(&self) -> bool {
         // A hybrid query scores relevance from the child's term records, so the
         // child's result is what must reach the scorer; the vector distance
-        // rides along as a metric entry.
+        // rides along as a yielded value.
         true
     }
 
@@ -516,7 +594,26 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         // retain the pointer.
         let timeout = unsafe { RS_VecSimCheckTimeout(self.timeout.as_ptr()) };
         if timeout != 0 {
-            return Err(RQEIteratorError::TimedOut);
+            return Err(RQEIteratorError::Stopped);
+        }
+        Ok(())
+    }
+
+    fn check_memory(&mut self) -> Result<(), RQEIteratorError> {
+        // SAFETY: the constructor contract keeps the request timeout valid; the callee reads its
+        // flags, updates its relaxed atomic call counter, may request a stop atomically, and does
+        // not retain the pointer.
+        let stop = unsafe { RS_VecSimCheckMemoryEvery(self.timeout.as_ptr()) };
+        if stop != 0 {
+            return Err(RQEIteratorError::Stopped);
+        }
+        Ok(())
+    }
+
+    fn check_memory_now(&mut self) -> Result<(), RQEIteratorError> {
+        // SAFETY: as in `check_memory`; this variant has no counter.
+        if unsafe { RS_VecSimCheckMemory(self.timeout.as_ptr()) } != 0 {
+            return Err(RQEIteratorError::Stopped);
         }
         Ok(())
     }
@@ -553,8 +650,7 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
             return BatchStrategy::Continue;
         }
 
-        let prefer_adhoc = self.index.prefer_adhoc(self.child_num_estimated, k, false);
-        if prefer_adhoc {
+        if self.switches_to_adhoc(heap_count, k) {
             BatchStrategy::SwitchToAdhoc
         } else {
             BatchStrategy::Continue
@@ -812,14 +908,24 @@ mod tests {
 
         source.next_batch().unwrap();
         assert_eq!(
-            source.query_params.timeoutCtx.cast::<QueryRequestLimits>(),
+            source.query_params.stopCtx.cast::<QueryRequestLimits>(),
             index.timeout_ptr(),
             "VecSim must be handed the same timeout storage"
         );
     }
 
+    /// A RAM index has no disk rerank setting, for either algorithm.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+    fn ram_indexes_have_no_disk_rerank() {
+        for index in [TestIndex::flat(4, 1), TestIndex::hnsw(4, 1)] {
+            let source = flat_source(&index, 1, 4);
+            assert_eq!(source.index.disk_rerank(&source.query_params), None);
+        }
+    }
+
     /// A pinned `BATCH_SIZE` overrides the dynamic estimate: every batch
-    /// requests exactly that size, whatever the child estimate does, and the
+    /// requests exactly that size (up to the index size), whatever the child estimate does, and the
     /// profile metrics report it at the first iteration.
     #[test]
     #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
@@ -841,6 +947,60 @@ mod tests {
             (source.max_batch_size, source.max_batch_iteration),
             (7, 0),
             "a constant size is its own maximum, recorded at the first iteration"
+        );
+    }
+
+    /// Both a pinned `BATCH_SIZE` and the dynamic estimate are bounded by the
+    /// index size, while sizes within it are left untouched.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+    fn batch_size_is_bounded_by_index_size() {
+        let index = TestIndex::flat(20, 1);
+        let mut source = flat_source(&index, 3, 20);
+        assert_eq!(source.index_size(), 20);
+
+        source.fixed_batch_size = 1_000_000;
+        assert_eq!(source.compute_next_batch_size().get(), 20);
+        source.fixed_batch_size = 20;
+        assert_eq!(source.compute_next_batch_size().get(), 20);
+        source.fixed_batch_size = 7;
+        assert_eq!(source.compute_next_batch_size().get(), 7);
+
+        // A tiny filter estimate drives the dynamic size far above the index size.
+        source.fixed_batch_size = 0;
+        source.k_remaining = 1_000_000;
+        source.child_num_estimated = 1;
+        assert_eq!(source.compute_next_batch_size().get(), 20);
+    }
+
+    /// The batch size handed to the index's heuristic is the same whatever
+    /// `BATCH_SIZE` the query pins, and may exceed the index size.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+    fn expected_batch_size_follows_the_filter_alone() {
+        let index = TestIndex::flat(20, 1);
+        let mut source = flat_source(&index, 3, 20);
+        // Three results from a filter that two of the twenty vectors pass.
+        assert_eq!(source.expected_batch_size(3, 2), 31);
+
+        source.fixed_batch_size = 7;
+        assert_eq!(source.expected_batch_size(3, 2), 31);
+        assert_eq!(source.compute_next_batch_size().get(), 7);
+    }
+
+    /// The floor on the batch size keeps it non-zero for an empty index, e.g.
+    /// one emptied between cursor reads.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+    fn batch_size_floor_on_empty_index() {
+        let index = TestIndex::flat(0, 1);
+        let mut source = flat_source(&index, 3, 0);
+        source.fixed_batch_size = 1_000_000;
+
+        assert_eq!(
+            source.compute_next_batch_size().get(),
+            1,
+            "an empty index still requests a non-zero batch"
         );
     }
 

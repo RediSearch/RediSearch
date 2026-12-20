@@ -146,11 +146,14 @@ def testInvalidSyntax(env):
 def testTagVals(env):
     env.cmd(
         'ft.create', 'idx', 'ON', 'HASH',
-        'schema', 'title', 'text', 'tags', 'tag', 'othertags', 'tag')
+        'schema', 'title', 'text', 'tags', 'tag', 'INDEXEMPTY', 'othertags', 'tag')
     con = env.getClusterConnectionIfNeeded()
 
     N = 100
     alltags = set()
+    if not env.isCluster() or env.shardsCount == 1:
+        alltags.add('')
+    con.execute_command('HSET', 'empty-tag', 'tags', '')
     for n in range(N):
         tags = (f'foo {n}', f'bar {n}', 'x')
         alltags.add(tags[0])
@@ -162,8 +165,7 @@ def testTagVals(env):
     for _ in env.reloadingIterator():
         waitForIndex(env, 'idx')
         res = env.cmd('ft.tagvals', 'idx', 'tags')
-        env.assertEqual(N * 2 + 1, len(res))
-
+        env.assertEqual(len(alltags), len(res))
         env.assertEqual(alltags, set(res))
 
         res = env.cmd('ft.tagvals', 'idx', 'othertags')
@@ -1140,6 +1142,26 @@ def testTagWildcardWithSuffixTrieNoMatch():
     res = env.cmd('FT.SEARCH', 'idx', "@tag:{w'xyznonexistent*'}", 'NOCONTENT')
     env.assertEqual(res, [0])
 
+def testTagWildcardEscapedStarWithAndWithoutSuffixTrie(env):
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'plain', 'SCHEMA', 't', 'TAG').ok()
+    env.expect('FT.CREATE', 'suffix', 'SCHEMA', 't', 'TAG', 'WITHSUFFIXTRIE').ok()
+    conn.execute_command('HSET', '{doc}:literal', 't', 'xfoo*bar')
+    conn.execute_command('HSET', '{doc}:control', 't', 'xfoobar')
+
+    for index in ['plain', 'suffix']:
+        total, *keys = env.cmd('FT.SEARCH', index, r"@t:{w'*foo\**'}", 'NOCONTENT', 'DIALECT', 2)
+        env.assertEqual(total, 2)
+        env.assertEqual(sorted(keys), ['{doc}:control', '{doc}:literal'])
+
+    conn.execute_command('HSET', '{doc}:backslash', 't', r'xfoo\bar')
+    conn.execute_command('HSET', '{doc}:both', 't', r'xfoobar-foo\bar')
+    # TAG normalization and wildcard unescaping each consume one level of escaping.
+    for index, expected in [('plain', ['{doc}:both', '{doc}:control']), ('suffix', ['{doc}:both'])]:
+        total, *keys = env.cmd('FT.SEARCH', index, r"@t:{w'*foo\\\\bar*'}", 'NOCONTENT', 'DIALECT', 2)
+        env.assertEqual(total, len(expected))
+        env.assertEqual(sorted(keys), expected)
+
 @skip(cluster=True)
 def testTagSuffixMaxExpansionsWithSuffixTrie():
     """Tag suffix query on WITHSUFFIXTRIE field hits max prefix expansion
@@ -1352,3 +1374,37 @@ def testSortableTagIndexingInvalidUtf8LoweringOverflow(env):
     env.assertEqual(errors['last indexing error key'], 'doc2')
 
     env.expect('FT.SEARCH', 'idx_sortable', '*', 'NOCONTENT').equal([1, 'doc1'])
+
+
+@skip(cluster=True)
+def testDialect1TagQueryOnANonTagFieldMatchesNothing(env):
+    # DIALECT 2 rejects a tag query on a non-TAG field. DIALECT 1 accepts it and it matches
+    # nothing, also inside an intersection, which a dropped clause would not. VECTOR and GEOSHAPE
+    # keep their own options where a TAG field keeps its tag index.
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA',
+               'v', 'VECTOR', 'FLAT', 6, 'TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2',
+               'g', 'GEOSHAPE', 'FLAT',
+               't', 'TAG').ok()
+    conn.execute_command('HSET', 'doc:1', 'v', np.array([1.0, 2.0], dtype=np.float32).tobytes(),
+                         'g', 'POINT (1 1)', 't', 'red')
+    for field in ['v', 'g']:
+        env.expect('FT.SEARCH', 'idx', f'@{field}:{{red}}', 'DIALECT', 1).equal([0])
+        env.expect('FT.SEARCH', 'idx', f'@{field}:{{red}} @t:{{red}}', 'DIALECT', 1).equal([0])
+    env.expect('FT.SEARCH', 'idx', '@t:{red}', 'NOCONTENT', 'DIALECT', 1).equal([1, 'doc:1'])
+
+def testTagPhraseManyTerms(env):
+    """Tests that a tag phrase with many terms matches the tag value made of
+    those terms joined by spaces."""
+    # Keep the joined value under the 4096-byte tag length limit.
+    n_terms = 800
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TAG').ok()
+
+    words = [f'w{i}' for i in range(n_terms)]
+    conn.execute_command('HSET', 'doc1', 't', ' '.join(words))
+    conn.execute_command('HSET', 'doc2', 't', ' '.join(words[:-1]))
+
+    # Upper-case query terms are lower-cased on a non case-sensitive field before joining.
+    query = '@t:{' + ' '.join(w.upper() for w in words) + '}'
+    env.expect('FT.SEARCH', 'idx', query, 'NOCONTENT').equal([1, 'doc1'])

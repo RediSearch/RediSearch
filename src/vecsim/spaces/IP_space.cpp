@@ -6,6 +6,7 @@
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
  */
+#include "vecsim/quantization/turboquant_kernels.h"
 #include "vecsim/spaces/space_includes.h"
 #include "vecsim/spaces/IP_space.h"
 #include "vecsim/spaces/IP/IP.h"
@@ -39,6 +40,34 @@ using bfloat16 = vecsim_types::bfloat16;
 using float16 = vecsim_types::float16;
 
 namespace spaces {
+
+TurboQuantKernels GetTurboQuantKernels(unsigned bits, const void *arch_opt) {
+    namespace tq = vecsim::quantization::turboquant_detail;
+    [[maybe_unused]] const auto features = getCpuOptimizationFeatures(arch_opt);
+#ifdef CPU_FEATURES_ARCH_X86_64
+#ifdef OPT_AVX512F
+    if (features.avx512f) {
+        return {Choose_TQ_FP32_IP_implementation_AVX512F(bits),
+                Choose_TQ_TQ_IP_implementation_AVX512F(bits)};
+    }
+#endif
+#ifdef OPT_AVX2_FMA
+    if (features.avx2 && features.fma3) {
+        return {Choose_TQ_FP32_IP_implementation_AVX2_FMA(bits),
+                Choose_TQ_TQ_IP_implementation_AVX2_FMA(bits)};
+    }
+#endif
+#endif
+#if defined(CPU_FEATURES_ARCH_AARCH64) && defined(__ARM_NEON)
+    if (features.asimd) {
+        return bits == 2 ? TurboQuantKernels{tq::packedDotNEON<2>, tq::packedPairDotNEON<2>}
+                         : TurboQuantKernels{tq::packedDotNEON<3>, tq::packedPairDotNEON<3>};
+    }
+#endif
+    return bits == 2 ? TurboQuantKernels{tq::packedDot<2>, tq::packedPairDot<2>}
+                     : TurboQuantKernels{tq::packedDot<3>, tq::packedPairDot<3>};
+}
+
 // SQ4-FP32: packed storage and unaligned metadata, so no alignment requirement on any tier.
 dist_func_t<float> IP_SQ4_FP32_GetDistFunc(size_t dim, unsigned char *alignment,
                                            const void *arch_opt) {

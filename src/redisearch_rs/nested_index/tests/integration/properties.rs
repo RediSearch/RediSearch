@@ -9,8 +9,6 @@
 
 //! A document is indexed whole or not at all, checked over generated documents.
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use nested_index::{Constraint, NestedIndex, Terminal};
 use proptest::prelude::*;
 use timeout::NoTimeoutChecker;
@@ -62,10 +60,7 @@ proptest! {
             0..if cfg!(miri) { 4 } else { 12 },
         ),
     ) {
-        // Two sizes per color, so some documents break the limit.
-        let mut index = priced(Some(2));
-        // The model: the sizes indexed under each color so far.
-        let mut sizes: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let mut index = priced();
         for (position, doc) in docs.iter().enumerate() {
             let items: Vec<_> = doc.iter().map(|(color, size, price)| item(color, size, *price)).collect();
             let entries_before = total_entries(&index);
@@ -73,18 +68,9 @@ proptest! {
 
             let result = index.index_document(position as u64 + 1, &elements(&items), PARAMS);
 
-            // Accepted exactly when no price is NaN and no color would end up with more than two
-            // sizes, counting the sizes indexed before and those this document brings.
-            let mut after = sizes.clone();
-            for (color, size, _) in doc {
-                after.entry(*color).or_default().insert(*size);
-            }
-            let accepted = doc.iter().all(|(_, _, price)| !price.is_nan())
-                && after.values().all(|s| s.len() <= 2);
+            // Accepted exactly when no price is NaN.
+            let accepted = doc.iter().all(|(_, _, price)| !price.is_nan());
             prop_assert_eq!(result.is_ok(), accepted);
-            if accepted {
-                sizes = after;
-            }
 
             match result {
                 Ok(_) => prop_assert_eq!(total_entries(&index), entries_before + items.len()),

@@ -5,8 +5,6 @@ description: Investigate a RediSearch flaky-test report from a Jira key, CI fail
 
 # Investigate Flaky Test
 
-Investigate a flaky-test report and propose a proper fix only when the evidence supports it.
-
 ## Arguments
 
 `$ARGUMENTS` may contain any of:
@@ -28,17 +26,7 @@ Collect enough context to reason from facts:
 - Similar Jira issues or failures for the same test or same failure signature
 - Recent related changes, when they can explain a regression
 
-For GitHub Actions failures, prefer `gh`:
-
-```bash
-gh run view <run_id> --repo RediSearch/RediSearch --json url,headBranch,headSha,event,jobs
-gh run view <run_id> --repo RediSearch/RediSearch --log-failed
-mkdir -p /tmp/redisearch-flaky-<run_id>
-gh run download <run_id> --repo RediSearch/RediSearch --dir /tmp/redisearch-flaky-<run_id>
-```
-
-CI failed-test artifacts commonly contain `tests/**/logs/*.log*`, `bin/**/redisearch.so`, and
-`bin/**/redisearch.so.debug`.
+For CI logs/artifacts, use [report-flaky-test § 1](../report-flaky-test/SKILL.md#1-collect-failure-evidence), including the empty-log fallback. Only its evidence collection applies here, not its temporary-skip policy.
 
 ### 2. Classify The Failure
 

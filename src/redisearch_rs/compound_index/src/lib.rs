@@ -32,10 +32,10 @@
 //! 2. **Post**: the caller adds the doc id, with the element's terminal value, to that `T`.
 //!
 //! Elements of one document that share a path get the same terminal, so the terminal decides
-//! whether a doc id posted twice is stored twice. To index a document whole or not at all, run
-//! [`CompoundIndex::check_paths`] on all its paths first: once it passes, no route fails.
+//! whether a doc id posted twice is stored twice. A route never fails, so a document's elements
+//! are indexed whole.
 //!
-//! The design is described in `docs/design/nested-compound-index.md`.
+//! The design is described in `docs/design/compound-index.md`.
 
 mod constraint;
 mod error;
@@ -43,6 +43,6 @@ mod index;
 mod level;
 
 pub use constraint::{Constraint, TagSet};
-pub use error::{CardinalityExceeded, CollectError, SchemaError};
+pub use error::{CollectError, SchemaError};
 pub use index::{CompoundIndex, MAX_LEVELS};
 pub use level::TagLevel;

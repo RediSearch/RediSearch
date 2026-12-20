@@ -21,6 +21,7 @@
 #include "snowball/include/libstemmer.h"
 #include "default.h"
 #include "tokenize.h"
+#include "tokenize_cn.h"
 #include "rmutil/vector.h"
 #include "stemmer.h"
 #include "phonetic_manager.h"
@@ -692,7 +693,7 @@ void StemmerExpanderFree(void *p) {
 int PhoneticExpand(RSQueryExpanderCtx *ctx, RSToken *token) {
   char *primary = NULL;
 
-  PhoneticManager_ExpandPhonetics(NULL, token->str, token->len, &primary, NULL);
+  PhoneticManager_ExpandPhonetics(token->str, token->len, &primary, NULL);
 
   if (primary) {
     ctx->ExpandToken(ctx, primary, strlen(primary), 0x0);

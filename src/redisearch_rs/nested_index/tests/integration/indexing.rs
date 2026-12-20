@@ -46,7 +46,7 @@ fn sum(deltas: impl IntoIterator<Item = IndexDelta>) -> IndexDelta {
 
 #[test]
 fn each_element_lands_in_the_terminal_of_its_path() {
-    let mut index = priced(None);
+    let mut index = priced();
     let doc = [item("red", "M", 20.0), item("blue", "L", 90.0)];
     let delta = index.index_document(1, &elements(&doc), PARAMS).unwrap();
 
@@ -58,7 +58,7 @@ fn each_element_lands_in_the_terminal_of_its_path() {
 
 #[test]
 fn elements_of_one_document_sharing_a_path_all_land_in_its_terminal() {
-    let mut index = priced(None);
+    let mut index = priced();
     let doc = [item("red", "M", 35.0), item("red", "M", 15.0)];
     let delta = index.index_document(3, &elements(&doc), PARAMS).unwrap();
 
@@ -70,7 +70,7 @@ fn elements_of_one_document_sharing_a_path_all_land_in_its_terminal() {
 
 #[test]
 fn later_documents_reuse_existing_terminals() {
-    let mut index = priced(None);
+    let mut index = priced();
     index
         .index_document(1, &elements(&[item("red", "M", 20.0)]), PARAMS)
         .unwrap();
@@ -89,7 +89,7 @@ fn numeric_deltas_add_up_to_the_trees_postings() {
     // tree re-adds entries on splits and drops some on rebalances. The `unittest` feature makes
     // the tree check each add's record delta against its own records.
     let params = IndexParams { max_depth_range: 2 };
-    let mut index = priced(None);
+    let mut index = priced();
     let total = sum((1..=2_000u64).map(|doc| {
         index
             .index_document(doc, &elements(&[item("red", "M", doc as f64)]), params)
@@ -178,7 +178,7 @@ fn float_compression_stores_values_in_less_memory() {
 
 #[test]
 fn infinite_values_are_ordinary_numbers() {
-    let mut index = priced(None);
+    let mut index = priced();
     let doc = [
         item("red", "M", f64::INFINITY),
         item("red", "M", f64::NEG_INFINITY),
@@ -189,7 +189,7 @@ fn infinite_values_are_ordinary_numbers() {
 
 #[test]
 fn a_document_without_elements_changes_nothing() {
-    let mut index = priced(None);
+    let mut index = priced();
     assert_eq!(
         index.index_document(1, &[], PARAMS).unwrap(),
         IndexDelta::default()
@@ -232,7 +232,7 @@ fn rejected_documents_leave_the_index_unchanged() {
     let cases: Vec<(&str, NestedIndex, Vec<Element<'_>>, IndexError)> = vec![
         (
             "a tag value for a numeric terminal",
-            priced(None),
+            priced(),
             vec![
                 Element {
                     path: &red_m,
@@ -262,7 +262,7 @@ fn rejected_documents_leave_the_index_unchanged() {
         ),
         (
             "a NaN alone",
-            priced(None),
+            priced(),
             vec![Element {
                 path: &red_m,
                 value: nan,
@@ -271,7 +271,7 @@ fn rejected_documents_leave_the_index_unchanged() {
         ),
         (
             "a NaN before a valid value",
-            priced(None),
+            priced(),
             vec![
                 Element {
                     path: &red_m,
@@ -286,7 +286,7 @@ fn rejected_documents_leave_the_index_unchanged() {
         ),
         (
             "a NaN after a valid value",
-            priced(None),
+            priced(),
             vec![
                 Element {
                     path: &red_m,
@@ -315,7 +315,7 @@ fn rejected_documents_leave_the_index_unchanged() {
 fn a_terminals_overhead_does_not_grow_with_its_postings() {
     // Postings are counted through the deltas, so overhead that grew with them would count
     // their bytes twice. A tag terminal's overhead grows with its distinct values only.
-    let mut prices = priced(None);
+    let mut prices = priced();
     let mut materials = materials();
     let red_m = [tag("red"), tag("M")];
     let red = [tag("red")];
@@ -352,7 +352,7 @@ fn a_terminals_overhead_does_not_grow_with_its_postings() {
 
 #[test]
 fn a_rejected_documents_id_stays_free() {
-    let mut index = priced(None);
+    let mut index = priced();
     let rejected = [item("red", "M", f64::NAN)];
     assert!(
         index
@@ -364,31 +364,4 @@ fn a_rejected_documents_id_stays_free() {
             .index_document(1, &elements(&[item("red", "M", 20.0)]), PARAMS)
             .is_ok()
     );
-}
-
-#[test]
-fn a_document_breaking_a_cardinality_limit_is_not_indexed_at_all() {
-    // One size per color; the document brings two for red.
-    let mut index = priced(Some(1));
-    let doc = [item("red", "M", 20.0), item("red", "L", 30.0)];
-    assert_eq!(
-        index.index_document(1, &elements(&doc), PARAMS).err(),
-        Some(IndexError::CardinalityExceeded { level: 1, max: 1 })
-    );
-    assert!(index.routing().is_empty());
-}
-
-#[test]
-fn a_cardinality_limit_counts_values_from_earlier_documents() {
-    let mut index = priced(Some(1));
-    index
-        .index_document(1, &elements(&[item("red", "M", 20.0)]), PARAMS)
-        .unwrap();
-    assert_eq!(
-        index
-            .index_document(2, &elements(&[item("red", "L", 30.0)]), PARAMS)
-            .err(),
-        Some(IndexError::CardinalityExceeded { level: 1, max: 1 })
-    );
-    assert_eq!(index.routing().num_terminals(), 1);
 }

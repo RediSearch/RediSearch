@@ -13,6 +13,7 @@ use std::{ffi::c_void, ptr::NonNull};
 
 use ffi::{QueryIterator, QueryRequestLimits, RedisSearchCtx, VecSimIndex, VecSimQueryParams};
 use field::FieldFilterContext;
+use rqe_core::DocId;
 use rqe_iterators::{
     ExpirationChecker, FieldExpirationChecker, c2rust::CRQEIterator, interop::RQEIteratorWrapper,
 };
@@ -23,8 +24,8 @@ use crate::without_skip_to;
 /// Construct a vector top-k iterator and expose it as a C [`QueryIterator`].
 ///
 /// This call can reduce to an `Empty` iterator, whose `type_` is
-/// [`IteratorType::Empty`] rather than [`IteratorType::Hybrid`]. The accessors in
-/// [`vector_score_source::interop`] must not be called on such a handle.
+/// [`IteratorType::Empty`] rather than [`IteratorType::Hybrid`]. Only a
+/// [`IteratorType::Hybrid`] handle may be downcast to a [`VectorTopKIterator`].
 ///
 /// Pass `child = NULL` for a pure KNN query; pass a valid owning child iterator
 /// for a hybrid (filtered) query.
@@ -37,11 +38,15 @@ use crate::without_skip_to;
 /// carrying just the vector score instead of a deep copy of the child's scoring
 /// subtree. It has no effect on a pure KNN query, which is metric-only anyway.
 ///
+/// A set `sctx->maxVisibleDocId` keeps later documents out of the k results.
+///
 /// # Safety
 ///
 /// 1. `index` is non-null and [valid], and outlives the returned iterator.
-/// 2. `query_vector` is [valid] for `vector_byte_len` bytes, and
-///    `vector_byte_len` equals the index's expected query-vector size.
+/// 2. `query_vector` is a non-null pointer to the raw query blob for `index`, and
+///    `vector_byte_len` is its validated length. The bytes must remain [valid]
+///    for reads and unmodified at the same address until the returned iterator
+///    is freed, including across cursor reads.
 /// 3. `query_params` is non-null and [valid] for a [`VecSimQueryParams`].
 /// 4. `child`, when non-null, is a [valid], owning `QueryIterator *` with every
 ///    callback populated.
@@ -54,6 +59,7 @@ use crate::without_skip_to;
 /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
 /// [`IteratorType::Empty`]: rqe_iterators::IteratorType::Empty
 /// [`IteratorType::Hybrid`]: rqe_iterators::IteratorType::Hybrid
+/// [`VectorTopKIterator`]: vector_score_source::VectorTopKIterator
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn NewVectorTopKIterator(
     index: *mut VecSimIndex,
@@ -69,7 +75,7 @@ pub unsafe extern "C" fn NewVectorTopKIterator(
 ) -> *mut QueryIterator {
     // SAFETY: guaranteed by 2.
     let query_vector =
-        unsafe { std::slice::from_raw_parts(query_vector as *const u8, vector_byte_len).to_vec() };
+        unsafe { std::slice::from_raw_parts(query_vector.cast::<u8>(), vector_byte_len) };
     // SAFETY: guaranteed by 3.
     let query_params = unsafe { *query_params };
 
@@ -80,9 +86,9 @@ pub unsafe extern "C" fn NewVectorTopKIterator(
     // SAFETY: guaranteed by 1.
     let index = unsafe { NonNull::new_unchecked(index) };
 
-    // The accessor shims cast the returned handle back to the
+    // The query evaluator downcasts the returned handle to the
     // `FieldExpirationChecker` monomorphization, so this is the only checker the
-    // iterator may carry; a differently-typed checker would give those casts an
+    // iterator may carry; a differently-typed checker would give that cast an
     // incompatible layout. Requirements 5 and 6 guarantee both inputs are present.
     debug_assert!(!sctx.is_null(), "sctx must be non-null");
     debug_assert!(!filter_ctx.is_null(), "filter_ctx must be non-null");
@@ -95,6 +101,11 @@ pub unsafe extern "C" fn NewVectorTopKIterator(
     // check uses `FieldMaskOrIndex::Index`, not the mask path.
     // SAFETY: guaranteed by 6.
     let checker = unsafe { FieldExpirationChecker::new(sctx_nn, filter_ctx_val, 0) };
+    // SAFETY: guaranteed by 6.
+    let max_doc_id = match unsafe { sctx_nn.as_ref() }.maxVisibleDocId {
+        0 => DocId::MAX,
+        bound => bound,
+    };
     // SAFETY: `index`, `query_vector`, and `timeout` are guaranteed by 1, 2, and 7.
     let reduced = unsafe {
         new_vector_top_k(
@@ -106,6 +117,7 @@ pub unsafe extern "C" fn NewVectorTopKIterator(
             can_trim_deep_results,
             checker,
             child,
+            max_doc_id,
         )
     };
     box_reduced(reduced)

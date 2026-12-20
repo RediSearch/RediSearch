@@ -24,7 +24,6 @@ extern crate redisearch_rs;
 #[cfg(test)]
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
 
-pub mod interop;
 pub mod reducer;
 pub mod score_batch;
 pub mod source;
@@ -99,7 +98,7 @@ pub fn new_vector_top_k_unfiltered<'index, E: ExpirationChecker + 'index>(
 /// When the user pinned a policy via the `HYBRID_POLICY` query attribute
 /// (reflected in [`VectorScoreSource::requested_search_mode`]), that policy is
 /// honored. Otherwise the initial mode (Batches vs AdhocBF) is chosen via
-/// [`VecSimIndex_PreferAdHocSearch`] using the child's estimated result count,
+/// [`VectorScoreSource::starts_in_adhoc`] using the child's estimated result count,
 /// and the source may switch modes mid-execution via
 /// [`BatchStrategy::SwitchToAdhoc`].
 ///
@@ -109,11 +108,11 @@ pub fn new_vector_top_k_unfiltered<'index, E: ExpirationChecker + 'index>(
 /// Delegates mode selection to source.
 ///
 /// When `can_trim_deep_results` is `true`, the pipeline needs no rich results,
-/// so matches yield the child's metrics with the vector score attached instead
+/// so matches yield the child's yielded values with the vector score attached instead
 /// of its deep-copied scoring subtree.
 ///
 /// [`VectorScoreSource::requested_search_mode`]: source::VectorScoreSource::requested_search_mode
-/// [`VecSimIndex_PreferAdHocSearch`]: ffi::VecSimIndex_PreferAdHocSearch
+/// [`VectorScoreSource::starts_in_adhoc`]: source::VectorScoreSource::starts_in_adhoc
 /// [`BatchStrategy::SwitchToAdhoc`]: top_k::BatchStrategy::SwitchToAdhoc
 pub fn new_vector_top_k_filtered<'index, E, C>(
     source: VectorScoreSource<'index, E>,
@@ -137,7 +136,7 @@ where
         TopKMode::ForcedBatches
     } else {
         let child_est = child.num_estimated().min(source.index_size());
-        if source.prefer_adhoc(child_est, k.get(), true) {
+        if source.starts_in_adhoc(child_est, k.get()) {
             TopKMode::AdhocBF
         } else {
             TopKMode::Batches

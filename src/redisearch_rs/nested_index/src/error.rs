@@ -11,15 +11,6 @@
 /// A rejected document leaves the index unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum IndexError {
-    /// The document's paths together need more distinct values under one node than its level's
-    /// cardinality limit allows. No single element is at fault.
-    #[error("the document needs more than {max} distinct values on level {level} under one path")]
-    CardinalityExceeded {
-        /// The position of the level.
-        level: usize,
-        /// The level's limit.
-        max: usize,
-    },
     /// An element's terminal value is numeric for a TAG terminal, or the reverse.
     #[error("element {element} has a value of the wrong type for this index")]
     ValueMismatch {

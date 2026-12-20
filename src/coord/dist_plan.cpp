@@ -32,7 +32,7 @@
 #include "rmalloc.h"
 #include "rmutil/args.h"
 #include "rmutil/rm_assert.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "spec.h"
 #include "util/dllist.h"
 #include "util/references.h"
@@ -775,6 +775,7 @@ int AGGPLN_Distribute(AGGPlan *src, QueryError *status) {
         // If we already had an arrange step, or this arrange step should only run local,
         // we shouldn't distribute the next arrange steps.
         if (!hadArrange && !astp->runLocal) {
+          RS_ASSERT(astp->ownedSortKey == NULL);
           PLN_ArrangeStep *newStp = (PLN_ArrangeStep *)rm_calloc(1, sizeof(*newStp));
 
           *newStp = *astp;

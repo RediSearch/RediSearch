@@ -11,7 +11,7 @@
 //! [Redis modules' API](https://redis.io/docs/latest/develop/reference/modules/modules-api-ref/).
 //!
 //! In particular, it redirects [its heap allocation facilities](https://redis.io/docs/latest/develop/reference/modules/modules-api-ref/#heap-allocation-raw-functions)
-//! to use Rust's global allocator.
+//! to libc and installs [`allocator::MockAllocator`] for Rust allocations.
 //! This is particularly useful when benchmarking a Rust re-implementation against the original
 //! C code, since it levels the playing field by forcing both to use the same memory allocator.
 
@@ -285,13 +285,31 @@ macro_rules! stub_c_fn {
 }
 
 #[macro_export]
-/// A macro to define Redis' allocation symbols in terms of Rust's global allocator.
+/// Defines Redis' allocation symbols and installs [`allocator::MockAllocator`]
+/// as Rust's global allocator so buffers can cross between C and Rust.
 ///
 /// It also defines empty stub functions for other C symbols that are not used by Rust.
 ///
 /// It's designed to be used in tests and benchmarks.
+/// `with_allocator Type = value` installs a custom allocator instead; it must
+/// delegate successful allocations to [`allocator::MockAllocator`].
+/// Append `, alloc = allocate, free = deallocate` to initialize the Redis callbacks
+/// before Rust's allocator can use them. Both callbacks must use the mock allocation family.
 macro_rules! mock_or_stub_missing_redis_c_symbols {
     () => {
+        $crate::mock_or_stub_missing_redis_c_symbols!(
+            with_allocator $crate::allocator::MockAllocator = $crate::allocator::MOCK_ALLOCATOR
+        );
+    };
+    (with_allocator $allocator:ty = $value:expr) => {
+        $crate::mock_or_stub_missing_redis_c_symbols!(
+            with_allocator $allocator = $value, alloc = rm_alloc_impl, free = rm_free_impl
+        );
+    };
+    (with_allocator $allocator:ty = $value:expr, alloc = $alloc:path, free = $free:path) => {
+        #[global_allocator]
+        static REDIS_MOCK_ALLOCATOR: $allocator = $value;
+
         #[unsafe(no_mangle)]
         unsafe extern "C" fn rm_alloc_impl(size: usize) -> *mut std::ffi::c_void {
             $crate::allocator::alloc_shim(size)
@@ -307,18 +325,20 @@ macro_rules! mock_or_stub_missing_redis_c_symbols {
             ptr: *mut std::ffi::c_void,
             size: usize,
         ) -> *mut std::ffi::c_void {
-            $crate::allocator::realloc_shim(ptr, size)
+            // SAFETY: 1. Redis callers pass null or transfer a live system allocation.
+            unsafe { $crate::allocator::realloc_shim(ptr, size) }
         }
 
         #[unsafe(no_mangle)]
         unsafe extern "C" fn rm_free_impl(ptr: *mut std::ffi::c_void) {
-            $crate::allocator::free_shim(ptr)
+            // SAFETY: 1. Redis callers transfer a live, exclusively owned system allocation or null.
+            unsafe { $crate::allocator::free_shim(ptr) }
         }
 
         #[unsafe(no_mangle)]
         #[allow(non_upper_case_globals)]
         pub static mut RedisModule_Alloc: unsafe extern "C" fn(usize) -> *mut std::ffi::c_void =
-            rm_alloc_impl;
+            $alloc;
 
         #[unsafe(no_mangle)]
         #[allow(non_upper_case_globals)]
@@ -336,7 +356,7 @@ macro_rules! mock_or_stub_missing_redis_c_symbols {
 
         #[unsafe(no_mangle)]
         #[allow(non_upper_case_globals)]
-        pub static mut RedisModule_Free: unsafe extern "C" fn(*mut std::ffi::c_void) = rm_free_impl;
+        pub static mut RedisModule_Free: unsafe extern "C" fn(*mut std::ffi::c_void) = $free;
 
         // Those C symbols are required for the C code to link correctly, but they are never invoked in
         // our tests or benchmarks.

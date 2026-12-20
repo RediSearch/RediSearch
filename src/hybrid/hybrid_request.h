@@ -156,7 +156,8 @@ void HybridRequest_InitArgsCursor(HybridRequest *req, ArgsCursor *ac, uint32_t a
  * @param depleteInBackground Whether the pipeline should be built for asynchronous depletion
  * @return REDISMODULE_OK on success, REDISMODULE_ERR on failure
  */
-int HybridRequest_BuildDepletionPipeline(HybridRequest *req, bool depleteInBackground);
+int HybridRequest_BuildDepletionPipeline(HybridRequest *req, const HybridPipelineParams *params,
+                                         bool depleteInBackground);
 
 /**
  * Once every subquery has been fully depleted, free each one's result-processor chain below its

@@ -9,20 +9,33 @@
 
 #include "gtest/gtest.h"
 #include "common.h"
+
+// Give openVectorIndex C linkage before query_test_utils.h includes this header transitively.
+extern "C" {
+#include "vector_index.h"
+}
+
 #include "concurrent_ctx.h"
 #include "query_test_utils.h"
+#include "query_eval_ffi.h"
 
 extern "C" {
+#include "info/info_command.h"
 #include "rules.h"
 #include "search_disk.h"
+#include "search_disk_api.h"
 #include "tag_index.h"
 #include "triemap_ffi.h"
 int RegisterDebugCommands(RedisModuleCommand *debugCommand);
+int TagValsCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 extern RedisSearchDiskAPI *disk;
 extern bool isFlex;
 }
 
+#include <algorithm>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -59,10 +72,12 @@ class DiskSchemaOpenTest : public ::testing::Test {
   std::vector<StrongRef> created;
 
   static inline std::vector<std::string> events;
+  static inline double forwardedAlpha;
   static inline std::vector<std::vector<Desc>> openCalls;
   // The schema must be complete before the database is opened.
   static inline std::vector<size_t> numFieldsAtOpen;
   static inline std::vector<IndexFlags> flagsAtOpen;
+  static inline std::vector<uint64_t> specIdsAtOpen;
   static inline bool openResult = true;
   // When set, the mock refuses the open and reports this reason through `status`.
   static inline const char *openError = nullptr;
@@ -113,6 +128,7 @@ class DiskSchemaOpenTest : public ::testing::Test {
     openCalls.clear();
     numFieldsAtOpen.clear();
     flagsAtOpen.clear();
+    specIdsAtOpen.clear();
     openResult = true;
     openError = nullptr;
     initMissingResult = true;
@@ -123,12 +139,13 @@ class DiskSchemaOpenTest : public ::testing::Test {
     api.basic.releaseOpenFiles = [](RedisSearchDisk *) {};
     // The mock uses the C spec as an opaque disk handle.
     api.basic.openIndexSpec = [](RedisModuleCtx *ctx, RedisSearchDisk *, const HiddenString *,
-                                 const char *, size_t, DocumentType, bool, IndexFlags flags,
-                                 const SearchDiskField *fields, size_t n,
+                                 const char *, size_t, uint64_t specId, DocumentType, bool,
+                                 IndexFlags flags, const SearchDiskField *fields, size_t n,
                                  const SearchDiskCompactionCallbacks *callbacks, void *privateData,
                                  QueryError *status) {
       compactionCallbacks = *callbacks;
       events.emplace_back("openIndex");
+      specIdsAtOpen.push_back(specId);
       if (openError) {
         QueryError_SetError(status, QUERY_ERROR_CODE_DISK_CREATION, openError);
         return static_cast<RedisSearchDiskIndexSpec *>(nullptr);
@@ -139,11 +156,12 @@ class DiskSchemaOpenTest : public ::testing::Test {
     };
     api.basic.openIndexSpecWithRdbState =
         [](RedisModuleCtx *ctx, RedisSearchDisk *, const HiddenString *, const char *, size_t,
-           DocumentType, RedisSearchDiskRdbState *state, IndexFlags flags,
+           uint64_t specId, DocumentType, RedisSearchDiskRdbState *state, IndexFlags flags,
            const SearchDiskField *fields, size_t n, const SearchDiskCompactionCallbacks *,
            void *privateData) {
           EXPECT_EQ(state, reinterpret_cast<RedisSearchDiskRdbState *>(&rdbStateToken));
           events.emplace_back("openIndexWithRdbState");
+          specIdsAtOpen.push_back(specId);
           return recordSchema(ctx, privateData, flags, fields, n)
                      ? reinterpret_cast<RedisSearchDiskIndexSpec *>(privateData)
                      : nullptr;
@@ -160,6 +178,7 @@ class DiskSchemaOpenTest : public ::testing::Test {
     api.vector.createVectorIndex = [](RedisModuleCtx *, RedisSearchDiskIndexSpec *index,
                                       const VecSimParamsDisk *params) -> void * {
       EXPECT_EQ(params->diskContext->storage, index);
+      forwardedAlpha = params->indexParams->algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams.alpha;
       events.emplace_back("createVector");
       return VecSimIndex_New(params->indexParams->algoParams.tieredParams.primaryIndexParams);
     };
@@ -172,6 +191,7 @@ class DiskSchemaOpenTest : public ::testing::Test {
     api.vector.freeVectorIndex = [](void *index) {
       VecSimIndex_Free(static_cast<VecSimIndex *>(index));
     };
+    api.vector.supportsQuantization = [](VecSimQuantType) { return true; };
     api.metrics.activateTarget = [](RedisSearchDiskIndexSpec *) {};
     api.metrics.stopMetrics = [](RedisSearchDisk *) {};
     disk = &api;
@@ -244,6 +264,133 @@ TEST_F(DiskSchemaOpenTest, CreateForwardsIndexFlags) {
   EXPECT_EQ(flagsAtOpen, std::vector<IndexFlags>{sp->flags});
   EXPECT_FALSE(sp->flags & (Index_StoreTermOffsets | Index_StoreByteOffsets));
   EXPECT_FALSE(sp->flags & Index_StoreFieldFlags);
+}
+
+class DiskTurboQuantReplayTest : public DiskSchemaOpenTest,
+                                 public ::testing::WithParamInterface<VecSimQuantType> {};
+
+INSTANTIATE_TEST_SUITE_P(BothWidths, DiskTurboQuantReplayTest,
+                         ::testing::Values(VecSimQuant_TQ2, VecSimQuant_TQ3));
+
+TEST_P(DiskTurboQuantReplayTest, ReplayCreatesDiskIndexWithTrainingWhileAdmissionIsDisabled) {
+  Restore gate{RSGlobalConfig.diskTurboQuantEnabled};
+  Restore flags{RedisModule_GetContextFlags};
+  Restore clientId{RedisModule_GetClientId};
+  RSGlobalConfig.diskTurboQuantEnabled = false;
+
+  static constexpr size_t trainingThreshold = 32;
+  const std::string thresholdArg = std::to_string(trainingThreshold);
+  const std::vector<const char *> schema = {
+      "v", "VECTOR", "HNSW", "18", "TYPE", "FLOAT32", "DIM", "64", "DISTANCE_METRIC", "IP",
+      "M", "16", "EF_CONSTRUCTION", "200", "EF_RUNTIME", "10", "RERANK", "TRUE",
+      "COMPRESSION", VecSimHnswCompression_ToString(GetParam()),
+      "TRAINING_THRESHOLD", thresholdArg.c_str(),
+  };
+  api.vector.createVectorIndex = [](RedisModuleCtx *, RedisSearchDiskIndexSpec *,
+                                    const VecSimParamsDisk *params) -> void * {
+    events.emplace_back("createVector");
+    const auto &tiered = params->indexParams->algoParams.tieredParams;
+    EXPECT_EQ(tiered.specificParams.tieredHnswDiskParams.QuantNormalizationSetSize,
+              trainingThreshold);
+    EXPECT_EQ(tiered.primaryIndexParams->algoParams.hnswParams.quantType, GetParam());
+    return VecSimIndex_New(tiered.primaryIndexParams);
+  };
+
+  for (bool aof : {false, true}) {
+    SCOPED_TRACE(aof ? "AOF replay" : "replication");
+    RedisModule_GetContextFlags =
+        aof ? +[](RedisModuleCtx *) { return 0; }
+            : +[](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
+    RedisModule_GetClientId =
+        aof ? +[](RedisModuleCtx *) -> unsigned long long { return UINT64_MAX; } : nullptr;
+    QueryError err = QueryError_Default();
+    IndexSpec *sp = create(aof ? "disk_tq_aof" : "disk_tq_replica", schema, &err);
+    ASSERT_NE(sp, nullptr) << QueryError_GetUserError(&err);
+    auto *field = &sp->fields[0];
+    events.clear();
+    ASSERT_NE(openVectorIndex(RSDummyContext, field, true), nullptr);
+    EXPECT_EQ(events, std::vector<std::string>{"createVector"});
+    const auto &tiered = field->vectorOpts.vecSimParams.algoParams.tieredParams;
+    EXPECT_EQ(tiered.specificParams.tieredHnswParams.QuantNormalizationSetSize, trainingThreshold);
+  }
+}
+
+TEST_F(DiskSchemaOpenTest, EngineWithoutTheCallbackKeepsPreTurboQuantCodecs) {
+  Restore supports{api.vector.supportsQuantization};
+  api.vector.supportsQuantization = nullptr;
+  for (VecSimQuantType type : {VecSimQuant_NONE, VecSimQuant_SQ8, VecSimQuant_SQ4}) {
+    EXPECT_TRUE(SearchDisk_SupportsVectorQuantization(type)) << type;
+  }
+  for (VecSimQuantType type : {VecSimQuant_TQ2, VecSimQuant_TQ3}) {
+    EXPECT_FALSE(SearchDisk_SupportsVectorQuantization(type)) << type;
+  }
+}
+
+TEST_P(DiskTurboQuantReplayTest, CreateIsRefusedWhenTheEngineLacksTheQuantization) {
+  Restore gate{RSGlobalConfig.diskTurboQuantEnabled};
+  Restore supports{api.vector.supportsQuantization};
+  RSGlobalConfig.diskTurboQuantEnabled = true;
+  api.vector.supportsQuantization = [](VecSimQuantType type) { return !VecSim_IsTurboQuant(type); };
+  const std::vector<const char *> schema = {
+      "v",
+      "VECTOR",
+      "HNSW",
+      "16",
+      "TYPE",
+      "FLOAT32",
+      "DIM",
+      "64",
+      "DISTANCE_METRIC",
+      "IP",
+      "M",
+      "16",
+      "EF_CONSTRUCTION",
+      "200",
+      "EF_RUNTIME",
+      "10",
+      "RERANK",
+      "TRUE",
+      "COMPRESSION",
+      VecSimHnswCompression_ToString(GetParam()),
+  };
+  Restore flags{RedisModule_GetContextFlags};
+  Restore clientId{RedisModule_GetClientId};
+  for (const char *source : {"client", "replication", "AOF replay"}) {
+    SCOPED_TRACE(source);
+    const std::string_view name{source};
+    if (name == "replication") {
+      RedisModule_GetContextFlags =
+          +[](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
+    } else if (name == "AOF replay") {
+      RedisModule_GetContextFlags = +[](RedisModuleCtx *) { return 0; };
+      RedisModule_GetClientId = +[](RedisModuleCtx *) -> unsigned long long { return UINT64_MAX; };
+    }
+    QueryError err = QueryError_Default();
+    EXPECT_EQ(create("disk_tq_unsupported", schema, &err), nullptr);
+    EXPECT_EQ(QueryError_GetCode(&err), QUERY_ERROR_CODE_INVAL);
+    std::string message = QueryError_GetUserError(&err);
+    EXPECT_NE(message.find("not supported by the disk engine"), std::string::npos) << message;
+    QueryError_ClearError(&err);
+    EXPECT_TRUE(openCalls.empty());
+    EXPECT_TRUE(events.empty());
+  }
+}
+
+// `SCORE_SKIPPING YES` sets the index's score-skipping flag; `NO` or omitting it leaves it off.
+TEST_F(DiskSchemaOpenTest, CreateRecordsTheScoreSkippingOptionAsAFlag) {
+  QueryError err = QueryError_Default();
+  IndexSpec *on = create("skipping_on", {"title", "TEXT"}, &err, {"SCORE_SKIPPING", "YES"});
+  ASSERT_NE(on, nullptr) << QueryError_GetUserError(&err);
+  EXPECT_TRUE(on->flags & Index_DiskScoreSkipping);
+  EXPECT_EQ(flagsAtOpen.back(), on->flags);
+
+  IndexSpec *off = create("skipping_off", {"title", "TEXT"}, &err, {"SCORE_SKIPPING", "NO"});
+  ASSERT_NE(off, nullptr) << QueryError_GetUserError(&err);
+  EXPECT_FALSE(off->flags & Index_DiskScoreSkipping);
+
+  IndexSpec *omitted = create("skipping_omitted", {"title", "TEXT"}, &err);
+  ASSERT_NE(omitted, nullptr) << QueryError_GetUserError(&err);
+  EXPECT_FALSE(omitted->flags & Index_DiskScoreSkipping);
 }
 
 TEST_F(DiskSchemaOpenTest, MemoryIndexDoesNotOpenDiskFieldStorage) {
@@ -330,8 +477,89 @@ TEST_F(DiskSchemaOpenTest, FailedCreateWithoutReasonReportsGenericError) {
   QueryError_ClearError(&err);
 }
 
+TEST_F(DiskSchemaOpenTest, CreateIsRefusedAboveTheWriteBufferBudget) {
+  Restore<decltype(RSGlobalConfig.diskMaxMemoryPercentage)> percentage{
+      RSGlobalConfig.diskMaxMemoryPercentage};
+  RSGlobalConfig.diskMaxMemoryPercentage = 50;
+  // The maximum memory is the budget of two indexes.
+  SearchDisk_UpdateMemoryLimit(size_t{4} * DISK_WBM_BUDGET_PER_INDEX_MB * 1024 * 1024);
+
+  QueryError err = QueryError_Default();
+  ASSERT_NE(create("open_fields_budget_1", {"title", "TEXT"}, &err), nullptr)
+      << QueryError_GetUserError(&err);
+  ASSERT_NE(create("open_fields_budget_2", {"title", "TEXT"}, &err), nullptr)
+      << QueryError_GetUserError(&err);
+
+  EXPECT_EQ(create("open_fields_budget_3", {"title", "TEXT"}, &err), nullptr);
+  EXPECT_EQ(QueryError_GetCode(&err), QUERY_ERROR_CODE_DISK_CREATION);
+  std::string message = QueryError_GetUserError(&err);
+  EXPECT_NE(message.find("write-buffer budget exceeds Search disk maximum memory"),
+            std::string::npos)
+      << message;
+  QueryError_ClearError(&err);
+  EXPECT_EQ(openCalls.size(), 2u);
+}
+
+TEST_F(DiskSchemaOpenTest, BufferCachePercentageReachesDiskBackend) {
+  Restore<decltype(RSGlobalConfig.diskMaxMemoryPercentage)> percentage{
+      RSGlobalConfig.diskMaxMemoryPercentage};
+  static size_t appliedPercentage;
+  static bool applyResult;
+  appliedPercentage = 0;
+  applyResult = true;
+  api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t, size_t maxMemoryPercentage) {
+    appliedPercentage = maxMemoryPercentage;
+    return applyResult;
+  };
+
+  const char *reason = nullptr;
+  RSGlobalConfig.diskMaxMemoryPercentage = 45;
+  EXPECT_TRUE(SearchDisk_UpdateBufferCachePercentage(&reason));
+  EXPECT_EQ(appliedPercentage, 45u);
+
+  RSGlobalConfig.diskMaxMemoryPercentage = 55;
+  SearchDisk_UpdateMemoryLimit(size_t{1} << 40);
+  EXPECT_EQ(appliedPercentage, 55u);
+
+  applyResult = false;
+  EXPECT_FALSE(SearchDisk_UpdateBufferCachePercentage(&reason));
+  ASSERT_NE(reason, nullptr);
+  EXPECT_NE(std::string(reason).find("see the log"), std::string::npos) << reason;
+}
+
+TEST_F(DiskSchemaOpenTest, BufferCachePercentageBelowTheRegisteredIndexesIsRefused) {
+  Restore<decltype(RSGlobalConfig.diskMaxMemoryPercentage)> percentage{
+      RSGlobalConfig.diskMaxMemoryPercentage};
+  static size_t backendCalls;
+  api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t, size_t) {
+    ++backendCalls;
+    return true;
+  };
+  RSGlobalConfig.diskMaxMemoryPercentage = 50;
+  // The maximum memory is the budget of two indexes.
+  SearchDisk_UpdateMemoryLimit(size_t{4} * DISK_WBM_BUDGET_PER_INDEX_MB * 1024 * 1024);
+  QueryError err = QueryError_Default();
+  ASSERT_NE(create("open_fields_percentage_1", {"title", "TEXT"}, &err), nullptr)
+      << QueryError_GetUserError(&err);
+  ASSERT_NE(create("open_fields_percentage_2", {"title", "TEXT"}, &err), nullptr)
+      << QueryError_GetUserError(&err);
+  backendCalls = 0;
+
+  // The maximum memory is the budget of one index.
+  RSGlobalConfig.diskMaxMemoryPercentage = 25;
+  const char *reason = nullptr;
+  EXPECT_FALSE(SearchDisk_UpdateBufferCachePercentage(&reason));
+  ASSERT_NE(reason, nullptr);
+  EXPECT_NE(std::string(reason).find("existing disk indexes"), std::string::npos) << reason;
+  EXPECT_EQ(backendCalls, 0u);
+
+  RSGlobalConfig.diskMaxMemoryPercentage = 50;
+  EXPECT_TRUE(SearchDisk_UpdateBufferCachePercentage(&reason));
+  EXPECT_EQ(backendCalls, 1u);
+}
+
 TEST_F(DiskSchemaOpenTest, ReplicatedCreateStorageFailureAborts) {
-  Restore<decltype(RedisModule_GetContextFlags)> flags{RedisModule_GetContextFlags};
+  Restore flags{RedisModule_GetContextFlags};
   RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
   openResult = false;
   EXPECT_DEATH(
@@ -343,25 +571,13 @@ TEST_F(DiskSchemaOpenTest, ReplicatedCreateStorageFailureAborts) {
 }
 
 TEST_F(DiskSchemaOpenTest, ReplicatedMissingStorageFailureAborts) {
-  Restore<decltype(RedisModule_GetContextFlags)> flags{RedisModule_GetContextFlags};
+  Restore flags{RedisModule_GetContextFlags};
   RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
   initMissingResult = false;
   EXPECT_DEATH(
       {
         QueryError err = QueryError_Default();
         create("replicated_missing_fail", {"tags", "TAG", "INDEXMISSING"}, &err);
-      },
-      "");
-}
-
-TEST_F(DiskSchemaOpenTest, ReplicatedResourcePreparationFailureAborts) {
-  Restore<decltype(RedisModule_GetContextFlags)> flags{RedisModule_GetContextFlags};
-  RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
-  api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t, size_t) { return false; };
-  EXPECT_DEATH(
-      {
-        QueryError err = QueryError_Default();
-        create("replicated_prepare_fail", {"title", "TEXT"}, &err);
       },
       "");
 }
@@ -373,7 +589,7 @@ class DiskSchemaOpenLoadTest : public DiskSchemaOpenTest {
 
   // Saves a disk index created from `schema` and loads it back without opening its disk index.
   void saveAndLoad(const char *name, std::vector<const char *> schema,
-                   std::vector<const char *> options = {}) {
+                   std::vector<const char *> options = {}, int version = INDEX_CURRENT_VERSION) {
     QueryError err = QueryError_Default();
     IndexSpec *sp = create(name, schema, &err, options);
     ASSERT_NE(sp, nullptr) << QueryError_GetUserError(&err);
@@ -384,11 +600,12 @@ class DiskSchemaOpenLoadTest : public DiskSchemaOpenTest {
     created.pop_back();
     io->read_pos = 0;
 
-    loaded = IndexSpec_RdbLoad(io, INDEX_CURRENT_VERSION, false, &err);
+    loaded = IndexSpec_RdbLoad(io, version, false, &err);
     ASSERT_NE(loaded, nullptr) << QueryError_GetUserError(&err);
     events.clear();
     openCalls.clear();
     flagsAtOpen.clear();
+    specIdsAtOpen.clear();
     closeOnMainThreadCalls = closeIndexSpecCalls = 0;
   }
 
@@ -409,6 +626,22 @@ const std::vector<Desc> kLoadedFields = {
     {1, INDEXFLD_T_TAG},
     {2, INDEXFLD_T_VECTOR},
 };
+
+TEST_F(DiskSchemaOpenLoadTest, LegacyHnswSchemaUsesHistoricalPruning) {
+  // The previous schema encoding ended the HNSW options immediately after RERANK.
+  constexpr double alpha = 1.125;
+  Restore saveDouble{RedisModule_SaveDouble};
+  RedisModule_SaveDouble = [](RedisModuleIO *io, double value) {
+    if (value != alpha) RMCK_SaveDouble(io, value);
+  };
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad(
+      "legacy_alpha", {"v", "VECTOR", "HNSW", "16", "TYPE", "FLOAT32", "DIM", "4",
+                       "DISTANCE_METRIC", "L2", "M", "16", "EF_CONSTRUCTION", "200",
+                       "EF_RUNTIME", "10", "RERANK", "FALSE", "ALPHA", "1.125"},
+      {}, INDEX_VECTOR_ALPHA_VERSION - 1));
+  EXPECT_DOUBLE_EQ(loaded->fields[0].vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams.alpha, 1.0);
+  EXPECT_FALSE(loaded->fields[0].vectorOpts.diskCtx.rerank);
+}
 
 TEST_F(DiskSchemaOpenLoadTest, RdbLoadOpensAllFieldsOnce) {
   ASSERT_NO_FATAL_FAILURE(saveAndLoad(
@@ -446,6 +679,30 @@ TEST_F(DiskSchemaOpenLoadTest, RdbLoadForwardsIndexFlags) {
 
   EXPECT_EQ(flagsAtOpen, std::vector<IndexFlags>{loaded->flags});
   EXPECT_FALSE(loaded->flags & Index_StoreTermOffsets);
+}
+
+// A loaded index keeps the mode it was created with, and opens its disk index in it.
+TEST_F(DiskSchemaOpenLoadTest, RdbLoadKeepsTheScoreSkippingMode) {
+  for (bool saved : {true, false}) {
+    ASSERT_NO_FATAL_FAILURE(saveAndLoad(saved ? "skipping_saved_on" : "skipping_saved_off",
+                                        {"title", "TEXT"},
+                                        {"SCORE_SKIPPING", saved ? "YES" : "NO"}));
+
+    QueryError err = QueryError_Default();
+    ASSERT_EQ(IndexSpec_RdbLoadOpenDisk(RSDummyContext, loaded, false, &err), REDISMODULE_OK)
+        << QueryError_GetUserError(&err);
+    EXPECT_EQ(!!(loaded->flags & Index_DiskScoreSkipping), saved);
+    ASSERT_EQ(flagsAtOpen.size(), 1u);
+    EXPECT_EQ(!!(flagsAtOpen.back() & Index_DiskScoreSkipping), saved);
+
+    StrongRef ref = IndexSpec_GetStrongRefUnsafe(loaded);
+    SearchDisk_CloseIndexOnMainThread(RSDummyContext, loaded);
+    SchemaPrefixes_RemoveSpec(ref);
+    StrongRef_Release(ref);
+    loaded = nullptr;
+    RMCK_FreeRdbIO(io);
+    io = nullptr;
+  }
 }
 
 TEST_F(DiskSchemaOpenLoadTest, RdbLoadReportsTheDiskLayersReason) {
@@ -486,10 +743,16 @@ TEST_F(DiskSchemaOpenLoadTest, SstOpenForwardsIndexFlags) {
 }
 
 TEST_F(DiskSchemaOpenLoadTest, SstOpenPassesVectorSchemaBeforeCreatingVector) {
-  ASSERT_NO_FATAL_FAILURE(saveAndLoad("schema_sst_vector", withVector({"tags", "TAG"}, "v")));
+  double constexpr alpha = 1.125;
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad(
+      "schema_sst_vector", {"tags", "TAG", "v", "VECTOR", "HNSW", "16", "TYPE", "FLOAT32",
+                            "DIM", "4", "DISTANCE_METRIC", "L2", "M", "16", "EF_CONSTRUCTION",
+                            "200", "EF_RUNTIME", "10", "RERANK", "FALSE", "ALPHA", "1.125"}));
+  forwardedAlpha = 0;
   loaded->pendingDiskRdbState = reinterpret_cast<RedisSearchDiskRdbState *>(&rdbStateToken);
   ASSERT_TRUE(IndexSpec_SSTRdbOpenAndApply(RSDummyContext, loaded));
   EXPECT_EQ(events, (std::vector<std::string>{"openIndexWithRdbState", "createVector"}));
+  EXPECT_DOUBLE_EQ(forwardedAlpha, alpha);
   ASSERT_EQ(openCalls.size(), 1u);
   EXPECT_EQ(openCalls[0], (std::vector<Desc>{{0, INDEXFLD_T_TAG}, {1, INDEXFLD_T_VECTOR}}));
   EXPECT_EQ(loaded->pendingDiskRdbState, nullptr);
@@ -537,6 +800,36 @@ TEST_F(DiskSchemaOpenTest, TagCompactionCallbackUpdatesOnlyTheSelectedField) {
   EXPECT_EQ(
       reinterpret_cast<uintptr_t>(TrieMap_Find(TagIndex_Open(&sp->fields[0])->values, "hello", 5)),
       1u);
+}
+
+TEST_F(DiskSchemaOpenTest, RepeatedTagValuesCountOncePerDocument) {
+  QueryError err = QueryError_Default();
+  IndexSpec *sp = create("tag_repeat_counts", {"tags", "TAG", "SEPARATOR", ","}, &err);
+  ASSERT_NE(sp, nullptr) << QueryError_GetUserError(&err);
+  DocumentField field{};
+  field.unionType = FLD_VAR_T_CSTR;
+  field.strval = (char *)"a,b,a,B";
+  field.strlen = strlen(field.strval);
+  FieldIndexerData fdata{};
+  ASSERT_EQ(TagIndex_Preprocess(&sp->fields[0], &field, &fdata), 1);
+  auto *idx = TagIndex_Ensure(&sp->fields[0], sp->diskSpec, false);
+  ASSERT_NE(idx, nullptr);
+  const size_t recordsBefore = sp->stats.numRecords;
+  TagIndex_Commit(idx, (const char **)fdata.tags, array_len(fdata.tags), &sp->stats);
+  TagIndex_FreePreprocessedData(fdata.tags);
+
+  EXPECT_EQ(sp->stats.numRecords - recordsBefore, 2u);
+  for (const char *value : {"a", "b"}) {
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(TrieMap_Find(idx->values, value, 1)), 1u) << value;
+  }
+
+  // Compaction removes each stored `(value, doc)` entry once; that must drain the count.
+  void *update = compactionCallbacks.beginUpdate(sp);
+  for (const char *value : {"a", "b"}) {
+    EXPECT_TRUE(compactionCallbacks.decrementTagValueCount(update, 0, value, 1, 1)) << value;
+  }
+  compactionCallbacks.endUpdate(update);
+  EXPECT_EQ(TagIndex_NUniqueValues(idx), 0u);
 }
 
 TEST_F(DiskSchemaOpenTest, TagDebugCommandsReportDiskCountsAndRejectPostingDumps) {
@@ -604,6 +897,328 @@ TEST_F(DiskSchemaOpenTest, TagDebugCommandsReportDiskCountsAndRejectPostingDumps
   EXPECT_EQ(RMCK_GetLastError(RSDummyContext),
             "dump_id_entries not supported for disk-mode indexes");
   RMCK_GetLastError(RSDummyContext).clear();
+}
+
+TEST_F(DiskSchemaOpenTest, TagReaderPassesTrieCountToDisk) {
+  QueryError err = QueryError_Default();
+  IndexSpec *sp = create("tag_reader_counts", {"tag", "TAG"}, &err);
+  ASSERT_NE(sp, nullptr) << QueryError_GetUserError(&err);
+  auto *tagIndex = TagIndex_Open(&sp->fields[0]);
+  const char *values[] = {"hello"};
+  TagIndex_Commit(tagIndex, values, 1, &sp->stats);
+  TagIndex_Commit(tagIndex, values, 1, &sp->stats);
+
+  api.index.createQueryView = [](RedisSearchDiskIndexSpec *index) {
+    return reinterpret_cast<RedisSearchDiskQueryView *>(index);
+  };
+  api.index.freeQueryView = [](RedisSearchDiskQueryView *) {};
+  static std::vector<size_t> estimates;
+  static std::vector<std::pair<int, int>> yieldTargets;
+  estimates.clear();
+  yieldTargets.clear();
+  api.index.newTagIterator = [](RedisSearchDiskIndexSpec *, const RSToken *, int yieldRequestIdx,
+                                int yieldTagTermValueIdx, t_fieldIndex, double, size_t numDocs,
+                                RedisSearchDiskQueryView *, QueryError *) -> QueryIterator * {
+    estimates.push_back(numDocs);
+    yieldTargets.emplace_back(yieldRequestIdx, yieldTagTermValueIdx);
+    return nullptr;
+  };
+
+  RedisSearchCtx sctx = SEARCH_CTX_STATIC(RSDummyContext, sp);
+  const std::string oversized = "hello" + std::string(size_t{UINT16_MAX} + 1, 'x');
+  IndexSpec_LockRead(sp);
+  const int viewStatus = SearchCtx_OpenDiskQueryView(&sctx, &err);
+  if (viewStatus == REDISMODULE_OK) {
+    TagIndex_OpenReader(tagIndex, &sctx, "hello", 5, nullptr, -1, 0, 1.0, sp->fields[0].index,
+                        &err);
+    void *entry = TrieMap_Find(tagIndex->values, "hello", 5);
+    TagIndex_OpenReader(tagIndex, &sctx, "hello", 5, entry, 3, 7, 1.0, sp->fields[0].index, &err);
+    TagIndex_OpenReader(tagIndex, &sctx, "missing", 7, nullptr, -1, 0, 1.0, sp->fields[0].index,
+                        &err);
+    TagIndex_OpenReader(tagIndex, &sctx, oversized.data(), oversized.size(), nullptr, -1, 0, 1.0,
+                        sp->fields[0].index, &err);
+  }
+  IndexSpec_Unlock(sp);
+  SearchCtx_CleanUp(&sctx);
+
+  ASSERT_EQ(viewStatus, REDISMODULE_OK) << QueryError_GetUserError(&err);
+  EXPECT_EQ(estimates, (std::vector<size_t>{2, 2, 0, 0}));
+  EXPECT_EQ(yieldTargets, (std::vector<std::pair<int, int>>{{-1, 0}, {3, 7}, {-1, 0}, {-1, 0}}));
+  QueryError_ClearError(&err);
+}
+
+TEST_F(DiskSchemaOpenTest, TagWildcardOpensOnlyMatchingDiskReaders) {
+  QueryError err = QueryError_Default();
+  IndexSpec *sp =
+      create("tag_wildcard_disk", {"folded", "TAG", "exact", "TAG", "CASESENSITIVE"}, &err);
+  ASSERT_NE(sp, nullptr) << QueryError_GetUserError(&err);
+  const char *folded[] = {"hello"};
+  const char *exact[] = {"a*b?end", "axbyend", "azend"};
+  TagIndex_Commit(TagIndex_Open(&sp->fields[0]), folded, 1, &sp->stats);
+  TagIndex_Commit(TagIndex_Open(&sp->fields[1]), exact, std::size(exact), &sp->stats);
+
+  Restore minPrefix{RSGlobalConfig.iteratorsConfigParams.minTermPrefix};
+  RSGlobalConfig.iteratorsConfigParams.minTermPrefix = 2;
+  api.index.createQueryView = [](RedisSearchDiskIndexSpec *index) {
+    return reinterpret_cast<RedisSearchDiskQueryView *>(index);
+  };
+  api.index.freeQueryView = [](RedisSearchDiskQueryView *) {};
+  static std::vector<std::string> opened;
+  api.index.newTagIterator = [](RedisSearchDiskIndexSpec *, const RSToken *tok, int, int,
+                                t_fieldIndex, double, size_t numDocs, RedisSearchDiskQueryView *,
+                                QueryError *) -> QueryIterator * {
+    EXPECT_EQ(numDocs, 1u);
+    opened.emplace_back(tok->str, tok->len);
+    return nullptr;
+  };
+
+  RedisSearchCtx sctx = SEARCH_CTX_STATIC(RSDummyContext, sp);
+  IndexSpec_LockRead(sp);
+  const int viewStatus = SearchCtx_OpenDiskQueryView(&sctx, &err);
+  IndexSpec_Unlock(sp);
+  ASSERT_EQ(viewStatus, REDISMODULE_OK) << QueryError_GetUserError(&err);
+
+  const std::pair<const char *, std::vector<std::string>> cases[] = {
+      {"@folded:{w'HE*'}", {"hello"}},
+      {"@folded:{w'H*'}", {}},
+      // RAM removes the escapes before interpreting wildcard metacharacters.
+      {R"(@exact:{w'a\*b\?*'})", {"a*b?end", "axbyend"}},
+  };
+  for (const auto &[query, expected] : cases) {
+    SCOPED_TRACE(query);
+    QASTCXX ast(sctx);
+    if (!ast.parse(query, 2)) {
+      ADD_FAILURE() << ast.getError();
+      continue;
+    }
+    opened.clear();
+    iteratorsConfig_init(&ast.config);
+    SearchOptionsCXX opts;
+    IndexSpec_LockRead(sp);
+    QueryIteratorTree *tree = QAST_Iterate(&ast, &opts, &sctx, 0, &err);
+    QueryIteratorTree_Free(tree);
+    IndexSpec_Unlock(sp);
+    EXPECT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+    EXPECT_EQ(opened, expected);
+    QueryError_ClearError(&err);
+  }
+  SearchCtx_CleanUp(&sctx);
+}
+
+TEST_F(DiskSchemaOpenTest, TagValsEnumeratesDiskDictionary) {
+  QueryError err = QueryError_Default();
+  IndexSpec *sp = create("tag_vals_disk", {"tags", "TAG", "INDEXEMPTY"}, &err);
+  ASSERT_NE(sp, nullptr) << QueryError_GetUserError(&err);
+  const char *values[] = {"hello", "", "hello"};
+  TagIndex_Commit(TagIndex_Open(&sp->fields[0]), values, 3, &sp->stats);
+
+  Restore stringHook{RedisModule_ReplyWithStringBuffer};
+  RedisModule_ReplyWithStringBuffer = [](RedisModuleCtx *ctx, const char *value, size_t len) {
+    RMCK_GetReplyLog(ctx).emplace_back(value, len);
+    return REDISMODULE_OK;
+  };
+
+  auto &reply = RMCK_GetReplyLog(RSDummyContext);
+  reply.clear();
+  RMCK::ArgvList args(RSDummyContext, "FT.TAGVALS", "tag_vals_disk", "tags");
+  EXPECT_EQ(TagValsCommand(RSDummyContext, args.data(), args.size()), REDISMODULE_OK);
+  EXPECT_EQ(reply, (std::vector<std::string>{"set:postponed", "", "hello", "setset:2"}));
+  reply.clear();
+}
+
+TEST_F(DiskSchemaOpenTest, IndexInfoReportsTagDictionaryMemory) {
+  api.docTable.getMaxDocId = [](RedisSearchDiskIndexSpec *) -> t_docId { return 0; };
+  api.metrics.getNumRecords = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.getInvertedIndexTotalBlocks = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.getInvertedIndexTotalMemory =
+      [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.collectIndexMetrics =
+      [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.collectInfoIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) {
+    return CachedIndexMetrics{};
+  };
+  api.metrics.getCfFieldMetrics = [](const RedisSearchDiskIndexSpec *, t_fieldIndex) {
+    return PerFieldCfDiskMetrics{};
+  };
+
+  QueryError err = QueryError_Default();
+  IndexSpec *withTags = create("info_with_tags", {"tag", "TAG"}, &err);
+  ASSERT_NE(withTags, nullptr) << QueryError_GetUserError(&err);
+  ASSERT_NE(withTags->diskSpec, nullptr);
+  IndexSpec *withoutTags = create("info_without_tags", {"price", "NUMERIC"}, &err);
+  ASSERT_NE(withoutTags, nullptr) << QueryError_GetUserError(&err);
+  ASSERT_NE(withoutTags->diskSpec, nullptr);
+
+  const char *values[] = {"blue", "green"};
+  TagIndex *tag = TagIndex_Open(&withTags->fields[0]);
+  ASSERT_NE(tag, nullptr);
+  TagIndex_Commit(tag, values, std::size(values), &withTags->stats);
+
+  Restore stringHook{RedisModule_ReplyWithSimpleString};
+  Restore doubleHook{RedisModule_ReplyWithDouble};
+  static bool isTagOverheadKey;
+  static std::optional<double> tagOverhead;
+  RedisModule_ReplyWithSimpleString = [](RedisModuleCtx *, const char *value) {
+    isTagOverheadKey = strcmp(value, "tag_overhead_sz_mb") == 0;
+    return REDISMODULE_OK;
+  };
+  RedisModule_ReplyWithDouble = [](RedisModuleCtx *, double value) {
+    if (isTagOverheadKey) {
+      tagOverhead = value;
+    }
+    return REDISMODULE_OK;
+  };
+
+  const auto readTagOverhead = [](const char *index) {
+    isTagOverheadKey = false;
+    tagOverhead.reset();
+    RMCK::ArgvList args(RSDummyContext, "FT.INFO", index);
+    EXPECT_EQ(IndexInfoCommand(RSDummyContext, args.data(), args.size()), REDISMODULE_OK);
+    return tagOverhead;
+  };
+  EXPECT_GT(readTagOverhead("info_with_tags").value_or(-1.0), 0.0);
+  EXPECT_EQ(readTagOverhead("info_without_tags"), 0.0);
+}
+
+// Every diagnostic carries its own value, so a reply that reads the wrong member or the wrong
+// group's struct fails.
+TEST_F(DiskSchemaOpenTest, IndexInfoReportsColumnFamilyDiagnostics) {
+  api.docTable.getMaxDocId = [](RedisSearchDiskIndexSpec *) -> t_docId { return 0; };
+  api.metrics.getNumRecords = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.getInvertedIndexTotalBlocks = [](RedisSearchDiskIndexSpec *) -> uint64_t {
+    return 0;
+  };
+  api.metrics.getInvertedIndexTotalMemory =
+      [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.collectIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t {
+    return 0;
+  };
+  api.metrics.getCfFieldMetrics = [](const RedisSearchDiskIndexSpec *, t_fieldIndex) {
+    return PerFieldCfDiskMetrics{};
+  };
+  api.metrics.collectInfoIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) {
+    CachedIndexMetrics metrics{};
+    metrics.text = {11, 12, 13, 14, 15, 16, 17, 18, 19};
+    metrics.tag = {21, 22, 23, 24, 25, 26, 27, 28, 29};
+    metrics.vector = {31, 32, 33, 34, 35, 36, 37};
+    metrics.missing = {41, 42, 43, 44, 45, 46, 47, 48, 49};
+    return metrics;
+  };
+
+  QueryError err = QueryError_Default();
+  ASSERT_NE(create("info_diagnostics", {"tag", "TAG"}, &err), nullptr)
+      << QueryError_GetUserError(&err);
+
+  Restore stringHook{RedisModule_ReplyWithSimpleString};
+  Restore integerHook{RedisModule_ReplyWithLongLong};
+  RedisModule_ReplyWithSimpleString = [](RedisModuleCtx *ctx, const char *value) {
+    RMCK_GetReplyLog(ctx).emplace_back(value);
+    return REDISMODULE_OK;
+  };
+  RedisModule_ReplyWithLongLong = [](RedisModuleCtx *ctx, long long value) {
+    RMCK_GetReplyLog(ctx).push_back(std::to_string(value));
+    return REDISMODULE_OK;
+  };
+
+  auto &reply = RMCK_GetReplyLog(RSDummyContext);
+  reply.clear();
+  RMCK::ArgvList args(RSDummyContext, "FT.INFO", "info_diagnostics");
+  ASSERT_EQ(IndexInfoCommand(RSDummyContext, args.data(), args.size()), REDISMODULE_OK);
+  const std::vector<std::string> expected = {"missing",
+                                             "map:postponed",
+                                             "memtable_bytes",
+                                             "41",
+                                             "storage_bytes",
+                                             "42",
+                                             "active_memtable_bytes",
+                                             "43",
+                                             "immutable_memtable_count",
+                                             "44",
+                                             "immutable_memtable_entry_count",
+                                             "45",
+                                             "flush_pending_column_family_count",
+                                             "46",
+                                             "live_version_count",
+                                             "47",
+                                             "compaction_cycles_total",
+                                             "48",
+                                             "compaction_duration_ms_total",
+                                             "49",
+                                             "setmap:9"};
+  EXPECT_NE(std::search(reply.begin(), reply.end(), expected.begin(), expected.end()), reply.end())
+      << ::testing::PrintToString(reply);
+  const std::vector<std::string> text = {"text",
+                                         "map:postponed",
+                                         "memtable_bytes",
+                                         "11",
+                                         "storage_bytes",
+                                         "12",
+                                         "active_memtable_bytes",
+                                         "13",
+                                         "immutable_memtable_count",
+                                         "14",
+                                         "immutable_memtable_entry_count",
+                                         "15",
+                                         "flush_pending_column_family_count",
+                                         "16",
+                                         "live_version_count",
+                                         "17",
+                                         "compaction_cycles_total",
+                                         "18",
+                                         "compaction_duration_ms_total",
+                                         "19",
+                                         "setmap:9"};
+  EXPECT_NE(std::search(reply.begin(), reply.end(), text.begin(), text.end()), reply.end())
+      << ::testing::PrintToString(reply);
+  const std::vector<std::string> tag = {"tag",
+                                        "map:postponed",
+                                        "memtable_bytes",
+                                        "21",
+                                        "storage_bytes",
+                                        "22",
+                                        "active_memtable_bytes",
+                                        "23",
+                                        "immutable_memtable_count",
+                                        "24",
+                                        "immutable_memtable_entry_count",
+                                        "25",
+                                        "flush_pending_column_family_count",
+                                        "26",
+                                        "live_version_count",
+                                        "27",
+                                        "compaction_cycles_total",
+                                        "28",
+                                        "compaction_duration_ms_total",
+                                        "29",
+                                        "setmap:9"};
+  EXPECT_NE(std::search(reply.begin(), reply.end(), tag.begin(), tag.end()), reply.end())
+      << ::testing::PrintToString(reply);
+  const std::vector<std::string> vector = {"vector",
+                                           "map:postponed",
+                                           "frontend_ram_bytes",
+                                           "0",
+                                           "backend_ram_bytes",
+                                           "0",
+                                           "management_ram_bytes",
+                                           "0",
+                                           "memtable_bytes",
+                                           "31",
+                                           "storage_bytes",
+                                           "32",
+                                           "active_memtable_bytes",
+                                           "33",
+                                           "immutable_memtable_count",
+                                           "34",
+                                           "immutable_memtable_entry_count",
+                                           "35",
+                                           "flush_pending_column_family_count",
+                                           "36",
+                                           "live_version_count",
+                                           "37",
+                                           "setmap:10"};
+  EXPECT_NE(std::search(reply.begin(), reply.end(), vector.begin(), vector.end()), reply.end())
+      << ::testing::PrintToString(reply);
+  reply.clear();
 }
 
 class DiskTagPersistenceTest : public DiskSchemaOpenTest {
@@ -694,7 +1309,9 @@ class DiskTagPersistenceTest : public DiskSchemaOpenTest {
 };
 
 TEST_F(DiskTagPersistenceTest, CountsSurviveLoadingAndStorageBinding) {
-  ASSERT_NE(saveSource(), nullptr);
+  auto *source = saveSource();
+  ASSERT_NE(source, nullptr);
+  const auto savedSpecId = source->specId;
   discardSource();
   load(INDEX_CURRENT_VERSION);
   ASSERT_NE(loaded, nullptr);
@@ -707,6 +1324,7 @@ TEST_F(DiskTagPersistenceTest, CountsSurviveLoadingAndStorageBinding) {
   EXPECT_EQ(reinterpret_cast<uintptr_t>(TrieMap_Find(idx->values, "", 0)), 1u);
   EXPECT_EQ(TagIndex_NUniqueValues(TagIndex_Open(&loaded->fields[1])), 0u);
   ASSERT_TRUE(IndexSpec_SSTRdbOpenAndApply(RSDummyContext, loaded));
+  EXPECT_EQ(specIdsAtOpen, (std::vector<uint64_t>{savedSpecId, savedSpecId}));
   EXPECT_EQ(TagIndex_Open(&loaded->fields[0]), idx);
   EXPECT_EQ(idx->diskSpec, loaded->diskSpec);
 }
@@ -719,7 +1337,7 @@ TEST_F(DiskTagPersistenceTest, UnboundCountDictionariesCanBeDiscarded) {
   EXPECT_EQ(loaded->diskSpec, nullptr);
 }
 
-TEST_F(DiskTagPersistenceTest, RestoredTagQueriesRequireExactValues) {
+TEST_F(DiskTagPersistenceTest, RestoredTagQueriesAcceptMultiTermValues) {
   ASSERT_NE(saveSource(), nullptr);
   discardSource();
   load(INDEX_CURRENT_VERSION);
@@ -731,10 +1349,8 @@ TEST_F(DiskTagPersistenceTest, RestoredTagQueriesRequireExactValues) {
   QASTCXX ast(sctx);
   for (const char *query :
        {"@first:{hel*}", "@first:{*llo}", "@first:{*ell*}", "@first:{w'hel*'}", "@first:>{a}"}) {
-    EXPECT_FALSE(ast.isValidQuery(query, static_cast<QASTValidationFlagsSet>(0))) << query;
-    EXPECT_NE(std::string(ast.getError()).find("queries are not supported on Flex indexes"),
-              std::string::npos)
-        << query;
+    EXPECT_TRUE(ast.isValidQuery(query, static_cast<QASTValidationFlagsSet>(0)))
+        << query << ": " << ast.getError();
   }
   EXPECT_TRUE(ast.isValidQuery("@first:{hello}", static_cast<QASTValidationFlagsSet>(0)));
   EXPECT_TRUE(ast.isValidQuery("@first:{hello|world}", static_cast<QASTValidationFlagsSet>(0)));
@@ -784,4 +1400,13 @@ TEST_F(DiskTagPersistenceTest, InvalidSecondDictionaryDiscardsLoadedCountValues)
   loaded = IndexSpec_RdbLoad(io, INDEX_CURRENT_VERSION, true, &err);
   EXPECT_EQ(loaded, nullptr);
   QueryError_ClearError(&err);
+}
+
+TEST(DiskMultiValueSupport, OnlySupportedFieldTypes) {
+  EXPECT_TRUE(SearchDisk_SupportsMultiValue(INDEXFLD_T_FULLTEXT));
+  EXPECT_TRUE(SearchDisk_SupportsMultiValue(INDEXFLD_T_TAG));
+  EXPECT_TRUE(SearchDisk_SupportsMultiValue(INDEXFLD_T_NUMERIC));
+  EXPECT_TRUE(SearchDisk_SupportsMultiValue(INDEXFLD_T_GEO));
+  EXPECT_TRUE(SearchDisk_SupportsMultiValue(INDEXFLD_T_VECTOR));
+  EXPECT_FALSE(SearchDisk_SupportsMultiValue(INDEXFLD_T_GEOMETRY));
 }

@@ -11,11 +11,9 @@
 //! [`Terminal`] holding the postings at the end of each path.
 //!
 //! [`NestedIndex::index_document`] indexes all the elements of one document at once. It checks
-//! every element, and every path together with
-//! [`CompoundIndex::check_paths`], before writing anything, so a document is indexed whole or not
-//! at all.
+//! every element before writing anything, so a document is indexed whole or not at all.
 //!
-//! The design is described in `docs/design/nested-compound-index.md`.
+//! The design is described in `docs/design/compound-index.md`.
 
 mod error;
 mod index;

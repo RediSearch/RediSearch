@@ -7,8 +7,6 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-use std::num::NonZeroUsize;
-
 use nested_index::{
     Element, FloatCompression, IndexParams, NestedIndex, TagLevel, TerminalKind, TerminalValue,
 };
@@ -25,13 +23,9 @@ pub fn tag_value(value: &str) -> TerminalValue<'_> {
 }
 
 /// Two tag levels, `color` then `size`, over a numeric `price` terminal.
-pub fn priced(max_sizes: Option<usize>) -> NestedIndex {
-    let size = match max_sizes {
-        Some(max) => TagLevel::with_max_cardinality(NonZeroUsize::new(max).unwrap()),
-        None => TagLevel::new(),
-    };
+pub fn priced() -> NestedIndex {
     NestedIndex::new(
-        vec![TagLevel::new(), size],
+        vec![TagLevel::new(), TagLevel::new()],
         TerminalKind::Numeric(FloatCompression::Off),
     )
     .unwrap()
