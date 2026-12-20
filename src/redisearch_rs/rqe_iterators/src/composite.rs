@@ -7,18 +7,348 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-//! Machinery shared by the `Box<Self>` [`resume`](crate::RQESuspendedIterator::resume)
-//! of composite iterators — the unions and the intersection — which transition
-//! a `Vec` of children in place and re-narrow an aggregate that borrows from
-//! them.
+//! Machinery shared by composite iterators — the unions and the intersection: the
+//! composition of the score-bound hooks, and the `Box<Self>`
+//! [`resume`](crate::RQESuspendedIterator::resume), which transitions a `Vec` of children in
+//! place and re-narrows an aggregate that borrows from them.
 
-use std::marker::PhantomData;
+use std::{marker::PhantomData, ops::ControlFlow};
 
 use index_result::{RSIndexResult, RawBorrowedAggregateResult};
 use ref_mode::Suspended;
 use rqe_core::{DocId, FieldMask};
 
-use crate::RQEIterator;
+use crate::{
+    RQEIterator, RQEIteratorError,
+    score_bound::{self, BlockBound, BoundComposition, MinCompetitiveScore},
+};
+
+/// Which of a composite's children match the documents a bound covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Matching {
+    /// Every child combined matches each of them: an intersection's children, or a union's
+    /// children on the document it stands on.
+    Every,
+    /// Some of them do, unknown which: a union's children ahead of where it stands.
+    Some,
+}
+
+/// How a [`BoundFold`] combines two bounds, chosen once so the operation and its starting value
+/// cannot disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fold {
+    Sum,
+    Min,
+    Max,
+}
+
+impl Fold {
+    /// The fold of no child: the operation's identity, given that bounds are never negative.
+    const fn identity(self) -> f64 {
+        match self {
+            Self::Sum | Self::Max => 0.0,
+            Self::Min => f64::INFINITY,
+        }
+    }
+
+    const fn apply(self, folded: f64, bound: f64) -> f64 {
+        match self {
+            Self::Sum => folded + bound,
+            Self::Min => folded.min(bound),
+            Self::Max => folded.max(bound),
+        }
+    }
+}
+
+/// A composite's bound, folded from its children's bounds as its [`BoundComposition`] combines
+/// them. Every composite bound goes through here, so an enclosing composite's window and a
+/// union's own pivot agree.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BoundFold {
+    composition: BoundComposition,
+    fold: Fold,
+    folded: f64,
+}
+
+impl BoundFold {
+    /// A fold of no child yet.
+    pub(crate) const fn new(composition: BoundComposition, matching: Matching) -> Self {
+        let fold = match (composition, matching) {
+            // Each matching child bounds the same document score.
+            (BoundComposition::DocumentScore, Matching::Every) => Fold::Min,
+            // The one child that matches may be the loosest.
+            (BoundComposition::DocumentScore, Matching::Some) => Fold::Max,
+            (BoundComposition::WeightedSum, Matching::Every | Matching::Some)
+            | (BoundComposition::Conservative, Matching::Every | Matching::Some) => Fold::Sum,
+        };
+        Self {
+            composition,
+            fold,
+            folded: fold.identity(),
+        }
+    }
+
+    /// Adds a child bounded by `bound`; `+∞` for one with no bound. A NaN bound counts as
+    /// none, so that `max` and `min` cannot discard it.
+    pub(crate) const fn add(&mut self, bound: f64) {
+        let bound = if bound.is_nan() { f64::INFINITY } else { bound };
+        self.folded = self.fold.apply(self.folded, bound);
+    }
+
+    /// The bound on a composite of weight `weight` over the children added. Scaling a `0` fold
+    /// by an infinite weight, or an infinite one by `0`, yields `+∞` rather than NaN: no caller
+    /// may hold a NaN bound, since the result processor asserts that a kept document's bound
+    /// reaches the threshold.
+    pub(crate) const fn bound(self, weight: f64) -> f64 {
+        let bound = match self.composition {
+            BoundComposition::WeightedSum => self.folded * weight,
+            BoundComposition::DocumentScore => self.folded,
+            BoundComposition::Conservative => self.folded * weight.max(1.0),
+        };
+        if bound.is_nan() { f64::INFINITY } else { bound }
+    }
+}
+
+/// [`RQEIterator::current_max_score`] of a composite of weight `weight` on a document every one
+/// of `children` stands on.
+pub(crate) fn combined_max_score<'index, 'c, I>(
+    children: impl IntoIterator<Item = &'c I>,
+    weight: f64,
+    composition: BoundComposition,
+) -> f64
+where
+    I: RQEIterator<'index> + 'c,
+{
+    let mut fold = BoundFold::new(composition, Matching::Every);
+    for child in children {
+        fold.add(child.current_max_score());
+    }
+    fold.bound(weight)
+}
+
+/// [`RQEIterator::current_block_bound`] of a composite of weight `weight` over the documents of
+/// its children's current blocks, which `matching` of `children` match: `None` unless there is
+/// a child and every one reports a block.
+pub(crate) fn combined_block_bound<'index, 'c, I>(
+    children: impl IntoIterator<Item = &'c I>,
+    weight: f64,
+    composition: BoundComposition,
+    matching: Matching,
+) -> Option<BlockBound>
+where
+    I: RQEIterator<'index> + 'c,
+{
+    let mut fold = BoundFold::new(composition, matching);
+    let mut last_doc_id = None;
+    for child in children {
+        let block = child.current_block_bound()?;
+        fold.add(block.max_score);
+        last_doc_id =
+            Some(last_doc_id.map_or(block.last_doc_id, |end: DocId| end.min(block.last_doc_id)));
+    }
+    last_doc_id.map(|last_doc_id| BlockBound {
+        last_doc_id,
+        max_score: fold.bound(weight),
+    })
+}
+
+/// A union whose children [`union_read_with_threshold`] inspects to choose its next position.
+pub(crate) trait PivotingUnion<'index>: RQEIterator<'index> {
+    /// The type of the union's children.
+    type Child: RQEIterator<'index>;
+
+    /// Every child that can still yield.
+    fn live_children<'a>(&'a self) -> impl Iterator<Item = &'a Self::Child>
+    where
+        Self::Child: 'a;
+
+    /// The weight that scales the union's score, applied by [`BoundFold::bound`].
+    fn score_weight(&self) -> f64;
+
+    /// How the union combines its children's bounds.
+    fn bound_composition(&self) -> BoundComposition;
+
+    /// Calls `visit` on every [live child](Self::live_children) in order of
+    /// [`last_doc_id`](RQEIterator::last_doc_id), ties in any order, until `visit` breaks.
+    ///
+    /// [`pivot_step`] usually breaks after a few children, so a union that keeps its children
+    /// ordered should override this to pay for the children visited rather than for all of them.
+    /// The default rescans the children once per distinct position visited.
+    fn visit_live_children_in_order(&mut self, visit: impl FnMut(&Self::Child) -> ControlFlow<()>) {
+        visit_in_order_by_rescan(|| self.live_children(), visit);
+    }
+}
+
+/// [`PivotingUnion::visit_live_children_in_order`] over the children `children` yields, found by
+/// rescanning them for the next smallest position.
+pub(crate) fn visit_in_order_by_rescan<'a, 'index, C, It>(
+    children: impl Fn() -> It,
+    mut visit: impl FnMut(&C) -> ControlFlow<()>,
+) where
+    C: RQEIterator<'index> + 'a,
+    It: Iterator<Item = &'a C>,
+{
+    let mut visited_through = None;
+    loop {
+        let unvisited = |child: &&C| visited_through.is_none_or(|v| child.last_doc_id() > v);
+        let Some(at) = children()
+            .filter(unvisited)
+            .map(|child| child.last_doc_id())
+            .min()
+        else {
+            return;
+        };
+        for child in children().filter(|child| child.last_doc_id() == at) {
+            if visit(child).is_break() {
+                return;
+            }
+        }
+        visited_through = Some(at);
+    }
+}
+
+/// Where a thresholded union read moves next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PivotStep {
+    /// The next document may be competitive: move with a plain [`read`](RQEIterator::read).
+    Read,
+    /// No document before the target can reach the threshold.
+    SkipTo(DocId),
+}
+
+/// Chooses where `union`, searching from `start`, moves next, Block-Max WAND style, from its
+/// children's block bounds alone.
+///
+/// A child can first match at its `from`: its position, or `start` when it stands earlier (a
+/// quick-exit union returns on the first child that matches, leaving the others behind or not
+/// yet positioned). A document `d` is matched only by children whose `from` is at most `d`, so
+/// its score is bounded by their block maxima, folded as the union's [`BoundComposition`] folds
+/// a bound on documents some of them match ([`BoundFold`]), as long as `d` lies inside every one
+/// of their blocks. A child's block bounds it from `from` only when the block reaches `from`;
+/// otherwise the child is unbounded.
+///
+/// The walk visits the children's `from`s in increasing order
+/// ([`PivotingUnion::visit_live_children_in_order`]), adding each child once, when its `from` is
+/// reached. The pivot is the first `from` at which the fold reaches the threshold: no document
+/// before it can. The fold only covers documents up to the earliest block end among the children
+/// added so far, and a `from` past it ends the walk: past that end the earlier children's next
+/// blocks are unknown, so the skip stops there.
+fn pivot_step<'index, U>(
+    union: &mut U,
+    start: DocId,
+    min_competitive_score: MinCompetitiveScore,
+) -> PivotStep
+where
+    U: PivotingUnion<'index>,
+{
+    let weight = union.score_weight();
+    let reaches =
+        |fold: BoundFold| !score_bound::can_drop(fold.bound(weight), min_competitive_score);
+    let pivot_at = |at: DocId| {
+        if at > start {
+            PivotStep::SkipTo(at)
+        } else {
+            PivotStep::Read
+        }
+    };
+    let mut fold = BoundFold::new(union.bound_composition(), Matching::Some);
+    let mut window_end = DocId::MAX;
+    // The `from` of the children added so far, all of which share it until the walk moves on.
+    let mut at = None;
+    let mut decided = None;
+    union.visit_live_children_in_order(|child| {
+        let from = child.last_doc_id().max(start);
+        // The pivot is only sound if no child that can match an earlier document comes later.
+        debug_assert!(
+            at.is_none_or(|previous| from >= previous),
+            "children visited out of position order: {from} after {at:?}",
+        );
+        if let Some(previous) = at
+            && from > previous
+        {
+            // Every child that can match `previous` is in, so the fold bounds it.
+            if reaches(fold) {
+                decided = Some(pivot_at(previous));
+                return ControlFlow::Break(());
+            }
+            if from > window_end {
+                return ControlFlow::Break(());
+            }
+        }
+        at = Some(from);
+        match child.current_block_bound() {
+            Some(block) if block.covers(from) => {
+                fold.add(block.max_score);
+                window_end = window_end.min(block.last_doc_id);
+            }
+            _ => fold.add(f64::INFINITY),
+        }
+        ControlFlow::Continue(())
+    });
+    if let Some(step) = decided {
+        return step;
+    }
+    // The walk ran out of children with the last `from` unchecked, or stopped at the window's end
+    // with it already checked, in which case the fold still cannot reach the threshold.
+    if let Some(last) = at
+        && reaches(fold)
+    {
+        return pivot_at(last);
+    }
+    // Nothing up to the window's end can reach the threshold. A window that never closed (no
+    // live child) or that closes at the last id leaves nothing to skip to, and a plain read then
+    // finds what follows.
+    window_end
+        .checked_add(1)
+        .map_or(PivotStep::Read, PivotStep::SkipTo)
+}
+
+/// [`RQEIterator::read_with_threshold`] of a union that yields in doc-id order, built on its own
+/// [`read`](RQEIterator::read) and [`skip_to`](RQEIterator::skip_to).
+///
+/// Before each move it chooses a pivot from its children's block bounds ([`pivot_step`]) and
+/// skips straight to it, so the children behind the pivot jump over documents that cannot reach
+/// the threshold without reading them. A document it lands on whose own bound cannot reach the
+/// threshold is dropped.
+pub(crate) fn union_read_with_threshold<'index, U>(
+    union: &mut U,
+    min_competitive_score: MinCompetitiveScore,
+) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError>
+where
+    U: PivotingUnion<'index>,
+{
+    loop {
+        if union.at_eof() {
+            return Ok(None);
+        }
+        let step = match union.last_doc_id().checked_add(1) {
+            None => PivotStep::Read,
+            Some(start) => pivot_step(union, start, min_competitive_score),
+        };
+        let found = match step {
+            PivotStep::SkipTo(target) => union.skip_to(target)?.is_some(),
+            PivotStep::Read => union.read()?.is_some(),
+        };
+        if !found {
+            return Ok(None);
+        }
+        if !score_bound::can_drop(union.current_max_score(), min_competitive_score) {
+            return Ok(union.current());
+        }
+    }
+}
+
+/// [`RQEIterator::reports_score_bounds`] of a composite that sums the scores of `children`: only
+/// when there is a child and every child reports bounds.
+pub(crate) fn all_report_score_bounds<'index, 'c, I>(
+    children: impl IntoIterator<Item = &'c I>,
+) -> bool
+where
+    I: RQEIterator<'index> + 'c,
+{
+    let mut children = children.into_iter().peekable();
+    children.peek().is_some() && children.all(|child| child.reports_score_bounds())
+}
 
 /// RAII guard owning a suspended composite's shell while its children buffer
 /// is part-resumed and part-suspended.
@@ -264,15 +594,15 @@ impl<Shell, Elem, Resumed> Drop for FreeSuspendedShell<Shell, Elem, Resumed> {
 /// surviving entry accounts for, and `field_mask` decides field filtering and
 /// field-weighted scoring.
 ///
-/// [`metrics`] are carried across untouched, because they are *not* a function of
-/// the children: [`RSIndexResult::push_borrowed`] **moves** a child's metrics
+/// [`yielded_values`] are carried across untouched, because they are *not* a function of
+/// the children: [`RSIndexResult::push_borrowed`] **moves** a child's yielded values
 /// into the composite when the aggregate is first built, leaving the child with
 /// none. There is nothing to re-accumulate, so resetting them would discard
 /// them for good — a KNN child's `__vector_score` vanishing from the reply. The
-/// cost of keeping them is that a metric contributed by a child that has since
-/// been dropped stays; the alternative loses the surviving children's metrics
+/// cost of keeping them is that a yielded value contributed by a child that has since
+/// been dropped stays; the alternative loses the surviving children's yielded values
 /// too, to remove it. Should a union then re-settle,
-/// [`restore_gathered_metrics`] decides which of them it goes on publishing.
+/// [`restore_gathered_yielded_values`] decides which of them it goes on publishing.
 ///
 /// `doc_id` is the document the rebuild is *for*: the input to the contributor
 /// test rather than an output of it.
@@ -302,8 +632,8 @@ impl<Shell, Elem, Resumed> Drop for FreeSuspendedShell<Shell, Elem, Resumed> {
 ///
 /// [`freq`]: index_result::RawIndexResult::freq
 /// [`field_mask`]: index_result::RawIndexResult::field_mask
-/// [`metrics`]: index_result::RawIndexResult::metrics
-/// [`restore_gathered_metrics`]: crate::union::restore_gathered_metrics
+/// [`yielded_values`]: index_result::RawIndexResult::yielded_values
+/// [`restore_gathered_yielded_values`]: crate::union::restore_gathered_yielded_values
 pub(crate) fn repush_borrowed_entries<'a, 'child, R, const QUICK_EXIT: bool>(
     aggregate: &mut RawBorrowedAggregateResult<'a, Suspended>,
     doc_id: DocId,
@@ -316,7 +646,7 @@ where
 {
     // Drops the records and the kind mask; `push_borrowed_ptr_from_ref` rebuilds
     // both, entry by entry. Deliberately not `reset_aggregate`, which would also
-    // take `doc_id` and the metrics, which cannot be put back. See
+    // take `doc_id` and the yielded values, which cannot be put back. See
     // `# What is recomputed` above.
     aggregate.reset();
     *freq = 0;

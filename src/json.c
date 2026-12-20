@@ -26,10 +26,10 @@
 #include "rlookup_ffi.h"
 #include "rmalloc.h"
 #include "search_ctx.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "util/arr/arr.h"
 #include "util/strconv.h"
-#include "nested_index_ffi.h"
+#include "compound_field_index_ffi.h"
 
 struct RedisModuleCtx;
 
@@ -137,7 +137,7 @@ int FieldSpec_CheckJsonType(FieldType fieldType, JSONType type, QueryError *stat
   case JSONType_Object:
     if (fieldType == INDEXFLD_T_GEOMETRY || fieldType == INDEXFLD_T_SPARSE_VECTOR) {
       // A GEOSHAPE field can be represented as GEOJSON "geoshape" object, and a SPARSEVECTOR
-      // field as an {"indices": [...], "values": [...]} object
+      // field as an {"indices": [...], "values": [...]} or {"<dim_id>": weight, ...} object
       rv = REDISMODULE_OK;
     } else {
       // The sparse wording only once the feature is enabled: with ENABLE_UNSTABLE_FEATURES off
@@ -685,6 +685,21 @@ int JSON_StoreVectorInDocField(FieldSpec *fs, RedisJSON arr, struct DocumentFiel
   }
 }
 
+/* Read a JSON number as a sparse vector weight. Finiteness is checked when the field is indexed,
+ * as for HASH. */
+static int JSON_ReadSparseWeight(RedisJSON value, float *weight) {
+  double d;
+  if (japi->getDouble(value, &d) != REDISMODULE_OK) {
+    long long ll;
+    if (japi->getInt(value, &ll) != REDISMODULE_OK) {
+      return REDISMODULE_ERR;
+    }
+    d = (double)ll;
+  }
+  *weight = (float)d;
+  return REDISMODULE_OK;
+}
+
 /* Read one of the two arrays of a sparse vector object into the `(u32, f32)` pairs of `blob`,
  * at `offset` (0 for the dimension ID, 4 for the weight) of each 8-byte pair. Allocates `*blob`
  * for `len` pairs on first use, and checks every array has the same length. */
@@ -724,17 +739,9 @@ static int JSON_ReadSparseVectorArray(RedisJSON arr, bool isIndices, char **blob
         memcpy(slot, &v, sizeof(v));  // the blob is little-endian, as is every supported target
       }
     } else {
-      double d;
-      if (japi->getDouble(*element, &d) != REDISMODULE_OK) {
-        long long ll;
-        if (japi->getInt(*element, &ll) != REDISMODULE_OK) {
-          rv = REDISMODULE_ERR;
-        } else {
-          d = (double)ll;
-        }
-      }
+      float f;
+      rv = JSON_ReadSparseWeight(*element, &f);
       if (rv == REDISMODULE_OK) {
-        float f = (float)d;
         memcpy(slot, &f, sizeof(f));
       }
     }
@@ -748,13 +755,10 @@ static int JSON_ReadSparseVectorArray(RedisJSON arr, bool isIndices, char **blob
   return rv;
 }
 
-/* Store a JSON sparse vector, `{"indices": [...], "values": [...]}`, in the HASH value encoding:
- * little-endian `(u32 dim_id, f32 weight)` pairs. The values themselves are checked when the
- * field is indexed, as for HASH. */
-static int JSON_StoreSparseVectorInDocField(RedisJSON obj, struct DocumentField *df,
-                                            QueryError *status) {
-  char *blob = NULL;
-  size_t numPairs = 0;
+/* Read the array form, `{"indices": [...], "values": [...]}`. Any other key is rejected, so an
+ * object is never half one form and half the other. */
+static int JSON_ReadSparseVectorIndicesValues(RedisJSON obj, char **blob, size_t *numPairs,
+                                              QueryError *status) {
   bool hasIndices = false, hasValues = false;
   int rv = REDISMODULE_OK;
 
@@ -766,10 +770,15 @@ static int JSON_StoreSparseVectorInDocField(RedisJSON obj, struct DocumentField 
     const char *key = RedisModule_StringPtrLen(keyName, &klen);
     if (STR_EQ(key, klen, "indices")) {
       hasIndices = true;
-      rv = JSON_ReadSparseVectorArray(*value_ptr, true, &blob, &numPairs, status);
+      rv = JSON_ReadSparseVectorArray(*value_ptr, true, blob, numPairs, status);
     } else if (STR_EQ(key, klen, "values")) {
       hasValues = true;
-      rv = JSON_ReadSparseVectorArray(*value_ptr, false, &blob, &numPairs, status);
+      rv = JSON_ReadSparseVectorArray(*value_ptr, false, blob, numPairs, status);
+    } else {
+      QueryError_SetError(
+          status, QUERY_ERROR_CODE_BAD_VAL,
+          "Sparse vector object with `indices` and `values` cannot have other keys");
+      rv = REDISMODULE_ERR;
     }
     RedisModule_FreeString(NULL, keyName);
   }
@@ -780,6 +789,119 @@ static int JSON_StoreSparseVectorInDocField(RedisJSON obj, struct DocumentField 
     QueryError_SetError(status, QUERY_ERROR_CODE_BAD_VAL,
                         "Sparse vector object must have `indices` and `values` arrays");
     rv = REDISMODULE_ERR;
+  }
+  return rv;
+}
+
+/* Parse a map key as a dimension ID. Only the canonical decimal form is accepted (no sign, no
+ * leading zero), so two distinct keys of an object can never name the same dimension. */
+static bool JSON_ParseSparseDimKey(const char *key, size_t len, uint32_t *id) {
+  if (len == 0 || (len > 1 && key[0] == '0')) {
+    return false;
+  }
+  uint64_t v = 0;
+  for (size_t i = 0; i < len; ++i) {
+    if (key[i] < '0' || key[i] > '9') {
+      return false;
+    }
+    v = v * 10 + (uint64_t)(key[i] - '0');
+    if (v > UINT32_MAX) {
+      return false;
+    }
+  }
+  *id = (uint32_t)v;
+  return true;
+}
+
+static int cmpSparsePairByDimId(const void *a, const void *b) {
+  uint32_t x, y;
+  memcpy(&x, a, sizeof(x));
+  memcpy(&y, b, sizeof(y));
+  return (x > y) - (x < y);
+}
+
+/* Read the map form, `{"331": 0.5, "14136": 0.7}`. Key order carries no meaning in a JSON
+ * object, so the pairs are sorted into the strictly increasing order the index requires.
+ *
+ * The shape is only known once a key is read, so this reader is tried first: at an `indices` or
+ * `values` key it stops, frees `*blob`, and sets `*isArraysShape` for the caller to read the
+ * object again as the arrays shape. A map is then walked once, and an arrays object stops at its
+ * first key. */
+static int JSON_ReadSparseVectorMap(RedisJSON obj, size_t numKeys, char **blob, size_t *numPairs,
+                                    bool *isArraysShape, QueryError *status) {
+  // At least one byte, so an empty map still has a buffer.
+  *blob = rm_calloc(1, numKeys * 8 + 1);
+  *isArraysShape = false;
+  size_t n = 0;
+  int rv = REDISMODULE_OK;
+
+  JSONKeyValuesIterator iter = japi->getKeyValues(obj);
+  RedisModuleString *keyName;
+  RedisJSONPtr value_ptr = japi->allocJson();
+  // `numKeys` is the object's own key count, so the bound never stops a read early; it keeps the
+  // buffer write in range without trusting that count and the iterator to agree.
+  while (rv == REDISMODULE_OK && !*isArraysShape && n < numKeys &&
+         japi->nextKeyValue(iter, &keyName, value_ptr) == REDISMODULE_OK) {
+    size_t klen;
+    const char *key = RedisModule_StringPtrLen(keyName, &klen);
+    uint32_t id;
+    float weight;
+    if (!JSON_ParseSparseDimKey(key, klen, &id)) {
+      if (STR_EQ(key, klen, "indices") || STR_EQ(key, klen, "values")) {
+        *isArraysShape = true;
+      } else {
+        rv = REDISMODULE_ERR;
+        // A map weight is never an array, so an array value suggests a misspelled arrays key.
+        const char *msg = japi->getType(*value_ptr) == JSONType_Array
+                              ? "Invalid sparse vector dimension id, or misspelled `indices` or "
+                                "`values` key"
+                              : "Invalid sparse vector dimension id";
+        QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, msg, ": `%.*s`", (int)klen,
+                                      key);
+      }
+    } else if (JSON_ReadSparseWeight(*value_ptr, &weight) != REDISMODULE_OK) {
+      rv = REDISMODULE_ERR;
+      QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "Invalid sparse vector value",
+                                    " for dimension id %u", id);
+    } else {
+      char *slot = *blob + n * 8;
+      memcpy(slot, &id, sizeof(id));  // the blob is little-endian, as is every supported target
+      memcpy(slot + 4, &weight, sizeof(weight));
+      ++n;
+    }
+    RedisModule_FreeString(NULL, keyName);
+  }
+  japi->freeJson(value_ptr);
+  japi->freeKeyValuesIter(iter);
+
+  if (rv == REDISMODULE_OK && *isArraysShape) {
+    // The arrays reader allocates its own buffer, and tells its first array by `*blob == NULL`.
+    rm_free(*blob);
+    *blob = NULL;
+  } else if (rv == REDISMODULE_OK) {
+    qsort(*blob, n, 8, cmpSparsePairByDimId);
+    *numPairs = n;
+  }
+  return rv;
+}
+
+/* Store a JSON sparse vector in the HASH value encoding: little-endian `(u32 dim_id, f32 weight)`
+ * pairs. An object with an `indices` or `values` key is the array form; any other object is the
+ * map form, whose keys must all be dimension IDs. The values themselves are checked when the field
+ * is indexed, as for HASH. */
+static int JSON_StoreSparseVectorInDocField(RedisJSON obj, struct DocumentField *df,
+                                            QueryError *status) {
+  size_t numKeys;
+  if (japi->getLen(obj, &numKeys) != REDISMODULE_OK) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_GENERIC, "Could not read sparse vector object");
+    return REDISMODULE_ERR;
+  }
+  char *blob = NULL;
+  size_t numPairs = 0;
+  bool isArraysShape;
+  int rv = JSON_ReadSparseVectorMap(obj, numKeys, &blob, &numPairs, &isArraysShape, status);
+  if (rv == REDISMODULE_OK && isArraysShape) {
+    rv = JSON_ReadSparseVectorIndicesValues(obj, &blob, &numPairs, status);
   }
   if (rv != REDISMODULE_OK) {
     rm_free(blob);
@@ -1129,6 +1251,8 @@ static RSValue* jsonIterToValueExpanded(RedisModuleCtx *ctx, JSONResultsIterator
 
 // Get the value from an iterator and free the iterator
 // Return REDISMODULE_OK, and set rsv to the value, if value exists
+// Return REDISMODULE_OK, and set rsv to NULL, if the first value is an empty
+// array, which has no element to compare by
 // Return REDISMODULE_ERR otherwise
 //
 // Multi value is supported with apiVersion >= APIVERSION_RETURN_MULTI_CMP_FIRST
@@ -1177,8 +1301,14 @@ int jsonIterToValue(RedisModuleCtx *ctx, JSONResultsIterator iter, unsigned int 
       RSValue *expand = jsonIterToValueExpanded(ctx, iter);
       *rsv = RSValue_NewTrio(val, otherval, expand);
       res = REDISMODULE_OK;
-    } else if (serialized) {
-      RedisModule_FreeString(ctx, serialized);
+    } else {
+      if (serialized) {
+        RedisModule_FreeString(ctx, serialized);
+      }
+      if (type == JSONType_Array) {
+        *rsv = NULL;
+        res = REDISMODULE_OK;
+      }
     }
 
     if (json_alloc) {
@@ -1192,7 +1322,7 @@ done:
 
 /* Normalize a TAG sub-field value as a top-level JSON TAG field does: one tag, lower-cased unless
  * CASESENSITIVE. Returns an `rm_malloc`ed string and sets `*len`. */
-static char *JSON_NormalizeNestedTag(const char *str, size_t *len, bool caseSensitive) {
+static char *JSON_NormalizeCompoundTag(const char *str, size_t *len, bool caseSensitive) {
   char *tag = rm_strndup(str, *len);
   if (!caseSensitive) {
     char *longer = unicode_tolower(tag, len);
@@ -1204,38 +1334,57 @@ static char *JSON_NormalizeNestedTag(const char *str, size_t *len, bool caseSens
   return tag;
 }
 
+/* Normalize the TAG value `str` of sub-field `sub` and push it to `rows`, as a routing value or,
+ * when `terminal` is set, as the terminal value. */
+static bool JSON_PushCompoundTag(const CompoundSubField *sub, const char *str, size_t len,
+                                 bool terminal, struct CompoundRows *rows, QueryError *status) {
+  if (memchr(str, '\0', len)) {
+    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "COMPOUND TAG sub-field",
+                                  " `%s` must not contain a NUL byte", sub->name);
+    return false;
+  }
+  char *tag = JSON_NormalizeCompoundTag(str, &len, sub->caseSensitive);
+  if (terminal) {
+    CompoundRows_FinishTag(rows, tag, len);
+  } else {
+    CompoundRows_PushTagKey(rows, tag, len);
+  }
+  rm_free(tag);
+  return true;
+}
+
 /* The outcome of reading one sub-field of one element. */
 typedef enum {
-  NestedValue_Ok,
+  CompoundValue_Ok,
   // No value, or JSON null: the element is skipped, as an element missing an attribute.
-  NestedValue_Missing,
-  NestedValue_Error,
-} NestedValueStatus;
+  CompoundValue_Missing,
+  CompoundValue_Error,
+} CompoundValueStatus;
 
-/* Read sub-field `sub` of `element`, and push it to `rows` as a key, or as the terminal value when
- * `terminal` is set. */
-static NestedValueStatus JSON_ReadNestedValue(RedisJSON element, const NestedSubField *sub,
-                                              bool terminal, struct NestedRows *rows,
-                                              QueryError *status) {
+/* Read sub-field `sub` of `element` from its path, and push it to `rows` as a routing value, or as
+ * the terminal value when `terminal` is set. */
+static CompoundValueStatus JSON_ReadCompoundValue(RedisJSON element, const CompoundSubField *sub,
+                                                  bool terminal, struct CompoundRows *rows,
+                                                  QueryError *status) {
   if (!sub->compiledPath) {
-    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "Invalid NESTED sub-field",
+    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "Invalid COMPOUND sub-field",
                                   " path for `%s`", sub->name);
-    return NestedValue_Error;
+    return CompoundValue_Error;
   }
   JSONResultsIterator iter = japi->getWithPath(element, sub->compiledPath);
   if (!iter) {
-    return NestedValue_Missing;
+    return CompoundValue_Missing;
   }
-  NestedValueStatus rv = NestedValue_Ok;
+  CompoundValueStatus rv = CompoundValue_Ok;
   size_t n = japi->len(iter);
   RedisJSON value = n == 1 ? japi->next(iter) : NULL;
   JSONType type = value ? japi->getType(value) : JSONType_Null;
   if (n > 1) {
-    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "NESTED sub-field",
+    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "COMPOUND sub-field",
                                   " `%s` has several values in one element", sub->name);
-    rv = NestedValue_Error;
+    rv = CompoundValue_Error;
   } else if (n == 0 || type == JSONType_Null) {
-    rv = NestedValue_Missing;
+    rv = CompoundValue_Missing;
   } else if (sub->type == INDEXFLD_T_TAG) {
     const char *str = NULL;
     size_t len = 0;
@@ -1248,21 +1397,12 @@ static NestedValueStatus JSON_ReadNestedValue(RedisJSON element, const NestedSub
       str = NULL;
     }
     if (!str) {
-      QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_JSON_TYPE_BAD, "NESTED TAG sub-field",
+      QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_JSON_TYPE_BAD,
+                                    "COMPOUND TAG sub-field",
                                     " `%s` must hold a string or a boolean", sub->name);
-      rv = NestedValue_Error;
-    } else if (memchr(str, '\0', len)) {
-      QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "NESTED TAG sub-field",
-                                    " `%s` must not contain a NUL byte", sub->name);
-      rv = NestedValue_Error;
-    } else {
-      char *tag = JSON_NormalizeNestedTag(str, &len, sub->caseSensitive);
-      if (terminal) {
-        NestedRows_FinishTag(rows, tag, len);
-      } else {
-        NestedRows_PushTagKey(rows, tag, len);
-      }
-      rm_free(tag);
+      rv = CompoundValue_Error;
+    } else if (!JSON_PushCompoundTag(sub, str, len, terminal, rows, status)) {
+      rv = CompoundValue_Error;
     }
   } else {
     double num;
@@ -1272,84 +1412,123 @@ static NestedValueStatus JSON_ReadNestedValue(RedisJSON element, const NestedSub
       num = (double)integer;
     } else {
       QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_JSON_TYPE_BAD,
-                                    "NESTED NUMERIC sub-field", " `%s` must hold a number",
+                                    "COMPOUND NUMERIC sub-field", " `%s` must hold a number",
                                     sub->name);
       japi->freeIter(iter);
-      return NestedValue_Error;
+      return CompoundValue_Error;
     }
-    if (sub->hasRange && !(num >= sub->rangeMin && num <= sub->rangeMax)) {
-      QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "NESTED NUMERIC sub-field",
-                                    " `%s` value is outside its RANGE", sub->name);
-      rv = NestedValue_Error;
-    } else {
-      // NUMERIC sub-fields are always last in INDEX, so a number is always the terminal value.
-      RS_ASSERT(terminal);
-      NestedRows_FinishNumeric(rows, num);
-    }
+    // A NUMERIC sub-field is always listed last, so a number is always the terminal value.
+    RS_ASSERT(terminal);
+    CompoundRows_FinishNumeric(rows, num);
   }
   japi->freeIter(iter);
   return rv;
 }
 
-/* Read one element: its sub-fields in INDEX order, the terminal last. */
-static int JSON_ReadNestedElement(RedisJSON element, const FieldSpec *fs, struct NestedRows *rows,
-                                  QueryError *status) {
-  // A null element is skipped, as a top-level JSON field ignores a null value.
-  if (japi->getType(element) == JSONType_Null) {
-    return REDISMODULE_OK;
-  }
-  if (japi->getType(element) != JSONType_Object) {
-    QueryError_SetError(status, QUERY_ERROR_CODE_JSON_TYPE_BAD,
-                        "NESTED field elements must be objects");
-    return REDISMODULE_ERR;
-  }
-  for (uint8_t i = 0; i < fs->nestedOpts.def->numLevels; i++) {
-    const NestedSubField *sub = &fs->nestedOpts.def->subFields[fs->nestedOpts.def->levels[i]];
-    bool terminal = i + 1 == fs->nestedOpts.def->numLevels;
-    switch (JSON_ReadNestedValue(element, sub, terminal, rows, status)) {
-      case NestedValue_Ok:
+/* Read one element's sub-fields in the order listed, the terminal last. `key` is the member name
+ * of an element of a keyed field, and NULL otherwise. */
+static int JSON_ReadCompoundSubFields(RedisJSON element, const char *key, size_t keyLen,
+                                      const FieldSpec *fs, struct CompoundRows *rows,
+                                      QueryError *status) {
+  const CompoundDef *def = fs->compoundOpts.def;
+  for (uint8_t i = 0; i < def->numSubFields; i++) {
+    const CompoundSubField *sub = &def->subFields[i];
+    bool terminal = i + 1 == def->numSubFields;
+    if (sub->source == CompoundSource_Key) {
+      RS_ASSERT(key);
+      if (!JSON_PushCompoundTag(sub, key, keyLen, terminal, rows, status)) {
+        return REDISMODULE_ERR;
+      }
+      continue;
+    }
+    switch (JSON_ReadCompoundValue(element, sub, terminal, rows, status)) {
+      case CompoundValue_Ok:
         break;
-      case NestedValue_Missing:
-        NestedRows_DiscardElement(rows);
+      case CompoundValue_Missing:
+        CompoundRows_DiscardElement(rows);
         return REDISMODULE_OK;
-      case NestedValue_Error:
+      case CompoundValue_Error:
         return REDISMODULE_ERR;
     }
   }
   return REDISMODULE_OK;
 }
 
-/* Read every element a NESTED field's path selects into `df->nestedRows`. Each result is an
- * element object, or an array of them. Elements missing a sub-field are skipped. */
-static int JSON_StoreNestedInDocField(JSONResultsIterator jsonIter, FieldSpec *fs,
-                                      struct DocumentField *df, QueryError *status) {
-  struct NestedRows *rows = NestedRows_New(fs->nestedOpts.def->numLevels);
+/* Read one element of a field without `KEY`: an object, or a null, which is skipped as a top-level
+ * JSON field ignores a null value. */
+static int JSON_ReadCompoundElement(RedisJSON element, const FieldSpec *fs,
+                                    struct CompoundRows *rows, QueryError *status) {
+  if (japi->getType(element) == JSONType_Null) {
+    return REDISMODULE_OK;
+  }
+  if (japi->getType(element) != JSONType_Object) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_JSON_TYPE_BAD,
+                        "COMPOUND field elements must be objects");
+    return REDISMODULE_ERR;
+  }
+  return JSON_ReadCompoundSubFields(element, NULL, 0, fs, rows, status);
+}
+
+/* Read the members of `obj`, each one an element of a field with a `KEY` sub-field. */
+static int JSON_ReadCompoundMembers(RedisJSON obj, const FieldSpec *fs, struct CompoundRows *rows,
+                                    QueryError *status) {
+  int rv = REDISMODULE_OK;
+  JSONKeyValuesIterator iter = japi->getKeyValues(obj);
+  RedisModuleString *keyName;
+  RedisJSONPtr member = japi->allocJson();
+  while (rv == REDISMODULE_OK && japi->nextKeyValue(iter, &keyName, member) == REDISMODULE_OK) {
+    size_t keyLen;
+    const char *key = RedisModule_StringPtrLen(keyName, &keyLen);
+    rv = JSON_ReadCompoundSubFields(*member, key, keyLen, fs, rows, status);
+    RedisModule_FreeString(NULL, keyName);
+  }
+  japi->freeJson(member);
+  japi->freeKeyValuesIter(iter);
+  return rv;
+}
+
+/* Read every element a COMPOUND field's path selects into `df->compoundRows`. Without `KEY`, each
+ * result is an element object, or an array of them; with `KEY`, each result is an object whose
+ * members are the elements. Elements missing a sub-field are skipped. */
+static int JSON_StoreCompoundInDocField(JSONResultsIterator jsonIter, FieldSpec *fs,
+                                        struct DocumentField *df, QueryError *status) {
+  const bool keyed = CompoundDef_IsKeyed(fs->compoundOpts.def);
+  struct CompoundRows *rows = CompoundRows_New(fs->compoundOpts.def->numSubFields);
   int rv = REDISMODULE_OK;
   RedisJSON result;
   RedisJSONPtr item = japi->allocJson();
   while (rv == REDISMODULE_OK && (result = japi->next(jsonIter))) {
-    if (japi->getType(result) == JSONType_Array) {
+    JSONType type = japi->getType(result);
+    if (keyed) {
+      if (type == JSONType_Object) {
+        rv = JSON_ReadCompoundMembers(result, fs, rows, status);
+      } else if (type != JSONType_Null) {
+        QueryError_SetError(status, QUERY_ERROR_CODE_JSON_TYPE_BAD,
+                            "COMPOUND field with a KEY sub-field must select objects");
+        rv = REDISMODULE_ERR;
+      }
+    } else if (type == JSONType_Array) {
       size_t len = 0;
       japi->getLen(result, &len);
       for (size_t i = 0; i < len && rv == REDISMODULE_OK; i++) {
         rv = japi->getAt(result, i, item) == REDISMODULE_OK
-                 ? JSON_ReadNestedElement(*item, fs, rows, status)
+                 ? JSON_ReadCompoundElement(*item, fs, rows, status)
                  : REDISMODULE_ERR;
       }
     } else {
-      rv = JSON_ReadNestedElement(result, fs, rows, status);
+      rv = JSON_ReadCompoundElement(result, fs, rows, status);
     }
   }
   japi->freeJson(item);
   if (rv != REDISMODULE_OK) {
     if (!QueryError_HasError(status)) {
-      QueryError_SetError(status, QUERY_ERROR_CODE_BAD_VAL, "Invalid NESTED field value");
+      QueryError_SetError(status, QUERY_ERROR_CODE_BAD_VAL, "Invalid COMPOUND field value");
     }
-    NestedRows_Free(rows);
+    CompoundRows_Free(rows);
     return REDISMODULE_ERR;
   }
-  df->nestedRows = rows;
-  df->unionType = FLD_VAR_T_NESTED;
+  df->compoundRows = rows;
+  df->unionType = FLD_VAR_T_COMPOUND_ROWS;
   return REDISMODULE_OK;
 }
 
@@ -1358,9 +1537,9 @@ int JSON_LoadDocumentField(JSONResultsIterator jsonIter, size_t len,
                               QueryError *status) {
   int rv = REDISMODULE_OK;
 
-  // NESTED fields reject disk mode at creation, so `rejectMultiValue` never applies to them.
-  if (fs->types == INDEXFLD_T_NESTED) {
-    return JSON_StoreNestedInDocField(jsonIter, fs, df, status);
+  // COMPOUND fields reject disk mode at creation, so `rejectMultiValue` never applies to them.
+  if (fs->types == INDEXFLD_T_COMPOUND) {
+    return JSON_StoreCompoundInDocField(jsonIter, fs, df, status);
   }
 
   if (rejectMultiValue && len > 1) {
@@ -1449,5 +1628,10 @@ bool JSONTest_AcceptsJSONArrayType(VecSimType target, JSONArrayType src) {
 void JSONTest_ConvertFromTypedBuffer(VecSimType target_type, JSONArrayType jtype,
                                      const void *src, size_t n, char *target) {
   VecSim_ConvertFromTypedBuffer(target_type, jtype, src, n, target);
+}
+
+int JSONTest_StoreSparseVectorInDocField(RedisJSON obj, struct DocumentField *df,
+                                         QueryError *status) {
+  return JSON_StoreSparseVectorInDocField(obj, df, status);
 }
 #endif // ENABLE_ASSERT

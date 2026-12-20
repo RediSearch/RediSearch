@@ -9,4 +9,5 @@
 
 mod hash;
 mod parse_geo;
+mod radius_filter;
 mod ranges;

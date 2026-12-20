@@ -24,10 +24,11 @@ extern "C" {
 #include "vector_index.h"
 #include "redis_index.h"
 #include "search_disk.h"
+#include "search_disk_api.h"
 extern RedisSearchDiskAPI *disk;
 }
 #include "iterators_ffi.h"
-#include "metrics_ffi.h"
+#include "yielded_values_ffi.h"
 #include "query_term_ffi.h"
 #include "sorting_vector_ffi.h"
 #include "util/arr.h"
@@ -47,7 +48,9 @@ extern RedisSearchDiskAPI *disk;
 #include <time.h>
 #include <float.h>
 #include <algorithm>
+#include <array>
 #include <iterator>  // std::size
+#include <functional>
 #include <vector>
 #include <cstdint>
 #include <random>
@@ -62,37 +65,6 @@ class IndexTest : public ::testing::Test {};
 static RSQueryTerm *makeTestQueryTerm() {
   RSToken tok = {.str = const_cast<char*>("term"), .len = 4, .flags = 0};
   return NewQueryTerm(&tok, 1);
-}
-
-static RSOffsetVector offsetsFromVVW(const VarintVectorWriter *vvw) {
-  RSOffsetVector ret = {0};
-  char *data = (char *) VVW_GetByteData(vvw);
-  uint32_t len = VVW_GetByteLength(vvw);
-  RSOffsetVector_SetData(&ret, data, len);
-  return ret;
-}
-
-TEST_F(IndexTest, testVarint) {
-  VarintVectorWriter *vw = NewVarintVectorWriter(8);
-  uint32_t expected[5] = {10, 1000, 1020, 10000, 10020};
-  for (int i = 0; i < 5; i++) {
-    VVW_Write(vw, expected[i]);
-  }
-
-  // VVW_Write(vw, 100);
-  VVW_Truncate(vw);
-
-  RSOffsetVector vec = offsetsFromVVW(vw);
-  RSOffsetIterator it = RSOffsetVector_Iterate(&vec, NULL);
-  int x = 0;
-  uint32_t n = 0;
-  while (RS_OFFSETVECTOR_EOF != (n = it.Next(it.ctx, NULL))) {
-    auto curexp = expected[x++];
-    ASSERT_EQ(curexp, n) << "Wrong number decoded";
-    // printf("%d %d\n", x, n);
-  }
-  it.Free(it.ctx);
-  VVW_Free(vw);
 }
 
 class IndexFlagsTest : public testing::TestWithParam<int> {};
@@ -662,7 +634,7 @@ TEST_F(IndexTest, testMetric_VectorRange) {
     ASSERT_EQ(h->docId, lowest_id + count);
     double exp_dist = VecSimIndex_GetDistanceFrom_Unsafe(index, h->docId, query_normalized);
     ASSERT_EQ(IndexResult_NumValue(h), exp_dist);
-    ASSERT_EQ(MetricsVec_AsSlice(&h->metrics).data[0].value, exp_dist);
+    ASSERT_EQ(YieldedValues_AsSlice(&h->yieldedValues).data[0].value, exp_dist);
     count++;
   }
   ASSERT_EQ(count, n_expected_res);
@@ -681,13 +653,13 @@ TEST_F(IndexTest, testMetric_VectorRange) {
   ASSERT_EQ(vecIt->lastDocId, lowest_id + 10);
   double exp_dist = VecSimIndex_GetDistanceFrom_Unsafe(index, vecIt->lastDocId, query_normalized);
   ASSERT_EQ(IndexResult_NumValue(vecIt->current), exp_dist);
-  ASSERT_EQ(MetricsVec_AsSlice(&vecIt->current->metrics).data[0].value, exp_dist);
+  ASSERT_EQ(YieldedValues_AsSlice(&vecIt->current->yieldedValues).data[0].value, exp_dist);
 
   ASSERT_EQ(vecIt->SkipTo(vecIt, n-1), ITERATOR_OK);
   ASSERT_EQ(vecIt->lastDocId, n-1);
   exp_dist = VecSimIndex_GetDistanceFrom_Unsafe(index, vecIt->lastDocId, query_normalized);
   ASSERT_EQ(IndexResult_NumValue(vecIt->current), exp_dist);
-  ASSERT_EQ(MetricsVec_AsSlice(&vecIt->current->metrics).data[0].value, exp_dist);
+  ASSERT_EQ(YieldedValues_AsSlice(&vecIt->current->yieldedValues).data[0].value, exp_dist);
 
   // Invalid SkipTo
   ASSERT_EQ(vecIt->SkipTo(vecIt, n+1), ITERATOR_EOF);
@@ -1409,7 +1381,7 @@ struct SpecCleanupGuard {
   }
 };
 
-// MOD-15148: disk HNSW validation accepts FLOAT16 alongside FLOAT32, and keeps
+// MOD-15148: disk HNSW validation accepts FLOAT16, FLOAT32 and FLOAT64, and keeps
 // rejecting every other element type. All schemas carry ON HASH SKIPINITIALSCAN
 // because Flex specs require the SkipInitialScan flag (src/spec.c).
 TEST_F(IndexTest, testDiskHnswAcceptsFloat16) {
@@ -1465,7 +1437,7 @@ TEST_F(IndexTest, testDiskHnswAcceptsFloat16) {
   }
 
   // Negative: every other element type is still rejected on disk.
-  const char *unsupportedTypes[] = {"FLOAT64", "BFLOAT16", "INT8", "UINT8"};
+  const char *unsupportedTypes[] = {"BFLOAT16", "INT8", "UINT8"};
   for (const char *vecType : unsupportedTypes) {
     QueryError err = QueryError_Default();
     const char *args[] = {
@@ -1503,6 +1475,209 @@ TEST_F(IndexTest, testDiskHnswAcceptsFloat16) {
         << "type " << vecType << " got: " << QueryError_GetUserError(&err);
     QueryError_ClearError(&err);
   }
+}
+
+class Float64AdmissionGuard {
+ public:
+  explicit Float64AdmissionGuard(bool enabled);
+  ~Float64AdmissionGuard();
+  Float64AdmissionGuard(const Float64AdmissionGuard &) = delete;
+  Float64AdmissionGuard &operator=(const Float64AdmissionGuard &) = delete;
+
+ private:
+  bool previousGate = RSGlobalConfig.diskFloat64Enabled;
+  bool previousSq8 = RSGlobalConfig.diskSq8Enabled;
+  bool previousSq4 = RSGlobalConfig.diskSq4Enabled;
+  decltype(RedisModule_GetContextFlags) previousFlags = RedisModule_GetContextFlags;
+  decltype(RedisModule_GetClientId) previousClientId = RedisModule_GetClientId;
+};
+
+Float64AdmissionGuard::Float64AdmissionGuard(bool enabled) {
+  RSGlobalConfig.diskFloat64Enabled = enabled;
+}
+
+Float64AdmissionGuard::~Float64AdmissionGuard() {
+  RSGlobalConfig.diskFloat64Enabled = previousGate;
+  RSGlobalConfig.diskSq8Enabled = previousSq8;
+  RSGlobalConfig.diskSq4Enabled = previousSq4;
+  RedisModule_GetContextFlags = previousFlags;
+  RedisModule_GetClientId = previousClientId;
+}
+
+static StrongRef parseDiskFloat64(RedisModuleCtx *ctx, QueryError *error,
+                                  const std::vector<const char *> &extra = {}) {
+  std::vector<const char *> args = {"ON",
+                                    "HASH",
+                                    "SKIPINITIALSCAN",
+                                    "SCHEMA",
+                                    "v",
+                                    "VECTOR",
+                                    "HNSW",
+                                    nullptr,
+                                    "TYPE",
+                                    "FLOAT64",
+                                    "DIM",
+                                    "4",
+                                    "DISTANCE_METRIC",
+                                    "L2",
+                                    "M",
+                                    "16",
+                                    "EF_CONSTRUCTION",
+                                    "200",
+                                    "EF_RUNTIME",
+                                    "10",
+                                    "RERANK",
+                                    "TRUE"};
+  args.insert(args.end(), extra.begin(), extra.end());
+  const std::string count = std::to_string(args.size() - 8);
+  args[7] = count.c_str();
+  return IndexSpec_ParseC(ctx, "idx_fp64_gate", args.data(), args.size(), error);
+}
+
+// Runs `parse` in every replication/AOF context with its admission gate off: replicas and AOF
+// replay must accept what the primary admitted, while client requests are rejected with
+// `expectedError`.
+static void ExpectAdmissionByContext(
+    const std::function<StrongRef(RedisModuleCtx *, QueryError *)> &parse,
+    const char *expectedError) {
+  static int contextFlags;
+  static unsigned long long clientId;
+  RedisModule_GetContextFlags = [](RedisModuleCtx *) { return contextFlags; };
+  struct AdmissionCase {
+    bool context;
+    int flags;
+    unsigned long long id;
+    bool clientApi;
+    bool allowed;
+  };
+  const std::vector<AdmissionCase> cases = {
+      {false, 0, 1, true, false},
+      {true, 0, 1, false, false},
+      {true, REDISMODULE_CTX_FLAGS_AOF, 1, true, false},
+      {true, REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_SLAVE, 1, true, false},
+      {true, REDISMODULE_CTX_FLAGS_ASYNC_LOADING, 1, true, false},
+      {true, REDISMODULE_CTX_FLAGS_REPLICATED, 1, false, true},
+      {true, 0, UINT64_MAX, true, true},
+  };
+  for (const auto &test : cases) {
+    SCOPED_TRACE(::testing::Message() << test.context << ", " << test.flags << ", " << test.id);
+    contextFlags = test.flags;
+    clientId = test.id;
+    RedisModule_GetClientId = test.clientApi ? +[](RedisModuleCtx *) { return clientId; } : nullptr;
+    QueryError error = QueryError_Default();
+    const StrongRef ref = parse(test.context ? RSDummyContext : nullptr, &error);
+    SpecCleanupGuard cleanup(ref);
+    EXPECT_EQ(StrongRef_Get(ref) != nullptr, test.allowed);
+    if (!test.allowed) {
+      ASSERT_TRUE(QueryError_HasError(&error));
+      EXPECT_STREQ(QueryError_GetUserError(&error), expectedError);
+    }
+    QueryError_ClearError(&error);
+  }
+}
+
+TEST_F(IndexTest, testDiskFloat64AdmissionContexts) {
+  SimulateInFlexGuard flexGuard;
+  Float64AdmissionGuard guard(false);
+  RSGlobalConfig.diskSq8Enabled = true;
+  ExpectAdmissionByContext(
+      [](RedisModuleCtx *ctx, QueryError *error) { return parseDiskFloat64(ctx, error); },
+      "SEARCH_QUERY_BAD Disk FLOAT64 is disabled; enable search-disk-float64-enabled "
+      "only after all receivers support it");
+}
+
+TEST_F(IndexTest, testDiskFloat64AdmissionRollsBackFields) {
+  SimulateInFlexGuard flexGuard;
+  Float64AdmissionGuard guard(false);
+  std::array base{"ON", "HASH", "SKIPINITIALSCAN", "SCHEMA", "original", "TEXT"};
+  QueryError error = QueryError_Default();
+  const StrongRef ref =
+      IndexSpec_ParseC(nullptr, "idx_fp64_rollback", base.data(), base.size(), &error);
+  SpecCleanupGuard cleanup(ref);
+  auto *spec = static_cast<IndexSpec *>(StrongRef_Get(ref));
+  ASSERT_NE(spec, nullptr);
+  const auto previousFlags = spec->flags;
+  std::array fields{"safe",
+                    "TEXT",
+                    "v",
+                    "VECTOR",
+                    "HNSW",
+                    "14",
+                    "TYPE",
+                    "FLOAT64",
+                    "DIM",
+                    "4",
+                    "DISTANCE_METRIC",
+                    "L2",
+                    "M",
+                    "16",
+                    "EF_CONSTRUCTION",
+                    "200",
+                    "EF_RUNTIME",
+                    "10",
+                    "RERANK",
+                    "TRUE"};
+  ArgsCursor cursor;
+  ArgsCursor_InitCString(&cursor, fields.data(), fields.size());
+  EXPECT_EQ(IndexSpec_AddFields(ref, spec, RSDummyContext, &cursor, &error), 0);
+  EXPECT_TRUE(QueryError_HasError(&error));
+  EXPECT_EQ(spec->numFields, 1);
+  EXPECT_EQ(spec->flags, previousFlags);
+  EXPECT_EQ(IndexSpec_GetFieldWithLength(spec, "safe", 4), nullptr);
+  EXPECT_EQ(IndexSpec_GetFieldWithLength(spec, "v", 1), nullptr);
+  QueryError_ClearError(&error);
+  RSGlobalConfig.diskFloat64Enabled = true;
+  ArgsCursor_InitCString(&cursor, fields.data(), fields.size());
+  ASSERT_EQ(IndexSpec_AddFields(ref, spec, RSDummyContext, &cursor, &error), 1);
+  EXPECT_EQ(spec->numFields, 3);
+}
+
+TEST_F(IndexTest, testDiskFloat64ReplayStillRejectsExplicitQuantization) {
+  SimulateInFlexGuard flexGuard;
+  Float64AdmissionGuard guard(false);
+  for (bool aof : {false, true}) {
+    RedisModule_GetContextFlags =
+        aof ? +[](RedisModuleCtx *) { return 0; }
+            : +[](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
+    RedisModule_GetClientId =
+        aof ? +[](RedisModuleCtx *) -> unsigned long long { return UINT64_MAX; }
+            : +[](RedisModuleCtx *) { return 1ULL; };
+    for (const auto &extra : {std::vector<const char *>{"COMPRESSION", "SQ8"},
+                              std::vector<const char *>{"TRAINING_THRESHOLD", "0"}}) {
+      QueryError error = QueryError_Default();
+      const StrongRef ref = parseDiskFloat64(RSDummyContext, &error, extra);
+      SpecCleanupGuard cleanup(ref);
+      EXPECT_EQ(StrongRef_Get(ref), nullptr);
+      ASSERT_TRUE(QueryError_HasError(&error));
+      EXPECT_EQ(strstr(QueryError_GetUserError(&error), "Disk FLOAT64 is disabled"), nullptr);
+      QueryError_ClearError(&error);
+    }
+  }
+}
+
+TEST_F(IndexTest, testDiskHnswAcceptsFloat64) {
+  SimulateInFlexGuard flexGuard;
+  Float64AdmissionGuard gate(true);
+  const size_t dim = 4;
+  QueryError err = QueryError_Default();
+  std::array args{"ON", "HASH", "SKIPINITIALSCAN", "SCHEMA", "v", "VECTOR", "HNSW", "14",
+                  "TYPE", "FLOAT64", "DIM", "4", "DISTANCE_METRIC", "L2", "M", "16",
+                  "EF_CONSTRUCTION", "200", "EF_RUNTIME", "10", "RERANK", "TRUE"};
+  const StrongRef ref = IndexSpec_ParseC(nullptr, "idx_fp64", args.data(), args.size(), &err);
+  SpecCleanupGuard cleanup(ref);
+  const auto *s = (const IndexSpec *)StrongRef_Get(ref);
+  ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+  ASSERT_TRUE(s);
+
+  const FieldSpec *f = IndexSpec_GetFieldWithLength(s, "v", 1);
+  ASSERT_TRUE(f != nullptr);
+  ASSERT_TRUE(FIELD_IS(f, INDEXFLD_T_VECTOR));
+  ASSERT_EQ(f->vectorOpts.vecSimParams.algo, VecSimAlgo_TIERED);
+  const VecSimParams *prim = f->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams;
+  ASSERT_TRUE(prim != nullptr);
+  ASSERT_EQ(prim->algo, VecSimAlgo_HNSWLIB);
+  ASSERT_EQ(prim->algoParams.hnswParams.type, VecSimType_FLOAT64);
+  ASSERT_EQ(f->vectorOpts.expBlobSize, dim * 8);
 }
 
 TEST_F(IndexTest, testDiskHnswForwardsOptionalSq8TrainingWithoutChangingSchema) {
@@ -1616,6 +1791,140 @@ TEST_F(IndexTest, testDiskHnswForwardsOptionalSq8TrainingWithoutChangingSchema) 
       disk = savedDisk;
     }
   }
+}
+
+namespace {
+// Parses an HNSW vector field with the disk-required parameters plus `extra`; RERANK is disk-only.
+StrongRef ParseSq4Field(const char *type, bool rerank, std::vector<const char *> extra,
+                        QueryError *err, RedisModuleCtx *ctx = nullptr) {
+  std::vector<const char *> args = {"ON", "HASH", "SKIPINITIALSCAN", "SCHEMA", "v", "VECTOR",
+                                    "HNSW", nullptr, "TYPE", type, "DIM", "4", "DISTANCE_METRIC",
+                                    "L2", "M", "16", "EF_CONSTRUCTION", "200", "EF_RUNTIME", "10"};
+  if (rerank) {
+    args.insert(args.end(), {"RERANK", "TRUE"});
+  }
+  args.insert(args.end(), extra.begin(), extra.end());
+  const std::string count = std::to_string(args.size() - 8);
+  args[7] = count.c_str();
+  return IndexSpec_ParseC(ctx, "idx_sq4", args.data(), args.size(), err);
+}
+}  // namespace
+
+TEST_F(IndexTest, testDiskHnswSq4AdmissionAndTrainingThreshold) {
+  SimulateInFlexGuard flexGuard;
+  struct RestoreSq4Gate {
+    bool previous = RSGlobalConfig.diskSq4Enabled;
+    ~RestoreSq4Gate() {
+      RSGlobalConfig.diskSq4Enabled = previous;
+    }
+  } restoreSq4Gate;
+
+  QueryError err = QueryError_Default();
+  RSGlobalConfig.diskSq4Enabled = false;
+  StrongRef ref = ParseSq4Field("FLOAT32", true, {"COMPRESSION", "SQ4"}, &err);
+  SpecCleanupGuard gatedCleanup(ref);
+  EXPECT_EQ(StrongRef_Get(ref), nullptr);
+  ASSERT_TRUE(QueryError_HasError(&err));
+  EXPECT_STREQ(QueryError_GetUserError(&err),
+               "SEARCH_QUERY_BAD Disk COMPRESSION SQ4 is disabled; enable search-disk-sq4-enabled "
+               "only after all nodes have upgraded");
+  QueryError_ClearError(&err);
+
+  RSGlobalConfig.diskSq4Enabled = true;
+  struct {
+    const char *threshold;
+    size_t expectedThreshold;
+  } cases[] = {{nullptr, HNSW_QUANT_DEFAULT_TRAINING_THRESHOLD}, {"0", 0}, {"32", 32}};
+  for (const auto &testCase : cases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "threshold=" << (testCase.threshold ? testCase.threshold : "omitted"));
+    std::vector<const char *> extra = {"COMPRESSION", "SQ4"};
+    if (testCase.threshold) {
+      extra.insert(extra.end(), {"TRAINING_THRESHOLD", testCase.threshold});
+    }
+    StrongRef sq4 = ParseSq4Field("FLOAT32", true, extra, &err);
+    SpecCleanupGuard cleanup(sq4);
+    ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+    auto *spec = static_cast<IndexSpec *>(StrongRef_Get(sq4));
+    ASSERT_NE(spec, nullptr);
+    auto *field = &spec->fields[0];
+    auto *primary = field->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams;
+    EXPECT_EQ(primary->algoParams.hnswParams.quantType, VecSimQuant_SQ4);
+    EXPECT_EQ(field->vectorOpts.vecSimParams.algoParams.tieredParams.specificParams
+                  .tieredHnswParams.QuantNormalizationSetSize,
+              testCase.expectedThreshold);
+
+    // The disk index receives the quantization type and the threshold unchanged.
+    static size_t forwardedThreshold;
+    static VecSimQuantType forwardedQuant;
+    forwardedThreshold = SIZE_MAX;
+    forwardedQuant = VecSimQuant_NONE;
+    RedisSearchDiskAPI api{};
+    api.vector.createVectorIndex = [](RedisModuleCtx *, RedisSearchDiskIndexSpec *,
+                                      const VecSimParamsDisk *params) -> void * {
+      const auto &tiered = params->indexParams->algoParams.tieredParams;
+      forwardedThreshold = tiered.specificParams.tieredHnswDiskParams.QuantNormalizationSetSize;
+      forwardedQuant = tiered.primaryIndexParams->algoParams.hnswParams.quantType;
+      return nullptr;
+    };
+    auto *savedDisk = disk;
+    disk = &api;
+    field->vectorOpts.diskCtx.storage = reinterpret_cast<RedisSearchDiskIndexSpec *>(field);
+    EXPECT_EQ(openVectorIndex(RSDummyContext, field, CREATE_INDEX), nullptr);
+    EXPECT_EQ(forwardedThreshold, testCase.expectedThreshold);
+    EXPECT_EQ(forwardedQuant, VecSimQuant_SQ4);
+    field->vectorOpts.diskCtx.storage = nullptr;
+    disk = savedDisk;
+  }
+
+  StrongRef fp16 = ParseSq4Field("FLOAT16", true, {"COMPRESSION", "SQ4"}, &err);
+  SpecCleanupGuard fp16Cleanup(fp16);
+  EXPECT_EQ(StrongRef_Get(fp16), nullptr);
+  ASSERT_TRUE(QueryError_HasError(&err));
+  EXPECT_STREQ(QueryError_GetUserError(&err),
+               "SEARCH_QUERY_BAD COMPRESSION SQ4 is only supported for FLOAT32 vector types");
+  QueryError_ClearError(&err);
+}
+
+
+// The SQ4 gate applies to new client requests only; replicas and AOF replay re-run the parser
+// for an index the primary already admitted.
+TEST_F(IndexTest, testDiskSq4AdmissionContexts) {
+  SimulateInFlexGuard flexGuard;
+  Float64AdmissionGuard guard(false);
+  RSGlobalConfig.diskSq4Enabled = false;
+  ExpectAdmissionByContext(
+      [](RedisModuleCtx *ctx, QueryError *error) {
+        return ParseSq4Field("FLOAT32", true, {"COMPRESSION", "SQ4"}, error, ctx);
+      },
+      "SEARCH_QUERY_BAD Disk COMPRESSION SQ4 is disabled; enable search-disk-sq4-enabled "
+      "only after all nodes have upgraded");
+}
+
+// A disk FLAT field is not tiered: the SQ4 gate must not read tiered parameters from it.
+TEST_F(IndexTest, testDiskSq4GateIgnoresFlatField) {
+  SimulateInFlexGuard flexGuard;
+  Float64AdmissionGuard guard(false);
+  RSGlobalConfig.diskSq4Enabled = false;
+  const char *args[] = {"ON",   "HASH", "SKIPINITIALSCAN", "SCHEMA", "v",
+                        "VECTOR", "FLAT", "6",              "TYPE",   "FLOAT32",
+                        "DIM",  "4",    "DISTANCE_METRIC", "L2"};
+  QueryError err = QueryError_Default();
+  StrongRef ref = IndexSpec_ParseC(nullptr, "idx_flat_sq4_gate", args, std::size(args), &err);
+  SpecCleanupGuard cleanup(ref);
+  ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+  EXPECT_NE(StrongRef_Get(ref), nullptr);
+}
+
+TEST_F(IndexTest, testRamHnswRejectsSq4Compression) {
+  QueryError err = QueryError_Default();
+  StrongRef ref = ParseSq4Field("FLOAT32", false, {"COMPRESSION", "SQ4"}, &err);
+  SpecCleanupGuard cleanup(ref);
+  EXPECT_EQ(StrongRef_Get(ref), nullptr);
+  ASSERT_TRUE(QueryError_HasError(&err));
+  EXPECT_STREQ(QueryError_GetUserError(&err),
+               "SEARCH_QUERY_BAD COMPRESSION SQ4 is only supported for disk-based vector indexes");
+  QueryError_ClearError(&err);
 }
 
 namespace {

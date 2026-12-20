@@ -44,6 +44,10 @@ const char *Obfuscate_Prefix(const char *prefix) {
   return "Prefix";
 }
 
+const char *Obfuscate_Key(const char *key) {
+  return "Key";
+}
+
 const char *Obfuscate_Text(const char* text) {
   return "Text";
 }

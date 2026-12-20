@@ -12,12 +12,13 @@
 #include "redismodule.h"
 #include "search_ctx.h"
 #include "redisearch.h"
-#include "tokenize.h"
 #include "concurrent_ctx.h"
-#include "byte_offsets.h"
 #include "rmutil/args.h"
 #include "json.h"
 #include "ttl_table.h"
+
+typedef struct RSTokenizer RSTokenizer;
+typedef struct VarintVectorWriter VarintVectorWriter;
 
 // Forward declaration of the C-side write-batch wrapper (defined in search_disk.h).
 // Forward-declared here to avoid pulling the entire disk-API surface into document.h.
@@ -41,11 +42,11 @@ extern "C" {
  * document has been prepared, acquire a new RSAddDocumentCtx() by calling
  * NewAddDocumentCtx().
  *
- * Once the new context has been received, call Document_AddToIndexes(). This
- * will start tokenizing the documents, and should be called in a separate
- * thread. This function will tokenize the document and send a reply back to
- * the client. You may free the RSAddDocumentCtx structure by calling
- * AddDocumentCtx_Free().
+ * Once the new context has been received, call AddDocumentCtx_Preprocess() to
+ * tokenize and parse the fields; it needs the GIL but not the spec lock. Then,
+ * holding the spec write lock, call
+ * AddDocumentCtx_Submit() to write the document into the index. You may free
+ * the RSAddDocumentCtx structure by calling AddDocumentCtx_Free().
  *
  * See document.c for the internals.
  */
@@ -60,8 +61,8 @@ typedef enum {
   FLD_VAR_T_BLOB_ARRAY = 0x20,
   FLD_VAR_T_GEOMETRY = 0x40,
   FLD_VAR_T_NULL = 0x80,
-  // A NESTED field's elements, read into `nestedRows`.
-  FLD_VAR_T_NESTED = 0x100,
+  // A COMPOUND field's elements, read into `compoundRows`.
+  FLD_VAR_T_COMPOUND_ROWS = 0x100,
 } FieldVarType;
 
 typedef struct DocumentField {
@@ -87,12 +88,13 @@ typedef struct DocumentField {
       char **multiVal;
       size_t arrayLen; // for multiVal TODO: use arr.h
     };
-    // Owned; see NestedRows_New.
-    struct NestedRows *nestedRows;
+    // Owned; see CompoundRows_New.
+    struct CompoundRows *compoundRows;
   };
   RSValue *multisv; // sortable value for multi value (pre-calculated during ingestion)
   FieldVarType unionType;
   FieldType indexAs;
+  t_fieldIndex schemaIndex;  // Position of this field in IndexSpec.fields.
 } DocumentField;
 
 typedef struct Document {
@@ -109,15 +111,6 @@ typedef struct Document {
   uint32_t flags;
   DocumentType type;
 } Document;
-
-/**
- * Document should decrement the reference count to the contained strings. Used
- * when the user does not want to retain his own reference to them. It effectively
- * "steals" a reference.
- *
- * This only applies to _values_; not keys. Used internally by the C API
- */
-#define DOCUMENT_F_OWNREFS 0x01
 
 /**
  * Indicates that the document owns a reference to the field contents,
@@ -213,11 +206,6 @@ void Document_Init(Document *doc, RedisModuleString *docKey, double score, RSLan
 void Document_MakeStringsOwner(Document *doc);
 
 /**
- * Make the document object steal references to the document's strings.
- */
-void Document_MakeRefOwner(Document *doc);
-
-/**
  * Clear the document of its fields. This does not free the document
  * or clear its name
  */
@@ -308,9 +296,6 @@ struct FieldIndexerData;
 // The context has had an error and should not be processed further
 #define ACTX_F_ERRORED 0x02
 
-// The content has indexable fields
-#define ACTX_F_INDEXABLES 0x08
-
 // The content has sortable fields
 #define ACTX_F_SORTABLES 0x10
 
@@ -334,12 +319,9 @@ typedef struct RSAddDocumentCtx {
 
   // Byte offsets for highlighting. If term offsets are stored, this contains
   // the field byte offset for each term.
-  RSByteOffsets *byteOffsets;
-  ByteOffsetWriter offsetsWriter;
+  struct RSByteOffsetsBuilder *byteOffsets;
+  VarintVectorWriter *offsetsWriter;
 
-  // Information about each field in the document. This is read from the spec
-  // and cached, so that we can look it up without holding the GIL
-  FieldSpec *fspecs;
   RSTokenizer *tokenizer;
 
   // New flags to assign to the document
@@ -359,6 +341,9 @@ typedef struct RSAddDocumentCtx {
   /** The doc-id this key mapped to before this update, or 0 if it was not
    *  indexed. */
   t_docId oldDocId;
+  /** Schema index of the field whose preprocessor failed, or `RS_INVALID_FIELD_INDEX`. Set by
+   *  `AddDocumentCtx_Preprocess`; `AddDocumentCtx_Submit` reports it under the write lock. */
+  t_fieldIndex preprocessFailedField;
   QueryError status;     // Error message is placed here if there is an error during processing
   uint32_t totalTokens;  // Number of tokens, used for offset vector
   uint32_t specFlags;    // Cached index flags
@@ -399,44 +384,42 @@ static inline ChangedFieldInd AddDocumentCtx_FieldChange(const RSAddDocumentCtx 
 bool AddDocumentCtx_ShouldRelabelField(const RSAddDocumentCtx *aCtx, t_fieldIndex f_idx);
 
 /**
- * Creates a new context used for adding documents. Once created, call
- * Document_AddToIndexes on it.
- *
- * - client is a blocked client which will be used as the context for this
- *   operation.
- * - sp is the index that this document will be added to
- * - base is the document to be indexed. The context will take ownership of the
- *   document's contents (but not the structure itself). Thus, you should not
- *   call Document_Free on the document after a successful return of this
- *   function.
- *
- * When done, call AddDocumentCtx_Free
+ * Create an indexing context for a document loaded from sp. Its fields must carry their
+ * schema indices in strictly increasing order and their corresponding schema types.
+ * Hold the Redis GIL through preprocessing and submission to keep the schema stable.
+ * Cleanup frees the document contents unless the caller sets ACTX_F_NOFREEDOC.
  */
-RSAddDocumentCtx *NewAddDocumentCtx(IndexSpec *sp, Document *base, QueryError *status);
+RSAddDocumentCtx *NewAddDocumentCtx(IndexSpec *sp, Document *doc);
 
 /**
- * At this point the context will take over from the caller, and handle sending
- * the replies and so on.
+ * Run each field's preprocessor: tokenize text into the forward index, split tags, parse
+ * numeric, geo and vector values, and fill the sorting vector.
+ *
+ * The caller must hold the GIL and must not hold the spec lock. The work writes to `aCtx`
+ * and its document, and reads the spec's schema, its stopword list and the global
+ * configuration. All of these change only under the GIL, so index readers on worker
+ * threads can run meanwhile. `NewAddDocumentCtx`, which precedes this call, also updates
+ * the spec's synonym-map copy and uses global pools that only the GIL protects. Neither
+ * function is safe to call without the GIL.
+ *
+ * A field that fails to preprocess leaves its error in `aCtx->status`;
+ * `AddDocumentCtx_Submit` records it on the spec. Always call `AddDocumentCtx_Submit` next.
  */
-void AddDocumentCtx_Submit(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx, uint32_t options);
+void AddDocumentCtx_Preprocess(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx, uint32_t options);
+
+/**
+ * Write a document preprocessed by `AddDocumentCtx_Preprocess` into the index, or, if its
+ * preprocessing failed, record the error and delete the document's old version. The caller
+ * holds the spec write lock. The context takes over from the caller and is finished here.
+ */
+void AddDocumentCtx_Submit(RSAddDocumentCtx *aCtx);
 
 /**
  * Indicate that processing is finished on the current document
  */
 void AddDocumentCtx_Finish(RSAddDocumentCtx *aCtx);
 /**
- * This function will tokenize the document and add the resultant tokens to
- * the relevant inverted indexes. This function should be called from a
- * worker thread (see ConcurrentSearch functions).
- *
- *
- * When this function completes, it will send the reply to the client and
- * unblock the client passed when the context was first created.
- */
-int Document_AddToIndexes(RSAddDocumentCtx *ctx, RedisSearchCtx *sctx);
-
-/**
- * Free the AddDocumentCtx. Should be done once AddToIndexes() completes; or
+ * Free the AddDocumentCtx. Should be done once AddDocumentCtx_Submit() completes; or
  * when the client is unblocked.
  */
 void AddDocumentCtx_Free(RSAddDocumentCtx *aCtx);

@@ -20,7 +20,7 @@ use rs_token::RSTokenRef;
 use search_disk::SearchDiskHandle;
 
 use crate::{
-    Config, Evaluated, OffsetRequirement, QueryEvalContext, QueryNodeRef, disk,
+    Config, Evaluated, OffsetRequirement, QueryEvalContext, QueryNodeRef, disk, effective_scorer,
     expansion_needs_offsets,
 };
 
@@ -110,7 +110,7 @@ fn open_term_reader<'index>(
         )
     };
 
-    Some(Evaluated::RustLeaf(Box::new(iter)))
+    Some(Evaluated::rust_leaf(iter))
 }
 
 /// Search-on-disk evaluation of a `QN_TOKEN` node.
@@ -154,6 +154,7 @@ fn eval_disk<'index>(
 
     let needs_offsets = expansion_needs_offsets(ctx, opts, config, offsets);
 
+    let scorer = effective_scorer(ctx, config);
     let iter = disk::new_term_iterator(
         ctx,
         disk,
@@ -162,6 +163,7 @@ fn eval_disk<'index>(
         weight,
         num_docs_in_term,
         needs_offsets,
+        scorer,
     )?;
 
     Some(Evaluated::RustLeaf(iter))

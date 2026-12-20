@@ -228,6 +228,16 @@ public:
     virtual bool preferAdHocSearch(size_t subsetSize, size_t k, bool initial_check) const = 0;
 
     /**
+     * @brief The index's answer to VecSimIndex_PreferAdHocSearchOverBatch, which documents the
+     * arguments. The default ignores nextBatchSize and found; an index whose batch cost depends
+     * on the batch size overrides it.
+     */
+    virtual bool preferAdHocSearchOverBatch(size_t subsetSize, size_t k, bool initial_check,
+                                            size_t /*nextBatchSize*/, size_t /*found*/) const {
+        return preferAdHocSearch(subsetSize, k, initial_check);
+    }
+
+    /**
      * @brief Set the latest search mode in the index data (for info/debugging).
      * @param mode The search mode.
      */
@@ -260,13 +270,14 @@ public:
     virtual VecSimAdhocBfCtx *newAdhocBfCtx(const void *queryBlob) const { return nullptr; }
 
     /**
-     * @brief Allow 3rd party timeout callback to be used for limiting runtime of a query.
+     * @brief Allow a 3rd party callback to stop a running query early, on a timeout or memory
+     * pressure. Searches that it stops return VecSim_QueryReply_Stopped.
      *
-     * @param callback timeoutCallbackFunction function. should get void* and return int.
+     * @param callback stopCallbackFunction function. should get void* and return int.
      */
-    static timeoutCallbackFunction timeoutCallback;
-    inline static void setTimeoutCallbackFunction(timeoutCallbackFunction callback) {
-        VecSimIndexInterface::timeoutCallback = callback;
+    static stopCallbackFunction stopCallback;
+    inline static void setStopCallbackFunction(stopCallbackFunction callback) {
+        VecSimIndexInterface::stopCallback = callback;
     }
 
     static logCallbackFunction logCallback;

@@ -6,7 +6,7 @@
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
 */
-#include "nested_index_ffi.h"
+#include "compound_field_index_ffi.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -103,11 +103,7 @@ void Document_MakeStringsOwner(Document *d) {
     // Already the owner
     return;
   }
-  RedisModuleString *oldDocKey = d->docKey;
-  d->docKey = RedisModule_CreateStringFromString(RSDummyContext, oldDocKey);
-  if (d->flags & DOCUMENT_F_OWNREFS) {
-    RedisModule_FreeString(RSDummyContext, oldDocKey);
-  }
+  d->docKey = RedisModule_CreateStringFromString(RSDummyContext, d->docKey);
 
   for (size_t ii = 0; ii < d->numFields; ++ii) {
     DocumentField *f = d->fields + ii;
@@ -115,11 +111,7 @@ void Document_MakeStringsOwner(Document *d) {
     f->docFieldName = HiddenString_Duplicate(f->docFieldName);
     HiddenString_Free(oldName, false);
     if (f->text && f->unionType == FLD_VAR_T_RMS) {
-      RedisModuleString *oldText = f->text;
-      f->text = RedisModule_CreateStringFromString(RSDummyContext, oldText);
-      if (d->flags & DOCUMENT_F_OWNREFS) {
-        RedisModule_FreeString(RSDummyContext, oldText);
-      }
+      f->text = RedisModule_CreateStringFromString(RSDummyContext, f->text);
     }
   }
   if (d->payload) {
@@ -128,12 +120,6 @@ void Document_MakeStringsOwner(Document *d) {
     d->payload = tmp;
   }
   d->flags |= DOCUMENT_F_OWNSTRINGS;
-  d->flags &= ~DOCUMENT_F_OWNREFS;
-}
-
-// TODO remove uncovered and clean DOCUMENT_F_OWNREFS from all code
-void Document_MakeRefOwner(Document *doc) {
-  doc->flags |= DOCUMENT_F_OWNREFS;
 }
 
 static inline timespec timespecFromMilliseconds(int64_t totalMilliseconds) {
@@ -223,7 +209,9 @@ int Document_LoadSchemaFieldHash(Document *doc, RedisSearchCtx *sctx, RedisModul
     }
 
     size_t oix = doc->numFields++;
+    doc->fields[oix].schemaIndex = field->index;
     doc->fields[oix].docFieldName = HiddenString_Duplicate(field->fieldName);
+    doc->fields[oix].indexAs = field->types;
     // on crdt the return value might be the underline value, we must copy it!!!
     doc->fields[oix].text = RedisModule_CreateStringFromString(sctx->redisCtx, v);
     doc->fields[oix].unionType = FLD_VAR_T_RMS;
@@ -313,6 +301,7 @@ int Document_LoadSchemaFieldJson(Document *doc, RedisSearchCtx *sctx, RedisModul
     }
 
     size_t oix = doc->numFields++;
+    doc->fields[oix].schemaIndex = field->index;
     doc->fields[oix].docFieldName = HiddenString_Duplicate(field->fieldName);
     // Set before loading, not left to preprocessing: if the load fails after storing a
     // multi-value array, `ClearOwnedField` only frees it when `indexAs` is set.
@@ -559,9 +548,9 @@ void ClearOwnedField(DocumentField *field) {
       rm_free(field->blobArr);
     field->blobArrLen = 0;
     break;
-    case FLD_VAR_T_NESTED:
-      NestedRows_Free(field->nestedRows);
-      field->nestedRows = NULL;
+    case FLD_VAR_T_COMPOUND_ROWS:
+      CompoundRows_Free(field->compoundRows);
+      field->compoundRows = NULL;
       break;
     case FLD_VAR_T_GEO:
     case FLD_VAR_T_NUM:
@@ -575,7 +564,7 @@ void Document_Clear(Document *d) {
   for (size_t ii = 0; ii < d->numFields; ++ii) {
     DocumentField *field = &d->fields[ii];
     HiddenString_Free(field->docFieldName, d->flags & DOCUMENT_F_OWNSTRINGS);
-    if (d->flags & (DOCUMENT_F_OWNSTRINGS | DOCUMENT_F_OWNREFS)) {
+    if (d->flags & DOCUMENT_F_OWNSTRINGS) {
       ClearOwnedField(field);
     }
   }
@@ -587,10 +576,8 @@ void Document_Clear(Document *d) {
 void Document_Free(Document *doc) {
   Document_Clear(doc);
   FieldExpirations_Free(&doc->fieldExpirations);
-  if (doc->flags & (DOCUMENT_F_OWNREFS | DOCUMENT_F_OWNSTRINGS)) {
-    RedisModule_FreeString(RSDummyContext, doc->docKey);
-  }
   if (doc->flags & DOCUMENT_F_OWNSTRINGS) {
+    RedisModule_FreeString(RSDummyContext, doc->docKey);
     if (doc->payload) {
       rm_free((void *)doc->payload);
     }
