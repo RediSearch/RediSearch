@@ -542,6 +542,15 @@ impl TagIndex<InMemoryMode> {
     pub fn find_value_mut(&mut self, tag: &[u8]) -> Option<&mut PostingList> {
         self.values.find_mut(dictionary_key(tag)).map(Box::as_mut)
     }
+
+    /// Whether `key` is registered in the [suffix index](TagSuffixIndex), as a full tag term
+    /// or as a suffix of one. `false` when suffix indexing is disabled.
+    #[cfg(feature = "unittest")]
+    pub fn suffix_contains(&self, key: &[u8]) -> bool {
+        self.suffix
+            .as_ref()
+            .is_some_and(|suffix| suffix.find(key).is_some())
+    }
 }
 
 pub(crate) fn expansion_deadline(timeout: Option<timespec>) -> Option<Instant> {
@@ -593,11 +602,6 @@ impl TrieLookup {
             owner: Some(owner),
             ..self
         }
-    }
-
-    /// The index this lookup resolves tags in.
-    pub(crate) const fn index_ptr(&self) -> NonNull<TagIndex<InMemoryMode>> {
-        self.index
     }
 }
 

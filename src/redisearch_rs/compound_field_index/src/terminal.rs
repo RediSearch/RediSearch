@@ -226,8 +226,8 @@ impl Terminal {
     }
 
     /// The postings, for writing. Outside this crate a terminal is only borrowed mutably within
-    /// [`NestedIndex::collect_terminal`](crate::NestedIndex::collect_terminal) and
-    /// [`NestedIndex::finish_collection`](crate::NestedIndex::finish_collection), which keep the
+    /// [`CompoundFieldIndex::collect_terminal`](crate::CompoundFieldIndex::collect_terminal) and
+    /// [`CompoundFieldIndex::finish_collection`](crate::CompoundFieldIndex::finish_collection), which keep the
     /// index's records counted.
     pub const fn postings_mut(&mut self) -> PostingsMut<'_> {
         match self.postings {

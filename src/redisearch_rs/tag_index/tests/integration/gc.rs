@@ -127,7 +127,10 @@ fn a_delta_is_applied_only_to_the_list_it_was_scanned_from() {
 #[test]
 fn a_posting_list_that_fails_to_decode_is_reported_with_its_span() {
     let mut index = red_and_blue(false);
-    let red = index.find_value_mut(b"red").expect("red is indexed");
+    let Some(inverted_index::opaque::InvertedIndex::DocIdsOnly(red)) = index.find_value_mut(b"red")
+    else {
+        panic!("red is indexed, varint-encoded");
+    };
     // A varint whose continuation bit promises a byte that is not there.
     inverted_index::test_utils::overwrite_block_buffer(red, 0, &[0x80]);
 

@@ -483,9 +483,11 @@ dependencies = [
  "redis_mock",
  "redisearch_rs",
  "rqe_core",
+ "rqe_iterators",
  "tag_index",
  "thiserror",
  "timeout",
+ "tracing",
  "workspace_hack",
 ]
 
@@ -1249,6 +1251,7 @@ version = "0.0.1"
 dependencies = [
  "build_utils",
  "c_trie",
+ "compound_field_index",
  "criterion",
  "deleted_docs",
  "dict",
@@ -1263,7 +1266,6 @@ dependencies = [
  "inverted_index",
  "lending-iterator",
  "libc",
- "nested_index",
  "nix",
  "nul_terminated_bytes",
  "numeric_range_tree",
@@ -3670,6 +3672,8 @@ dependencies = [
  "rqe_iterators",
  "rqe_iterators_test_utils",
  "rqe_wildcard",
+ "serde",
+ "serde_bytes",
  "string_utils",
  "tag_index",
  "thin_vec",

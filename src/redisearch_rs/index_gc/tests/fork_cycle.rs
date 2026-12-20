@@ -63,7 +63,7 @@ fn make_fork_gc() -> (Box<ForkPipe>, io::PipeReader, io::PipeWriter) {
 /// Encode the empty stream produced by each scanner in protocol order.
 fn empty_scanner_streams() -> Vec<u8> {
     let mut bytes = Vec::new();
-    // terms, numeric, tags, sparse vectors, nested, missing docs, existing docs.
+    // terms, numeric, tags, sparse vectors, compound, missing docs, existing docs.
     for _ in 0..7 {
         // One chunk, flagged last, holding MessagePack `nil`: the scanner's `None`.
         bytes.extend_from_slice(&(1usize | 1 << (usize::BITS - 1)).to_ne_bytes());

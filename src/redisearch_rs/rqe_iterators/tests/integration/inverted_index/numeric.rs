@@ -430,8 +430,7 @@ mod from_tree {
     use numeric_range_tree::NumericRangeTree;
     use rqe_core::DocId;
     use rqe_iterators::{
-        AliveToken, NumericIteratorVariant, RQEIterator, RQESuspendedIterator, RQEValidateStatus,
-        ResumeOutcome,
+        AliveToken, NumericIteratorVariant, RQEIterator, RQESuspendedIterator, ResumeOutcome,
     };
     use rqe_iterators_test_utils::{ContractChecker, MockContext};
 
@@ -694,82 +693,59 @@ mod from_tree {
         );
     }
 
-    #[test]
-    fn a_revoked_owner_aborts_without_reading_the_freed_tree() {
-        let tree_ptr: *mut NumericRangeTree =
-            Box::into_raw(Box::new(build_tree(&[(1, 1.0), (2, 2.0)])));
-        let owner = AliveToken::new();
-        let ctx = MockContext::new(0, 0);
-        let filter = NumericFilter {
-            field_index: 0,
-            min: f64::NEG_INFINITY,
-            max: f64::INFINITY,
-            min_inclusive: true,
-            max_inclusive: true,
-            ..Default::default()
-        };
+    /// Build a single iterator over the tree at `tree_ptr`, held by `owner` when set, read its
+    /// first document and suspend it.
+    ///
+    /// # Safety
+    ///
+    /// `tree_ptr` must stay valid until the returned iterator is dropped, or, with `owner` set,
+    /// until `owner` is revoked.
+    unsafe fn suspended_after_one_read<'a>(
+        tree_ptr: *mut NumericRangeTree,
+        owner: Option<AliveToken>,
+        ctx: &'a MockContext,
+        filter: &'a NumericFilter,
+    ) -> Box<<NumericIteratorVariant<'a> as RQEIterator<'a>>::Suspended> {
         let field_ctx = make_field_ctx();
-
-        // SAFETY: `ctx` outlives `iters`; the tree lives until `owner` is revoked; field is
-        // Index.
+        // SAFETY: forwarded from this function's contract; `ctx` outlives the iterator; the
+        // field is an index.
         let mut iters = unsafe {
             NumericIteratorVariant::from_tree_with_owner(
                 std::ptr::NonNull::new(tree_ptr).unwrap(),
-                Some(owner.clone()),
+                owner,
                 ctx.sctx(),
-                &filter,
+                filter,
                 &field_ctx,
+                None,
             )
         };
-        let mut it = ContractChecker::new(iters.remove(0));
+        assert_eq!(iters.len(), 1);
+        let mut it = Box::new(iters.remove(0));
         assert_eq!(it.read().expect("read failed").map(|r| r.doc_id), Some(1));
-
-        // The owner revokes the token and frees the tree, as dropping an emptied NESTED
-        // terminal does.
-        owner.revoke();
-        // SAFETY: the iterators hold raw pointers only, and are between calls.
-        drop(unsafe { Box::from_raw(tree_ptr) });
-        let status = it.revalidate(&*ctx.spec_read()).expect("revalidate failed");
-        assert_eq!(status, RQEValidateStatus::Aborted);
+        it.suspend()
     }
 
     #[test]
     fn a_revoked_owner_aborts_a_suspended_iterator_on_resume() {
-        use rqe_iterators::{RQEIteratorBoxed, RQESuspendedIterator, ResumeOutcome};
-
         let tree_ptr: *mut NumericRangeTree =
             Box::into_raw(Box::new(build_tree(&[(1, 1.0), (2, 2.0)])));
         let owner = AliveToken::new();
         let ctx = MockContext::new(0, 0);
+        // A resolved field index makes `from_tree` keep the tree for the resume.
         let filter = NumericFilter {
             field_index: 0,
-            min: f64::NEG_INFINITY,
-            max: f64::INFINITY,
-            min_inclusive: true,
-            max_inclusive: true,
-            ..Default::default()
+            ..passthrough_filter()
         };
-        let field_ctx = make_field_ctx();
-        // SAFETY: `ctx` outlives `iters`; the tree lives until `owner` is revoked; field is
-        // Index.
-        let mut iters = unsafe {
-            NumericIteratorVariant::from_tree_with_owner(
-                std::ptr::NonNull::new(tree_ptr).unwrap(),
-                Some(owner.clone()),
-                ctx.sctx(),
-                &filter,
-                &field_ctx,
-            )
-        };
-        let mut it = iters.remove(0);
-        assert_eq!(it.read().expect("read failed").map(|r| r.doc_id), Some(1));
-        let suspended = Box::new(it).suspend();
+        // SAFETY: the tree lives until `owner` is revoked.
+        let suspended =
+            unsafe { suspended_after_one_read(tree_ptr, Some(owner.clone()), &ctx, &filter) };
 
+        // The owner revokes the token and frees the tree, as dropping an emptied COMPOUND
+        // terminal does.
         owner.revoke();
         // SAFETY: the iterator is suspended and holds raw pointers only.
         drop(unsafe { Box::from_raw(tree_ptr) });
-        let guard = ctx.spec_read();
-        let outcome = suspended.resume(&guard).expect("resume failed");
+        let outcome = suspended.resume(&ctx.spec_read()).expect("resume failed");
         assert!(matches!(outcome, ResumeOutcome::Aborted));
     }
 
@@ -778,69 +754,43 @@ mod from_tree {
         let tree_ptr: *mut NumericRangeTree =
             Box::into_raw(Box::new(build_tree(&[(1, 1.0), (2, 2.0)])));
         let ctx = MockContext::new(0, 0);
+        // A resolved field index makes `from_tree` keep the tree for the resume.
         let filter = NumericFilter {
             field_index: 0,
-            min: f64::NEG_INFINITY,
-            max: f64::INFINITY,
-            min_inclusive: true,
-            max_inclusive: true,
-            ..Default::default()
+            ..passthrough_filter()
         };
-        let field_ctx = make_field_ctx();
-        // SAFETY: `tree_ptr` and `ctx` outlive `iters`; field is Index.
-        let mut iters = unsafe {
-            NumericIteratorVariant::from_tree(
-                std::ptr::NonNull::new(tree_ptr).unwrap(),
-                ctx.sctx(),
-                &filter,
-                &field_ctx,
-            )
-        };
-        let mut it = ContractChecker::new(iters.remove(0));
-        let _ = it.read().expect("initial read failed");
+        // SAFETY: `tree_ptr` outlives the iterator, freed below once the resume dropped it.
+        let suspended = unsafe { suspended_after_one_read(tree_ptr, None, &ctx, &filter) };
 
         // A tree with the same shape, hence the same revision, but another identity.
-        // SAFETY: the iterators hold raw pointers only, and are between calls.
+        // SAFETY: the iterator is suspended and holds raw pointers only.
         unsafe { *tree_ptr = build_tree(&[(1, 1.0), (2, 2.0)]) };
-        let status = it.revalidate(&*ctx.spec_read()).expect("revalidate failed");
-        assert_eq!(status, RQEValidateStatus::Aborted);
-        drop(it);
-        drop(iters);
-        // SAFETY: `tree_ptr` was created by `Box::into_raw` above, and no iterator is left.
+        let outcome = suspended.resume(&ctx.spec_read()).expect("resume failed");
+        assert!(matches!(outcome, ResumeOutcome::Aborted));
+        // SAFETY: `tree_ptr` came from `Box::into_raw` above, and no iterator is left.
         unsafe { drop(Box::from_raw(tree_ptr)) };
     }
 
     #[test]
-    fn a_live_owner_lets_revalidation_read_the_tree() {
-        let tree = build_tree(&[(1, 1.0), (2, 2.0)]);
-        let tree_ptr: *mut NumericRangeTree = Box::into_raw(Box::new(tree));
+    fn a_live_owner_lets_the_resume_read_the_tree() {
+        let tree_ptr: *mut NumericRangeTree =
+            Box::into_raw(Box::new(build_tree(&[(1, 1.0), (2, 2.0)])));
         let ctx = MockContext::new(0, 0);
+        // A resolved field index makes `from_tree` keep the tree for the resume.
         let filter = NumericFilter {
             field_index: 0,
-            min: f64::NEG_INFINITY,
-            max: f64::INFINITY,
-            min_inclusive: true,
-            max_inclusive: true,
-            ..Default::default()
+            ..passthrough_filter()
         };
-        let field_ctx = make_field_ctx();
-        // SAFETY: `tree_ptr` and `ctx` outlive `iters`; field is Index.
-        let mut iters = unsafe {
-            NumericIteratorVariant::from_tree_with_owner(
-                std::ptr::NonNull::new(tree_ptr).unwrap(),
-                Some(AliveToken::new()),
-                ctx.sctx(),
-                &filter,
-                &field_ctx,
-            )
-        };
-        let mut it = ContractChecker::new(iters.remove(0));
-        assert_eq!(it.read().expect("read failed").map(|r| r.doc_id), Some(1));
-        let status = it.revalidate(&*ctx.spec_read()).expect("revalidate failed");
-        assert_eq!(status, RQEValidateStatus::Ok);
-        drop(it);
-        drop(iters);
-        // SAFETY: `tree_ptr` was created by `Box::into_raw` above, and no iterator is left.
+        // SAFETY: `tree_ptr` outlives the iterator, freed below once it is dropped.
+        let suspended =
+            unsafe { suspended_after_one_read(tree_ptr, Some(AliveToken::new()), &ctx, &filter) };
+        match suspended.resume(&ctx.spec_read()).expect("resume failed") {
+            ResumeOutcome::Ok(mut it) => {
+                assert_eq!(it.read().expect("read failed").map(|r| r.doc_id), Some(2));
+            }
+            _ => panic!("a live owner keeps the iterator"),
+        }
+        // SAFETY: `tree_ptr` came from `Box::into_raw` above, and no iterator is left.
         unsafe { drop(Box::from_raw(tree_ptr)) };
     }
 }

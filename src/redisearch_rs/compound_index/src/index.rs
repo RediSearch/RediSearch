@@ -7,11 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    num::NonZeroUsize,
-    ops::ControlFlow,
-};
+use std::ops::ControlFlow;
 
 use lending_iterator::LendingIterator;
 use timeout::{TimeoutCheckResult, TimeoutChecker};

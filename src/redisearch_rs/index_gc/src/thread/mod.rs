@@ -54,17 +54,17 @@ use numeric_range_tree::NodeIndex;
 use crate::liveness::GoneIds;
 use crate::{
     GcApplyStats, GcError,
+    scanners::compound::{
+        CompoundTerminalDelta, CompoundTerminalSnapshot, TerminalCursor, TreeListing,
+        apply_compound_terminal_with, compound_field_has_collected, compound_field_indexes,
+        compound_fields_with_collected, compound_ranges_added_since, finish_compound_field,
+        next_compound_terminal, snapshot_compound_chunk,
+    },
     scanners::existing_docs::{
         ExistingDocsEntry, apply_existing_docs_with, snapshot_existing_docs,
     },
     scanners::missing_docs::{
         apply_missing_docs_with, missing_field_indexes, snapshot_missing_field,
-    },
-    scanners::nested::{
-        NestedTerminalDelta, NestedTerminalSnapshot, TerminalCursor, TreeListing,
-        apply_nested_terminal_with, finish_nested_field, nested_field_has_collected,
-        nested_field_indexes, nested_fields_with_collected, nested_ranges_added_since,
-        next_nested_terminal, snapshot_nested_chunk,
     },
     scanners::numeric::{
         NumericNodeSnapshot, ScannedNumericNode, apply_numeric_node_with, compact_tree,
@@ -501,7 +501,7 @@ impl<S: SpecLockAccess, G: GcStatsSink> Driver<'_, '_, S, G> {
         Ok(())
     }
 
-    /// Every terminal of every NESTED field. Under read holds, the posting lists that may hold
+    /// Every terminal of every COMPOUND field. Under read holds, the posting lists that may hold
     /// a deleted document are copied, numeric ranges whole and tag values' dirty blocks only, as
     /// the top-level scanners copy theirs; a hold's budget of [`KEYS_PER_HOLD`] counts the
     /// posting lists visited, and a terminal with more lists than that is walked across several
@@ -514,9 +514,9 @@ impl<S: SpecLockAccess, G: GcStatsSink> Driver<'_, '_, S, G> {
     /// deleted ones included, into nodes the walk never saw: the IDs those nodes span are
     /// retained, as for a NUMERIC field. So are the IDs of a posting list whose copy would not
     /// decode, and of a terminal whose last block was denied.
-    fn nested(&mut self, clean_numeric_empty_nodes: bool) -> Result<(), GcError> {
+    fn compound(&mut self, clean_numeric_empty_nodes: bool) -> Result<(), GcError> {
         // A field's terminals are found one at a time, under the hold that walks them.
-        let fields = self.read(nested_field_indexes)?;
+        let fields = self.read(compound_field_indexes)?;
         let live = self.deleted;
         let mut buffers = Buffers::new();
         for &field_index in &fields {
@@ -532,15 +532,15 @@ impl<S: SpecLockAccess, G: GcStatsSink> Driver<'_, '_, S, G> {
             let snapshot_chunk =
                 |guard: &IndexSpecReadGuard<'_>,
                  should_stop: StopCheck<'_>,
-                 found: &mut Vec<NestedTerminalSnapshot>| {
+                 found: &mut Vec<CompoundTerminalSnapshot>| {
                     loop {
                         if current.is_none() {
-                            current = next_nested_terminal(guard, field_index, after.as_deref());
+                            current = next_compound_terminal(guard, field_index, after.as_deref());
                         }
                         let Some(path) = &current else {
                             return false;
                         };
-                        let (snapshot, stopped) = snapshot_nested_chunk(
+                        let (snapshot, stopped) = snapshot_compound_chunk(
                             guard,
                             field_index,
                             path,
@@ -560,23 +560,24 @@ impl<S: SpecLockAccess, G: GcStatsSink> Driver<'_, '_, S, G> {
                             // Whether another hold has work: the terminal is not done, or another
                             // follows it.
                             return current.is_some()
-                                || next_nested_terminal(guard, field_index, after.as_deref())
+                                || next_compound_terminal(guard, field_index, after.as_deref())
                                     .is_some();
                         }
                     }
                 };
-            let scan_snapshot = |snapshot: NestedTerminalSnapshot| {
+            let scan_snapshot = |snapshot: CompoundTerminalSnapshot| {
                 let scanned = snapshot.scan(live);
                 uncollected.borrow_mut().extend(scanned.failed);
                 Ok(scanned.delta.map(|delta| (delta, None)))
             };
-            let apply_delta = |delta: NestedTerminalDelta, guard: &mut IndexSpecWriteGuard<'_>| {
-                let applied = apply_nested_terminal_with(guard, field_index, delta, Some(&live))?;
+            let apply_delta = |delta: CompoundTerminalDelta,
+                               guard: &mut IndexSpecWriteGuard<'_>| {
+                let applied = apply_compound_terminal_with(guard, field_index, delta, Some(&live))?;
                 uncollected.borrow_mut().extend(applied.uncollected);
                 Ok(applied.stats)
             };
             let had_work = self.run(
-                "nested",
+                "compound",
                 &mut buffers,
                 snapshot_chunk,
                 scan_snapshot,
@@ -591,7 +592,7 @@ impl<S: SpecLockAccess, G: GcStatsSink> Driver<'_, '_, S, G> {
                     chunk
                         .iter()
                         .flat_map(|(path, listing)| {
-                            nested_ranges_added_since(guard, field_index, path, listing)
+                            compound_ranges_added_since(guard, field_index, path, listing)
                         })
                         .collect::<Vec<_>>()
                 })?;
@@ -601,27 +602,27 @@ impl<S: SpecLockAccess, G: GcStatsSink> Driver<'_, '_, S, G> {
                 self.deleted.insert_gone_in(range, &mut self.retained);
             }
             // A cycle interrupted before its finish left terminals for this one.
-            if had_work || self.read(|guard| nested_field_has_collected(guard, field_index))? {
-                self.finish_nested(field_index, clean_numeric_empty_nodes)?;
+            if had_work || self.read(|guard| compound_field_has_collected(guard, field_index))? {
+                self.finish_compound(field_index, clean_numeric_empty_nodes)?;
             }
         }
         Ok(())
     }
 
-    /// Finish the collection of the NESTED field at `field_index`, under as many write holds of
-    /// [`TERMINALS_PER_FINISH`](crate::scanners::nested::TERMINALS_PER_FINISH) terminals as it
+    /// Finish the collection of the COMPOUND field at `field_index`, under as many write holds of
+    /// [`TERMINALS_PER_FINISH`](crate::scanners::compound::TERMINALS_PER_FINISH) terminals as it
     /// needs.
-    fn finish_nested(&mut self, field_index: FieldIndex, compact: bool) -> Result<(), GcError> {
+    fn finish_compound(&mut self, field_index: FieldIndex, compact: bool) -> Result<(), GcError> {
         loop {
             let mut more = false;
             self.write(|guard, stats| {
-                match finish_nested_field(guard, field_index, compact) {
+                match finish_compound_field(guard, field_index, compact) {
                     Ok((finished, left)) => {
                         stats.record(finished);
                         more = left;
                     }
                     Err(GcError::TargetGone(reason)) => {
-                        tracing::debug!(reason, "thread GC skipped finishing a nested field");
+                        tracing::debug!(reason, "thread GC skipped finishing a compound field");
                     }
                     Err(error) => return Err(error),
                 }
@@ -705,7 +706,7 @@ pub fn run_cycle(
         .read(spec, |guard| {
             (
                 guard.deleted_docs().map(DeletedDocs::snapshot),
-                nested_fields_with_collected(guard),
+                compound_fields_with_collected(guard),
             )
         })
         .map_err(|e| ("deleted docs", e))?;
@@ -729,8 +730,8 @@ pub fn run_cycle(
             };
             for field_index in unfinished {
                 driver
-                    .finish_nested(field_index, clean_numeric_empty_nodes)
-                    .map_err(|e| ("nested", e))?;
+                    .finish_compound(field_index, clean_numeric_empty_nodes)
+                    .map_err(|e| ("compound", e))?;
             }
             return Ok(driver.report);
         }
@@ -753,8 +754,8 @@ pub fn run_cycle(
     driver.tags().map_err(|e| ("tags", e))?;
     driver.sparse_vectors().map_err(|e| ("sparse vectors", e))?;
     driver
-        .nested(clean_numeric_empty_nodes)
-        .map_err(|e| ("nested", e))?;
+        .compound(clean_numeric_empty_nodes)
+        .map_err(|e| ("compound", e))?;
     driver.missing_docs().map_err(|e| ("missing docs", e))?;
     driver.existing_docs().map_err(|e| ("existing docs", e))?;
 

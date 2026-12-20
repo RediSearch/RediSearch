@@ -8,18 +8,18 @@
 */
 
 //! What a garbage collector does to an index: remove postings through
-//! [`NestedIndex::collect_terminal`], which counts the records removed, then
-//! drop the emptied terminals with [`NestedIndex::finish_collection`], which revokes each dropped
+//! [`CompoundFieldIndex::collect_terminal`], which counts the records removed, then
+//! drop the emptied terminals with [`CompoundFieldIndex::finish_collection`], which revokes each dropped
 //! terminal's token.
 
-use nested_index::{Element, NestedIndex, PostingsMut, PrunedTerminals, Terminal};
+use compound_field_index::{CompoundFieldIndex, Element, PostingsMut, PrunedTerminals, Terminal};
 use rqe_core::DocId;
 
 use crate::util::{PARAMS, elements, item, materials, priced, tag, tag_value};
 
 /// Remove every posting of a document `live` says is gone, through
-/// [`NestedIndex::collect_terminal`] as a collector does, and return how many were removed.
-fn collect(index: &mut NestedIndex, live: impl Fn(DocId) -> bool + Copy) -> usize {
+/// [`CompoundFieldIndex::collect_terminal`] as a collector does, and return how many were removed.
+fn collect(index: &mut CompoundFieldIndex, live: impl Fn(DocId) -> bool + Copy) -> usize {
     let mut paths: Vec<Vec<Vec<u8>>> = Vec::new();
     index
         .routing()
@@ -64,13 +64,13 @@ fn collect_postings(terminal: &mut Terminal, live: impl Fn(DocId) -> bool + Copy
 }
 
 /// Drop what [`collect`] emptied.
-fn finish(index: &mut NestedIndex) -> PrunedTerminals {
+fn finish(index: &mut CompoundFieldIndex) -> PrunedTerminals {
     index.finish_collection(usize::MAX, |_| {})
 }
 
 #[test]
 fn emptied_numeric_terminals_are_dropped_with_their_routing_nodes() {
-    let mut index = priced(None);
+    let mut index = priced();
     let docs = [
         [item("red", "m", 1.0)],
         [item("red", "l", 2.0)],
@@ -96,7 +96,7 @@ fn emptied_numeric_terminals_are_dropped_with_their_routing_nodes() {
 
 #[test]
 fn a_terminal_with_postings_left_is_kept() {
-    let mut index = priced(None);
+    let mut index = priced();
     index
         .index_document(1, &elements(&[item("red", "m", 1.0)]), PARAMS)
         .unwrap();
@@ -132,13 +132,13 @@ fn emptied_tag_terminals_are_dropped() {
 
 #[test]
 fn dropping_a_terminal_revokes_its_token_only() {
-    let mut index = priced(None);
+    let mut index = priced();
     for (doc_id, color) in [(1, "red"), (2, "blue")] {
         index
             .index_document(doc_id, &elements(&[item(color, "m", 1.0)]), PARAMS)
             .unwrap();
     }
-    let token = |index: &NestedIndex, color: &str| {
+    let token = |index: &CompoundFieldIndex, color: &str| {
         let terminal = index.routing().get(&[tag(color), tag("m")]);
         terminal.expect("the terminal exists").alive().clone()
     };
@@ -151,7 +151,7 @@ fn dropping_a_terminal_revokes_its_token_only() {
 
 #[test]
 fn a_dropped_terminal_gives_back_exactly_what_it_held() {
-    let mut index = priced(None);
+    let mut index = priced();
     for doc_id in 1..=3 {
         index
             .index_document(
@@ -178,7 +178,7 @@ fn a_dropped_terminal_gives_back_exactly_what_it_held() {
 
 #[test]
 fn a_collection_left_unfinished_is_finished_by_the_next() {
-    let mut index = priced(None);
+    let mut index = priced();
     index
         .index_document(1, &elements(&[item("red", "m", 1.0)]), PARAMS)
         .unwrap();
@@ -194,7 +194,7 @@ fn a_collection_left_unfinished_is_finished_by_the_next() {
 
 #[test]
 fn finishing_sees_every_terminal_reached_and_only_those() {
-    let mut index = priced(None);
+    let mut index = priced();
     for (doc_id, color) in [(1, "red"), (2, "blue")] {
         index
             .index_document(doc_id, &elements(&[item(color, "m", 1.0)]), PARAMS)
@@ -211,10 +211,13 @@ fn finishing_sees_every_terminal_reached_and_only_those() {
 #[test]
 fn a_terminal_whose_inner_ranges_hold_entries_is_kept_until_they_go() {
     // With ranges kept on inner nodes, a split leaves copies of the leaves' entries above them.
-    let params = nested_index::IndexParams { max_depth_range: 2 };
-    let mut index = priced(None);
+    let params = compound_field_index::IndexParams {
+        max_depth_range: 2,
+        tag_encoding: tag_index::DocIdEncoding::Varint,
+    };
+    let mut index = priced();
     let path = [b"red".to_vec(), b"m".to_vec()];
-    let has_inner_range = |index: &NestedIndex| {
+    let has_inner_range = |index: &CompoundFieldIndex| {
         let tree = index
             .routing()
             .terminal_at(&path)

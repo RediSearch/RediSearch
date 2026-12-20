@@ -17,18 +17,12 @@
 use std::io;
 use std::ops::RangeInclusive;
 
-use index_result::RSIndexResult;
-use inverted_index::{
-    DocId, DocLiveness, GcApplyInfo, GcScanDelta, GcSnapshotScope, InvertedIndex, RepairContext,
-    doc_ids_only::DocIdsOnly,
-};
+use inverted_index::{DocId, DocLiveness, GcApplyInfo, GcScanDelta, GcSnapshotScope};
 
 use serde::{Deserialize, Serialize};
 use trie_rs::iter::{RangeBoundary, RangeFilter};
 
-use crate::{InMemoryMode, TagIndex};
-
-const NO_REPAIR: Option<fn(&RSIndexResult<'_>, &RepairContext<'_>)> = None;
+use crate::{InMemoryMode, PostingList, TagIndex, dictionary_key};
 
 /// The GC work one tag value holds, from [`TagIndex::scan_gc`], serializable so a forking
 /// collector can send it from its child.
@@ -62,8 +56,8 @@ pub struct TagValueSnapshot {
     pub tag: Vec<u8>,
     /// The unique id of the posting list copied, which [`TagIndex::apply_gc`] checks.
     pub list_unique_id: u32,
-    /// The copy; see [`InvertedIndex::gc_snapshot`].
-    pub snapshot: InvertedIndex<DocIdsOnly>,
+    /// The copy; see [`InvertedIndex::gc_snapshot`](inverted_index::opaque::InvertedIndex::gc_snapshot).
+    pub snapshot: PostingList,
 }
 
 impl TagValueSnapshot {
@@ -74,10 +68,7 @@ impl TagValueSnapshot {
         live: impl DocLiveness,
     ) -> Result<Option<TagValueGcDelta>, (io::Error, Option<RangeInclusive<DocId>>)> {
         let span = self.snapshot.doc_id_range();
-        let delta = self
-            .snapshot
-            .scan_gc(live, NO_REPAIR)
-            .map_err(|error| (error, span))?;
+        let delta = self.snapshot.scan_gc(live).map_err(|error| (error, span))?;
         Ok(delta.map(|delta| TagValueGcDelta {
             tag: self.tag,
             list_unique_id: self.list_unique_id,
@@ -122,10 +113,10 @@ impl TagIndex<InMemoryMode> {
     /// A value whose scan fails is skipped and reported in [`TagGcScan::failed`].
     pub fn scan_gc(&self, live: impl DocLiveness + Copy) -> TagGcScan {
         let mut scan = TagGcScan::default();
-        let mut it = self.mode.values.iter();
+        let mut it = self.values.iter();
         for (tag, list) in &mut it {
             scan.values_visited += 1;
-            match list.scan_gc(live, NO_REPAIR) {
+            match list.scan_gc(live) {
                 Ok(Some(delta)) => scan.deltas.push(TagValueGcDelta {
                     tag,
                     list_unique_id: u32::from(list.unique_id()),
@@ -158,7 +149,7 @@ impl TagIndex<InMemoryMode> {
             max: None,
         };
         let mut walk = TagSnapshotWalk::default();
-        let mut values = self.mode.values.range_iter(filter).peekable();
+        let mut values = self.values.range_iter(filter).peekable();
         while let Some((tag, list)) = values.next() {
             walk.visited += 1;
             if let Some(snapshot) = list.gc_snapshot(live, GcSnapshotScope::DirtyBlocks) {
@@ -186,7 +177,7 @@ impl TagIndex<InMemoryMode> {
         tag: &[u8],
         live: &impl DocLiveness,
     ) -> Option<TagValueSnapshot> {
-        let list = self.mode.values.find(tag)?;
+        let list = self.values.find(dictionary_key(tag))?;
         let snapshot = list.gc_snapshot(live, GcSnapshotScope::DirtyBlocks)?;
         Some(TagValueSnapshot {
             tag: tag.to_vec(),
@@ -197,7 +188,7 @@ impl TagIndex<InMemoryMode> {
 
     /// The doc IDs each value's posting list spans.
     pub fn doc_id_ranges(&self) -> Vec<RangeInclusive<DocId>> {
-        let mut it = self.mode.values.iter();
+        let mut it = self.values.iter();
         (&mut it)
             .filter_map(|(_, list)| list.doc_id_range())
             .collect()
@@ -210,7 +201,7 @@ impl TagIndex<InMemoryMode> {
     /// applied.
     ///
     /// With `live`, a last block that grew since the scan is rescanned instead of denied; see
-    /// [`InvertedIndex::apply_gc_with`](inverted_index::InvertedIndex::apply_gc_with).
+    /// [`InvertedIndex::apply_gc_with`](inverted_index::opaque::InvertedIndex::apply_gc_with).
     ///
     /// An emptied value leaves the [suffix index](crate::TagSuffixIndex) too, as the C tag
     /// index's GC removes both.
@@ -221,7 +212,7 @@ impl TagIndex<InMemoryMode> {
         delta: GcScanDelta,
         live: Option<&dyn DocLiveness>,
     ) -> Option<TagGcOutcome> {
-        let list = self.mode.values.find_mut(tag)?;
+        let list = self.values.find_mut(dictionary_key(tag))?;
         if u32::from(list.unique_id()) != list_unique_id {
             return None;
         }
@@ -231,10 +222,7 @@ impl TagIndex<InMemoryMode> {
             blocks: list.number_of_blocks(),
         });
         if emptied.is_some() {
-            self.mode.values.remove(tag);
-            if let Some(suffix) = &mut self.suffix {
-                suffix.remove(tag);
-            }
+            self.remove_value(tag);
         }
         Some(TagGcOutcome {
             info,

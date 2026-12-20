@@ -298,7 +298,7 @@ This is the invariant every posting list in the codebase already relies on.
 
 - An update is a delete followed by an add, as today. Old entries become garbage under the old doc
   id.
-- GC: the scanner `index_gc/src/scanners/nested.rs` visits every terminal of every NESTED field
+- GC: the scanner `index_gc/src/scanners/compound.rs` visits every terminal of every COMPOUND field
   and reuses the NUMERIC routines (per node of the terminal's tree) and the TAG ones (per value
   of its tag index, `TagIndex::scan_gc` and `apply_gc`). A delta names its terminal by its
   **path** (its tag value on each routing level), so the applying
@@ -312,7 +312,7 @@ This is the invariant every posting list in the codebase already relies on.
     lists visited, and a terminal with more lists than that is walked across several holds,
     from the lists it held when its walk started. Deltas are applied in batches with the
     cycle's liveness source, so a last block that grew in between is rescanned. Each cycle takes
-    one more read hold than before, to list the NESTED fields, even on a spec without one.
+    one more read hold than before, to list the COMPOUND fields, even on a spec without one.
     Terminals are found one at a time, by seeking past the last one walked
     (`CompoundIndex::for_each_terminal_after`), and a tag terminal's walk resumes after the
     last value it visited, so no hold lists a whole field or terminal up front. A numeric
@@ -325,21 +325,21 @@ This is the invariant every posting list in the codebase already relies on.
     deleted ids the new nodes span for its next cycle, as for a NUMERIC field; the fork parent
     needs no care, as its next cycle finds them through the doc table. A posting list
     whose copy fails to decode keeps the ids it spans, as for the other scanners.
-  - Every terminal changed goes through `NestedIndex::collect_terminal`, which counts the
-    records it loses and lists it. `NestedIndex::finish_collection`, run after a field's deltas
+  - Every terminal changed goes through `CompoundFieldIndex::collect_terminal`, which counts the
+    records it loses and lists it. `CompoundFieldIndex::finish_collection`, run after a field's deltas
     under write holds of up to 64 terminals each, compacts the listed numeric terminals and
     drops the ones left without records (no range holds an entry, inner ranges included), with
     the routing nodes left without terminals, so a value no element uses any more doesn't leak
     a subtree. Only the terminals the collection reached are visited, and they stay listed until
     finished, so a cycle that fails before its finish leaves them to the next one, which
     finishes them even if nothing was deleted since.
-  - `TagIndex::apply_gc` removes an emptied value from the suffix trie too, as the C tag index's
-    GC does, though NESTED terminals have no suffix trie.
+  - `TagIndex::apply_gc` removes an emptied value through `TagIndex::remove_value`, which drops
+    it from the suffix trie too, though COMPOUND terminals have no suffix trie.
 - Freeing a terminal is safe for a query parked across a lock release because every iterator
   on a terminal holds a clone of that terminal's `AliveToken`, through `RangeSource::with_owner`
-  or `TrieLookup::with_owner`. The terminal revokes it before freeing its postings. On
-  revalidation the token is checked before the terminal is touched, and a revoked one aborts
-  the iterator, as a numeric tree's own reshape already does. Only the iterators of the dropped
+  or `TrieLookup::with_owner`. The terminal revokes it before freeing its postings. When
+  a suspended iterator resumes, the token is checked before the terminal is touched, and a
+  revoked one aborts the iterator, as a numeric tree's own reshape already does. Only the iterators of the dropped
   terminals abort: a parked cursor reads on from the terminals that remain, and loses only the
   results of terminals that no longer hold any. A numeric iterator also checks its tree's unique
   id, so a tree swapped in behind the same pointer aborts it too. As on a NUMERIC field, GC
@@ -677,8 +677,8 @@ There is no feature gate, so PRs 3 to 5 land together, with no release branch cu
      150 random groups against a brute-force evaluator on 60 random documents; Rust tests of the
      planner (with a property test) and of the evaluator.
    - Deferred: benchmarks; `terminals_visited` and `levels_fixed` in `FT.PROFILE`.
-5. **GC**: the NESTED scanner under both GC policies, deltas keyed by path, pruning the
-   terminals a collection reached with `NestedIndex::finish_collection` (through
+5. **GC**: the COMPOUND scanner under both GC policies, deltas keyed by path, pruning the
+   terminals a collection reached with `CompoundFieldIndex::finish_collection` (through
    `CompoundIndex::remove_terminal_if`), and the per-terminal token that aborts parked
    iterators of a dropped terminal.
    Tests: flow tests under the fork and thread policies comparing a collected index with one built
@@ -695,7 +695,7 @@ There is no feature gate, so PRs 3 to 5 land together, with no release branch cu
 |---|---|
 | An insert under a tag level does three trie lookups (find, insert, find). Add an entry-style API to `TrieMap`, or route an element with one trie walk per level | After the stack, where ingest cost is measured |
 | Float compression is fixed when a `CompoundFieldIndex` is created, from `TerminalKind`. A top-level NUMERIC field reads the global setting when its tree is first created. Decide whether COMPOUND follows the field rule (read the setting per new terminal) or the index rule (fix it at `FT.CREATE`) | Write side (3) |
-| Reading tag terminals is the first production use of the Rust `TagIndex` reader and iterator, `open_reader` and `TrieLookup`. Covered by the read side's tag-terminal flow tests; unit tests of a suspended tag terminal reader still to add | GC (5), with revalidation |
+| Reading tag terminals is the first production use of the Rust `TagIndex` reader and iterator, `open_reader` and `TrieLookup`. Covered by the read side's tag-terminal flow tests, and in GC (5) by unit tests of a suspended tag terminal reader whose index is freed | GC (5) |
 | A suspended query holds iterators on terminals, and GC can free a whole terminal while it is suspended, a use-after-free. Until GC (5) nothing frees a terminal before its field. Done in GC (5): each terminal's iterators hold its `AliveToken`, which the terminal revokes before it is freed, checked before an iterator touches its terminal again | GC (5) |
 | Whether to support a second numeric attribute (§2, "Numeric attributes: only the terminal"): an adaptive numeric routing level or a filter attribute | Driven by workloads with two numeric attributes |
 | Only postings are reported (in `inverted_sz_mb`); the routing layer's tries and the terminals' own overhead are not in `FT.INFO` or the index memory total yet | After the stack, with memory reporting |
