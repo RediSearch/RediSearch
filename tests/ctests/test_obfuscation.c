@@ -99,7 +99,7 @@ int testQueryNodeObfuscation() {
         "Null",
         "Missing",
         "SparseVector",
-        "Nested"
+        "Compound"
     };
     for (int i = QN_PHRASE; i < QN_MAX; ++i) {
         struct RSQueryNode node = {

@@ -108,7 +108,8 @@ def get_osnick(osinfo):
     ver = osinfo.get("VERSION_ID", "")
     if dist == "ubuntu":
         return codename or f"{dist}{ver}"
-    if dist in ["centos", "ol", "rocky"]:
+    # Major version only, so names stay stable across minor releases (RHEL reports e.g. 10.0).
+    if dist in ["centos", "ol", "rocky", "rhel"]:
         return f"{dist}{ver.split('.')[0]}"
     if dist == "alpine":
         return f"{dist}{ver}"
@@ -139,11 +140,6 @@ def map_version_artifact(osnick):
         "rocky9": "rhel9",
         "rocky10": "rhel10",
     }
-
-    # RHEL images report ID=rhel with a minor VERSION_ID (e.g. rhel10.0); keep the
-    # artifact name stable across minor updates.
-    if osnick.startswith("rhel") and "." in osnick:
-        return osnick.split(".", 1)[0]
 
     # Special mapping: any alpine3.x → alpine3
     if osnick.startswith("alpine3") or osnick.startswith("NotpineForGHA3"):

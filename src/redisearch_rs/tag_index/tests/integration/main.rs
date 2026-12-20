@@ -16,10 +16,12 @@ extern crate redisearch_rs;
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
 
 mod create;
+mod disk;
 mod expansion_timeout;
 mod filtered_iteration;
 mod gc;
 mod indexing;
+mod preprocess;
 mod reader;
 mod suffix_wildcard;
 mod tag;

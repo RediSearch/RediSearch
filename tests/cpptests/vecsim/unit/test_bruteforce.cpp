@@ -13,6 +13,7 @@
 #include "vecsim/algorithms/brute_force/brute_force.h"
 #include "vecsim/algorithms/brute_force/brute_force_single.h"
 #include "cpu_features_macros.h"
+#include <array>
 #include <cmath>
 
 template <typename index_type_t>
@@ -38,6 +39,123 @@ protected:
 // DataTypeSet, TEST_DATA_T and TEST_DIST_T are defined in unit_test_utils.h
 
 TYPED_TEST_SUITE(BruteForceTest, DataTypeSet);
+
+TYPED_TEST(BruteForceTest, append_stored_cosine_preserves_captured_bytes) {
+    constexpr size_t dim = 3;
+    BFParams params = {.dim = dim, .metric = VecSimMetric_Cosine, .blockSize = 1};
+    auto *index = this->CreateNewIndex(params);
+    auto *bf_index = this->CastToBF(index);
+    const std::array<TEST_DATA_T, dim> raw = {1, 1, 0};
+    VecSimIndex_AddVector(index, raw.data(), 10);
+    const size_t stored_size = bf_index->getStoredDataSize();
+    std::vector<char> stored(stored_size);
+    memcpy(stored.data(), bf_index->getDataByInternalId(0), stored_size);
+
+    ASSERT_TRUE(bf_index->appendStoredVector(stored.data(), 20));
+    ASSERT_EQ(bf_index->indexSize(), 2);
+    ASSERT_EQ(memcmp(bf_index->getDataByInternalId(0), stored.data(), stored_size), 0);
+    ASSERT_EQ(memcmp(bf_index->getDataByInternalId(1), stored.data(), stored_size), 0);
+    ASSERT_EQ(bf_index->getVectorLabel(1), 20);
+    const auto ids = bf_index->getElementIds(20);
+    ASSERT_EQ(ids.size(), 1);
+    ASSERT_EQ(ids[0], 1);
+
+    VecSimIndex_Free(index);
+}
+
+TYPED_TEST(BruteForceTest, append_stored_duplicate_rejects_without_mutation) {
+    constexpr size_t dim = 3;
+    BFParams params = {.dim = dim, .metric = VecSimMetric_Cosine, .blockSize = 1};
+    auto *index = this->CreateNewIndex(params);
+    auto *bf_index = this->CastToBF(index);
+    constexpr size_t vector_bytes = dim * sizeof(TEST_DATA_T);
+    const std::array<TEST_DATA_T, dim> stored = {0.25, 0.5, 0};
+    const std::array<TEST_DATA_T, dim> replacement = {2, 0, 0};
+    ASSERT_EQ(bf_index->getStoredDataSize(), vector_bytes);
+    ASSERT_TRUE(bf_index->appendStoredVector(stored.data(), 10));
+    ASSERT_EQ(memcmp(bf_index->getDataByInternalId(0), stored.data(), vector_bytes), 0);
+    const size_t capacity = bf_index->indexCapacity();
+
+    ASSERT_FALSE(bf_index->appendStoredVector(replacement.data(), 10));
+    ASSERT_EQ(bf_index->indexSize(), 1);
+    ASSERT_EQ(bf_index->indexCapacity(), capacity);
+    ASSERT_EQ(bf_index->indexLabelCount(), 1);
+    ASSERT_EQ(bf_index->getVectorLabel(0), 10);
+    const auto ids = bf_index->getElementIds(10);
+    ASSERT_EQ(ids.size(), 1);
+    ASSERT_EQ(ids[0], 0);
+    ASSERT_EQ(memcmp(bf_index->getDataByInternalId(0), stored.data(), vector_bytes), 0);
+
+    VecSimIndex_AddVector(index, replacement.data(), 10);
+    std::array<TEST_DATA_T, dim> normalized = {2, 0, 0};
+    VecSim_Normalize(normalized.data(), dim, TypeParam::get_index_type());
+    ASSERT_EQ(bf_index->indexSize(), 1);
+    ASSERT_EQ(memcmp(bf_index->getDataByInternalId(0), normalized.data(), vector_bytes), 0);
+    VecSimIndex_AddVector(index, replacement.data(), 20);
+    ASSERT_EQ(bf_index->indexSize(), 2);
+    ASSERT_EQ(memcmp(bf_index->getDataByInternalId(1), normalized.data(), vector_bytes), 0);
+    VecSimIndex_Free(index);
+}
+
+TYPED_TEST(BruteForceTest, append_stored_growth_and_delete_preserve_label_maps) {
+    constexpr size_t dim = 2;
+    BFParams params = {.dim = dim, .metric = VecSimMetric_L2, .blockSize = 2};
+    auto *index = this->CreateNewIndex(params);
+    auto *bf_index = this->CastToBF(index);
+    for (size_t i = 0; i < 5; ++i) {
+        const std::array<TEST_DATA_T, dim> stored = {TEST_DATA_T(i), TEST_DATA_T(i + 1)};
+        ASSERT_TRUE(bf_index->appendStoredVector(stored.data(), i + 10));
+    }
+
+    ASSERT_EQ(bf_index->indexSize(), 5);
+    ASSERT_EQ(bf_index->indexCapacity(), 6);
+    ASSERT_EQ(bf_index->getVectorsContainer()->size(), 5);
+    for (size_t i = 0; i < 5; ++i) {
+        ASSERT_EQ(bf_index->getVectorLabel(i), i + 10);
+        const auto ids = bf_index->getElementIds(i + 10);
+        ASSERT_EQ(ids.size(), 1);
+        ASSERT_EQ(ids[0], i);
+        ASSERT_EQ(bf_index->getDataByInternalId(i)[0], TEST_DATA_T(i));
+    }
+
+    ASSERT_EQ(bf_index->deleteVector(11), 1);
+    ASSERT_TRUE(bf_index->getElementIds(11).empty());
+    ASSERT_EQ(bf_index->getVectorLabel(1), 14);
+    const auto moved_ids = bf_index->getElementIds(14);
+    ASSERT_EQ(moved_ids.size(), 1);
+    ASSERT_EQ(moved_ids[0], 1);
+    ASSERT_EQ(bf_index->getDataByInternalId(1)[0], TEST_DATA_T(4));
+    for (labelType label : {10, 12, 13, 14}) {
+        ASSERT_EQ(bf_index->deleteVector(label), 1);
+    }
+    ASSERT_EQ(bf_index->indexSize(), 0);
+    ASSERT_EQ(bf_index->indexLabelCount(), 0);
+    ASSERT_EQ(bf_index->getVectorsContainer()->size(), 0);
+    VecSimIndex_Free(index);
+}
+
+TEST(BruteForceStoredVectorTest, append_stored_preserves_integer_cosine_metadata) {
+    constexpr size_t dim = 3;
+    BFParams params = {.dim = dim, .metric = VecSimMetric_Cosine, .blockSize = 1};
+    auto *index = test_utils::CreateNewIndex(params, VecSimType_INT8);
+    auto *bf_index = static_cast<BruteForceIndex<int8_t, float> *>(index);
+    const std::array<int8_t, dim> raw = {1, 2, 3};
+    VecSimIndex_AddVector(index, raw.data(), 10);
+    const size_t stored_size = bf_index->getStoredDataSize();
+    ASSERT_GT(stored_size, bf_index->getInputBlobSize());
+    std::vector<char> stored(stored_size);
+    memcpy(stored.data(), bf_index->getDataByInternalId(0), stored_size);
+
+    ASSERT_TRUE(bf_index->appendStoredVector(stored.data(), 20));
+    ASSERT_EQ(bf_index->indexSize(), 2);
+    ASSERT_EQ(memcmp(bf_index->getDataByInternalId(1), stored.data(), stored_size), 0);
+    ASSERT_EQ(bf_index->deleteVector(10), 1);
+    ASSERT_EQ(bf_index->getVectorLabel(0), 20);
+    ASSERT_EQ(memcmp(bf_index->getDataByInternalId(0), stored.data(), stored_size), 0);
+    ASSERT_EQ(bf_index->deleteVector(20), 1);
+    ASSERT_EQ(bf_index->indexSize(), 0);
+    VecSimIndex_Free(index);
+}
 
 // An absent label appends nothing rather than throwing. `labelToIdLookup.at()` used to be
 // used here, so asking about a label the index does not hold was an exception; the contract
@@ -1581,7 +1699,7 @@ TYPED_TEST(BruteForceTest, testTimeoutReturn) {
 
     VecSimIndex *index = this->CreateNewIndex(params);
 
-    VecSim_SetTimeoutCallbackFunction([](void *ctx) { return 1; }); // Always times out
+    VecSim_SetStopCallbackFunction([](void *ctx) { return 1; }); // Always times out
 
     TEST_DATA_T vec[dim];
     GenerateVector<TEST_DATA_T>(vec, dim);
@@ -1589,18 +1707,18 @@ TYPED_TEST(BruteForceTest, testTimeoutReturn) {
     VecSimIndex_AddVector(index, vec, 0);
     // Checks return code on timeout - knn
     rep = VecSimIndex_TopKQuery(index, vec, 1, NULL, BY_ID);
-    ASSERT_EQ(VecSimQueryReply_GetCode(rep), VecSim_QueryReply_TimedOut);
+    ASSERT_EQ(VecSimQueryReply_GetCode(rep), VecSim_QueryReply_Stopped);
     ASSERT_EQ(VecSimQueryReply_Len(rep), 0);
     VecSimQueryReply_Free(rep);
 
     // Check timeout again - range query
     rep = VecSimIndex_RangeQuery(index, vec, 1, NULL, BY_ID);
-    ASSERT_EQ(VecSimQueryReply_GetCode(rep), VecSim_QueryReply_TimedOut);
+    ASSERT_EQ(VecSimQueryReply_GetCode(rep), VecSim_QueryReply_Stopped);
     ASSERT_EQ(VecSimQueryReply_Len(rep), 0);
     VecSimQueryReply_Free(rep);
 
     VecSimIndex_Free(index);
-    VecSim_SetTimeoutCallbackFunction([](void *ctx) { return 0; }); // cleanup
+    VecSim_SetStopCallbackFunction([](void *ctx) { return 0; }); // cleanup
 }
 
 TYPED_TEST(BruteForceTest, testTimeoutReturn_batch_iterator) {
@@ -1628,9 +1746,9 @@ TYPED_TEST(BruteForceTest, testTimeoutReturn_batch_iterator) {
     ASSERT_NE(VecSimQueryReply_Len(rep), 0);
     VecSimQueryReply_Free(rep);
 
-    VecSim_SetTimeoutCallbackFunction([](void *ctx) { return 1; }); // Always times out
+    VecSim_SetStopCallbackFunction([](void *ctx) { return 1; }); // Always times out
     rep = VecSimBatchIterator_Next(batchIterator, 1, BY_ID);
-    ASSERT_EQ(VecSimQueryReply_GetCode(rep), VecSim_QueryReply_TimedOut);
+    ASSERT_EQ(VecSimQueryReply_GetCode(rep), VecSim_QueryReply_Stopped);
     ASSERT_EQ(VecSimQueryReply_Len(rep), 0);
     VecSimQueryReply_Free(rep);
 
@@ -1641,14 +1759,14 @@ TYPED_TEST(BruteForceTest, testTimeoutReturn_batch_iterator) {
     batchIterator = VecSimBatchIterator_New(index, query, nullptr);
 
     rep = VecSimBatchIterator_Next(batchIterator, 1, BY_ID);
-    ASSERT_EQ(VecSimQueryReply_GetCode(rep), VecSim_QueryReply_TimedOut);
+    ASSERT_EQ(VecSimQueryReply_GetCode(rep), VecSim_QueryReply_Stopped);
     ASSERT_EQ(VecSimQueryReply_Len(rep), 0);
     VecSimQueryReply_Free(rep);
 
     VecSimBatchIterator_Free(batchIterator);
 
     VecSimIndex_Free(index);
-    VecSim_SetTimeoutCallbackFunction([](void *ctx) { return 0; }); // cleanup
+    VecSim_SetStopCallbackFunction([](void *ctx) { return 0; }); // cleanup
 }
 
 TYPED_TEST(BruteForceTest, rangeQuery) {

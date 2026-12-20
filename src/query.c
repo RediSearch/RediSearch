@@ -19,7 +19,7 @@
 #include "debug_commands.h" // IWYU pragma: keep
 #endif
 
-#include "geo_index.h"
+#include "geo_ffi.h"
 #include "query.h"
 #include "doc_id_meta.h"
 #include "config.h"
@@ -32,10 +32,11 @@
 #include "extension.h"
 #include "hiredis/sds.h"
 #include "tag_index.h"
-#include "numeric_filter.h"
+#include "numeric_filter_ffi.h"
 #include "util/strconv.h"
 #include "rmutil/rm_assert.h"
 #include "query_internal.h"
+#include "index_loading.h"
 #include "aggregate/aggregate.h"
 #include "suffix.h"
 #include "search_disk.h"
@@ -146,11 +147,11 @@ void QueryNode_Free(QueryNode *n) {
         n->fn.docIds = NULL;
       }
       break;
-    case QN_NESTED:
-      for (uint32_t i = 0; i < array_len(n->nested.filters); i++) {
-        NumericFilter_Free(n->nested.filters[i]);
+    case QN_COMPOUND:
+      for (uint32_t i = 0; i < array_len(n->compound.filters); i++) {
+        NumericFilter_Free(n->compound.filters[i]);
       }
-      array_free(n->nested.filters);
+      array_free(n->compound.filters);
       break;
     case QN_SPARSE_VECTOR:  // the blob is borrowed from the request's PARAMS
     case QN_MISSING:
@@ -327,15 +328,15 @@ QueryNode *NewTagNode(const FieldSpec *field) {
   // The legacy (v1) grammar creates a placeholder node with `field == NULL` and
   // fills in `tag.fieldIndex` once it resolves the field itself.
   ret->tag.fieldIndex = field ? field->index : RS_INVALID_FIELD_INDEX;
-  ret->tag.subField = NESTED_NO_SUB_FIELD;
+  ret->tag.subField = COMPOUND_NO_SUB_FIELD;
   return ret;
 }
 
-/* The name of the field a leaf reads: `items.color` for the sub-field of a NESTED field. */
+/* The name of the field a leaf reads: `items.color` for the sub-field of a COMPOUND field. */
 static sds appendFieldName(sds s, const FieldSpec *fs, uint8_t subField) {
   s = sdscat(s, HiddenString_GetUnsafe(fs->fieldName, NULL));
-  if (FIELD_IS(fs, INDEXFLD_T_NESTED) && subField < fs->nestedOpts.def->numSubFields) {
-    s = sdscatprintf(s, ".%s", fs->nestedOpts.def->subFields[subField].name);
+  if (FIELD_IS(fs, INDEXFLD_T_COMPOUND) && subField < fs->compoundOpts.def->numSubFields) {
+    s = sdscatprintf(s, ".%s", fs->compoundOpts.def->subFields[subField].name);
   }
   return s;
 }
@@ -356,7 +357,7 @@ size_t QueryParse_UnescapeFieldName(char *s, size_t sz) {
 }
 
 /* Whether the group whose text starts at `p`, just after its `(`, names a field before its `)`,
- * outside quotes and escapes. A text group never does, so a group that does can only be a NESTED
+ * outside quotes and escapes. A text group never does, so a group that does can only be a COMPOUND
  * one. */
 static bool groupNamesAField(const char *p, const char *end) {
   int depth = 1;
@@ -380,11 +381,8 @@ static bool groupNamesAField(const char *p, const char *end) {
   return false;
 }
 
-bool QueryParseCtx_OpensNestedGroup(const QueryParseCtx *q, const char *name, size_t len,
-                                    const char *after, const char *end) {
-  if (!RSGlobalConfig.enableUnstableFeatures) {
-    return false;
-  }
+bool QueryParseCtx_OpensCompoundGroup(const QueryParseCtx *q, const char *name, size_t len,
+                                      const char *after, const char *end) {
   // `:(`, as the lexer would read it: spaces between the tokens are skipped. Checked first, as it
   // rules out most field names without a lookup.
   const char *p = after;
@@ -405,22 +403,22 @@ bool QueryParseCtx_OpensNestedGroup(const QueryParseCtx *q, const char *name, si
   } else {
     fs = IndexSpec_GetFieldWithLength(q->sctx->spec, name, len);
   }
-  return fs && FIELD_IS(fs, INDEXFLD_T_NESTED);
+  return fs && FIELD_IS(fs, INDEXFLD_T_COMPOUND);
 }
 
-QueryNode *NewNestedNode(const FieldSpec *fs, QueryNode *inner) {
-  QueryNode *ret = NewQueryNode(QN_NESTED);
-  ret->nested.fieldIndex = fs ? fs->index : RS_INVALID_FIELD_INDEX;
+QueryNode *NewCompoundNode(const FieldSpec *fs, QueryNode *inner) {
+  QueryNode *ret = NewQueryNode(QN_COMPOUND);
+  ret->compound.fieldIndex = fs ? fs->index : RS_INVALID_FIELD_INDEX;
   QueryNode_AddChild(ret, inner);
   return ret;
 }
 
-void QueryNestedNode_AddFilter(QueryNode *qn, struct NumericFilter *nf) {
-  RS_ASSERT(qn->type == QN_NESTED);
-  if (!qn->nested.filters) {
-    qn->nested.filters = array_new(struct NumericFilter *, 1);
+void QueryCompoundNode_AddFilter(QueryNode *qn, struct NumericFilter *nf) {
+  RS_ASSERT(qn->type == QN_COMPOUND);
+  if (!qn->compound.filters) {
+    qn->compound.filters = array_new(struct NumericFilter *, 1);
   }
-  array_append(qn->nested.filters, nf);
+  array_append(qn->compound.filters, nf);
 }
 
 QueryNode *NewNumericNode(QueryParam *p, const FieldSpec *fs) {
@@ -428,7 +426,7 @@ QueryNode *NewNumericNode(QueryParam *p, const FieldSpec *fs) {
   ret->nn.nf = p->nf;
   ret->params = p->params;
   ret->nn.nf->fieldIndex = fs ? fs->index : RS_INVALID_FIELD_INDEX;
-  ret->nn.subField = NESTED_NO_SUB_FIELD;
+  ret->nn.subField = COMPOUND_NO_SUB_FIELD;
   p->nf = NULL;
   p->params = NULL;
   rm_free(p);
@@ -615,7 +613,7 @@ void QAST_SetGlobalFilters(QueryAST *ast, QAST_GlobalFilterOptions *options) {
   if (options->numeric) {
     QueryNode *n = NewQueryNode(QN_NUMERIC);
     n->nn.nf = options->numeric;
-    n->nn.subField = NESTED_NO_SUB_FIELD;
+    n->nn.subField = COMPOUND_NO_SUB_FIELD;
     SetFilterNode(ast, n);
   }
   if (options->geo) {
@@ -641,7 +639,7 @@ static void QueryNode_Expand(RSQueryTokenExpander expander, RSQueryExpanderCtx *
   if ((qn->opts.flags & QueryNode_Verbatim) ||    // Do not expand verbatim nodes
       (qn->type == QN_PHRASE && qn->pn.exact) ||  // Do not expand exact phrases
       (qn->type == QN_TAG) ||                     // Tag nodes are handles by their node evaluator
-      (qn->type == QN_NESTED)) {                  // as are a group's tags and ranges
+      (qn->type == QN_COMPOUND)) {                // as are a group's tags and ranges
     return;
   }
 
@@ -771,17 +769,17 @@ void QAST_Destroy(QueryAST *q) {
   QueryNode_Free(q->root);
   q->root = NULL;
 
-  // Free the key handles in metric requests
-  if (q->metricRequests) {
-    for (size_t i = 0; i < array_len(q->metricRequests); i++) {
-      if (q->metricRequests[i].key_handle) {
-        rm_free(q->metricRequests[i].key_handle);
+  // Free the key handles in yield requests
+  if (q->yieldRequests) {
+    for (size_t i = 0; i < array_len(q->yieldRequests); i++) {
+      if (q->yieldRequests[i].key_handle) {
+        rm_free(q->yieldRequests[i].key_handle);
       }
     }
   }
 
-  array_free(q->metricRequests);
-  q->metricRequests = NULL;
+  array_free(q->yieldRequests);
+  q->yieldRequests = NULL;
   q->numTokens = 0;
   q->numParams = 0;
   rm_free(q->query);
@@ -842,7 +840,7 @@ int QueryNode_EvalParams(dict *params, QueryNode *n, unsigned int dialectVersion
       res = QueryNode_EvalParamsCommon(params, n, dialectVersion, status);
       break;
     case QN_UNION:
-    case QN_NESTED:
+    case QN_COMPOUND:
       // no immediately owned params to resolve
       RS_ASSERT(n->params == NULL);
       break;
@@ -911,30 +909,6 @@ static inline bool QueryNode_ValidateToken(QueryNode *n, IndexSpec *spec, RSSear
   return true;
 }
 
-static int validateDiskTagMultiTermQuery(QueryNodeType queryType, QueryError *status) {
-  if (!SearchDisk_IsEnabledForValidation()) {
-    return REDISMODULE_OK;
-  }
-  const char *queryTypeName;
-  switch (queryType) {
-    case QN_PREFIX:
-      queryTypeName = "TAG prefix/suffix/infix";
-      break;
-    case QN_WILDCARD_QUERY:
-      queryTypeName = "TAG wildcard";
-      break;
-    case QN_LEXRANGE:
-      queryTypeName = "TAG lexrange";
-      break;
-    default:
-      return REDISMODULE_OK;
-  }
-  // TODO(MOD-20990): Enable multi-term TAG queries on Flex indexes.
-  QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_FLEX_UNSUPPORTED_QUERY,
-                                   "%s queries are not supported on Flex indexes", queryTypeName);
-  return REDISMODULE_ERR;
-}
-
 static int QueryNode_CheckIsValid(QueryNode *n, IndexSpec *spec, RSSearchOptions *opts,
   QueryError *status, QASTValidationFlagsSet validationFlags) {
   // Check if this is the main vector node in a hybrid vector subquery
@@ -975,14 +949,8 @@ static int QueryNode_CheckIsValid(QueryNode *n, IndexSpec *spec, RSSearchOptions
         if (FieldSpec_IndexesEmpty(fs)) {
           opts->flags |= QueryNode_IndexesEmpty;
         }
-        for (size_t ii = 0; ii < QueryNode_NumChildren(n); ++ii) {
-          QueryNode *child = n->children[ii];
-          if (validateDiskTagMultiTermQuery(child->type, status) != REDISMODULE_OK) {
-            return REDISMODULE_ERR;
-          }
-        }
-        if (FIELD_IS(fs, INDEXFLD_T_NESTED)) {
-          // Inside a group the field is NESTED, whose sub-fields index empty values as any
+        if (FIELD_IS(fs, INDEXFLD_T_COMPOUND)) {
+          // Inside a group the field is COMPOUND, whose sub-fields index empty values as any
           // other. The exemption covers this tag's values only, so a tag later in the query is
           // still checked.
           const uint32_t saved = opts->flags;
@@ -1033,7 +1001,7 @@ static int QueryNode_CheckIsValid(QueryNode *n, IndexSpec *spec, RSSearchOptions
     case QN_IDS:
     case QN_WILDCARD:
     case QN_GEOMETRY:
-    case QN_NESTED:
+    case QN_COMPOUND:
       break;
     case QN_SPARSE_VECTOR:
       withChildren = false;
@@ -1224,6 +1192,9 @@ static sds QueryNode_DumpSds(sds s, const IndexSpec *spec, const QueryNode *qs, 
       s = sdscatprintf(s, "NUMERIC {%f %s @", f->min, f->minInclusive ? "<=" : "<");
       s = appendFieldName(s, nfFs, qs->nn.subField);
       s = sdscatprintf(s, " %s %f}", f->maxInclusive ? "<=" : "<", f->max);
+      if (IndexLoading_NodeLoads(qs)) {
+        s = sdscatprintf(s, " => {$as: %s}", qs->opts.distField);
+      }
     } break;
     case QN_UNION:
       s = sdscat(s, "UNION {\n");
@@ -1248,11 +1219,15 @@ static sds QueryNode_DumpSds(sds s, const IndexSpec *spec, const QueryNode *qs, 
       }
       s = doPad(s, depth);
       s = sdscat(s, "}");
+      if (IndexLoading_NodeLoads(qs)) {
+        s = sdscatprintf(s, " => {$as: %s}", qs->opts.distField);
+      }
       break;
     }
     case QN_GEO: {
       const GeoFilter *gf = qs->gn.gf;
       const FieldSpec *geoFs = spec->fields + gf->fieldIndex;
+      RS_LOG_ASSERT(gf->unitType != GEO_DISTANCE_INVALID, "Cannot format an invalid geo distance unit");
       s = sdscatprintf(s, "GEO %s:{%f,%f --> %f %s}", HiddenString_GetUnsafe(geoFs->fieldName, NULL), gf->lon,
                        gf->lat, gf->radius, GeoDistance_ToString(gf->unitType));
     } break;
@@ -1345,9 +1320,9 @@ static sds QueryNode_DumpSds(sds s, const IndexSpec *spec, const QueryNode *qs, 
       const FieldSpec *missFs = spec->fields + qs->miss.fieldIndex;
       s = sdscatprintf(s, "ISMISSING{%s}", HiddenString_GetUnsafe(missFs->fieldName, NULL));
     } break;
-    case QN_NESTED: {
-      const FieldSpec *nestedFs = spec->fields + qs->nested.fieldIndex;
-      s = sdscatprintf(s, "NESTED:@%s {\n", HiddenString_GetUnsafe(nestedFs->fieldName, NULL));
+    case QN_COMPOUND: {
+      const FieldSpec *compoundFs = spec->fields + qs->compound.fieldIndex;
+      s = sdscatprintf(s, "COMPOUND:@%s {\n", HiddenString_GetUnsafe(compoundFs->fieldName, NULL));
       s = QueryNode_DumpChildren(s, spec, qs, depth + 1);
       s = doPad(s, depth);
       s = sdscat(s, "}");
@@ -1478,14 +1453,13 @@ static int QueryNode_ApplyAttribute(QueryNode *qn, QueryAttribute *attr, QueryEr
     return res;
   }
 
-  // Apply slop: [-1 ... INF]
   if (STR_EQCASE(attr->name, attr->namelen, SLOP_ATTR)) {
     long long n;
-    if (!ParseInteger(attr->value, &n) || n < -1) {
+    if (!ParseInteger(attr->value, &n) || n < -1 || n > INT32_MAX) {
       MK_INVALID_VALUE();
       return res;
     }
-    qn->opts.maxSlop = n;
+    qn->opts.maxSlop = (int32_t)n;
     res = 1;
 
   } else if (STR_EQCASE(attr->name, attr->namelen, INORDER_ATTR)) {
@@ -1541,6 +1515,10 @@ static int QueryNode_ApplyAttribute(QueryNode *qn, QueryAttribute *attr, QueryEr
     qn->opts.distField = (char *)attr->value;
     attr->value = NULL;
     res = 1;
+
+  } else if (STR_EQCASE(attr->name, attr->namelen, AS_ATTR)) {
+    // Reports its own error, more specific than an unknown attribute.
+    return IndexLoading_ApplyAlias(qn, attr, status);
 
   } else if (qn->type == QN_VECTOR) {
     res = QueryVectorNode_ApplyAttribute(qn->vn.vq, attr, status);

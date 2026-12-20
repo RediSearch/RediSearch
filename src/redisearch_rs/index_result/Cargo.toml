@@ -16,5 +16,8 @@ thin_vec.workspace = true
 varint.workspace = true
 workspace_hack.workspace = true
 
+[dev-dependencies]
+proptest = { workspace = true, features = ["std"] }
+
 [lints]
 workspace = true

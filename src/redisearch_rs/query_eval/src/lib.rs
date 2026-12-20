@@ -25,7 +25,8 @@ use std::{marker::PhantomData, ptr::NonNull};
 
 use query_types::{QueryNodeOptions, scorers::slop_forces_offsets};
 use rqe_iterators::{
-    Empty, IteratorType, RQEIteratorPrintable, c2rust::CRQEIterator, interop::RQEIteratorWrapper,
+    Empty, IteratorType, RQEIterator, TypeErasedRQEIterator, c2rust::CRQEIterator,
+    interop::RQEIteratorWrapper,
 };
 
 // The query wrapper types live in the `query` crate (`c_wrappers/query`), and
@@ -38,21 +39,24 @@ pub use query_types::{expanders, scorers};
 use scorers::{BuiltInScorer, RequestedScorer};
 
 mod config;
+pub mod constant_leaf_bound;
 mod disk;
 mod expansion;
+mod index_load;
 mod nodes;
+mod optimizer;
 
-pub use config::{Config, NestedLimits};
+pub use config::Config;
+pub use optimizer::{IteratorOptimization, NumericSortBy, OptimizeError, Strategy};
 
 use nodes::{
-    fuzzy, geo, geometry, ids, missing, nested, not, null, numeric, optional, phrase, prefix,
+    compound, fuzzy, geo, geometry, ids, missing, not, null, numeric, optional, phrase, prefix,
     sparse_vector, tag, token, union, vector, wildcard, wildcard_query,
 };
 
-/// The return type of [`eval_node`]: a boxed Rust iterator that implements
-/// both [`RQEIterator`](rqe_iterators::RQEIterator) and
-/// [`ProfilePrint`](rqe_iterators::profile_print::ProfilePrint).
-pub type EvalResult<'index> = Box<dyn RQEIteratorPrintable<'index> + 'index>;
+/// The return type of [`eval_node`]: a type-erased Rust iterator, see
+/// [`TypeErasedRQEIterator`].
+pub type EvalResult<'index> = TypeErasedRQEIterator<'index>;
 
 /// The outcome of evaluating a query node.
 ///
@@ -125,6 +129,14 @@ pub enum Evaluated<'index> {
 }
 
 impl<'index> Evaluated<'index> {
+    /// Type-erase a Rust iterator into an [`Evaluated::RustLeaf`].
+    pub(crate) fn rust_leaf<I>(iter: I) -> Self
+    where
+        I: RQEIterator<'index>,
+    {
+        Self::RustLeaf(TypeErasedRQEIterator::boxed(iter))
+    }
+
     /// Consume into an owning C [`QueryIterator`](ffi::QueryIterator) pointer.
     ///
     /// An [`Evaluated::RustLeaf`] iterator is lowered via
@@ -148,10 +160,10 @@ impl<'index> Evaluated<'index> {
             Evaluated::C(it) | Evaluated::RustCompound(it) => {
                 // SAFETY: both handle variants hold a valid, owning `QueryIterator`
                 // with all required callbacks populated — `Evaluated::C` came from
-                // a C iterator constructor, `Evaluated::RustCompound` from
-                // `RQEIteratorWrapper::boxed_new_compound` — exactly the
+                // a C iterator constructor, `Evaluated::RustCompound` from an
+                // `RQEIteratorWrapper` constructor — exactly the
                 // preconditions of `CRQEIterator::new`.
-                Box::new(unsafe { CRQEIterator::new(it) })
+                TypeErasedRQEIterator::boxed(unsafe { CRQEIterator::new(it) })
             }
         }
     }
@@ -218,7 +230,7 @@ impl<'index> QueryIteratorTree<'index> {
 
     /// Consume the tree into its root iterator, which still borrows the
     /// context for `'index`.
-    pub fn into_root(self) -> impl RQEIteratorPrintable<'index> + 'index {
+    pub fn into_root(self) -> impl RQEIterator<'index> + 'index {
         self.root
     }
 
@@ -233,11 +245,18 @@ impl<'index> QueryIteratorTree<'index> {
         self.coverage
     }
 
-    /// Replace the root iterator with `root`, returning the previous one
-    /// unfreed, typically because `root` already owns it as a child.
-    pub fn replace_root(&mut self, root: CRQEIterator) -> NonNull<ffi::QueryIterator> {
+    /// Replace the whole tree with an iterator that matches nothing, freeing the built one.
+    ///
+    /// For a request that timed out while building the tree: a tree built in part could answer
+    /// a NOT with documents that do not match, so the request reads none.
+    pub fn replace_with_empty(&mut self) {
+        self.set_root(into_child_iterator(None));
+    }
+
+    /// Replace the root iterator with `root`, freeing the previous one.
+    fn set_root(&mut self, root: CRQEIterator) {
         self.coverage = DocIdCoverage::of(&root);
-        std::mem::replace(&mut self.root, root).into_raw()
+        self.root = root;
     }
 
     /// Consume the tree into its owning root iterator handle.
@@ -251,8 +270,8 @@ impl<'index> QueryIteratorTree<'index> {
     ///
     /// For as long as the returned tree is alive:
     ///
-    /// 1. The index data reached through the context it was built from must
-    ///    stay valid, as required by the invariants of [`QueryEvalContext::new`].
+    /// 1. The index and request data used by the tree must satisfy the lifetime
+    ///    requirements of [`QueryEvalContext::new`].
     /// 2. No other iterator tree may be built from that context.
     pub unsafe fn erase_lifetime(self) -> QueryIteratorTree<'static> {
         QueryIteratorTree::from_root(self.root, self.coverage)
@@ -336,7 +355,7 @@ fn eval_node_with_offsets<'index>(
         QueryNode::Not => Some(not::eval(ctx, node, config)),
         QueryNode::Phrase { exact } => phrase::eval(ctx, node, exact, config, offsets),
         QueryNode::Union => Some(union::eval(ctx, node, config, offsets)),
-        QueryNode::Numeric { nf, .. } => numeric::eval(ctx, nf, config),
+        QueryNode::Numeric { nf, .. } => numeric::eval(ctx, &node, nf, config),
         QueryNode::Geo { gf } => geo::eval(ctx, gf, config),
         QueryNode::Token { tok } => token::eval(ctx, &node, tok, config, offsets),
         QueryNode::Geometry { geomq } => geometry::eval(ctx, geomq),
@@ -346,7 +365,7 @@ fn eval_node_with_offsets<'index>(
             fuzzy::eval(ctx, &node, tok, max_dist, config, offsets)
         }
         QueryNode::Tag { field_index, .. } => tag::eval(ctx, node, field_index, config),
-        QueryNode::Nested { field_index } => nested::eval(ctx, node, field_index, config),
+        QueryNode::Compound { field_index } => compound::eval(ctx, node, field_index, config),
         QueryNode::SparseVector { field_index, blob } => {
             // The blob borrows the request's PARAMS, not the node, so it is
             // detached from the node borrow before the node is passed on.
@@ -408,17 +427,31 @@ fn expansion_needs_offsets(
     if ctx.spec().flags & ffi::IndexFlags_Index_StoreTermOffsets == 0 {
         return false;
     }
-    // The query's own scorer wins; a query that sets none falls back to the
-    // configured default, while a custom (non built-in) scorer conservatively
-    // needs offsets since we can't resolve what it does.
-    let scorer = match ctx.scorer() {
+    // A custom (non built-in) scorer conservatively needs offsets since we
+    // can't resolve what it does.
+    offsets == OffsetRequirement::Required
+        || slop_forces_offsets(opts.max_slop, opts.in_order)
+        || effective_scorer(ctx, config).is_none_or(BuiltInScorer::needs_offsets)
+}
+
+/// How the query's composites combine their children's bounds: as the scorer ranking it,
+/// [`effective_scorer`], combines their scores.
+pub(crate) fn bound_composition(
+    ctx: &QueryEvalContext,
+    config: Config,
+) -> rqe_iterators::score_bound::BoundComposition {
+    rqe_iterators::score_bound::BoundComposition::for_scorer(effective_scorer(ctx, config))
+}
+
+/// The built-in scorer ranking the query's results, or [`None`] for a custom
+/// one: the query's own scorer wins, and a query that sets none falls back to
+/// the configured [`default_scorer`](Config::default_scorer).
+fn effective_scorer(ctx: &QueryEvalContext, config: Config) -> Option<BuiltInScorer> {
+    match ctx.scorer() {
         RequestedScorer::Unset => config.default_scorer,
         RequestedScorer::Custom(_) => None,
         RequestedScorer::BuiltIn(scorer) => Some(scorer),
-    };
-    offsets == OffsetRequirement::Required
-        || slop_forces_offsets(opts.max_slop, opts.in_order)
-        || scorer.is_none_or(BuiltInScorer::needs_offsets)
+    }
 }
 
 #[cfg(test)]

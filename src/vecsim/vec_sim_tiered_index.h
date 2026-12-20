@@ -483,9 +483,16 @@ public:
         return this->frontendIndex->indexCapacity() + this->backendIndex->indexCapacity();
     }
 
-    virtual inline uint64_t getAllocationSize() const override {
-        return this->allocator->getAllocationSize() + this->backendIndex->getAllocationSize() +
-               this->frontendIndex->getAllocationSize();
+    VecSimMemoryBreakdown allocationBreakdown() const {
+        return {
+            .frontend_ram_bytes = this->frontendIndex->getAllocationSize(),
+            .backend_ram_bytes = this->backendIndex->getAllocationSize(),
+            .management_ram_bytes = this->allocator->getAllocationSize(),
+        };
+    }
+    uint64_t getAllocationSize() const override {
+        const auto memory = allocationBreakdown();
+        return memory.frontend_ram_bytes + memory.backend_ram_bytes + memory.management_ram_bytes;
     }
     virtual size_t getNumMarkedDeleted() const = 0;
     size_t indexLabelCount() const override;
@@ -498,6 +505,16 @@ public:
         return this->backendIndex->indexSize() > this->frontendIndex->indexSize()
                    ? this->backendIndex->preferAdHocSearch(subsetSize, k, initial_check)
                    : this->frontendIndex->preferAdHocSearch(subsetSize, k, initial_check);
+    }
+
+    bool preferAdHocSearchOverBatch(size_t subsetSize, size_t k, bool initial_check,
+                                    size_t nextBatchSize, size_t found) const override {
+        // The same choice of index as preferAdHocSearch.
+        return this->backendIndex->indexSize() > this->frontendIndex->indexSize()
+                   ? this->backendIndex->preferAdHocSearchOverBatch(subsetSize, k, initial_check,
+                                                                    nextBatchSize, found)
+                   : this->frontendIndex->preferAdHocSearchOverBatch(subsetSize, k, initial_check,
+                                                                     nextBatchSize, found);
     }
 
     // Return the current state of the global write mode (async/in-place).
@@ -538,7 +555,7 @@ VecSimTieredIndex<DataType, DistType>::topKQueryImp(const void *queryBlob, size_
         auto flat_results = this->frontendIndex->topKQuery(queryBlob, k, queryParams);
         flat_lock.unlock();
 
-        // If the query failed (currently only on timeout), return the error code.
+        // If the query failed (currently only on a stop), return the error code.
         if (flat_results->code != VecSim_QueryReply_OK) {
             assert(flat_results->results.empty());
             return flat_results;
@@ -553,7 +570,7 @@ VecSimTieredIndex<DataType, DistType>::topKQueryImp(const void *queryBlob, size_
             main_results = this->backendIndex->topKQuery(processed_query, k, queryParams);
         }
 
-        // If the query failed (currently only on timeout), return the error code.
+        // If the query failed (currently only on a stop), return the error code.
         if (main_results->code != VecSim_QueryReply_OK) {
             // Free the flat results.
             VecSimQueryReply_Free(flat_results);
@@ -611,7 +628,7 @@ VecSimTieredIndex<DataType, DistType>::rangeQueryImp(const void *queryBlob, doub
         auto flat_results = this->frontendIndex->rangeQuery(queryBlob, radius, queryParams);
         this->flatIndexGuard.unlock_shared();
 
-        // If the query failed (currently only on timeout), return the error code and the partial
+        // If the query failed (currently only on a stop), return the error code and the partial
         // results.
         if (flat_results->code != VecSim_QueryReply_OK) {
             return flat_results;
@@ -629,7 +646,7 @@ VecSimTieredIndex<DataType, DistType>::rangeQueryImp(const void *queryBlob, doub
 
         // Merge the results and return, avoiding duplicates.
         // At this point, the return code of the FLAT index is OK, and the return code of the MAIN
-        // index is either OK or TIMEOUT. Make sure to return the return code of the MAIN index.
+        // index is either OK or Stopped. Make sure to return the return code of the MAIN index.
         if (BY_SCORE == order) {
             sort_results_by_score_then_id(main_results);
             sort_results_by_score_then_id(flat_results);
@@ -654,11 +671,14 @@ VecSimTieredIndex<DataType, DistType>::rangeQueryImp(const void *queryBlob, doub
 
 template <typename DataType, typename DistType>
 VecSimIndexStatsInfo VecSimTieredIndex<DataType, DistType>::statisticInfo() const {
+    const auto memory = allocationBreakdown();
     auto stats = VecSimIndexStatsInfo{
-        .memory = this->getAllocationSize(),
+        .memory =
+            memory.frontend_ram_bytes + memory.backend_ram_bytes + memory.management_ram_bytes,
         .numberOfMarkedDeleted = this->getNumMarkedDeleted(),
         .directHNSWInsertions = 0, // Base tiered index returns 0; TieredHNSWIndex overrides
         .flatBufferSize = this->frontendIndex->indexSize(),
+        .memoryBreakdown = memory,
     };
 
     return stats;

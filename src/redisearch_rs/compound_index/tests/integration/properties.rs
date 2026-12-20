@@ -67,10 +67,7 @@ fn matches(constraint: &Constraint<'_>, value: &str) -> bool {
 fn index_of(elements: &[Element]) -> CompoundIndex<Vec<usize>> {
     let mut index = CompoundIndex::new(vec![tag_level(), tag_level(), tag_level()]).unwrap();
     for (id, e) in elements.iter().enumerate() {
-        index
-            .get_or_insert_with(&path_of(e), Vec::new)
-            .unwrap()
-            .push(id);
+        index.get_or_insert_with(&path_of(e), Vec::new).push(id);
     }
     index
 }

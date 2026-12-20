@@ -11,7 +11,6 @@
 
 #include <stdlib.h>
 #include <stdbool.h>
-#include "../tokenize.h"
 #include "query_types.h"
 #include "vecsim/vec_sim_common.h"
 #include "spec.h"
@@ -61,9 +60,9 @@ typedef struct {
 typedef struct {
   QueryToken tok;
   const FieldSpec *fs;
-  // Inside a `@field:( … )` group: the sub-field named, at position `subField` of `fs`'s NESTED
+  // Inside a `@field:( … )` group: the sub-field named, at position `subField` of `fs`'s COMPOUND
   // definition. NULL outside a group.
-  const NestedSubField *sub;
+  const CompoundSubField *sub;
   uint8_t subField;
 } FieldName;
 

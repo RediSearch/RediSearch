@@ -34,7 +34,7 @@ impl<Data> Node<Data> {
 
     /// Returns the number of children for this node.
     #[inline]
-    pub const fn n_children(&self) -> u8 {
+    pub const fn n_children(&self) -> u16 {
         self.header().n_children
     }
 

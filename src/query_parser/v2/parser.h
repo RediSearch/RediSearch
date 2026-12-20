@@ -4,7 +4,7 @@
 #define OR                               4
 #define ISMISSING                        5
 #define MODIFIER                         6
-#define NESTED_MODIFIER                  7
+#define COMPOUND_MODIFIER                7
 #define RP                               8
 #define RB                               9
 #define RSQB                            10

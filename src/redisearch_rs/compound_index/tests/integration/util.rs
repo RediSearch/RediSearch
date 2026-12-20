@@ -10,8 +10,6 @@
 //! Shared fixtures. Terminals are plain lists of doc ids, standing in for the posting lists
 //! the real terminals hold.
 
-use std::num::NonZeroUsize;
-
 use compound_index::{CompoundIndex, Constraint, TagLevel, TagSet};
 use timeout::{TimeoutCheckResult, TimeoutChecker};
 
@@ -55,10 +53,6 @@ pub const fn tag_level() -> TagLevel {
     TagLevel::new()
 }
 
-pub const fn tag_level_max(max: usize) -> TagLevel {
-    TagLevel::with_max_cardinality(NonZeroUsize::new(max).unwrap())
-}
-
 pub fn tag_set<'a>(values: &[&'a str]) -> TagSet<'a> {
     TagSet::new(values.iter().map(|v| v.as_bytes()))
 }
@@ -73,7 +67,7 @@ pub fn tag_not_in<'a>(values: &[&'a str]) -> Constraint<'a> {
 
 /// Posts `doc` in the terminal at `path`, creating it if needed.
 pub fn post(index: &mut Index, path: &[&[u8]], doc: u32) {
-    index.get_or_insert_with(path, Vec::new).unwrap().push(doc);
+    index.get_or_insert_with(path, Vec::new).push(doc);
 }
 
 /// The distinct doc ids found in `terminals`, sorted: what a union of their posting lists

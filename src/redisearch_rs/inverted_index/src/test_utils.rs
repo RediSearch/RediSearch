@@ -14,6 +14,50 @@ use rqe_core::FieldMask;
 
 use index_result::{RSIndexResult, RSOffsetSlice};
 
+/// Use the real codec with smaller blocks so interpreted fixtures can cross the same
+/// block boundaries without filling production-sized blocks.
+#[cfg(miri)]
+pub struct SmallBlocks<E, const ENTRIES: u16>(std::marker::PhantomData<E>);
+
+#[cfg(miri)]
+impl<E: crate::Encoder, const ENTRIES: u16> SmallBlocks<E, ENTRIES> {
+    /// Keep the fixture's encoded blocks but use the original codec's index type,
+    /// so readers that require a concrete encoding can read it too.
+    /// Only for fixture construction: the returned index has a fresh identity.
+    pub fn into_inner(index: crate::InvertedIndex<Self>) -> crate::InvertedIndex<E> {
+        let mut inner = crate::InvertedIndex::new(index.flags);
+        inner.blocks = index.blocks;
+        inner.n_unique_docs = index.n_unique_docs;
+        inner.gc_marker = index.gc_marker;
+        inner.expiration = index.expiration;
+        inner
+    }
+}
+
+#[cfg(miri)]
+impl<E: crate::Encoder, const ENTRIES: u16> crate::Encoder for SmallBlocks<E, ENTRIES> {
+    type Delta = E::Delta;
+    const ALLOW_DUPLICATES: bool = E::ALLOW_DUPLICATES;
+    const RECOMMENDED_BLOCK_ENTRIES: u16 = ENTRIES;
+
+    fn encode<W: std::io::Write + std::io::Seek>(
+        writer: W,
+        delta: Self::Delta,
+        record: &RSIndexResult,
+    ) -> std::io::Result<usize> {
+        E::encode(writer, delta, record)
+    }
+
+    fn delta_base(block: &crate::IndexBlock) -> crate::DocId {
+        E::delta_base(block)
+    }
+}
+
+#[cfg(miri)]
+impl<E: crate::DecodedBy, const ENTRIES: u16> crate::DecodedBy for SmallBlocks<E, ENTRIES> {
+    type Decoder = E::Decoder;
+}
+
 /// Wrapper around `index_result::RSIndexResult` ensuring the offsets
 /// pointer used internally stays valid for the duration of the test or bench.
 #[derive(Debug)]
@@ -54,7 +98,7 @@ impl<'a> PartialEq for TermRecordCompare<'a> {
             && self.0.field_mask == other.0.field_mask
             && self.0.freq == other.0.freq
             && self.0.kind() == other.0.kind()
-            && self.0.metrics == other.0.metrics)
+            && self.0.yielded_values == other.0.yielded_values)
         {
             return false;
         }

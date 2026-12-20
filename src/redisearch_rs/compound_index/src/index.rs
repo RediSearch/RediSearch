@@ -18,7 +18,7 @@ use timeout::{TimeoutCheckResult, TimeoutChecker};
 use trie_rs::TrieMap;
 use trie_rs::iter::{RangeBoundary, RangeFilter};
 
-use crate::{CardinalityExceeded, CollectError, Constraint, SchemaError, TagLevel};
+use crate::{CollectError, Constraint, SchemaError, TagLevel};
 
 /// The most routing levels a [`CompoundIndex`] accepts.
 ///
@@ -108,8 +108,7 @@ impl<T> CompoundIndex<T> {
     /// The terminal at the end of `path`, created with `init` if the path is new: the route step
     /// of [route, then post](crate#route-then-post).
     ///
-    /// Creating the path adds every missing node on the way. The cardinality limits are checked
-    /// before anything is added, so an error leaves the index unchanged.
+    /// Creating the path adds every missing node on the way.
     ///
     /// # Panics
     ///
@@ -126,23 +125,15 @@ impl<T> CompoundIndex<T> {
     /// let path: [&[u8]; 2] = [b"red", b"M"];
     ///
     /// // Route, then post.
-    /// index.get_or_insert_with(&path, Vec::new).unwrap().push(7);
+    /// index.get_or_insert_with(&path, Vec::new).push(7);
     /// // Same path, so the same terminal: `init` does not run again.
-    /// index.get_or_insert_with(&path, Vec::new).unwrap().push(9);
+    /// index.get_or_insert_with(&path, Vec::new).push(9);
     ///
     /// assert_eq!(index.get(&path), Some(&vec![7, 9]));
     /// assert_eq!(index.num_terminals(), 1);
     /// ```
-    pub fn get_or_insert_with(
-        &mut self,
-        path: &[&[u8]],
-        init: impl FnOnce() -> T,
-    ) -> Result<&mut T, CardinalityExceeded> {
+    pub fn get_or_insert_with(&mut self, path: &[&[u8]], init: impl FnOnce() -> T) -> &mut T {
         self.assert_path(path);
-        // The same check as `check_paths`, so a batch it accepts always inserts here.
-        if let Some(exceeded) = self.exceeded_cardinality(&[path]) {
-            return Err(exceeded);
-        }
         let is_new = self.find(path).is_none();
         // Built before anything is inserted, so a panicking `init` leaves the index unchanged.
         let mut terminal = is_new.then(init);
@@ -171,31 +162,9 @@ impl<T> CompoundIndex<T> {
             self.num_terminals += 1;
         }
         match node {
-            Node::Terminal(terminal) => Ok(terminal),
+            Node::Terminal(terminal) => terminal,
             Node::Inner(_) => unreachable!("{INVARIANT}"),
         }
-    }
-
-    /// Checks that every path of `paths` can be inserted together, without inserting anything.
-    ///
-    /// Each path passing [`CompoundIndex::get_or_insert_with`]'s checks on its own is not
-    /// enough for a batch: two new values under the same parent may each fit a cardinality limit
-    /// alone and break it together. This counts the new children every parent would receive from
-    /// the whole batch, including parents the batch itself creates. When it returns `Ok`, inserting
-    /// every path, in any order, succeeds. A caller indexing all the elements of one document calls
-    /// it first, so a document is indexed whole or not at all.
-    ///
-    /// Without any cardinality limit the tree is not read: the outcome depends on the levels
-    /// alone, so it holds whatever has been inserted.
-    ///
-    /// # Panics
-    ///
-    /// If a path does not have one value per level.
-    pub fn check_paths(&self, paths: &[&[&[u8]]]) -> Result<(), CardinalityExceeded> {
-        for path in paths {
-            self.assert_path(path);
-        }
-        self.exceeded_cardinality(paths).map_or(Ok(()), Err)
     }
 
     /// The terminals whose path satisfies every constraint, one constraint per level.
@@ -378,61 +347,7 @@ impl<T> CompoundIndex<T> {
             Node::Inner(_) => unreachable!("{INVARIANT}"),
         }
     }
-
-    /// The level and its limit, if inserting every path of `paths` would give a node more
-    /// children than that level's cardinality limit. The one write-side check:
-    /// [`CompoundIndex::check_paths`] runs it on a batch and
-    /// [`CompoundIndex::get_or_insert_with`] on its single path, so they cannot disagree.
-    fn exceeded_cardinality(&self, paths: &[&[&[u8]]]) -> Option<CardinalityExceeded> {
-        // `check_paths` promises not to read the tree when no level has a limit.
-        if (0..self.levels.len()).all(|level| self.max_cardinality(level).is_none()) {
-            return None;
-        }
-        // A parent on a level with a limit → its existing children and the new ones the batch
-        // adds. A level without a limit accepts any child, so it is not tracked.
-        let mut new_children: BTreeMap<&[&[u8]], NewChildren<'_>> = BTreeMap::new();
-        for path in paths {
-            // `None` once the walk has left the existing nodes: everything below is new.
-            let mut node = Some(&self.root);
-            for (depth, value) in path.iter().enumerate() {
-                let parent = node;
-                node = parent.and_then(|parent| parent.child(value));
-                if node.is_none() && self.max_cardinality(depth).is_some() {
-                    new_children
-                        .entry(&path[..depth])
-                        .or_insert_with(|| {
-                            let existing =
-                                parent.map_or(0, |parent| parent.children().n_unique_keys());
-                            (existing, BTreeSet::new())
-                        })
-                        .1
-                        .insert(value);
-                }
-            }
-        }
-        for (parent, (existing, added)) in &new_children {
-            let level = parent.len();
-            let max = self
-                .max_cardinality(level)
-                .expect("only levels with a limit are tracked");
-            if existing + added.len() > max.get() {
-                return Some(CardinalityExceeded {
-                    level,
-                    max: max.get(),
-                });
-            }
-        }
-        None
-    }
-
-    /// The cardinality limit of the level at `level_index`, if it has one.
-    fn max_cardinality(&self, level_index: usize) -> Option<NonZeroUsize> {
-        self.levels[level_index].max_cardinality()
-    }
 }
-
-/// A parent's existing number of children, and the new values a batch adds under it.
-type NewChildren<'k> = (usize, BTreeSet<&'k [u8]>);
 
 /// The state of one [`CompoundIndex::collect_terminals`] walk.
 struct Walk<'s, 't, T, C> {

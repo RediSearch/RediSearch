@@ -127,14 +127,16 @@ impl Drop for MockQueryNode {
             }
             // A group's evaluation hands the node the numeric filters it builds, which the node
             // frees, as `QueryNode_Free` does.
-            if (*self.node).type_ == QueryNodeType::Nested {
-                let nested =
-                    &*(&raw const (*self.node).__bindgen_anon_1).cast::<ffi::QueryNestedNode>();
-                if !nested.filters.is_null() {
-                    for i in 0..ffi::array_len_func(nested.filters.cast()) {
-                        ffi::NumericFilter_Free(*nested.filters.add(i as usize));
+            if (*self.node).type_ == QueryNodeType::Compound {
+                let compound =
+                    &*(&raw const (*self.node).__bindgen_anon_1).cast::<ffi::QueryCompoundNode>();
+                if !compound.filters.is_null() {
+                    for i in 0..ffi::array_len_func(compound.filters.cast()) {
+                        // Allocated as `NewNumericFilter` allocates, a `Box`.
+                        let filter = (*compound.filters.add(i as usize)).cast::<NumericFilter>();
+                        drop(Box::from_raw(filter));
                     }
-                    ffi::array_free(nested.filters.cast());
+                    ffi::array_free(compound.filters.cast());
                 }
             }
             let children = (*self.node).children;
@@ -154,7 +156,7 @@ impl MockQueryNode {
             let node = alloc_zeroed(Layout::new::<ffi::RSQueryNode>()).cast::<ffi::RSQueryNode>();
             assert!(!node.is_null());
             (*node).type_ = type_;
-            // Outside a NESTED group, as `NewTagNode` and `NewNumericNode` build them.
+            // Outside a COMPOUND group, as `NewTagNode` and `NewNumericNode` build them.
             let union_ptr = &raw mut (*node).__bindgen_anon_1;
             match type_ {
                 QueryNodeType::Tag => (*union_ptr.cast::<ffi::QueryTagNode>()).subField = u8::MAX,
@@ -452,19 +454,19 @@ impl MockQueryNode {
         }
     }
 
-    /// Set the nested-node union variant's `fieldIndex`, mirroring `NewNestedNode`
+    /// Set the compound-node union variant's `fieldIndex`, mirroring `NewCompoundNode`
     /// (`query.c`).
-    pub fn set_nested_field_index(&mut self, field_index: rqe_core::FieldIndex) {
-        self.debug_assert_type(QueryNodeType::Nested);
+    pub fn set_compound_field_index(&mut self, field_index: rqe_core::FieldIndex) {
+        self.debug_assert_type(QueryNodeType::Compound);
         // SAFETY: `self.node` is valid and exclusively owned; the node type is
-        // Nested, per the assertion above, so the `nested` variant is active.
+        // Compound, per the assertion above, so the `compound` variant is active.
         unsafe {
             let union_ptr = &raw mut (*self.node).__bindgen_anon_1;
-            (*union_ptr.cast::<ffi::QueryNestedNode>()).fieldIndex = field_index;
+            (*union_ptr.cast::<ffi::QueryCompoundNode>()).fieldIndex = field_index;
         }
     }
 
-    /// Set the sub-field a tag or numeric node reads under a nested node, as the
+    /// Set the sub-field a tag or numeric node reads under a compound node, as the
     /// parser does inside a `@field:( … )` group.
     pub fn set_sub_field(&mut self, sub_field: u8) {
         // SAFETY: `self.node` is valid and exclusively owned; the match picks the

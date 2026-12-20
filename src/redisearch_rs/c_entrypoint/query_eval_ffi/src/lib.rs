@@ -13,14 +13,16 @@
 use std::{ffi::CStr, ptr::NonNull};
 
 use ffi::{
-    QueryAST, QueryError, QueryEvalCtx, QueryIterator, RSSearchOptions, RedisSearchCtx,
+    QOptimizer, QueryAST, QueryError, QueryEvalCtx, RSQueryNode, RSSearchOptions, RedisSearchCtx,
     ResultProcessor,
 };
+use inverted_index::NumericFilter;
+use query_error::{QueryErrorCode, opaque::OpaqueQueryError};
 use query_eval::{
-    Config, DocIdCoverage, NestedLimits, QueryEvalContext, QueryIteratorTree, QueryNodeMut,
-    scorers::BuiltInScorer,
+    Config, DocIdCoverage, IteratorOptimization, NumericSortBy, OptimizeError, QueryEvalContext,
+    QueryIteratorTree, QueryNodeMut, QueryNodeRef, Strategy, scorers::BuiltInScorer,
 };
-use rqe_iterators::{IteratorsConfig, c2rust::CRQEIterator};
+use rqe_iterators::IteratorsConfig;
 use slots_tracker::SlotRangeArray;
 
 /// Snapshot the evaluator's configuration.
@@ -49,7 +51,7 @@ fn eval_config(iterators: &IteratorsConfig) -> Config {
         min_term_prefix: iterators.min_term_prefix,
         max_prefix_expansions: iterators.max_prefix_expansions as usize,
         min_union_iter_heap: iterators.min_union_iter_heap as usize,
-        nested_limits: NestedLimits::default(),
+        max_compound_branches: Config::default().max_compound_branches,
     }
 }
 
@@ -63,8 +65,8 @@ fn eval_config(iterators: &IteratorsConfig) -> Config {
 /// # Safety
 ///
 /// 1. `qast` must be a non-null pointer to a valid [`QueryAST`] whose `root` is
-///    a valid [`RSQueryNode`](ffi::RSQueryNode); it (and its
-///    `metricRequests`/`config` fields) must stay valid and exclusively borrowed
+///    a valid [`RSQueryNode`]; it (and its
+///    `yieldRequests`/`config` fields) must stay valid and exclusively borrowed
 ///    for the duration of the call. The root's subtree must also satisfy
 ///    invariants (4), (5), and (6) of [`QueryNodeMut::new`], since evaluation
 ///    rewrites tokens in place and reads deferred INKEYS arguments.
@@ -79,6 +81,8 @@ fn eval_config(iterators: &IteratorsConfig) -> Config {
 ///    evaluation, as required by [`QueryEvalContext::new`]. Until the document
 ///    key map is ready, the caller must also hold the GIL for metadata lookup.
 /// 4. `status` must be a non-null pointer to a valid [`QueryError`].
+/// 5. The raw blobs of KNN nodes must meet the lifetime requirement of
+///    [`QueryEvalContext::new`].
 ///
 /// Together these are exactly the invariants documented on
 /// [`QueryEvalContext::new`] for the assembled context, which remains valid for
@@ -103,7 +107,7 @@ pub unsafe extern "C" fn QAST_Iterate(
         sctx,
         opts,
         status,
-        metricRequestsP: &raw mut qast.metricRequests,
+        yieldRequestsP: &raw mut qast.yieldRequests,
         tokenId: 0,
         // SAFETY: `spec` is a valid, non-null `IndexSpec` (precondition 3).
         docTable: unsafe { &raw mut (*spec).docs },
@@ -128,9 +132,8 @@ pub unsafe extern "C" fn QAST_Iterate(
 
     let config = eval_config(ctx.config());
     let tree = QueryIteratorTree::new(&mut ctx, node, config);
-    // SAFETY: the index data and request timeout outlive the tree
-    // (precondition 3), and no other tree can be built from `ctx`, which is
-    // dropped on return.
+    // SAFETY: the index data, request timeout, and KNN blobs outlive the tree
+    // (preconditions 3 and 5). No other tree can be built from `ctx`, which is dropped on return.
     let tree = unsafe { tree.erase_lifetime() };
     // SAFETY: `Box::into_raw` never returns NULL.
     unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(tree))) }
@@ -153,28 +156,8 @@ pub unsafe extern "C" fn QueryIteratorTree_Free(tree: Option<NonNull<QueryIterat
     }
 }
 
-/// Return the root iterator of `tree`, which the tree keeps owning.
-///
-/// It stops being the root once [`QueryIteratorTree_SetRoot`] or
-/// [`QueryIteratorTree_Profile`] replaces it.
-///
-/// # Safety
-///
-/// 1. `tree` must be a tree returned by [`QAST_Iterate`] that has not been
-///    released yet.
-#[unsafe(no_mangle)]
-pub const unsafe extern "C" fn QueryIteratorTree_Root(
-    tree: NonNull<QueryIteratorTree<'static>>,
-) -> NonNull<QueryIterator> {
-    // SAFETY: `tree` points to a live tree (precondition 1).
-    unsafe { tree.as_ref() }.root_ptr()
-}
-
-/// Replace the root iterator of `tree` with `root`, as
-/// [`QueryIteratorTree::replace_root`] does.
-///
-/// The previous root is not freed: `root` must take ownership of it, typically
-/// as a child, or it leaks.
+/// Replace `tree`'s iterators with one that matches nothing, via
+/// [`QueryIteratorTree::replace_with_empty`]. The handle stays valid.
 ///
 /// # Safety
 ///
@@ -182,19 +165,13 @@ pub const unsafe extern "C" fn QueryIteratorTree_Root(
 ///    released yet.
 /// 2. `tree` must not be accessed through any other pointer, from this or
 ///    another thread, for the duration of the call.
-/// 3. `root` must satisfy the safety invariants of
-///    [`CRQEIterator::new`](rqe_iterators::c2rust::CRQEIterator::new).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn QueryIteratorTree_SetRoot(
-    mut tree: NonNull<QueryIteratorTree<'static>>,
-    root: NonNull<QueryIterator>,
+pub unsafe extern "C" fn QueryIteratorTree_ReplaceWithEmpty(
+    tree: NonNull<QueryIteratorTree<'static>>,
 ) {
-    // SAFETY: `tree` points to a live tree (precondition 1), not aliased for
-    // the call (precondition 2).
-    let tree = unsafe { tree.as_mut() };
-    // SAFETY: `root` satisfies the `CRQEIterator::new` invariants (precondition 3).
-    let root = unsafe { CRQEIterator::new(root) };
-    let _ = tree.replace_root(root);
+    // SAFETY: `tree` is a live tree (precondition 1), not aliased for the call
+    // (precondition 2).
+    unsafe { &mut *tree.as_ptr() }.replace_with_empty();
 }
 
 /// Profile `tree` in place, via [`QueryIteratorTree::into_profiled`].
@@ -240,6 +217,7 @@ pub unsafe extern "C" fn QueryIteratorTree_IntoResultProcessor(
     key_space_version: u32,
     sctx: NonNull<RedisSearchCtx>,
     is_profiled: bool,
+    fail_on_revalidate_abort: bool,
 ) -> NonNull<ResultProcessor> {
     // SAFETY: `tree` came from `Box::into_raw` and has not been released yet
     // (precondition 1).
@@ -256,7 +234,123 @@ pub unsafe extern "C" fn QueryIteratorTree_IntoResultProcessor(
             sctx.as_ptr(),
             is_profiled,
             dense_ascending_scan,
+            fail_on_revalidate_abort,
         )
     };
     NonNull::new(rp).expect("the query iterator result processor must not be NULL")
+}
+
+/// Rewrite `tree` for the strategy `optimizer` picked from the parsed query,
+/// via [`QueryIteratorTree::optimize`].
+///
+/// Records the strategy it settles on in `optimizer`. Returns `false`, with
+/// `status` set and the tree unchanged, when the rewrite fails.
+///
+/// # Safety
+///
+/// 1. `tree` must be a tree returned by [`QAST_Iterate`], not released or
+///    profiled yet, built from the query tree under `ast_root`, and not
+///    accessed through any other pointer for the duration of the call.
+/// 2. `optimizer` must point to a [valid] [`QOptimizer`] filled in from the
+///    parsed query, not accessed through any other pointer for the duration of
+///    the call. With a sort field, its `fieldName` is a valid NUL-terminated
+///    string and its `nf` is null or [valid].
+/// 3. `ast_root` must point to a [valid] query node.
+/// 4. `sctx` must be the search context `tree` was built with, satisfying
+///    preconditions 1, 2 and 4 of [`QueryIteratorTree::optimize`].
+/// 5. `status` must point to a [valid] [`QueryError`](query_error::QueryError),
+///    not accessed through any other pointer for the duration of the call.
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn QueryIteratorTree_Optimize(
+    mut tree: NonNull<QueryIteratorTree<'static>>,
+    mut optimizer: NonNull<QOptimizer>,
+    ast_root: NonNull<RSQueryNode>,
+    sctx: NonNull<RedisSearchCtx>,
+    status: NonNull<OpaqueQueryError>,
+) -> bool {
+    // SAFETY: `tree` points to a live tree, not aliased for the call (precondition 1).
+    let tree = unsafe { tree.as_mut() };
+    // SAFETY: `optimizer` is valid and not aliased for the call (precondition 2).
+    let optimizer = unsafe { optimizer.as_mut() };
+    // SAFETY: `ast_root` points to a valid query node (precondition 3).
+    let ast_root = unsafe { QueryNodeRef::new(ast_root) };
+
+    // SAFETY: precondition 2.
+    let strategy = unsafe { strategy_from_c(optimizer) };
+    let optimization = IteratorOptimization {
+        strategy,
+        limit: optimizer.limit,
+    };
+
+    // SAFETY: 1., 2. and 4. by precondition 4. 3. by precondition 1.
+    match unsafe { tree.optimize(&optimization, &ast_root, sctx) } {
+        Ok(strategy) => {
+            optimizer.type_ = strategy_to_c(strategy);
+            true
+        }
+        Err(err) => {
+            // SAFETY: precondition 5.
+            let status = unsafe { query_error::QueryError::from_opaque_mut_ptr(status.as_ptr()) }
+                .expect("status is non-null");
+            let code = match err {
+                OptimizeError::HeapReserve => QueryErrorCode::Limit,
+                OptimizeError::DiskRanges(_) => QueryErrorCode::DiskIteratorCreation,
+            };
+            status.set_error(code, &err.to_string());
+            false
+        }
+    }
+}
+
+/// The [`Strategy`] `optimizer` picked, borrowing its sort field.
+///
+/// # Panics
+///
+/// Panics on an optimization type no parsed query is given, and on a numeric
+/// sort strategy without a sort field.
+///
+/// # Safety
+///
+/// 1. When `optimizer` has a sort field, its `fieldName` is a valid
+///    NUL-terminated string and its `nf`, if non-null, a valid numeric filter,
+///    both outliving `'query`.
+unsafe fn strategy_from_c<'query>(optimizer: &'query QOptimizer) -> Strategy<'query> {
+    let sort_by = || {
+        assert!(
+            !optimizer.field.is_null(),
+            "a numeric sort strategy has a numeric sort field"
+        );
+        // SAFETY: with a sort field, `fieldName` is a valid NUL-terminated
+        // string outliving `'query` (1.).
+        let field_name = unsafe { CStr::from_ptr(optimizer.fieldName) };
+        // SAFETY: `nf` is null or a valid numeric filter outliving `'query`
+        // (1.), and `ffi::NumericFilter` is generated from `NumericFilter`.
+        let range = unsafe { optimizer.nf.cast::<NumericFilter>().as_ref() };
+        NumericSortBy {
+            field_name: field_name.to_bytes(),
+            ascending: optimizer.asc,
+            range,
+        }
+    };
+    match optimizer.type_ {
+        ffi::Q_Optimize_Type_Q_OPT_NONE => Strategy::None,
+        ffi::Q_Optimize_Type_Q_OPT_UNDECIDED => Strategy::Undecided(sort_by()),
+        ffi::Q_Optimize_Type_Q_OPT_PARTIAL_RANGE => Strategy::PartialRange(sort_by()),
+        ffi::Q_Optimize_Type_Q_OPT_NO_SORTER => Strategy::NoSorter,
+        ffi::Q_Optimize_Type_Q_OPT_HYBRID => Strategy::Hybrid(sort_by()),
+        other => panic!("unexpected optimization type {other}"),
+    }
+}
+
+/// The C optimization type for a [`Strategy`].
+const fn strategy_to_c(strategy: Strategy) -> ffi::Q_Optimize_Type {
+    match strategy {
+        Strategy::None => ffi::Q_Optimize_Type_Q_OPT_NONE,
+        Strategy::Undecided(_) => ffi::Q_Optimize_Type_Q_OPT_UNDECIDED,
+        Strategy::PartialRange(_) => ffi::Q_Optimize_Type_Q_OPT_PARTIAL_RANGE,
+        Strategy::NoSorter => ffi::Q_Optimize_Type_Q_OPT_NO_SORTER,
+        Strategy::Hybrid(_) => ffi::Q_Optimize_Type_Q_OPT_HYBRID,
+    }
 }
