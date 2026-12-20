@@ -541,6 +541,71 @@ TEST_P(TurboQuantTest, CosineRequiresNormalizedInputOptIn) {
                 queryReference(codecOf(backend), backend->getDataByInternalId(0), query), 3e-6);
 }
 
+TEST_P(TurboQuantTest, Fp64IndexMatchesFp32IndexOnTheSameValues) {
+    constexpr size_t dim = 128, rows = 50, queries = 5;
+    auto hp32 = parameters(GetParam(), dim);
+    auto hp64 = hp32;
+    hp64.type = VecSimType_FLOAT64;
+    auto params32 = CreateParams(hp32), params64 = CreateParams(hp64);
+    IndexOwner index32(VecSimIndex_New(&params32), VecSimIndex_Free);
+    IndexOwner index64(VecSimIndex_New(&params64), VecSimIndex_Free);
+    ASSERT_NE(index32, nullptr);
+    ASSERT_NE(index64, nullptr);
+    for (size_t i = 0; i < rows; ++i) {
+        const auto row = gaussianVector(dim, 500 + i);
+        const std::vector<double> wide(row.begin(), row.end());
+        ASSERT_EQ(VecSimIndex_AddVector(index32.get(), row.data(), i), 1);
+        ASSERT_EQ(VecSimIndex_AddVector(index64.get(), wide.data(), i), 1);
+    }
+    for (size_t q = 0; q < queries; ++q) {
+        const auto query = gaussianVector(dim, 900 + q);
+        const std::vector<double> wide(query.begin(), query.end());
+        for (size_t label = 0; label < rows; ++label)
+            EXPECT_EQ(VecSimIndex_GetDistanceFrom_Unsafe(index32.get(), label, query.data()),
+                      VecSimIndex_GetDistanceFrom_Unsafe(index64.get(), label, wide.data()));
+        auto *reply32 = VecSimIndex_TopKQuery(index32.get(), query.data(), 10, nullptr, BY_SCORE);
+        auto *reply64 = VecSimIndex_TopKQuery(index64.get(), wide.data(), 10, nullptr, BY_SCORE);
+        std::vector<size_t> labels32, labels64;
+        for (auto *it = VecSimQueryReply_GetIterator(reply32);
+             VecSimQueryReply_IteratorHasNext(it);)
+            labels32.push_back(VecSimQueryResult_GetId(VecSimQueryReply_IteratorNext(it)));
+        for (auto *it = VecSimQueryReply_GetIterator(reply64);
+             VecSimQueryReply_IteratorHasNext(it);)
+            labels64.push_back(VecSimQueryResult_GetId(VecSimQueryReply_IteratorNext(it)));
+        EXPECT_EQ(labels32.size(), 10u);
+        EXPECT_EQ(labels32, labels64);
+        VecSimQueryReply_Free(reply32);
+        VecSimQueryReply_Free(reply64);
+    }
+    EXPECT_EQ(VecSimIndex_EstimateElementSize(&params32),
+              VecSimIndex_EstimateElementSize(&params64));
+    EXPECT_NE(VecSimIndex_EstimateInitialSize(&params64), SIZE_MAX);
+}
+
+TEST_P(TurboQuantTest, Fp64CosineRequiresNormalizedInputOptIn) {
+    const unsigned bits = GetParam();
+    constexpr size_t dim = 64;
+    auto hp = parameters(bits, dim);
+    hp.type = VecSimType_FLOAT64;
+    hp.metric = VecSimMetric_Cosine;
+    auto params = CreateParams(hp);
+    EXPECT_EQ(VecSimIndex_New(&params), nullptr);
+    IndexOwner index(HNSWFactory::NewIndex(&params, true), VecSimIndex_Free);
+    ASSERT_NE(index, nullptr);
+    auto *backend = dynamic_cast<HNSWIndex<double, double> *>(index.get());
+    ASSERT_NE(backend, nullptr);
+    std::vector<double> row(dim), query(dim);
+    row[0] = 3, row[1] = 4, query[0] = 4, query[1] = 3;
+    VecSim_Normalize(row.data(), dim, VecSimType_FLOAT64);
+    VecSim_Normalize(query.data(), dim, VecSimType_FLOAT64);
+    ASSERT_EQ(VecSimIndex_AddVector(index.get(), row.data(), 0), 1);
+    const std::vector<float> query32(query.begin(), query.end());
+    EXPECT_NEAR(
+        VecSimIndex_GetDistanceFrom_Unsafe(index.get(), 0, query.data()),
+        queryReference(codecOf<double, double>(backend), backend->getDataByInternalId(0), query32),
+        3e-6);
+}
+
 TEST_P(TurboQuantTest, RestoredCentroidsMustBeSymmetric) {
     const unsigned bits = GetParam();
     constexpr size_t dim = 64;
@@ -566,7 +631,7 @@ TEST_P(TurboQuantTest, UnsupportedConfigurationsAreRejected) {
         EXPECT_EQ(VecSimIndex_EstimateInitialSize(&params), SIZE_MAX);
         EXPECT_EQ(VecSimIndex_EstimateElementSize(&params), SIZE_MAX);
     };
-    for (auto type : {VecSimType_FLOAT16, VecSimType_FLOAT64, VecSimType_INT8}) {
+    for (auto type : {VecSimType_FLOAT16, VecSimType_INT8}) {
         hp.type = type;
         expectRejected(hp);
     }
