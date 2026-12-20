@@ -473,8 +473,9 @@ static_assert(MAX_GC_THREADS <= UINT8_MAX, "search-gc-threads is kept in a byte"
 #define DEFAULT_MIN_TRIM_DELAY 2000  // 2 seconds in milliseconds
 #define DEFAULT_MAX_TRIM_DELAY 5000  // 5 seconds in milliseconds
 #define DEFAULT_TRIMMING_STATE_CHECK_DELAY 100 // 0.1 seconds in milliseconds (We check the trimming state every 0.1 seconds, between MIN_TRIM_DELAY and MAX_TRIM_DELAY)
-#define DEFAULT_DISK_MAX_MEMORY_PERCENTAGE 30
-#define DISK_MAX_MEMORY_PERCENTAGE_MIN 1
+#define DEFAULT_DISK_MAX_MEMORY_PERCENTAGE 20
+// Memtables are charged against this capacity too; below this they have too little room.
+#define DISK_MAX_MEMORY_PERCENTAGE_MIN 5
 #define DISK_MAX_MEMORY_PERCENTAGE_MAX 100
 // Part of the shared WBM capacity that each disk index must have. An index that does not fit
 // is not created.
