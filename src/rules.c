@@ -30,6 +30,7 @@
 #include "search_ctx.h"
 #include "util/dict/dict.h"
 #include "value_ffi.h"
+#include "obfuscation/obfuscation_api.h"
 
 
 TrieMap *SchemaPrefixes_g = NULL;
@@ -173,7 +174,11 @@ static SchemaRule *SchemaRule_CreateInternal(SchemaRuleArgs *args, ArgsCursor *p
     }
     rule->prefixes = array_new(HiddenUnicodeString*, args->nprefixes);
     for (int i = 0; i < args->nprefixes; ++i) {
-      array_append(rule->prefixes, NewHiddenUnicodeString(args->prefixes[i]));
+      HiddenUnicodeString *prefix =
+          args->prefix_lens
+              ? NewHiddenUnicodeStringWithLen(args->prefixes[i], args->prefix_lens[i])
+              : NewHiddenUnicodeString(args->prefixes[i]);
+      array_append(rule->prefixes, prefix);
     }
   }
 
@@ -315,7 +320,9 @@ RSLanguage SchemaRule_HashLang(RedisModuleCtx *rctx, const SchemaRule *rule, Red
   lang_s = RedisModule_StringPtrLen(lang_rms, &len);
   lang = RSLanguage_Find(lang_s, len);
   if (lang == RS_LANG_UNSUPPORTED) {
-    RedisModule_Log(rctx, "warning", "invalid language for key %s", kname);
+    const bool hide = RSGlobalConfig.hideUserDataFromLog;
+    RedisModule_Log(rctx, "warning", "invalid language for key %s",
+                    hide ? Obfuscate_Key(kname) : kname);
     lang = rule->lang_default;
   }
 done:
@@ -350,13 +357,18 @@ RSLanguage SchemaRule_JsonLang(RedisModuleCtx *ctx, const SchemaRule *rule, Redi
 
   langJson = japi->next(jsonIter);
   if (!langJson || japi->getString(langJson, &langStr, &len) != REDISMODULE_OK) {
-    RedisModule_Log(ctx, "warning", "invalid field %s for key %s: not a string", rule->lang_field, kname);
+    const bool hide = RSGlobalConfig.hideUserDataFromLog;
+    RedisModule_Log(ctx, "warning", "invalid field %s for key %s: not a string",
+                    hide ? "LANGUAGE_FIELD" : rule->lang_field,
+                    hide ? Obfuscate_Key(kname) : kname);
     goto done;
   }
 
   lang = RSLanguage_Find(langStr, len);
   if (lang == RS_LANG_UNSUPPORTED) {
-    RedisModule_Log(ctx, "warning", "invalid language for key %s", kname);
+    const bool hide = RSGlobalConfig.hideUserDataFromLog;
+    RedisModule_Log(ctx, "warning", "invalid language for key %s",
+                    hide ? Obfuscate_Key(kname) : kname);
     lang = rule->lang_default;
     goto done;
   }
@@ -388,7 +400,9 @@ double SchemaRule_HashScore(RedisModuleCtx *rctx, const SchemaRule *rule, RedisM
 
   rv = RedisModule_StringToDouble(score_rms, &score);
   if (rv != REDISMODULE_OK) {
-    RedisModule_Log(rctx, "warning", "invalid score for key %s", kname);
+    const bool hide = RSGlobalConfig.hideUserDataFromLog;
+    RedisModule_Log(rctx, "warning", "invalid score for key %s",
+                    hide ? Obfuscate_Key(kname) : kname);
     score = rule->score_default;
   }
 done:
@@ -420,7 +434,9 @@ double SchemaRule_JsonScore(RedisModuleCtx *ctx, const SchemaRule *rule, RedisJS
 
   scoreJson = japi->next(jsonIter);
   if (!scoreJson || japi->getDouble(scoreJson, &score) != REDISMODULE_OK) {
-    RedisModule_Log(ctx, "warning", "invalid field %s for key %s", rule->score_field, kname);
+    const bool hide = RSGlobalConfig.hideUserDataFromLog;
+    RedisModule_Log(ctx, "warning", "invalid field %s for key %s",
+                    hide ? "SCORE_FIELD" : rule->score_field, hide ? Obfuscate_Key(kname) : kname);
   }
 
 done:
@@ -452,6 +468,8 @@ int SchemaRule_RdbLoad(StrongRef ref, RedisModuleIO *rdb, int encver, QueryError
   size_t len;
 #define RULEARGS_INITIAL_NUM_PREFIXES_ON_STACK 32
   char *prefixes[RULEARGS_INITIAL_NUM_PREFIXES_ON_STACK];
+  size_t prefix_lens_on_stack[RULEARGS_INITIAL_NUM_PREFIXES_ON_STACK];
+  size_t *prefix_lens = NULL;
   uint64_t exist = 0;
   uint64_t nprefixes_u64 = 0;
   double score_default = 0.0;
@@ -478,12 +496,22 @@ int SchemaRule_RdbLoad(StrongRef ref, RedisModuleIO *rdb, int encver, QueryError
   if (args.nprefixes <= RULEARGS_INITIAL_NUM_PREFIXES_ON_STACK) {
     args.prefixes = (const char **)prefixes;
     memset(args.prefixes, 0, args.nprefixes * sizeof(*args.prefixes));
+    prefix_lens = prefix_lens_on_stack;
   } else {
     args.prefixes = rm_calloc(args.nprefixes, sizeof(*args.prefixes));
+    prefix_lens = rm_calloc(args.nprefixes, sizeof(*prefix_lens));
   }
+  args.prefix_lens = prefix_lens;
 
+  // Prefixes may contain NUL bytes (FT.CREATE is binary-safe), so keep the
+  // serialized length rather than relying on strlen.
   for (size_t i = 0; i < args.nprefixes; ++i) {
     args.prefixes[i] = LoadStringBuffer_IOError(rdb, &len, goto cleanup);
+    // The saver appends a terminating NUL that is not part of the prefix.
+    if (len > 0 && args.prefixes[i][len - 1] == '\0') {
+      --len;
+    }
+    prefix_lens[i] = len;
   }
 
   exist = LoadUnsigned_IOError(rdb, goto cleanup);
@@ -538,8 +566,10 @@ cleanup:
       RedisModule_Free((char *)args.prefixes[i]);
     }
   }
-  if (args.nprefixes > RULEARGS_INITIAL_NUM_PREFIXES_ON_STACK)
+  if (args.nprefixes > RULEARGS_INITIAL_NUM_PREFIXES_ON_STACK) {
     rm_free(args.prefixes);
+    rm_free(prefix_lens);
+  }
   if (args.filter_exp_str) {
     RedisModule_Free(args.filter_exp_str);
   }
@@ -606,16 +636,17 @@ bool SchemaRule_ShouldIndex(struct IndexSpec *sp, RedisModuleString *keyname, Do
     return false;
   }
 
-  const char *keyCstr = RedisModule_StringPtrLen(keyname, NULL);
+  size_t keyLen = 0;
+  const char *keyCstr = RedisModule_StringPtrLen(keyname, &keyLen);
 
   // check prefixes (always found for an index with no prefixes)
   bool match = false;
   HiddenUnicodeString **prefixes = sp->rule->prefixes;
   for (int i = 0; i < array_len(prefixes); ++i) {
-    // Using `strncmp` to compare the prefix, since the key might be longer than the prefix
+    // Keys and prefixes are binary and may contain NUL bytes, so compare lengths and bytes.
     size_t length = 0;
     const char* prefix = HiddenUnicodeString_GetUnsafe(prefixes[i], &length);
-    if (!strncmp(keyCstr, prefix, length)) {
+    if (length <= keyLen && !memcmp(keyCstr, prefix, length)) {
       match = true;
       break;
     }

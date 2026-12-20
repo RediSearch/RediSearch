@@ -14,6 +14,10 @@ pub use timeout::{DeadlineTimeoutChecker, NoTimeoutChecker, TimeoutCheckResult, 
 
 use crate::{RQEIteratorError, utils::timespec::deadline_passed};
 
+/// How many candidate documents an iterator reads between two checks of the
+/// query deadline, for iterators that read many candidates per result.
+pub const CANDIDATE_TIMEOUT_CHECK_GRANULARITY: u32 = 100;
+
 /// Abstraction over the different ways a query iterator can detect that the
 /// surrounding query has run out of time.
 ///
@@ -32,7 +36,7 @@ use crate::{RQEIteratorError, utils::timespec::deadline_passed};
 pub trait TimeoutContext {
     /// Report whether the query has timed out.
     ///
-    /// Returns [`RQEIteratorError::TimedOut`] when the deadline has been
+    /// Returns [`RQEIteratorError::Stopped`] when the deadline has been
     /// reached (or, for externally-signalled variants, when the signal has
     /// flipped). Otherwise returns `Ok(())`.
     ///
@@ -55,7 +59,7 @@ impl<TC: TimeoutChecker> TimeoutContext for TC {
         let res = TimeoutChecker::check_timeout(self);
         match res {
             TimeoutCheckResult::Ok => Ok(()),
-            TimeoutCheckResult::TimedOut => Err(RQEIteratorError::TimedOut),
+            TimeoutCheckResult::TimedOut => Err(RQEIteratorError::Stopped),
         }
     }
 

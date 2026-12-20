@@ -176,12 +176,10 @@ TEST_F(QueryTest, testDiskVectorQueryRestrictions) {
             REDISMODULE_OK) << QueryError_GetUserError(&iterErr);
   ASSERT_FALSE(QueryError_HasError(&iterErr)) << QueryError_GetUserError(&iterErr);
 
-  // Disk-backed pre-filtered KNN requires explicit HYBRID_POLICY during iteration setup.
+  // Disk-backed pre-filtered KNN needs no explicit HYBRID_POLICY.
   QueryIteratorTree *tree = QAST_Iterate(&ast, &opts, &ctx, 0, &iterErr);
   ASSERT_NE(tree, nullptr);
-  ASSERT_TRUE(QueryError_HasError(&iterErr));
-  ASSERT_NE(strstr(QueryError_GetUserError(&iterErr), "require explicit HYBRID_POLICY"), nullptr)
-      << QueryError_GetUserError(&iterErr);
+  ASSERT_FALSE(QueryError_HasError(&iterErr)) << QueryError_GetUserError(&iterErr);
 
   QueryIteratorTree_Free(tree);
   QAST_Destroy(&ast);
@@ -211,18 +209,17 @@ TEST_F(QueryTest, testDiskVectorQueryRestrictions) {
   ASSERT_FALSE(QueryError_HasError(&iterErrMissingAttrs))
       << QueryError_GetUserError(&iterErrMissingAttrs);
 
-  // Resolve params before checking iterator creation failure.
+  // Resolve params before creating the iterator.
   ASSERT_EQ(QAST_EvalParams(&ast_missing_attrs, &opts_missing_attrs, version, &iterErrMissingAttrs), REDISMODULE_OK)
       << QueryError_GetUserError(&iterErrMissingAttrs);
   ASSERT_FALSE(QueryError_HasError(&iterErrMissingAttrs))
       << QueryError_GetUserError(&iterErrMissingAttrs);
 
-  // Query attributes syntax without HYBRID_POLICY still raises the same error.
+  // Nor does a query whose attributes name no HYBRID_POLICY.
   QueryIteratorTree *tree_missing_attrs =
       QAST_Iterate(&ast_missing_attrs, &opts_missing_attrs, &ctx, 0, &iterErrMissingAttrs);
   ASSERT_NE(tree_missing_attrs, nullptr);
-  ASSERT_TRUE(QueryError_HasError(&iterErrMissingAttrs));
-  ASSERT_NE(strstr(QueryError_GetUserError(&iterErrMissingAttrs), "require explicit HYBRID_POLICY"), nullptr)
+  ASSERT_FALSE(QueryError_HasError(&iterErrMissingAttrs))
       << QueryError_GetUserError(&iterErrMissingAttrs);
 
   QueryIteratorTree_Free(tree_missing_attrs);
@@ -253,7 +250,7 @@ TEST_F(QueryTest, testDiskVectorQueryRestrictions) {
       << QueryError_GetUserError(&iterErrAttrs);
   ASSERT_FALSE(QueryError_HasError(&iterErrAttrs)) << QueryError_GetUserError(&iterErrAttrs);
 
-  // Query attributes syntax also satisfies the explicit HYBRID_POLICY requirement.
+  // An explicit HYBRID_POLICY given as a query attribute is still accepted.
   QueryIteratorTree *tree_attrs = QAST_Iterate(&ast_attrs, &opts_attrs, &ctx, 0, &iterErrAttrs);
   ASSERT_NE(tree_attrs, nullptr);
   ASSERT_FALSE(QueryError_HasError(&iterErrAttrs)) << QueryError_GetUserError(&iterErrAttrs);

@@ -10,6 +10,7 @@
 //! A slots tracker implementation.
 //! This module provides a way to track and manage slots in a system.
 
+pub mod slot_ranges;
 mod slot_set;
 mod slots_tracker;
 
@@ -35,7 +36,7 @@ pub struct SlotRangeArray {
 /// Represents a contiguous range of slots.
 #[cheadergen::config(rename = "RedisModuleSlotRange")]
 #[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, zerocopy::IntoBytes, zerocopy::Immutable)]
 pub struct SlotRange {
     pub start: u16,
     pub end: u16,

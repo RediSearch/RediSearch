@@ -39,6 +39,9 @@ public:
     BruteForceIndex(const BFParams *params, const AbstractIndexInitParams &abstractInitParams,
                     const IndexComponents<DataType, DistType> &components);
 
+    // Copy getStoredDataSize() bytes without preprocessing; reject an existing single-value label.
+    bool appendStoredVector(const void *stored_data, labelType label);
+
     size_t indexSize() const override;
     size_t indexCapacity() const override;
     std::unique_ptr<RawDataContainer::Iterator> getVectorsIterator() const;
@@ -119,6 +122,7 @@ public:
 protected:
     // Private internal function that implements generic single vector insertion.
     virtual void appendVector(const void *vector_data, labelType label);
+    void appendStoredData(const void *stored_data, labelType label);
 
     // Private internal function that implements generic single vector deletion.
     virtual void removeVector(idType id);
@@ -202,17 +206,34 @@ BruteForceIndex<DataType, DistType>::BruteForceIndex(
 
 template <typename DataType, typename DistType>
 void BruteForceIndex<DataType, DistType>::appendVector(const void *vector_data, labelType label) {
+    const auto processed_blob = this->preprocessForStorage(vector_data);
+    appendStoredData(processed_blob.get(), label);
+}
+
+template <typename DataType, typename DistType>
+bool BruteForceIndex<DataType, DistType>::appendStoredVector(const void *stored_data,
+                                                             labelType label) {
+    if (!this->isMultiValue() && this->isLabelExists(label)) {
+        return false;
+    }
+
+    appendStoredData(stored_data, label);
+    return true;
+}
+
+template <typename DataType, typename DistType>
+void BruteForceIndex<DataType, DistType>::appendStoredData(const void *stored_data,
+                                                           labelType label) {
     // Resize the index meta data structures if needed
     if (indexSize() >= indexCapacity()) {
         growByBlock();
     }
 
-    auto processed_blob = this->preprocessForStorage(vector_data);
     // Give the vector new id and increase count.
-    idType id = this->count++;
+    const idType id = this->count++;
 
     // add vector data to vector raw data container
-    this->vectors->addElement(processed_blob.get(), id);
+    this->vectors->addElement(stored_data, id);
 
     // add label to idToLabelMapping
     setVectorLabel(id, label);
@@ -274,7 +295,7 @@ BruteForceIndex<DataType, DistType>::topKQuery(const void *queryBlob, size_t k,
                                                VecSimQueryParams *queryParams) const {
 
     auto rep = new VecSimQueryReply(this->allocator);
-    void *timeoutCtx = queryParams ? queryParams->timeoutCtx : NULL;
+    void *stopCtx = queryParams ? queryParams->stopCtx : NULL;
     this->lastMode = STANDARD_KNN;
 
     if (0 == k) {
@@ -291,8 +312,8 @@ BruteForceIndex<DataType, DistType>::topKQuery(const void *queryBlob, size_t k,
     auto vectors_it = this->vectors->getIterator();
     idType curr_id = 0;
     while (auto *vector = vectors_it->next()) {
-        if (VECSIM_TIMEOUT(timeoutCtx)) {
-            rep->code = VecSim_QueryReply_TimedOut;
+        if (VECSIM_STOP(stopCtx)) {
+            rep->code = VecSim_QueryReply_Stopped;
             delete TopCandidates;
             return rep;
         }
@@ -325,7 +346,7 @@ BruteForceIndex<DataType, DistType>::rangeQuery(const void *queryBlob, double ra
                                                 VecSimQueryParams *queryParams) const {
     auto processed_query_ptr = this->preprocessQuery(queryBlob);
     auto rep = new VecSimQueryReply(this->allocator);
-    void *timeoutCtx = queryParams ? queryParams->timeoutCtx : nullptr;
+    void *stopCtx = queryParams ? queryParams->stopCtx : nullptr;
     this->lastMode = RANGE_QUERY;
 
     // Compute scores in every block and save results that are within the range.
@@ -337,8 +358,8 @@ BruteForceIndex<DataType, DistType>::rangeQuery(const void *queryBlob, double ra
     idType curr_id = 0;
     const void *processed_query = processed_query_ptr.get();
     while (vectors_it->hasNext()) {
-        if (VECSIM_TIMEOUT(timeoutCtx)) {
-            rep->code = VecSim_QueryReply_TimedOut;
+        if (VECSIM_STOP(stopCtx)) {
+            rep->code = VecSim_QueryReply_Stopped;
             break;
         }
         auto score = this->calcDistance(vectors_it->next(), processed_query);

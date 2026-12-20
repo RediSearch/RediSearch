@@ -23,36 +23,25 @@ export async function checkRefs(
 ): Promise<string[]> {
   if (!Array.isArray(refs)) return ['evidence must be a list of references'];
   const problems = [];
-  for (const ref of refs as Ref[]) {
-    if (typeof ref !== 'object' || ref === null) {
-      problems.push(`${JSON.stringify(ref)} is not a reference`);
-      continue;
-    }
-    if ('finding' in ref) {
-      if (!findings[ref.finding]) problems.push(`there is no finding ${ref.finding}`);
-      continue;
-    }
-    const path = typeof ref?.path === 'string' ? normalize(ref.path) : '';
-    if (!path || isAbsolute(path) || path.startsWith('..')) {
-      problems.push(`${JSON.stringify(ref)} needs a path inside the workspace`);
-      continue;
-    }
-    if (ref.line !== undefined && typeof ref.line !== 'number') {
-      problems.push(`${path}: line must be a number`);
-      continue;
-    }
-    if (ref.test !== undefined && typeof ref.test !== 'string') {
-      problems.push(`${path}: test must be a name`);
-      continue;
-    }
-    const text = await readFile(join(root, path), 'utf8').catch(() => undefined);
-    if (text === undefined) problems.push(`${path} does not exist`);
-    else if (ref.line && !(ref.line >= 1 && ref.line <= text.split('\n').length))
-      problems.push(`${path} has no line ${ref.line}`);
-    else if (ref.test && !definesTest(text, ref.test))
-      problems.push(`${path} defines no ${ref.test}`);
-  }
-  return problems;
+  for (const ref of refs) problems.push(await refProblem(root, ref, findings));
+  return problems.filter((p) => p !== undefined);
+}
+
+async function refProblem(root: string, ref: Ref, findings: Record<string, unknown>) {
+  if (typeof ref !== 'object' || ref === null) return `${JSON.stringify(ref)} is not a reference`;
+  if ('finding' in ref)
+    return findings[ref.finding] ? undefined : `there is no finding ${ref.finding}`;
+  const path = typeof ref?.path === 'string' ? normalize(ref.path) : '';
+  if (!path || isAbsolute(path) || path.startsWith('..'))
+    return `${JSON.stringify(ref)} needs a path inside the workspace`;
+  if (ref.line !== undefined && typeof ref.line !== 'number')
+    return `${path}: line must be a number`;
+  if (ref.test !== undefined && typeof ref.test !== 'string') return `${path}: test must be a name`;
+  const text = await readFile(join(root, path), 'utf8').catch(() => undefined);
+  if (text === undefined) return `${path} does not exist`;
+  if (ref.line && !(ref.line >= 1 && ref.line <= text.split('\n').length))
+    return `${path} has no line ${ref.line}`;
+  if (ref.test && !definesTest(text, ref.test)) return `${path} defines no ${ref.test}`;
 }
 
 /** Whether `text` defines the test `name`: its last path segment, as a whole word. */
@@ -78,7 +67,6 @@ export async function resolveLocation(root: string, location: string): Promise<s
   const kinds = 'fn|struct|enum|union|trait|type|const|static|def|class';
   const definition = new RegExp(`\\b(${kinds})\\s+${name}\\b`);
   const c = new RegExp(`^\\S.*\\b${name}\\s*\\(`);
-  let found = name ? lines.findIndex((l) => definition.test(l)) : -1;
-  if (found < 0 && name) found = lines.findIndex((l) => c.test(l));
-  return found < 0 ? location : `${path}:${found + 1}`;
+  const found = [definition, c].map((re) => lines.findIndex((l) => re.test(l))).find((i) => i >= 0);
+  return name && found !== undefined ? `${path}:${found + 1}` : location;
 }

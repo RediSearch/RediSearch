@@ -292,9 +292,9 @@ const char *QueryError_StrerrorPrefix(uint8_t maybe_code);
 /**
  * Returns a [`QueryWarningCode`] given an warnings message.
  *
- * This only supports the query error codes [`QueryWarningCode::TimedOut`], [`QueryWarningCode::ReachedMaxPrefixExpansions`],
- * [`QueryWarningCode::OutOfMemoryShard`], [`QueryWarningCode::OutOfMemoryCoord`] and [`QueryWarningCode::MaxTimeoutCapped`].
- * If another message is provided, [`QueryWarningCode::Ok`] is returned.
+ * Every code other than [`QueryWarningCode::Ok`] is matched by its
+ * [`QueryWarningCode::to_c_str`] message. If another message is provided,
+ * [`QueryWarningCode::Ok`] is returned.
  *
  * If the message is a null pointer, returns [`QueryWarningCode::Ok`].
  *

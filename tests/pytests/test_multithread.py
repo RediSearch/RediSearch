@@ -6,12 +6,89 @@
 # GNU Affero General Public License v3 (AGPLv3).
 
 from common import *
+from vecsim_utils import assert_scored_page, squared_l2
+from concurrent.futures import ThreadPoolExecutor
 import threading
 
 def initEnv(moduleArgs: str = 'WORKERS 1', **kwargs):
     assert(moduleArgs != '')
     env = Env(enableDebugCommand=True, moduleArgs=moduleArgs, **kwargs)
     return env
+
+
+@skip(cluster=True)
+def test_safe_loader_upstream_error_cleanup():
+    """An APPLY error must release the scratch result's document metadata reference."""
+    env = initEnv()
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT', 'n', 'NUMERIC', 'SORTABLE').ok()
+    getConnectionByEnv(env).execute_command('HSET', 'doc:0', 't', 'hello')
+    env.expect('FT.AGGREGATE', 'idx', '*', 'APPLY', '@n * 2', 'AS', 'doubled',
+               'GROUPBY', 1, '@t', 'REDUCE', 'COUNT', 0, 'AS', 'count').error().contains(
+        'Could not find the value for a parameter name, consider using EXISTS if applicable for n')
+
+
+@skip(cluster=True)
+def test_safe_loader_upstream_eof_cleanup():
+    """A pager reaching EOF must release scratch row storage, checked by LeakSanitizer."""
+    env = initEnv()
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'FLAT', 6,
+               'TYPE', 'FLOAT32', 'DIM', 1, 'DISTANCE_METRIC', 'L2').ok()
+    vector = b'\x00\x00\x80\x3f'
+    getConnectionByEnv(env).execute_command('HSET', 'doc:0', 'v', vector)
+    env.expect('FT.SEARCH', 'idx', '*=>[KNN 1 @v $vec]', 'LIMIT', 1, 10,
+               'PARAMS', 2, 'vec', vector, 'DIALECT', 2).equal([1])
+
+
+@skip(cluster=True)
+def test_workers_pause_nowait():
+    """Pause dispatch while a query is parked and keep the next query queued until resume."""
+    env = initEnv(moduleArgs='WORKERS 1 TIMEOUT 0')
+    if not isEnableAssertEnabled(env):
+        env.expect(debug_cmd(), 'WORKERS', 'PAUSE_NOWAIT').error().contains(
+            "Invalid argument for 'WORKERS' subcommand")
+        return
+
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'title', 'TEXT').ok()
+    conn = getConnectionByEnv(env)
+    conn.execute_command('HSET', 'doc:1', 'title', 'one')
+    expected_reply = [1, 'doc:1']
+    sync_point = 'BeforeSpecLock'
+
+    def search():
+        return conn.execute_command('FT.SEARCH', 'idx', '*', 'NOCONTENT')
+
+    def workers_have_jobs(active, pending):
+        stats = getWorkersThpoolStats(env)
+        return (stats['numJobsInProgress'] == active and stats['totalPendingJobs'] == pending,
+                stats)
+
+    # A content-free query can finish after the sync point times out even if PAUSE holds the GIL.
+    env.expect(debug_cmd(), 'SYNC_POINT', 'ARM', sync_point, 5000).ok()
+    with ThreadPoolExecutor(max_workers=2) as queries:
+        first = queries.submit(search)
+        paused = False
+        try:
+            wait_for_condition(
+                lambda: (env.cmd(debug_cmd(), 'SYNC_POINT', 'IS_WAITING', sync_point) == 1, {}),
+                'First query did not park', timeout=5)
+            env.assertEqual(env.cmd(debug_cmd(), 'WORKERS', 'PAUSE_NOWAIT'), 'OK')
+            paused = True
+            assert env.cmd(debug_cmd(), 'SYNC_POINT', 'IS_WAITING', sync_point) == 1, (
+                'PAUSE_NOWAIT returned after the parked query was released')
+
+            second = queries.submit(search)
+            wait_for_condition(lambda: workers_have_jobs(1, 1),
+                               'Second query did not queue while the first was parked', timeout=5)
+            env.expect(debug_cmd(), 'SYNC_POINT', 'SIGNAL', sync_point).ok()
+            env.assertEqual(first.result(timeout=5), expected_reply)
+            wait_for_condition(lambda: workers_have_jobs(0, 1),
+                               'Second query did not stay queued after the first finished', timeout=5)
+        finally:
+            env.cmd(debug_cmd(), 'SYNC_POINT', 'CLEAR')
+            if paused:
+                env.expect(debug_cmd(), 'WORKERS', 'RESUME').ok()
+
+        env.assertEqual(second.result(timeout=5), expected_reply)
 
 # Regression helper for MOD-18356: a query is parsed (capturing a field index) on the main
 # thread, but its job only runs later on a worker thread. A concurrent FT.ALTER can reallocate
@@ -197,7 +274,7 @@ def test_numeric_query_survives_field_alter_race():
 
 # Regression test (see assert_query_survives_field_alter_race). WITHOUTCOUNT routes the
 # wildcard query through the SORTBY optimizer's partial-range path (query_optimizer.c /
-# NewOptimizerIterator), a separate field-index re-derivation site from the plain numeric
+# newNumericTopKFromOptimizer), a separate field-index re-derivation site from the plain numeric
 # filter above.
 @skip(cluster=True)
 def test_numeric_optimizer_query_survives_field_alter_race():
@@ -283,11 +360,10 @@ def do_burst_threads_sanity(algo, data_type, test_name):
 
     additional_params = {'HNSW': ['EF_CONSTRUCTION', n_vectors, 'EF_RUNTIME', n_vectors],
     'FLAT': [], 'SVS-VAMANA': ['CONSTRUCTION_WINDOW_SIZE', n_vectors, 'SEARCH_WINDOW_SIZE', n_vectors]}
-    # Load random vectors into redis, save the first one to use as query vector later on. We set EF_C and
-    # EF_R to n_vectors to ensure that all vectors would be reachable in HNSW and avoid flakiness in search.
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'vector', 'VECTOR', algo, str(6+len(additional_params[algo])),
                 'TYPE', data_type, 'DIM', dim, 'DISTANCE_METRIC', 'L2', *additional_params[algo]).ok()
-    query_vec = load_vectors_to_redis(env, n_vectors, 0, dim, data_type)
+    vectors = {}
+    query_vec = load_vectors_to_redis(env, n_vectors, 0, dim, data_type, vectors=vectors)
     drain_workers(env)
     n_local_vectors = get_vecsim_debug_dict(env, 'idx', 'vector')['INDEX_LABEL_COUNT']
     if algo == 'HNSW':
@@ -297,9 +373,15 @@ def do_burst_threads_sanity(algo, data_type, test_name):
     res_before = env.cmd('FT.SEARCH', 'idx', '*=>[KNN $K @vector $vec_param]', 'SORTBY',
                                         '__vector_score', 'RETURN', 1, '__vector_score', 'LIMIT', 0, k,
                                         'PARAMS', 4, 'K', k, 'vec_param', query_vec.tobytes())
-    # Expect that the first result's would be around zero, since the query vector itself exists in the
-    # index (id 0)
-    env.assertAlmostEqual(float(res_before[2][1]), 0, 1e-5)
+    def check_page(reply):
+        # SVE can subtract, accumulate and reduce these four coordinates in FP16.
+        rtol = 4 * np.finfo(np.float16).eps if data_type == 'FLOAT16' else 1e-4
+        assert_scored_page(env, reply, vectors, k, rtol=rtol,
+                           distance=lambda key: squared_l2(vectors[key], query_vec.tobytes(), data_type))
+
+    check_page(res_before)
+    if algo == 'FLAT':
+        env.assertAlmostEqual(float(res_before[2][1]), 0, 1e-5)
     waitForRdbSaveToFinish(env)
     for i in env.reloadingIterator():
         debug_info = get_vecsim_debug_dict(env, 'idx', 'vector')
@@ -315,11 +397,12 @@ def do_burst_threads_sanity(algo, data_type, test_name):
         if algo == 'HNSW':
             # Expect n_vector insert jobs for the initial load, and another n_vector during the reloading.
             env.assertEqual(getWorkersThpoolStats(env)['totalJobsDone'], expected_total_jobs)
-        # Run the same KNN query and see that we are getting the same results after the reload
         res = env.cmd('FT.SEARCH', 'idx', '*=>[KNN $K @vector $vec_param]', 'SORTBY',
                                     '__vector_score', 'RETURN', 1, '__vector_score', 'LIMIT', 0, k,
                                     'PARAMS', 4, 'K', k, 'vec_param', query_vec.tobytes())
-        env.assertEqual(res, res_before)
+        check_page(res)
+        if algo == 'FLAT':
+            env.assertEqual(res, res_before)
 
 # Generate test functions for each combination of algorithm and data type
 func_gen = lambda al, dt, tn: lambda: do_burst_threads_sanity(al, dt, tn)
@@ -341,7 +424,8 @@ def test_workers_priority_queue():
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'vector', 'VECTOR', 'HNSW', '6', 'TYPE', data_type, 'DIM', dim,
                'DISTANCE_METRIC', 'L2').ok()
     env.expect(debug_cmd(), 'WORKERS', 'PAUSE').ok()
-    query_vec = load_vectors_to_redis(env, n_vectors, n_vectors-1, dim, data_type)
+    vectors = {}
+    query_vec = load_vectors_to_redis(env, n_vectors, n_vectors-1, dim, data_type, vectors=vectors)
     assertInfoField(env, 'idx', 'num_docs', n_vectors)
 
     # Expect that some vectors are still being indexed in the background after we are done loading.
@@ -357,9 +441,7 @@ def test_workers_priority_queue():
         res = env.cmd('FT.SEARCH', 'idx', f'*=>[KNN $K @vector $vec_param EF_RUNTIME {n_vectors}]',
                                    'SORTBY', '__vector_score', 'RETURN', 1, '__vector_score', 'LIMIT', 0, 10,
                                    'PARAMS', 4, 'K', 10, 'vec_param', query_vec.tobytes())
-        # Expect that the first result's would be around zero, since the query vector itself exists in the
-        # index (last id)
-        env.assertAlmostEqual(float(res[2][1]), 0, 1e-5)
+        assert_scored_page(env, res, vectors, 10, distance=lambda key: squared_l2(vectors[key], query_vec.tobytes(), data_type))
         env.expect(debug_cmd(), 'WORKERS', 'PAUSE').ok()
         # We expect that the number of vectors left to index will decrease from one iteration to another.
         debug_info = get_vecsim_debug_dict(env, 'idx', 'vector')
@@ -412,17 +494,16 @@ def test_async_updates_sanity():
 
     # Load random vectors into redis
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'vector', 'VECTOR', 'HNSW', '6', 'TYPE', 'FLOAT32',
-               'DIM', dim, 'DISTANCE_METRIC', 'L2').ok()
-    query_before_update = load_vectors_to_redis(env, n_vectors, n_vectors-1, dim)
+               'DIM', dim, 'DISTANCE_METRIC', 'L2', 'probe', 'TAG').ok()
+    vectors = {}
+    query_before_update = load_vectors_to_redis(env, n_vectors, n_vectors-1, dim, vectors=vectors, probe_id=n_vectors-1)
     n_local_vectors_before_update = get_vecsim_debug_dict(env, 'idx', 'vector')['INDEX_LABEL_COUNT']
     assertInfoField(env, 'idx', 'num_docs', n_vectors)
     res = env.cmd('FT.SEARCH', 'idx', f'*=>[KNN $K @vector $vec_param EF_RUNTIME {n_vectors}]',
                                        'SORTBY', '__vector_score', 'RETURN', 1, '__vector_score',
                                        'LIMIT', 0, 10, 'PARAMS', 4, 'K', 10, 'vec_param', query_before_update.tobytes())
 
-    # Expect that the first result's would be around zero, since the query vector itself exists in the
-    # index (id n_vectors-1)
-    env.assertAlmostEqual(float(res[2][1]), 0, 1e-5)
+    assert_scored_page(env, res, vectors, 10, distance=lambda key: squared_l2(vectors[key], query_before_update.tobytes()))
 
     # Wait until all vectors are indexed into HNSW.
     env.assertEqual(run_command_on_all_shards(env, *[debug_cmd(), 'WORKERS', 'DRAIN']), ['OK']*n_shards)
@@ -438,7 +519,8 @@ def test_async_updates_sanity():
     # into the frontend index and prepare repair and ingest jobs. The overwritten vector were not removed from
     # the backend index yet.
     env.assertEqual(run_command_on_all_shards(env, *[debug_cmd(), 'WORKERS', 'PAUSE']), ['OK']*n_shards)
-    query_vec = load_vectors_to_redis(env, n_vectors, 0, dim, ids_offset=0, seed=11) # new seed to generate new vectors
+    vectors = {}
+    query_vec = load_vectors_to_redis(env, n_vectors, 0, dim, ids_offset=0, seed=11, vectors=vectors) # new seed to generate new vectors
     assertInfoField(env, 'idx', 'num_docs', n_vectors)
     debug_info = get_vecsim_debug_dict(env, 'idx', 'vector')
     local_marked_deleted_vectors = to_dict(debug_info['BACKEND_INDEX'])['NUMBER_OF_MARKED_DELETED']
@@ -457,14 +539,13 @@ def test_async_updates_sanity():
         res = env.cmd('FT.SEARCH', 'idx', f'*=>[KNN $K @vector $vec_param EF_RUNTIME {n_local_vectors}]',
                                    'SORTBY', '__vector_score', 'RETURN', 1, '__vector_score',
                                    'LIMIT', 0, 10, 'PARAMS', 4, 'K', 10, 'vec_param', query_vec.tobytes())
-        # Expect that the first result's would be around zero, since the query vector itself exists in the
-        # index (id 0)
-        env.assertAlmostEqual(float(res[2][1]), 0, 1e-5)
+        assert_scored_page(env, res, vectors, 10, distance=lambda key: squared_l2(vectors[key], query_vec.tobytes()))
         # Also validate that we don't find documents that are marked as deleted - the query vector was overwritten.
         res = env.cmd('FT.SEARCH', 'idx', f'*=>[KNN $K @vector $vec_param EF_RUNTIME {n_vectors}]',
                                            'SORTBY', '__vector_score', 'RETURN', 1, '__vector_score',
                                            'LIMIT', 0, 10, 'PARAMS', 4, 'K', 10, 'vec_param',
                       query_before_update.tobytes())
+        assert_scored_page(env, res, vectors, 10, distance=lambda key: squared_l2(vectors[key], query_before_update.tobytes()))
         env.assertGreater(float(res[2][1]), float(0))
 
         # Wait for this cycle so a slow fork cannot accumulate redundant GC requests.
@@ -487,6 +568,12 @@ def test_async_updates_sanity():
     env.assertEqual(to_dict(debug_info['BACKEND_INDEX'])['INDEX_SIZE'], n_local_vectors)
     env.assertEqual(to_dict(debug_info['FRONTEND_INDEX'])['INDEX_SIZE'], 0)
     env.assertEqual(to_dict(debug_info['BACKEND_INDEX'])['NUMBER_OF_MARKED_DELETED'], 0)
+
+    # The old and new queries above can both miss the overwritten label.
+    label = str(n_vectors - 1)
+    scan = env.cmd('FT.SEARCH', 'idx', '(@probe:{yes})=>[KNN 1 @vector $q HYBRID_POLICY ADHOC_BF AS dist]',
+                   'PARAMS', 2, 'q', vectors[label], 'RETURN', 1, 'dist')
+    env.assertEqual(scan, [1, label, ['dist', '0']])
 
 @skip(cluster=True)
 def test_multiple_loaders():

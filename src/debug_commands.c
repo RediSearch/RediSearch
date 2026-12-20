@@ -27,6 +27,7 @@
 #include "inverted_index_ffi.h"
 #include "tag_index.h"
 #include "iterators_ffi.h"
+#include "iterators/vector_top_k.h"
 #include "numeric_range_tree_ffi.h"
 #include "sorting_vector_ffi.h"
 #include "sparse_vector_index_ffi.h"
@@ -36,6 +37,7 @@
 #include "gc/gc.h"
 #include "module.h"
 #include "query_memory.h"
+#include "query_request.h"
 #include "util/redis_mem_info.h"
 #include "trie/trie.h"
 #include "triemap_ffi.h"
@@ -73,7 +75,7 @@
 #include "rqe_core.h"
 #include "rules.h"
 #include "search_ctx.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "search_result_rs.h"
 #include "spec.h"
 #include "thpool/thpool.h"
@@ -1044,7 +1046,7 @@ DEBUG_COMMAND(DumpPhoneticHash) {
   char *primary = NULL;
   char *secondary = NULL;
 
-  PhoneticManager_ExpandPhonetics(NULL, term_c, len, &primary, &secondary);
+  PhoneticManager_ExpandPhonetics(term_c, len, &primary, &secondary);
 
   // A term with no phonetic code (digits, for one) leaves the code NULL.
   RedisModule_ReplyWithArray(ctx, 2);
@@ -1289,7 +1291,8 @@ DEBUG_COMMAND(DiskFlushNoWait) {
 
 // FT.DEBUG DISK_PAUSE_BG_WORK <index>
 // Pause background flush and compaction on the index's database. Blocks until
-// in-flight jobs drain. Must be balanced by DISK_RESUME_BG_WORK; while paused,
+// in-flight storage jobs drain. Refuses a pending GC pass, which can itself
+// need those workers. Must be balanced by DISK_RESUME_BG_WORK; while paused,
 // DISK_FLUSH, GC_FORCEINVOKE and GC_FORCEBGINVOKE are rejected — all deadlock.
 DEBUG_COMMAND(DiskPauseBackgroundWork) {
   if (!debugCommandsEnabled(ctx)) {
@@ -1309,6 +1312,9 @@ DEBUG_COMMAND(DiskPauseBackgroundWork) {
     return RedisModule_ReplyWithError(ctx, "Index is not a disk index");
   }
 
+  if (sp->gc && GCContext_RunPending(sp->gc)) {
+    return RedisModule_ReplyWithError(ctx, "GC_BUSY another GC run of this index is in progress");
+  }
   SearchDisk_PauseBackgroundWork(sp->diskSpec);
   RedisModule_ReplyWithSimpleString(ctx, "OK");
   return REDISMODULE_OK;
@@ -2204,8 +2210,14 @@ DEBUG_COMMAND(WorkerThreadsSwitch) {
     return RedisModule_WrongArity(ctx);
   }
   const char* op = RedisModule_StringPtrLen(argv[2], NULL);
-  if (!strcasecmp(op, "pause")) {
-    if (workersThreadPool_pause() != REDISMODULE_OK) {
+  bool pause = !strcasecmp(op, "pause");
+  bool pauseNoWait = false;
+#ifdef ENABLE_ASSERT
+  // A test may need to stop dispatch before releasing a worker held at a sync point.
+  pauseNoWait = !strcasecmp(op, "pause_nowait");
+#endif
+  if (pause || pauseNoWait) {
+    if (workersThreadPool_pause(pause) != REDISMODULE_OK) {
       return RedisModule_ReplyWithError(ctx, "Operation failed: workers thread pool doesn't exists"
                                       " or is not running");
     }
@@ -3783,11 +3795,6 @@ static inline int TimedOut_Always(QueryRequestLimits *timeout) {
   return TIMED_OUT;
 }
 
-// Global timeout callback for VecSim searches.
-// Need the redirection so tests can pass a mock function to test timeout behavior.
-// Defined in vector_top_k.c, called from the Rust vector top-k scan.
-extern int (*vecsimTimeoutCallback)(QueryRequestLimits *timeout);
-
 /**
  * FT.DEBUG VECSIM_MOCK_TIMEOUT <enable|disable>
  * Set the timeout callback for VecSim searches globally
@@ -3803,12 +3810,10 @@ DEBUG_COMMAND(VecSimMockTimeout) {
   }
   const char *op = RedisModule_StringPtrLen(argv[2], NULL);
   if (!strcmp("enable", op)) {
-    vecsimTimeoutCallback = TimedOut_Always;
-    VecSim_SetTimeoutCallbackFunction((timeoutCallbackFunction)TimedOut_Always);
+    RS_VecSimSetTimeoutCallback(TimedOut_Always);
     return RedisModule_ReplyWithSimpleString(ctx, "OK");
   } else if (!strcmp("disable", op)) {
-    vecsimTimeoutCallback = VecSim_TimedOut;
-    VecSim_SetTimeoutCallbackFunction((timeoutCallbackFunction)VecSim_TimedOut);
+    RS_VecSimSetTimeoutCallback(NULL);
     return RedisModule_ReplyWithSimpleString(ctx, "OK");
   } else {
     return RedisModule_ReplyWithError(ctx, "Invalid command for 'VECSIM_MOCK_TIMEOUT'");
@@ -3886,6 +3891,53 @@ DEBUG_COMMAND(MemoryPressure) {
   } else {
     return RedisModule_ReplyWithError(ctx, "Invalid command for 'MEMORY_PRESSURE'");
   }
+  return RedisModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+/**
+ * FT.DEBUG FORCE_TIMEOUT <subcommand>
+ * Forces a timeout on this process's own queries (QueryRequestLimitsDebug_SetForcedTimeoutAtCycle),
+ * so a test can time out one shard of a cluster: the shard replies the genuine ON_TIMEOUT
+ * outcome, which TIMEOUT_AFTER_N cannot do for a cursor read under ON_TIMEOUT FAIL.
+ * Only queries whose timeout is a clock deadline (no workers, or ON_TIMEOUT RETURN) are forced.
+ *   AT_CALL <n>  - the n-th such query cycle from now (1-based) starts timed out; 0 disarms.
+ *   RESET        - same as AT_CALL 0.
+ *   STATUS       - [at_call, <n>, cycles, <n>]
+ */
+DEBUG_COMMAND(ForceTimeout) {
+  if (!debugCommandsEnabled(ctx)) {
+    return RedisModule_ReplyWithError(ctx, NODEBUG_ERR);
+  }
+  if (argc < 3) {
+    return RedisModule_WrongArity(ctx);
+  }
+  const char *op = RedisModule_StringPtrLen(argv[2], NULL);
+  if (!strcasecmp("RESET", op) || !strcasecmp("STATUS", op)) {
+    if (argc != 3) {
+      return RedisModule_WrongArity(ctx);
+    }
+    if (!strcasecmp("RESET", op)) {
+      QueryRequestLimitsDebug_SetForcedTimeoutAtCycle(0);
+      return RedisModule_ReplyWithSimpleString(ctx, "OK");
+    }
+    RedisModule_ReplyWithArray(ctx, 4);
+    RedisModule_ReplyWithSimpleString(ctx, "at_call");
+    RedisModule_ReplyWithLongLong(ctx, (long long)QueryRequestLimitsDebug_GetForcedTimeoutAtCycle());
+    RedisModule_ReplyWithSimpleString(ctx, "cycles");
+    RedisModule_ReplyWithLongLong(ctx, (long long)QueryRequestLimitsDebug_GetClockCycles());
+    return REDISMODULE_OK;
+  }
+  if (argc != 4) {
+    return RedisModule_WrongArity(ctx);
+  }
+  if (strcasecmp("AT_CALL", op)) {
+    return RedisModule_ReplyWithError(ctx, "Invalid command for 'FORCE_TIMEOUT'");
+  }
+  long long n;
+  if (RedisModule_StringToLongLong(argv[3], &n) != REDISMODULE_OK || n < 0) {
+    return RedisModule_ReplyWithError(ctx, "Invalid count");
+  }
+  QueryRequestLimitsDebug_SetForcedTimeoutAtCycle((uint64_t)n);
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 
@@ -4046,7 +4098,7 @@ DEBUG_COMMAND(DumpDeletedIds) {
 // Dumps the in-memory bucket routing map of a disk NUMERIC or GEO field (GEO
 // shares the NUMERIC field's bucket map) as a JSON string:
 // [{"max_val": ..., "state": "Active"|"BeingCreated", ("source": ...,)
-// "num_entries": ...}, ...]. Debug/testing only (e.g. asserting a bucket
+// "num_values": ...}, ...]. Debug/testing only (e.g. asserting a bucket
 // split's routing state on a master and its replica).
 DEBUG_COMMAND(NumericBucketMap) {
   if (!debugCommandsEnabled(ctx)) {
@@ -4227,6 +4279,7 @@ DebugCommandType commands[] = {{"DUMP_INVIDX", DumpInvertedIndex}, // Print all 
                                {"DUMP_SCHEMA", DumpSchema},
                                {"VECSIM_MOCK_TIMEOUT", VecSimMockTimeout},
                                {"MEMORY_PRESSURE", MemoryPressure},
+                               {"FORCE_TIMEOUT", ForceTimeout},
                                {"MOCK_REVALIDATE_TIMEOUT", MockRevalidateTimeout},
                                {"GET_MAX_DOC_ID", GetMaxDocId},
                                {"DUMP_DELETED_IDS", DumpDeletedIds},
