@@ -227,11 +227,6 @@ def test_search_knn_sortby_limit_total_resp3():
     _search_knn_sortby_limit_total(protocol=3)
 
 def _search_knn_sortby_other_field(protocol):
-    # With KNN + SORTBY <another field>, the coordinator must shortlist the K
-    # nearest across shards by distance and only then order them by the sort
-    # field. Price falls as distance grows, so a shortlist by price would keep
-    # the farthest shard winners. The same assertions run in standalone, where
-    # they always held - this pins the cluster reply to the single-shard behavior.
     env = Env(protocol=protocol, moduleArgs='DEFAULT_DIALECT 2')
     conn = getConnectionByEnv(env)
     n = 30
