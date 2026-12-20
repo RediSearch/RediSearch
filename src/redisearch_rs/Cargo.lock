@@ -470,6 +470,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "compound_index"
+version = "0.0.1"
+dependencies = [
+ "lending-iterator",
+ "proptest",
+ "thiserror",
+ "timeout",
+ "trie_rs",
+ "workspace_hack",
+]
+
+[[package]]
 name = "console"
 version = "0.16.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
