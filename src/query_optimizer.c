@@ -120,9 +120,12 @@ static QueryNode *checkQueryTypes(QueryNode *node, t_fieldIndex targetFieldIndex
       }
       for (int i = 0; i < QueryNode_NumChildren(node); ++i) {
         QueryNode *cur = checkQueryTypes(node->children[i], targetFieldIndex, parent, reqScore);
+        if (cur == INVALUD_PTR) {
+          return INVALUD_PTR;
+        }
         // we want to return numeric node and have its parent so we can remove it later.
         if (cur && cur->type == QN_NUMERIC && *parent == NULL) {
-          if (ret != NULL || cur == INVALUD_PTR) {
+          if (ret != NULL) {
             return INVALUD_PTR;
           }
           ret = cur;
