@@ -62,15 +62,15 @@ struct IndexesScanner;
   "SPARSEVECTOR is unavailable when `ENABLE_UNSTABLE_FEATURES` is off. Enable it " \
   "with `CONFIG SET search-enable-unstable-features yes`"
 
-#define SPEC_NESTED_STR "NESTED"
-#define SPEC_NESTED_INDEX_STR "INDEX"
-#define SPEC_NESTED_MAXCARD_STR "MAXCARD"
-#define SPEC_NESTED_RANGE_STR "RANGE"
+#define SPEC_COMPOUND_STR "COMPOUND"
+#define SPEC_COMPOUND_INDEX_STR "INDEX"
+#define SPEC_COMPOUND_MAXCARD_STR "MAXCARD"
+#define SPEC_COMPOUND_RANGE_STR "RANGE"
 
-// NESTED fields are behind ENABLE_UNSTABLE_FEATURES, gated like sparse vectors: creating one is
+// COMPOUND fields are behind ENABLE_UNSTABLE_FEATURES, gated like sparse vectors: creating one is
 // rejected while the flag is off, and an existing one keeps loading and indexing.
-#define NESTED_UNSTABLE_ERR                                                  \
-  "NESTED is unavailable when `ENABLE_UNSTABLE_FEATURES` is off. Enable it " \
+#define COMPOUND_UNSTABLE_ERR                                                  \
+  "COMPOUND is unavailable when `ENABLE_UNSTABLE_FEATURES` is off. Enable it " \
   "with `CONFIG SET search-enable-unstable-features yes`"
 
 #define SPEC_NOOFFSETS_STR "NOOFFSETS"
@@ -214,11 +214,11 @@ extern bool isFlex;
   Index_StoreFreqs | Index_StoreTermOffsets | Index_StoreFieldFlags | Index_StoreByteOffsets
 
 #define INDEX_CURRENT_VERSION 34
-// The first version with NESTED fields. Only a NESTED field writes its block, so other indexes
+// The first version with COMPOUND fields. Only a COMPOUND field writes its block, so other indexes
 // are unaffected.
-#define INDEX_NESTED_VERSION 34
-// The layout of a NESTED field's RDB definition, saved first so it can change on its own.
-#define NESTED_RDB_FORMAT 1
+#define INDEX_COMPOUND_VERSION 34
+// The layout of a COMPOUND field's RDB definition, saved first so it can change on its own.
+#define COMPOUND_RDB_FORMAT 1
 #define INDEX_VECTOR_ALPHA_VERSION 33
 #define INDEX_SPARSE_VECTOR_VERSION 32
 #define INDEX_SST_TAG_VALUES_VERSION 31

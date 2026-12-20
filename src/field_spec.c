@@ -18,7 +18,7 @@
 #include "tag_index.h"
 #include "numeric_range_tree_ffi.h"
 #include "sparse_vector_index_ffi.h"
-#include "nested_index_ffi.h"
+#include "compound_field_index_ffi.h"
 #include "info/global_stats.h"
 #include "obfuscation/obfuscation_api.h"
 #include "search_disk.h"
@@ -84,12 +84,12 @@ void FieldSpec_Cleanup(FieldSpec* fs) {
     SparseVectorIndex_Free(fs->sparseVecOpts.sparseVecIndex);
     fs->sparseVecOpts.sparseVecIndex = NULL;
   }
-  if (FIELD_IS(fs, INDEXFLD_T_NESTED)) {
-    NestedIndex_Free(fs->nestedOpts.nestedIndex);
-    fs->nestedOpts.nestedIndex = NULL;
-    NestedDef *def = fs->nestedOpts.def;
+  if (FIELD_IS(fs, INDEXFLD_T_COMPOUND)) {
+    CompoundFieldIndex_Free(fs->compoundOpts.compoundIndex);
+    fs->compoundOpts.compoundIndex = NULL;
+    CompoundDef *def = fs->compoundOpts.def;
     for (uint8_t i = 0; def && i < def->numSubFields; i++) {
-      NestedSubField *sub = &def->subFields[i];
+      CompoundSubField *sub = &def->subFields[i];
       if (sub->compiledPath) {
         japi->pathFree(sub->compiledPath);
       }
@@ -97,47 +97,47 @@ void FieldSpec_Cleanup(FieldSpec* fs) {
       rm_free(sub->path);
     }
     rm_free(def);
-    fs->nestedOpts.def = NULL;
+    fs->compoundOpts.def = NULL;
   }
 }
 
-void FieldSpec_InitNested(FieldSpec *fs) {
+void FieldSpec_InitCompound(FieldSpec *fs) {
   // Field creation writes TAG defaults into the shared union; overwrite them before anything
   // can fail and reach FieldSpec_Cleanup.
-  fs->nestedOpts.def = rm_calloc(1, sizeof(*fs->nestedOpts.def));
-  fs->nestedOpts.nestedIndex = NULL;
-  fs->types |= INDEXFLD_T_NESTED;
+  fs->compoundOpts.def = rm_calloc(1, sizeof(*fs->compoundOpts.def));
+  fs->compoundOpts.compoundIndex = NULL;
+  fs->types |= INDEXFLD_T_COMPOUND;
 }
 
-bool FieldSpec_BuildNestedIndex(FieldSpec *fs, char *err, size_t errLen) {
-  RS_ASSERT(FIELD_IS(fs, INDEXFLD_T_NESTED));
-  RS_ASSERT(fs->nestedOpts.def->numLevels >= 1);
+bool FieldSpec_BuildCompoundFieldIndex(FieldSpec *fs, char *err, size_t errLen) {
+  RS_ASSERT(FIELD_IS(fs, INDEXFLD_T_COMPOUND));
+  RS_ASSERT(fs->compoundOpts.def->numLevels >= 1);
   // Every level but the last routes, on a TAG sub-field; the last is the terminal.
-  uint8_t numRouting = fs->nestedOpts.def->numLevels - 1;
-  size_t maxCardinality[NESTED_MAX_SUBFIELDS] = {0};
+  uint8_t numRouting = fs->compoundOpts.def->numLevels - 1;
+  size_t maxCardinality[COMPOUND_MAX_SUBFIELDS] = {0};
   for (uint8_t i = 0; i < numRouting; i++) {
-    const NestedSubField *sub = &fs->nestedOpts.def->subFields[fs->nestedOpts.def->levels[i]];
+    const CompoundSubField *sub = &fs->compoundOpts.def->subFields[fs->compoundOpts.def->levels[i]];
     RS_ASSERT(sub->type == INDEXFLD_T_TAG);
     maxCardinality[i] = sub->maxCardinality;
   }
-  const NestedSubField *terminal =
-      &fs->nestedOpts.def->subFields[fs->nestedOpts.def->levels[fs->nestedOpts.def->numLevels - 1]];
-  NestedTerminalKind kind =
-      terminal->type == INDEXFLD_T_TAG ? NestedTerminalKind_Tag : NestedTerminalKind_Numeric;
-  struct NestedIndex *index = NestedIndex_New(maxCardinality, numRouting, kind,
+  const CompoundSubField *terminal =
+      &fs->compoundOpts.def->subFields[fs->compoundOpts.def->levels[fs->compoundOpts.def->numLevels - 1]];
+  CompoundTerminalKind kind =
+      terminal->type == INDEXFLD_T_TAG ? CompoundTerminalKind_Tag : CompoundTerminalKind_Numeric;
+  struct CompoundFieldIndex *index = CompoundFieldIndex_New(maxCardinality, numRouting, kind,
                                               RSGlobalConfig.numericCompress, err, errLen);
   if (!index) {
     return false;
   }
-  NestedIndex_Free(fs->nestedOpts.nestedIndex);
-  fs->nestedOpts.nestedIndex = index;
+  CompoundFieldIndex_Free(fs->compoundOpts.compoundIndex);
+  fs->compoundOpts.compoundIndex = index;
   return true;
 }
 
-bool FieldSpec_CompileNestedPaths(FieldSpec *fs) {
-  RS_ASSERT(FIELD_IS(fs, INDEXFLD_T_NESTED));
-  for (uint8_t i = 0; i < fs->nestedOpts.def->numSubFields; i++) {
-    NestedSubField *sub = &fs->nestedOpts.def->subFields[i];
+bool FieldSpec_CompileCompoundPaths(FieldSpec *fs) {
+  RS_ASSERT(FIELD_IS(fs, INDEXFLD_T_COMPOUND));
+  for (uint8_t i = 0; i < fs->compoundOpts.def->numSubFields; i++) {
+    CompoundSubField *sub = &fs->compoundOpts.def->subFields[i];
     if (!sub->compiledPath) {
       sub->compiledPath = japi->pathParseNoErrorMsg(sub->path);
       if (!sub->compiledPath) {
@@ -171,8 +171,8 @@ const char *FieldSpec_GetTypeNames(int idx) {
   case IXFLDPOS_VECTOR:        return SPEC_VECTOR_STR;
   case IXFLDPOS_GEOMETRY:      return SPEC_GEOMETRY_STR;
   case IXFLDPOS_SPARSE_VECTOR: return SPEC_SPARSE_VECTOR_STR;
-  case IXFLDPOS_NESTED:
-    return SPEC_NESTED_STR;
+  case IXFLDPOS_COMPOUND:
+    return SPEC_COMPOUND_STR;
 
   default:
     RS_ABORT_ALWAYS("oops");

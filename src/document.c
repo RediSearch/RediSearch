@@ -19,7 +19,7 @@
 #include "numeric_range_tree_ffi.h"
 #include "sorting_vector_ffi.h"
 #include "sparse_vector_index_ffi.h"
-#include "nested_index_ffi.h"
+#include "compound_field_index_ffi.h"
 #include "spec.h"
 #include "tokenize.h"
 #include "rmalloc.h"
@@ -211,9 +211,9 @@ void AddDocumentCtx_Free(RSAddDocumentCtx *aCtx) {
     } else if ((types & INDEXFLD_T_SPARSE_VECTOR) && data->sparseVec) {
       PreparedSparseVector_Free(data->sparseVec);
       data->sparseVec = NULL;
-    } else if ((types & INDEXFLD_T_NESTED) && data->nestedRows) {
-      NestedRows_Free(data->nestedRows);
-      data->nestedRows = NULL;
+    } else if ((types & INDEXFLD_T_COMPOUND) && data->compoundRows) {
+      CompoundRows_Free(data->compoundRows);
+      data->compoundRows = NULL;
     } else if ((types & INDEXFLD_T_GEO) && data->isMulti && data->arrNumeric && !data->isNull) {
       array_free(data->arrNumeric);
       data->arrNumeric = NULL;
@@ -304,7 +304,7 @@ FIELD_PREPROCESSOR(fulltextPreprocessor) {
     case FLD_VAR_T_NUM:
     case FLD_VAR_T_GEO:
     case FLD_VAR_T_GEOMETRY:
-    case FLD_VAR_T_NESTED:
+    case FLD_VAR_T_COMPOUND_ROWS:
       return -1;
     case FLD_VAR_T_ARRAY:
     case FLD_VAR_T_CSTR:
@@ -660,40 +660,40 @@ FIELD_BULK_INDEXER(sparseVectorIndexer) {
   return 0;
 }
 
-FIELD_PREPROCESSOR(nestedPreprocessor) {
+FIELD_PREPROCESSOR(compoundPreprocessor) {
   if (field->unionType == FLD_VAR_T_NULL) {
     fdata->isNull = 1;
     return 0;
   }
-  if (field->unionType != FLD_VAR_T_NESTED) {
-    QueryError_SetError(status, QUERY_ERROR_CODE_BAD_VAL, "Invalid NESTED field value");
+  if (field->unionType != FLD_VAR_T_COMPOUND_ROWS) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_BAD_VAL, "Invalid COMPOUND field value");
     return -1;
   }
   // Taken over, so the document field no longer frees it.
-  fdata->nestedRows = field->nestedRows;
-  field->nestedRows = NULL;
+  fdata->compoundRows = field->compoundRows;
+  field->compoundRows = NULL;
   field->unionType = FLD_VAR_T_NULL;
   // Checked here rather than when writing: a preprocessor failure drops the whole document, while
   // by write time its other fields are already indexed. This runs without the spec lock, which
   // holds because, with MAXCARD rejected, the check reads only the field's levels, never what is
   // indexed: nothing indexed in between changes its outcome.
   char err[256];
-  if (!NestedIndex_CheckDocument(aCtx->spec->fields[fs->index].nestedOpts.nestedIndex,
-                                 fdata->nestedRows, err, sizeof(err))) {
-    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "Could not index NESTED field",
+  if (!CompoundFieldIndex_CheckDocument(aCtx->spec->fields[fs->index].compoundOpts.compoundIndex,
+                                 fdata->compoundRows, err, sizeof(err))) {
+    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "Could not index COMPOUND field",
                                   ": %s", err);
     return -1;
   }
   return 0;
 }
 
-FIELD_BULK_INDEXER(nestedIndexer) {
-  struct NestedIndex *idx = ctx->spec->fields[fs->index].nestedOpts.nestedIndex;
-  NestedIndexOutcome rv = {0};
+FIELD_BULK_INDEXER(compoundIndexer) {
+  struct CompoundFieldIndex *idx = ctx->spec->fields[fs->index].compoundOpts.compoundIndex;
+  CompoundIndexOutcome rv = {0};
   char err[256];
-  if (!NestedIndex_IndexDocument(idx, aCtx->doc->docId, fdata->nestedRows,
+  if (!CompoundFieldIndex_IndexDocument(idx, aCtx->doc->docId, fdata->compoundRows,
                                  RSGlobalConfig.numericTreeMaxDepthRange, &rv, err, sizeof(err))) {
-    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "Could not index NESTED field",
+    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "Could not index COMPOUND field",
                                   ": %s", err);
     return -1;
   }
@@ -736,7 +736,7 @@ FIELD_PREPROCESSOR(geoPreprocessor) {
       break;
     case FLD_VAR_T_BLOB_ARRAY:
     case FLD_VAR_T_NUM:
-    case FLD_VAR_T_NESTED:
+    case FLD_VAR_T_COMPOUND_ROWS:
       RS_ABORT_ALWAYS("Unsupported field type for GEO index");
       break;
   }
@@ -901,7 +901,7 @@ static PreprocessorFunc preprocessorMap[] = {
     [IXFLDPOS_VECTOR] = vectorPreprocessor,
     [IXFLDPOS_GEOMETRY] = geometryPreprocessor,
     [IXFLDPOS_SPARSE_VECTOR] = sparseVectorPreprocessor,
-    [IXFLDPOS_NESTED] = nestedPreprocessor,
+    [IXFLDPOS_COMPOUND] = compoundPreprocessor,
 };
 
 int IndexerBulkAdd(RSAddDocumentCtx *cur, RedisSearchCtx *sctx,
@@ -937,8 +937,8 @@ int IndexerBulkAdd(RSAddDocumentCtx *cur, RedisSearchCtx *sctx,
         case IXFLDPOS_SPARSE_VECTOR:
           rc = sparseVectorIndexer(cur, sctx, field, fs, fdata, status);
           break;
-        case IXFLDPOS_NESTED:
-          rc = nestedIndexer(cur, sctx, field, fs, fdata, status);
+        case IXFLDPOS_COMPOUND:
+          rc = compoundIndexer(cur, sctx, field, fs, fdata, status);
           break;
         case IXFLDPOS_FULLTEXT:
           break;
@@ -1136,7 +1136,7 @@ const char *DocumentField_GetValueCStr(const DocumentField *df, size_t *len) {
     case FLD_VAR_T_NUM:
     case FLD_VAR_T_GEO:
     case FLD_VAR_T_GEOMETRY:
-    case FLD_VAR_T_NESTED:
+    case FLD_VAR_T_COMPOUND_ROWS:
       RS_ABORT_ALWAYS("invalid types");
       break;
   }
