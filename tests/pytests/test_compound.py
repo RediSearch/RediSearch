@@ -1348,3 +1348,72 @@ def testAsIsRejectedWhereAGroupHasNoValueToYield(env):
                '$.color', 'AS', 'color', 'TAG', '$.size', 'AS', 'size', 'TAG').ok()
     env.expect('FT.AGGREGATE', 'tags', '@items:( @color:{red} ) => {$as: value}',
                'DIALECT', 2).error().contains('NUMERIC last sub-field')
+@skip(no_json=True)
+def testTheBracketShorthandIsTheGroup(env):
+    """Each shorthand answers what the group it stands for answers."""
+    conn = getConnectionByEnv(env)
+    create(env).ok()
+    put(conn, 'doc:1', [{'color': 'red', 'size': 'M', 'price': 20},
+                        {'color': 'blue', 'size': 'L', 'price': 5}])
+    put(conn, 'doc:2', [{'color': 'red', 'size': 'L', 'price': 5},
+                        {'color': 'blue', 'size': 'M', 'price': 20}])
+    put(conn, 'doc:3', [{'color': 'red', 'size': 'M', 'price': 50}])
+    put(conn, 'doc:4', [{'color': '2024', 'size': 'M', 'price': 1}])
+    for shorthand, group in [
+            ('@items[red][M]:[-inf (30]', '@items:( @color:{red} @size:{M} @price:[-inf (30] )'),
+            ('@items[red][M]:[0 +inf]', '@items:( @color:{red} @size:{M} @price:[0 +inf] )'),
+            ('@items[blue][L]:[5]', '@items:( @color:{blue} @size:{L} @price:[5 5] )'),
+            ('@items[RED][m]:[0 100]', '@items:( @color:{RED} @size:{m} @price:[0 100] )'),
+            ('@items[2024][M]:[0 10]', '@items:( @color:{2024} @size:{M} @price:[0 10] )'),
+            ('-@items[red][M]:[0 30]', '-@items:( @color:{red} @size:{M} @price:[0 30] )'),
+            ('@items[red][M]:[0 30] | @items[red][L]:[0 10]',
+             '@items:( @color:{red} @size:{M} @price:[0 30] ) | '
+             '@items:( @color:{red} @size:{L} @price:[0 10] )')]:
+        env.assertEqual(ids(env, shorthand), ids(env, group), message=shorthand)
+    env.assertEqual(ids(env, '@items[red][M]:[-inf (30]'), ['doc:1'])
+    env.assertEqual(ids(env, '@items[$c][$s]:[$lo $hi]', 'PARAMS', 8, 'c', 'red', 's', 'M',
+                        'lo', 10, 'hi', 60), ['doc:1', 'doc:3'])
+
+@skip(no_json=True)
+def testTheBracketShorthandOnAKeySubField(env):
+    conn = getConnectionByEnv(env)
+    create(env, *METRICS).ok()
+    put_metrics(conn, 'doc:1', {'revenue_fy2024': 2_000_000_000, 'headcount': 10})
+    put_metrics(conn, 'doc:2', {'revenue_fy2024': 10, 'headcount': 2_000_000_000})
+    env.assertEqual(ids(env, '@metrics[revenue_fy2024]:[(1000000000 +inf]'), ['doc:1'])
+    env.assertEqual(ids(env, '@metrics[headcount]:[(1000000000 +inf]'), ['doc:2'])
+
+@skip(no_json=True, cluster=True)
+def testExplainShowsTheShorthandAsItsGroup(env):
+    create(env).ok()
+    shorthand = env.cmd('FT.EXPLAIN', 'idx', '@items[red][M]:[0 30]', 'DIALECT', 2)
+    group = env.cmd('FT.EXPLAIN', 'idx', '@items:( @color:{red} @size:{M} @price:[0 30] )',
+                    'DIALECT', 2)
+    env.assertEqual(shorthand, group)
+
+@skip(no_json=True, cluster=True)
+def testBadBracketShorthandsAreRejected(env):
+    create(env, *ITEMS, '$.name', 'AS', 'name', 'TAG').ok()
+    env.expect('FT.CREATE', 'tags', 'ON', 'JSON', 'PREFIX', 1, 'tag:', 'SCHEMA',
+               '$.items[*]', 'AS', 'items', 'COMPOUND', 2,
+               '$.color', 'AS', 'color', 'TAG', '$.size', 'AS', 'size', 'TAG').ok()
+    for index, query, message in [
+            ('idx', '@items[red]:[0 30]', 'one value per routing level'),
+            ('idx', '@items[red][M][S]:[0 30]', 'one value per routing level'),
+            ('idx', '@name[red]:[0 30]', 'needs a COMPOUND field'),
+            ('tags', '@items[red]:[0 30]', 'last sub-field is NUMERIC'),
+            ('idx', '@items:( @color[red]:[0 30] )', 'inside a COMPOUND group'),
+            ('idx', '@items[red blue][M]:[0 30]', 'Syntax error'),
+            ('idx', '@items[][M]:[0 30]', 'Syntax error')]:
+        env.expect('FT.SEARCH', index, query, 'DIALECT', 2).error().contains(message)
+
+@skip(no_json=True, cluster=True)
+@with_unstable_features
+def testAsOnTheBracketShorthand(env):
+    conn = getConnectionByEnv(env)
+    create(env).ok()
+    put(conn, 'doc:1', [{'color': 'red', 'size': 'M', 'price': 20},
+                        {'color': 'red', 'size': 'L', 'price': 25}])
+    res = env.cmd('FT.AGGREGATE', 'idx', '@items[red][M]:[0 30] => {$as: p}',
+                  'SORTBY', 2, '@p', 'ASC', 'DIALECT', 2)
+    env.assertEqual([float(to_dict(row)['p']) for row in res[1:]], [20])
