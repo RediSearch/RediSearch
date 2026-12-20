@@ -49,14 +49,16 @@ protected:
         EXPECT_EQ(codec.kernels_.pair, expected.pair);
     }
 
-    static const TurboQuant &codecOf(const HNSWIndex<float, float> *index) {
+    template <typename DataType = float, typename DistType = float>
+    static const TurboQuant &codecOf(const HNSWIndex<DataType, DistType> *index) {
         const auto *codec = GetTurboQuantCodec(index->getIndexCalculator());
         if (!codec)
             throw std::runtime_error("Expected a TurboQuant index");
         return *codec;
     }
-    static HNSWIndex<float, float> *backendOf(VecSimIndex *index) {
-        return dynamic_cast<TieredHNSWIndex<float, float> *>(index)->getHNSWIndex();
+    template <typename DataType = float, typename DistType = float>
+    static HNSWIndex<DataType, DistType> *backendOf(VecSimIndex *index) {
+        return dynamic_cast<TieredHNSWIndex<DataType, DistType> *>(index)->getHNSWIndex();
     }
 };
 
@@ -427,6 +429,43 @@ TEST_P(TurboQuantTest, PreparedQueryPreservesAllocationHeaderAlignment) {
     const auto header = payload - VecSimAllocator::getAllocationOverheadSize();
     EXPECT_EQ(payload % alignof(float), 0);
     EXPECT_EQ(header % alignof(size_t), 0);
+}
+
+TEST_P(TurboQuantTest, Fp64ComponentsScoreLikeFp32Components) {
+    constexpr size_t dim = 64;
+    const std::vector<float> zero_mean(dim, 0.0f);
+    auto allocator = VecSimAllocator::newVecsimAllocator();
+    auto parts32 =
+        CreateTurboQuantIndexComponents<float, float>(allocator, dim, GetParam(), zero_mean.data());
+    auto parts64 = CreateTurboQuantIndexComponents<double, double>(allocator, dim, GetParam(),
+                                                                   zero_mean.data());
+    std::unique_ptr<PreprocessorsContainerAbstract> pp32(parts32.preprocessors);
+    std::unique_ptr<PreprocessorsContainerAbstract> pp64(parts64.preprocessors);
+    std::unique_ptr<IndexCalculatorInterface<float>> calc32(parts32.indexCalculator);
+    std::unique_ptr<IndexCalculatorInterface<double>> calc64(parts64.indexCalculator);
+    ASSERT_NE(GetTurboQuantCodec(calc32.get()), nullptr);
+    ASSERT_NE(GetTurboQuantCodec(calc64.get()), nullptr);
+
+    const auto x32 = gaussianVector(dim, 300, 0.04f), y32 = gaussianVector(dim, 301, 0.04f);
+    const auto q32 = gaussianVector(dim, 302, 0.04f);
+    const std::vector<double> x64(x32.begin(), x32.end()), y64(y32.begin(), y32.end());
+    const std::vector<double> q64(q32.begin(), q32.end());
+
+    auto a32 = pp32->preprocessForStorage(x32.data(), dim * sizeof(float));
+    auto b32 = pp32->preprocessForStorage(y32.data(), dim * sizeof(float));
+    auto a64 = pp64->preprocessForStorage(x64.data(), dim * sizeof(double));
+    auto b64 = pp64->preprocessForStorage(y64.data(), dim * sizeof(double));
+    const size_t stored_bytes = GetTurboQuantCodec(calc32.get())->storageBytes();
+    ASSERT_EQ(GetTurboQuantCodec(calc64.get())->storageBytes(), stored_bytes);
+    EXPECT_EQ(std::memcmp(a32.get(), a64.get(), stored_bytes), 0);
+    EXPECT_EQ(std::memcmp(b32.get(), b64.get(), stored_bytes), 0);
+
+    auto qp32 = pp32->preprocessQuery(q32.data(), dim * sizeof(float));
+    auto qp64 = pp64->preprocessQuery(q64.data(), dim * sizeof(double));
+    EXPECT_EQ(double(calc32->calcDistanceForQuery(a32.get(), qp32.get(), dim)),
+              calc64->calcDistanceForQuery(a64.get(), qp64.get(), dim));
+    EXPECT_EQ(double(calc32->calcDistance(a32.get(), b32.get(), dim)),
+              calc64->calcDistance(a64.get(), b64.get(), dim));
 }
 
 TEST_P(TurboQuantTest, PublicFactoryMetadataQueriesAndMutation) {
