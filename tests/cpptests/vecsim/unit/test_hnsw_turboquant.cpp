@@ -291,6 +291,35 @@ TEST_P(TurboQuantTest, UnalignedInputPreservesEncodedAndPreparedBytes) {
     EXPECT_EQ(std::memcmp(query.data(), query_unaligned.data(), codec->queryBytes()), 0);
 }
 
+TEST_P(TurboQuantTest, Fp64InputEncodesLikeTheSameFp32Values) {
+    constexpr size_t dim = 128;
+    auto codec = newCodec(VecSimAllocator::newVecsimAllocator(), dim, GetParam());
+    codec->setMean(gaussianVector(dim, 11, 0.02f));
+    const auto f32 = gaussianVector(dim, 7);
+    const std::vector<double> f64(f32.begin(), f32.end());
+    std::vector<unsigned char> a(codec->storageBytes()), b(codec->storageBytes());
+    codec->encode<float>(f32.data(), a.data());
+    codec->encode<double>(f64.data(), b.data());
+    EXPECT_EQ(a, b);
+    std::vector<unsigned char> qa(codec->queryBytes()), qb(codec->queryBytes());
+    codec->prepareQuery<float>(f32.data(), qa.data());
+    codec->prepareQuery<double>(f64.data(), qb.data());
+    EXPECT_EQ(qa, qb);
+}
+
+TEST_P(TurboQuantTest, Fp64HugeFiniteInputEncodesWithAFiniteScale) {
+    constexpr size_t dim = 64;
+    auto codec = newCodec(VecSimAllocator::newVecsimAllocator(), dim, GetParam());
+    std::vector<double> huge(dim, 1e300);
+    huge[3] = -1e300;
+    std::vector<unsigned char> stored(codec->storageBytes());
+    codec->encode<double>(huge.data(), stored.data()); // must not trip the debug assert
+    // The scale is the first FP64 field, right after the packed codes.
+    const double scale = unalignedDouble(stored.data(), (dim * GetParam() + 7) / 8);
+    EXPECT_TRUE(std::isfinite(scale));
+    EXPECT_GT(scale, 0);
+}
+
 TEST_P(TurboQuantTest, InnerProductScoresScaleWithTheQuery) {
     constexpr size_t dim = 64;
     const auto mean = gaussianVector(dim, 11, 0.2f);

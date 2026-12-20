@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <concepts>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -207,12 +208,15 @@ public:
     }
 
     // Encodes x - mean. Reads all of `input` before writing `stored`, so they may alias.
+    template <typename InputT = float>
+        requires std::same_as<InputT, float> || std::same_as<InputT, double>
     void encode(const void *input, void *stored) const {
         const auto *input_bytes = static_cast<const unsigned char *>(input);
-        // Even the sum of squared differences of finite FP32 values fits in FP64.
+        // The sum of squared differences of finite FP32 values fits in FP64, but finite FP64
+        // residuals can overflow it, so that case is rescaled below.
         double squared_norm = 0, input_mean_dot = 0;
         for (size_t i = 0; i < dim_; ++i) {
-            const double value = load_unaligned<float>(input_bytes + i * sizeof(float));
+            const double value = load_unaligned<InputT>(input_bytes + i * sizeof(InputT));
             const double residual = value - bias_mean_[i];
             squared_norm += residual * residual;
             input_mean_dot += value * bias_mean_[i];
@@ -223,12 +227,36 @@ public:
             store_unaligned<double>(bytes + storedFieldOffset(INPUT_MEAN_IP), input_mean_dot);
             return;
         }
-        const double norm = std::sqrt(squared_norm);
-        const double inv_norm = 1.0 / norm;
+        double norm = std::sqrt(squared_norm);
+        double inv_norm = 1.0 / norm;
+        double residual_scale = 1.0;
+        if constexpr (std::same_as<InputT, double>) {
+            if (!std::isfinite(squared_norm)) {
+                // Keep NaN or infinite input on the plain path. For finite residuals, divide by
+                // the largest one so the squares stay bounded and the unit vector stays finite.
+                double max_abs = 0;
+                for (size_t i = 0; i < dim_; ++i) {
+                    const double value = load_unaligned<InputT>(input_bytes + i * sizeof(InputT));
+                    max_abs = std::max(max_abs, std::abs(value - bias_mean_[i]));
+                }
+                if (std::isfinite(max_abs)) {
+                    double scaled_squared_norm = 0;
+                    for (size_t i = 0; i < dim_; ++i) {
+                        const double value =
+                            load_unaligned<InputT>(input_bytes + i * sizeof(InputT));
+                        const double scaled = (value - bias_mean_[i]) / max_abs;
+                        scaled_squared_norm += scaled * scaled;
+                    }
+                    residual_scale = 1.0 / max_abs;
+                    inv_norm = 1.0 / std::sqrt(scaled_squared_norm);
+                    norm = max_abs * std::sqrt(scaled_squared_norm);
+                }
+            }
+        }
         vecsim_stl::vector<float> unit(dim_, allocator_);
         for (size_t i = 0; i < dim_; ++i) {
-            const double value = load_unaligned<float>(input_bytes + i * sizeof(float));
-            unit[i] = static_cast<float>((value - bias_mean_[i]) * inv_norm);
+            const double value = load_unaligned<InputT>(input_bytes + i * sizeof(InputT));
+            unit[i] = static_cast<float>((value - bias_mean_[i]) * residual_scale * inv_norm);
         }
         std::memset(bytes, 0, storageBytes());
         {
@@ -253,12 +281,14 @@ public:
     }
 
     // The output buffer is FP32-aligned. Input and the FP64 trailer are read as bytes.
+    template <typename InputT = float>
+        requires std::same_as<InputT, float> || std::same_as<InputT, double>
     void prepareQuery(const void *input, void *query) const {
         const auto *input_bytes = static_cast<const unsigned char *>(input);
         auto *output = static_cast<float *>(query);
         double mean_ip = 0;
         for (size_t i = 0; i < dim_; ++i) {
-            const double value = load_unaligned<float>(input_bytes + i * sizeof(float));
+            const double value = load_unaligned<InputT>(input_bytes + i * sizeof(InputT));
             mean_ip += bias_mean_[i] * value;
         }
         const double projection =
@@ -267,12 +297,12 @@ public:
         // to the mean, scaled to keep the FP32 transform and packed dot bounded.
         double query_scale = 0;
         for (size_t i = 0; i < dim_; ++i) {
-            const double value = load_unaligned<float>(input_bytes + i * sizeof(float));
+            const double value = load_unaligned<InputT>(input_bytes + i * sizeof(InputT));
             query_scale = std::max(query_scale, std::abs(value - projection * bias_mean_[i]));
         }
         const double inv_scale = query_scale == 0 ? 0 : 1.0 / query_scale;
         for (size_t i = 0; i < dim_; ++i) {
-            const double value = load_unaligned<float>(input_bytes + i * sizeof(float));
+            const double value = load_unaligned<InputT>(input_bytes + i * sizeof(InputT));
             output[i] = static_cast<float>((value - projection * bias_mean_[i]) * inv_scale);
         }
         vecsim_stl::vector<float> scratch(dim_, allocator_);
