@@ -130,13 +130,13 @@ private:
 #endif
 
     void addToSum(std::span<const DataType> vector) {
-        if constexpr (QuantInput<DataType>) {
+        if constexpr (TrainingInput<DataType>) {
             sqAccumulationState->add(vector);
         }
     }
 
     void subtractFromSum(std::span<const DataType> vector) {
-        if constexpr (QuantInput<DataType>) {
+        if constexpr (TrainingInput<DataType>) {
             sqAccumulationState->subtract(vector);
         }
     }

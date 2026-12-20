@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -764,6 +765,88 @@ TEST_P(TurboQuantTest, TieredLiveMeanTrainingRetriesAndMigratesInBothWriteModes)
                                    codecOf(backend).biasMean().begin()));
         }
     }
+}
+
+TEST_P(TurboQuantTest, Fp64TieredTrainingFitsTheSameMeanAsFp32) {
+    const unsigned bits = GetParam();
+    constexpr size_t dim = 64;
+    std::array<std::array<float, dim>, 5> rows{};
+    for (size_t i = 0; i < rows.size(); ++i)
+        for (size_t j = 0; j < dim; ++j)
+            rows[i][j] = 0.3f * std::sin(float(i * dim + j + 1));
+
+    // Returns the fitted mean after training on the same rows, widened to DataType.
+    auto fittedMean = [&]<typename DataType>(VecSimWriteMode mode, VecSimMetric metric) {
+        VecSim_SetWriteMode(mode);
+        TestPool pool;
+        auto hp = parameters(bits, dim);
+        hp.type = std::is_same_v<DataType, double> ? VecSimType_FLOAT64 : VecSimType_FLOAT32;
+        hp.metric = metric;
+        auto primary = CreateParams(hp);
+        auto *base = newTiered(pool, primary, 4);
+        EXPECT_NE(base, nullptr);
+        if (!base)
+            return std::vector<float>{};
+        auto *backend = backendOf<DataType, DataType>(base);
+        auto add = [&](size_t row, labelType label) {
+            const std::vector<DataType> widened(rows[row].begin(), rows[row].end());
+            EXPECT_EQ(VecSimIndex_AddVector(base, widened.data(), label), 1);
+        };
+        for (size_t i = 0; i < 4; ++i)
+            add(i, 10 * (i + 1));
+        while (!pool.jobQ.empty())
+            pool.thread_iteration();
+        EXPECT_EQ(backend->indexSize(), 4);
+        EXPECT_EQ(base->statisticInfo().flatBufferSize, 0);
+        EXPECT_TRUE(backend->checkIntegrity().valid_state);
+        const auto mean = codecOf<DataType, DataType>(backend).biasMean();
+        return std::vector<float>(mean.begin(), mean.end());
+    };
+
+    WriteModeGuard mode_guard;
+    for (auto mode : {VecSim_WriteAsync, VecSim_WriteInPlace}) {
+        for (auto metric : {VecSimMetric_IP, VecSimMetric_Cosine}) {
+            const auto mean32 = fittedMean.template operator()<float>(mode, metric);
+            const auto mean64 = fittedMean.template operator()<double>(mode, metric);
+            ASSERT_EQ(mean32.size(), dim);
+            ASSERT_EQ(mean64.size(), dim);
+            for (size_t j = 0; j < dim; ++j) {
+                if (metric == VecSimMetric_IP) {
+                    // Both accumulate in double over identical values.
+                    EXPECT_EQ(mean32[j], mean64[j]) << j;
+                } else {
+                    // FP32 normalizes the rows in float and FP64 in double.
+                    EXPECT_NEAR(mean32[j], mean64[j], 3e-8) << j;
+                }
+            }
+        }
+    }
+}
+
+TEST_P(TurboQuantTest, TrainingMeanOutsideFp32RangeIsClamped) {
+    WriteModeGuard mode_guard;
+    VecSim_SetWriteMode(VecSim_WriteInPlace);
+    TestPool pool;
+    constexpr size_t dim = 64;
+    auto hp = parameters(GetParam(), dim);
+    hp.type = VecSimType_FLOAT64;
+    auto primary = CreateParams(hp);
+    auto *base = newTiered(pool, primary, 4);
+    ASSERT_NE(base, nullptr);
+    auto *backend = backendOf<double, double>(base);
+    const std::vector<double> huge(dim, 1e300);
+    for (size_t i = 0; i < 4; ++i)
+        EXPECT_EQ(VecSimIndex_AddVector(base, huge.data(), i), 1);
+    while (!pool.jobQ.empty())
+        pool.thread_iteration();
+    ASSERT_EQ(backend->indexSize(), 4);
+    for (float value : codecOf<double, double>(backend).biasMean())
+        EXPECT_EQ(value, FLT_MAX);
+    for (size_t i = 4; i < 8; ++i)
+        EXPECT_EQ(VecSimIndex_AddVector(base, huge.data(), i), 1);
+    while (!pool.jobQ.empty())
+        pool.thread_iteration();
+    EXPECT_EQ(backend->indexSize(), 8);
 }
 
 TEST_P(TurboQuantTest, MultiValueTrainingAndSubsequentUpdatesKeepOneFittedMean) {

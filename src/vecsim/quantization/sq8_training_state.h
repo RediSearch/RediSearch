@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
+#include <limits>
 #include <span>
 
 #include "vecsim/spaces/computer/preprocessors.h"
@@ -31,21 +33,21 @@ public:
         : normalizationSetSize(std::min(normalization_set_size, MAX_QUANT_NORMALIZATION_SET_SIZE)),
           runningSumVec(dim, 0.0, allocator) {}
 
-    template <QuantInput T>
+    template <TrainingInput T>
     void add(std::span<const T> vector) {
         assert(vector.size() == runningSumVec.size());
         for (size_t i = 0; i < vector.size(); ++i) {
-            runningSumVec[i] += to_fp32(vector[i]);
+            runningSumVec[i] += to_training_sum_element(vector[i]);
         }
         ++count;
     }
 
-    template <QuantInput T>
+    template <TrainingInput T>
     void subtract(std::span<const T> vector) {
         assert(count > 0);
         assert(vector.size() == runningSumVec.size());
         for (size_t i = 0; i < vector.size(); ++i) {
-            runningSumVec[i] -= to_fp32(vector[i]);
+            runningSumVec[i] -= to_training_sum_element(vector[i]);
         }
         --count;
     }
@@ -57,7 +59,12 @@ public:
         assert(count > 0);
         vecsim_stl::vector<float> mean(runningSumVec.size(), runningSumVec.getAllocator());
         for (size_t i = 0; i < runningSumVec.size(); ++i) {
-            mean[i] = static_cast<float>(runningSumVec[i] / static_cast<double>(count));
+            const double value = runningSumVec[i] / static_cast<double>(count);
+            // FP64 rows can average beyond the FP32 range; the NaN check must precede the clamp.
+            mean[i] = std::isnan(value) ? 0.0f
+                                        : static_cast<float>(std::clamp<double>(
+                                              value, -std::numeric_limits<float>::max(),
+                                              std::numeric_limits<float>::max()));
         }
         return mean;
     }

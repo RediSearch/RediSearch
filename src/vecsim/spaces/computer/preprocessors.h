@@ -265,6 +265,21 @@ static inline T from_fp32(float x) {
     }
 }
 
+// Element types the tiered mean training accepts: FP32/FP16 for SQ8 and TurboQuant, plus FP64
+// for TurboQuant only (the factory rejects FP64 SQ8).
+template <typename T>
+concept TrainingInput = QuantInput<T> || std::same_as<T, double>;
+
+// Widen a training element to the double that the running sum accumulates.
+template <TrainingInput T>
+static inline double to_training_sum_element(T x) {
+    if constexpr (std::is_same_v<T, double>) {
+        return x;
+    } else {
+        return to_fp32(x);
+    }
+}
+
 template <typename DataType, typename StorageType>
 concept QuantInputFP16 =
     std::same_as<DataType, vecsim_types::float16> &&
