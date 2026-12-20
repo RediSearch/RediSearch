@@ -57,6 +57,9 @@ protected:
             throw std::runtime_error("Expected a TurboQuant index");
         return *codec;
     }
+    template <typename DataType>
+    static void runTieredTrainingSequence(unsigned bits, VecSimWriteMode mode, VecSimMetric metric,
+                                          std::vector<float> &fitted);
     template <typename DataType = float, typename DistType = float>
     static HNSWIndex<DataType, DistType> *backendOf(VecSimIndex *index) {
         return dynamic_cast<TieredHNSWIndex<DataType, DistType> *>(index)->getHNSWIndex();
@@ -693,126 +696,102 @@ TEST_P(TurboQuantTest, OversizedDimensionIsRejectedBeforeAllocation) {
     }
 }
 
+template <typename DataType>
+void TurboQuantTest::runTieredTrainingSequence(unsigned bits, VecSimWriteMode mode,
+                                               VecSimMetric metric, std::vector<float> &fitted) {
+    constexpr auto type =
+        std::is_same_v<DataType, double> ? VecSimType_FLOAT64 : VecSimType_FLOAT32;
+    VecSim_SetWriteMode(mode);
+    TestPool pool;
+    constexpr size_t dim = 64;
+    auto hp = parameters(bits, dim);
+    hp.type = type;
+    hp.metric = metric;
+    auto primary = CreateParams(hp);
+    auto *base = newTiered(pool, primary, 4);
+    ASSERT_NE(base, nullptr);
+    auto *tiered = dynamic_cast<TieredHNSWIndex<DataType, DataType> *>(base);
+    auto *backend = backendOf<DataType, DataType>(base);
+    std::array<std::array<DataType, dim>, 5> rows{};
+    for (size_t i = 0; i < rows.size(); ++i)
+        for (size_t j = 0; j < dim; ++j)
+            rows[i][j] = DataType(0.3f * std::sin(float(i * dim + j + 1)));
+    VecSimIndex_AddVector(base, rows[0].data(), 10);
+    VecSimIndex_AddVector(base, rows[1].data(), 20);
+    EXPECT_EQ(VecSimIndex_AddVector(base, rows[2].data(), 10), 0);
+    EXPECT_EQ(VecSimIndex_DeleteVector(base, 20), 1);
+    EXPECT_EQ(base->relabelVector(10, 11), VecSimRelabel_OK);
+    EXPECT_EQ(base->statisticInfo().flatBufferSize, 1);
+    EXPECT_EQ(backend->indexSize(), 0);
+    EXPECT_TRUE(pool.jobQ.empty());
+    VecSimIndex_AddVector(base, rows[1].data(), 20);
+    VecSimIndex_AddVector(base, rows[3].data(), 30);
+    tiered->setBeforeQuantizationFinalizationHook([] { throw std::bad_alloc(); });
+    EXPECT_THROW(VecSimIndex_AddVector(base, rows[4].data(), 40), std::bad_alloc);
+    EXPECT_EQ(base->statisticInfo().flatBufferSize, 4);
+    EXPECT_EQ(backend->indexSize(), 0);
+    for (float value : codecOf<DataType, DataType>(backend).biasMean())
+        EXPECT_EQ(value, 0);
+    // A failed finalization attempt is retried by the next writer.
+    tiered->setBeforeQuantizationFinalizationHook({});
+    EXPECT_EQ(VecSimIndex_AddVector(base, rows[4].data(), 40), 0);
+    if (mode == VecSim_WriteAsync) {
+        EXPECT_EQ(pool.jobQ.size(), 4);
+        while (!pool.jobQ.empty())
+            pool.thread_iteration();
+    } else {
+        EXPECT_TRUE(pool.jobQ.empty());
+    }
+    ASSERT_EQ(backend->indexSize(), 4);
+    EXPECT_EQ(base->statisticInfo().flatBufferSize, 0);
+    std::vector<double> expected_mean(dim);
+    for (size_t i : {size_t(1), size_t(2), size_t(3), size_t(4)}) {
+        auto row = rows[i];
+        if (metric == VecSimMetric_Cosine)
+            VecSim_Normalize(row.data(), dim, type);
+        for (size_t j = 0; j < dim; ++j)
+            expected_mean[j] += double(row[j]) / 4;
+    }
+    const auto saved = codecOf<DataType, DataType>(backend).biasMean();
+    for (size_t j = 0; j < dim; ++j)
+        EXPECT_NEAR(saved[j], expected_mean[j], 3e-8);
+    EXPECT_TRUE(backend->checkIntegrity().valid_state);
+    fitted.assign(saved.begin(), saved.end());
+    // Removing every row and adding again never restarts a fitted backend.
+    for (size_t label : {11, 20, 30, 40})
+        VecSimIndex_DeleteVector(base, label);
+    while (!pool.jobQ.empty())
+        pool.thread_iteration();
+    VecSimIndex_AddVector(base, rows[0].data(), 50);
+    while (!pool.jobQ.empty())
+        pool.thread_iteration();
+    EXPECT_TRUE(std::equal(fitted.begin(), fitted.end(),
+                           codecOf<DataType, DataType>(backend).biasMean().begin()));
+}
+
 TEST_P(TurboQuantTest, TieredLiveMeanTrainingRetriesAndMigratesInBothWriteModes) {
-    const unsigned bits = GetParam();
     WriteModeGuard mode_guard;
     for (auto mode : {VecSim_WriteAsync, VecSim_WriteInPlace}) {
         for (auto metric : {VecSimMetric_IP, VecSimMetric_Cosine}) {
-            VecSim_SetWriteMode(mode);
-            TestPool pool;
-            constexpr size_t dim = 64;
-            auto hp = parameters(bits, dim);
-            hp.metric = metric;
-            auto primary = CreateParams(hp);
-            auto *base = newTiered(pool, primary, 4);
-            ASSERT_NE(base, nullptr);
-            auto *tiered = dynamic_cast<TieredHNSWIndex<float, float> *>(base);
-            auto *backend = backendOf(base);
-            std::array<std::array<float, dim>, 5> rows{};
-            for (size_t i = 0; i < rows.size(); ++i)
-                for (size_t j = 0; j < dim; ++j)
-                    rows[i][j] = 0.3f * std::sin(float(i * dim + j + 1));
-            VecSimIndex_AddVector(base, rows[0].data(), 10);
-            VecSimIndex_AddVector(base, rows[1].data(), 20);
-            EXPECT_EQ(VecSimIndex_AddVector(base, rows[2].data(), 10), 0);
-            EXPECT_EQ(VecSimIndex_DeleteVector(base, 20), 1);
-            EXPECT_EQ(base->relabelVector(10, 11), VecSimRelabel_OK);
-            EXPECT_EQ(base->statisticInfo().flatBufferSize, 1);
-            EXPECT_EQ(backend->indexSize(), 0);
-            EXPECT_TRUE(pool.jobQ.empty());
-            VecSimIndex_AddVector(base, rows[1].data(), 20);
-            VecSimIndex_AddVector(base, rows[3].data(), 30);
-            tiered->setBeforeQuantizationFinalizationHook([] { throw std::bad_alloc(); });
-            EXPECT_THROW(VecSimIndex_AddVector(base, rows[4].data(), 40), std::bad_alloc);
-            EXPECT_EQ(base->statisticInfo().flatBufferSize, 4);
-            EXPECT_EQ(backend->indexSize(), 0);
-            for (float value : codecOf(backend).biasMean())
-                EXPECT_EQ(value, 0);
-            // A failed finalization attempt is retried by the next writer.
-            tiered->setBeforeQuantizationFinalizationHook({});
-            EXPECT_EQ(VecSimIndex_AddVector(base, rows[4].data(), 40), 0);
-            if (mode == VecSim_WriteAsync) {
-                EXPECT_EQ(pool.jobQ.size(), 4);
-                while (!pool.jobQ.empty())
-                    pool.thread_iteration();
-            } else {
-                EXPECT_TRUE(pool.jobQ.empty());
-            }
-            ASSERT_EQ(backend->indexSize(), 4);
-            EXPECT_EQ(base->statisticInfo().flatBufferSize, 0);
-            std::vector<double> expected_mean(dim);
-            for (size_t i : {size_t(1), size_t(2), size_t(3), size_t(4)}) {
-                auto row = rows[i];
-                if (metric == VecSimMetric_Cosine)
-                    VecSim_Normalize(row.data(), dim, VecSimType_FLOAT32);
-                for (size_t j = 0; j < dim; ++j)
-                    expected_mean[j] += double(row[j]) / 4;
-            }
-            for (size_t j = 0; j < dim; ++j)
-                EXPECT_NEAR(codecOf(backend).biasMean()[j], expected_mean[j], 3e-8);
-            EXPECT_TRUE(backend->checkIntegrity().valid_state);
-            const auto saved = codecOf(backend).biasMean();
-            const std::vector<float> saved_mean(saved.begin(), saved.end());
-            // Removing every row and adding again never restarts a fitted backend.
-            for (size_t label : {11, 20, 30, 40})
-                VecSimIndex_DeleteVector(base, label);
-            while (!pool.jobQ.empty())
-                pool.thread_iteration();
-            VecSimIndex_AddVector(base, rows[0].data(), 50);
-            while (!pool.jobQ.empty())
-                pool.thread_iteration();
-            EXPECT_TRUE(std::equal(saved_mean.begin(), saved_mean.end(),
-                                   codecOf(backend).biasMean().begin()));
+            std::vector<float> fitted;
+            runTieredTrainingSequence<float>(GetParam(), mode, metric, fitted);
         }
     }
 }
 
+// Runs the same retry, overwrite, delete, relabel and migration sequence on FP64 rows. Training
+// sums are FP64 on both paths, so the fitted means agree.
 TEST_P(TurboQuantTest, Fp64TieredTrainingFitsTheSameMeanAsFp32) {
-    const unsigned bits = GetParam();
-    constexpr size_t dim = 64;
-    std::array<std::array<float, dim>, 5> rows{};
-    for (size_t i = 0; i < rows.size(); ++i)
-        for (size_t j = 0; j < dim; ++j)
-            rows[i][j] = 0.3f * std::sin(float(i * dim + j + 1));
-
-    // Returns the fitted mean after training on the same rows, widened to DataType.
-    auto fittedMean = [&]<typename DataType>(VecSimWriteMode mode, VecSimMetric metric) {
-        VecSim_SetWriteMode(mode);
-        TestPool pool;
-        auto hp = parameters(bits, dim);
-        hp.type = std::is_same_v<DataType, double> ? VecSimType_FLOAT64 : VecSimType_FLOAT32;
-        hp.metric = metric;
-        auto primary = CreateParams(hp);
-        auto *base = newTiered(pool, primary, 4);
-        EXPECT_NE(base, nullptr);
-        if (!base)
-            return std::vector<float>{};
-        auto *backend = backendOf<DataType, DataType>(base);
-        auto add = [&](size_t row, labelType label) {
-            const std::vector<DataType> widened(rows[row].begin(), rows[row].end());
-            EXPECT_EQ(VecSimIndex_AddVector(base, widened.data(), label), 1);
-        };
-        for (size_t i = 0; i < 4; ++i)
-            add(i, 10 * (i + 1));
-        while (!pool.jobQ.empty())
-            pool.thread_iteration();
-        EXPECT_EQ(backend->indexSize(), 4);
-        EXPECT_EQ(base->statisticInfo().flatBufferSize, 0);
-        EXPECT_TRUE(backend->checkIntegrity().valid_state);
-        const auto mean = codecOf<DataType, DataType>(backend).biasMean();
-        return std::vector<float>(mean.begin(), mean.end());
-    };
-
     WriteModeGuard mode_guard;
     for (auto mode : {VecSim_WriteAsync, VecSim_WriteInPlace}) {
         for (auto metric : {VecSimMetric_IP, VecSimMetric_Cosine}) {
-            const auto mean32 = fittedMean.template operator()<float>(mode, metric);
-            const auto mean64 = fittedMean.template operator()<double>(mode, metric);
-            ASSERT_EQ(mean32.size(), dim);
-            ASSERT_EQ(mean64.size(), dim);
-            for (size_t j = 0; j < dim; ++j) {
+            std::vector<float> mean32, mean64;
+            runTieredTrainingSequence<float>(GetParam(), mode, metric, mean32);
+            runTieredTrainingSequence<double>(GetParam(), mode, metric, mean64);
+            ASSERT_EQ(mean32.size(), mean64.size());
+            ASSERT_FALSE(mean32.empty());
+            for (size_t j = 0; j < mean32.size(); ++j) {
                 if (metric == VecSimMetric_IP) {
-                    // Both accumulate in double over identical values.
                     EXPECT_EQ(mean32[j], mean64[j]) << j;
                 } else {
                     // FP32 normalizes the rows in float and FP64 in double.
