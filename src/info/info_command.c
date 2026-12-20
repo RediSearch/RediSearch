@@ -136,7 +136,7 @@ static void renderIndexDefinitions(RedisModule_Reply *reply, const IndexSpec *sp
  * are. Obfuscated when asked as `<prefix>@<field>.<position>`, so it never reads as a top-level
  * field's `<prefix>@<field>`. Free with `rm_free`. */
 static char *CompoundSubField_Format(const char *value, const FieldSpec *fs, uint8_t position,
-                                   const char *prefix, bool obfuscate) {
+                                     const char *prefix, bool obfuscate) {
   char obfuscated[64];
   if (obfuscate) {
     snprintf(obfuscated, sizeof(obfuscated), "%s@%u.%u", prefix, (unsigned)fs->index,
@@ -228,37 +228,26 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     }
 
     if (FIELD_IS(fs, INDEXFLD_T_COMPOUND)) {
+      // In routing order, which is the order listed; the last sub-field is the terminal.
       REPLY_KVARRAY("sub_fields");
       for (uint8_t s = 0; s < fs->compoundOpts.def->numSubFields; s++) {
         const CompoundSubField *sub = &fs->compoundOpts.def->subFields[s];
         RedisModule_Reply_Map(reply);
-        char *path = CompoundSubField_Format(sub->path, fs, s, "FieldPath", obfuscate);
+        if (sub->source == CompoundSource_Key) {
+          REPLY_KVSTR("identifier", SPEC_COMPOUND_KEY_STR);
+        } else {
+          char *path = CompoundSubField_Format(sub->path, fs, s, "FieldPath", obfuscate);
+          REPLY_KVSTR("identifier", path);
+          rm_free(path);
+        }
         char *subName = CompoundSubField_Format(sub->name, fs, s, "Field", obfuscate);
-        REPLY_KVSTR("identifier", path);
         REPLY_KVSTR("attribute", subName);
-        rm_free(path);
         rm_free(subName);
         REPLY_KVSTR("type", sub->type == INDEXFLD_T_TAG ? SPEC_TAG_STR : SPEC_NUMERIC_STR);
-        if (sub->caseSensitive) {
-          REPLY_KVSTR("case_sensitive", "true");
-        }
-        if (sub->maxCardinality) {
-          REPLY_KVINT("max_cardinality", sub->maxCardinality);
-        }
-        if (sub->hasRange) {
-          REPLY_KVNUM("range_min", sub->rangeMin);
-          REPLY_KVNUM("range_max", sub->rangeMax);
+        if (sub->type == INDEXFLD_T_TAG) {
+          REPLY_KVSTR("case_sensitive", sub->caseSensitive ? "true" : "false");
         }
         REPLY_MAP_END;
-      }
-      REPLY_ARRAY_END;
-      REPLY_KVARRAY("index");
-      for (uint8_t l = 0; l < fs->compoundOpts.def->numLevels; l++) {
-        uint8_t level = fs->compoundOpts.def->levels[l];
-        char *levelName = CompoundSubField_Format(fs->compoundOpts.def->subFields[level].name, fs,
-                                                level, "Field", obfuscate);
-        RedisModule_Reply_SimpleString(reply, levelName);
-        rm_free(levelName);
       }
       REPLY_ARRAY_END;
       REPLY_KVINT("terminals", fs->compoundOpts.compoundIndex

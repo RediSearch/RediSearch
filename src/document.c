@@ -674,14 +674,14 @@ FIELD_PREPROCESSOR(compoundPreprocessor) {
   field->compoundRows = NULL;
   field->unionType = FLD_VAR_T_NULL;
   // Checked here rather than when writing: a preprocessor failure drops the whole document, while
-  // by write time its other fields are already indexed. This runs without the spec lock, which
-  // holds because, with MAXCARD rejected, the check reads only the field's levels, never what is
-  // indexed: nothing indexed in between changes its outcome.
+  // by write time its other fields are already indexed. This runs without the spec lock: the check
+  // reads only the elements and the field's definition, never what is indexed, so nothing indexed
+  // in between changes its outcome.
   char err[256];
   if (!CompoundFieldIndex_CheckDocument(aCtx->spec->fields[fs->index].compoundOpts.compoundIndex,
-                                 fdata->compoundRows, err, sizeof(err))) {
-    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "Could not index COMPOUND field",
-                                  ": %s", err);
+                                        fdata->compoundRows, err, sizeof(err))) {
+    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL,
+                                  "Could not index COMPOUND field", ": %s", err);
     return -1;
   }
   return 0;
@@ -691,10 +691,11 @@ FIELD_BULK_INDEXER(compoundIndexer) {
   struct CompoundFieldIndex *idx = ctx->spec->fields[fs->index].compoundOpts.compoundIndex;
   CompoundIndexOutcome rv = {0};
   char err[256];
-  if (!CompoundFieldIndex_IndexDocument(idx, aCtx->doc->docId, fdata->compoundRows,
-                                 RSGlobalConfig.numericTreeMaxDepthRange, &rv, err, sizeof(err))) {
-    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "Could not index COMPOUND field",
-                                  ": %s", err);
+  if (!CompoundFieldIndex_IndexDocument(
+          idx, aCtx->doc->docId, fdata->compoundRows, RSGlobalConfig.numericTreeMaxDepthRange,
+          RSGlobalConfig.invertedIndexRawDocidEncoding, &rv, err, sizeof(err))) {
+    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL,
+                                  "Could not index COMPOUND field", ": %s", err);
     return -1;
   }
   // The deltas are signed; unsigned addition applies a negative one correctly.

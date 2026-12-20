@@ -1334,6 +1334,25 @@ static char *JSON_NormalizeCompoundTag(const char *str, size_t *len, bool caseSe
   return tag;
 }
 
+/* Normalize the TAG value `str` of sub-field `sub` and push it to `rows`, as a routing value or,
+ * when `terminal` is set, as the terminal value. */
+static bool JSON_PushCompoundTag(const CompoundSubField *sub, const char *str, size_t len,
+                                 bool terminal, struct CompoundRows *rows, QueryError *status) {
+  if (memchr(str, '\0', len)) {
+    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "COMPOUND TAG sub-field",
+                                  " `%s` must not contain a NUL byte", sub->name);
+    return false;
+  }
+  char *tag = JSON_NormalizeCompoundTag(str, &len, sub->caseSensitive);
+  if (terminal) {
+    CompoundRows_FinishTag(rows, tag, len);
+  } else {
+    CompoundRows_PushTagKey(rows, tag, len);
+  }
+  rm_free(tag);
+  return true;
+}
+
 /* The outcome of reading one sub-field of one element. */
 typedef enum {
   CompoundValue_Ok,
@@ -1342,11 +1361,11 @@ typedef enum {
   CompoundValue_Error,
 } CompoundValueStatus;
 
-/* Read sub-field `sub` of `element`, and push it to `rows` as a key, or as the terminal value when
- * `terminal` is set. */
+/* Read sub-field `sub` of `element` from its path, and push it to `rows` as a routing value, or as
+ * the terminal value when `terminal` is set. */
 static CompoundValueStatus JSON_ReadCompoundValue(RedisJSON element, const CompoundSubField *sub,
-                                              bool terminal, struct CompoundRows *rows,
-                                              QueryError *status) {
+                                                  bool terminal, struct CompoundRows *rows,
+                                                  QueryError *status) {
   if (!sub->compiledPath) {
     QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "Invalid COMPOUND sub-field",
                                   " path for `%s`", sub->name);
@@ -1378,21 +1397,12 @@ static CompoundValueStatus JSON_ReadCompoundValue(RedisJSON element, const Compo
       str = NULL;
     }
     if (!str) {
-      QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_JSON_TYPE_BAD, "COMPOUND TAG sub-field",
+      QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_JSON_TYPE_BAD,
+                                    "COMPOUND TAG sub-field",
                                     " `%s` must hold a string or a boolean", sub->name);
       rv = CompoundValue_Error;
-    } else if (memchr(str, '\0', len)) {
-      QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "COMPOUND TAG sub-field",
-                                    " `%s` must not contain a NUL byte", sub->name);
+    } else if (!JSON_PushCompoundTag(sub, str, len, terminal, rows, status)) {
       rv = CompoundValue_Error;
-    } else {
-      char *tag = JSON_NormalizeCompoundTag(str, &len, sub->caseSensitive);
-      if (terminal) {
-        CompoundRows_FinishTag(rows, tag, len);
-      } else {
-        CompoundRows_PushTagKey(rows, tag, len);
-      }
-      rm_free(tag);
     }
   } else {
     double num;
@@ -1407,35 +1417,30 @@ static CompoundValueStatus JSON_ReadCompoundValue(RedisJSON element, const Compo
       japi->freeIter(iter);
       return CompoundValue_Error;
     }
-    if (sub->hasRange && !(num >= sub->rangeMin && num <= sub->rangeMax)) {
-      QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "COMPOUND NUMERIC sub-field",
-                                    " `%s` value is outside its RANGE", sub->name);
-      rv = CompoundValue_Error;
-    } else {
-      // NUMERIC sub-fields are always last in INDEX, so a number is always the terminal value.
-      RS_ASSERT(terminal);
-      CompoundRows_FinishNumeric(rows, num);
-    }
+    // A NUMERIC sub-field is always listed last, so a number is always the terminal value.
+    RS_ASSERT(terminal);
+    CompoundRows_FinishNumeric(rows, num);
   }
   japi->freeIter(iter);
   return rv;
 }
 
-/* Read one element: its sub-fields in INDEX order, the terminal last. */
-static int JSON_ReadCompoundElement(RedisJSON element, const FieldSpec *fs, struct CompoundRows *rows,
-                                  QueryError *status) {
-  // A null element is skipped, as a top-level JSON field ignores a null value.
-  if (japi->getType(element) == JSONType_Null) {
-    return REDISMODULE_OK;
-  }
-  if (japi->getType(element) != JSONType_Object) {
-    QueryError_SetError(status, QUERY_ERROR_CODE_JSON_TYPE_BAD,
-                        "COMPOUND field elements must be objects");
-    return REDISMODULE_ERR;
-  }
-  for (uint8_t i = 0; i < fs->compoundOpts.def->numLevels; i++) {
-    const CompoundSubField *sub = &fs->compoundOpts.def->subFields[fs->compoundOpts.def->levels[i]];
-    bool terminal = i + 1 == fs->compoundOpts.def->numLevels;
+/* Read one element's sub-fields in the order listed, the terminal last. `key` is the member name
+ * of an element of a keyed field, and NULL otherwise. */
+static int JSON_ReadCompoundSubFields(RedisJSON element, const char *key, size_t keyLen,
+                                      const FieldSpec *fs, struct CompoundRows *rows,
+                                      QueryError *status) {
+  const CompoundDef *def = fs->compoundOpts.def;
+  for (uint8_t i = 0; i < def->numSubFields; i++) {
+    const CompoundSubField *sub = &def->subFields[i];
+    bool terminal = i + 1 == def->numSubFields;
+    if (sub->source == CompoundSource_Key) {
+      RS_ASSERT(key);
+      if (!JSON_PushCompoundTag(sub, key, keyLen, terminal, rows, status)) {
+        return REDISMODULE_ERR;
+      }
+      continue;
+    }
     switch (JSON_ReadCompoundValue(element, sub, terminal, rows, status)) {
       case CompoundValue_Ok:
         break;
@@ -1449,16 +1454,60 @@ static int JSON_ReadCompoundElement(RedisJSON element, const FieldSpec *fs, stru
   return REDISMODULE_OK;
 }
 
-/* Read every element a COMPOUND field's path selects into `df->compoundRows`. Each result is an
- * element object, or an array of them. Elements missing a sub-field are skipped. */
+/* Read one element of a field without `KEY`: an object, or a null, which is skipped as a top-level
+ * JSON field ignores a null value. */
+static int JSON_ReadCompoundElement(RedisJSON element, const FieldSpec *fs,
+                                    struct CompoundRows *rows, QueryError *status) {
+  if (japi->getType(element) == JSONType_Null) {
+    return REDISMODULE_OK;
+  }
+  if (japi->getType(element) != JSONType_Object) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_JSON_TYPE_BAD,
+                        "COMPOUND field elements must be objects");
+    return REDISMODULE_ERR;
+  }
+  return JSON_ReadCompoundSubFields(element, NULL, 0, fs, rows, status);
+}
+
+/* Read the members of `obj`, each one an element of a field with a `KEY` sub-field. */
+static int JSON_ReadCompoundMembers(RedisJSON obj, const FieldSpec *fs, struct CompoundRows *rows,
+                                    QueryError *status) {
+  int rv = REDISMODULE_OK;
+  JSONKeyValuesIterator iter = japi->getKeyValues(obj);
+  RedisModuleString *keyName;
+  RedisJSONPtr member = japi->allocJson();
+  while (rv == REDISMODULE_OK && japi->nextKeyValue(iter, &keyName, member) == REDISMODULE_OK) {
+    size_t keyLen;
+    const char *key = RedisModule_StringPtrLen(keyName, &keyLen);
+    rv = JSON_ReadCompoundSubFields(*member, key, keyLen, fs, rows, status);
+    RedisModule_FreeString(NULL, keyName);
+  }
+  japi->freeJson(member);
+  japi->freeKeyValuesIter(iter);
+  return rv;
+}
+
+/* Read every element a COMPOUND field's path selects into `df->compoundRows`. Without `KEY`, each
+ * result is an element object, or an array of them; with `KEY`, each result is an object whose
+ * members are the elements. Elements missing a sub-field are skipped. */
 static int JSON_StoreCompoundInDocField(JSONResultsIterator jsonIter, FieldSpec *fs,
-                                      struct DocumentField *df, QueryError *status) {
-  struct CompoundRows *rows = CompoundRows_New(fs->compoundOpts.def->numLevels);
+                                        struct DocumentField *df, QueryError *status) {
+  const bool keyed = CompoundDef_IsKeyed(fs->compoundOpts.def);
+  struct CompoundRows *rows = CompoundRows_New(fs->compoundOpts.def->numSubFields);
   int rv = REDISMODULE_OK;
   RedisJSON result;
   RedisJSONPtr item = japi->allocJson();
   while (rv == REDISMODULE_OK && (result = japi->next(jsonIter))) {
-    if (japi->getType(result) == JSONType_Array) {
+    JSONType type = japi->getType(result);
+    if (keyed) {
+      if (type == JSONType_Object) {
+        rv = JSON_ReadCompoundMembers(result, fs, rows, status);
+      } else if (type != JSONType_Null) {
+        QueryError_SetError(status, QUERY_ERROR_CODE_JSON_TYPE_BAD,
+                            "COMPOUND field with a KEY sub-field must select objects");
+        rv = REDISMODULE_ERR;
+      }
+    } else if (type == JSONType_Array) {
       size_t len = 0;
       japi->getLen(result, &len);
       for (size_t i = 0; i < len && rv == REDISMODULE_OK; i++) {

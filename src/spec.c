@@ -1312,22 +1312,12 @@ static bool startsFieldDefinition(const ArgsCursor *ac) {
     return false;
   }
   const char *next = AC_StringArg(ac, ac->offset + 1, NULL);
-  static const char *const starts[] = {SPEC_AS_STR,      SPEC_TEXT_STR, SPEC_TAG_STR,
-                                       SPEC_NUMERIC_STR, SPEC_GEO_STR,  SPEC_GEOMETRY_STR,
-                                       SPEC_VECTOR_STR};
+  static const char *const starts[] = {SPEC_AS_STR,      SPEC_TEXT_STR,          SPEC_TAG_STR,
+                                       SPEC_NUMERIC_STR, SPEC_GEO_STR,           SPEC_GEOMETRY_STR,
+                                       SPEC_VECTOR_STR,  SPEC_SPARSE_VECTOR_STR, SPEC_COMPOUND_STR};
   for (size_t i = 0; i < sizeof(starts) / sizeof(*starts); i++) {
     if (!strcasecmp(next, starts[i])) {
       return true;
-    }
-  }
-  // Types behind ENABLE_UNSTABLE_FEATURES start a field only while it is on: with it off, an
-  // argument spelled like one (a field named `compound`) keeps the meaning it had before.
-  if (RSGlobalConfig.enableUnstableFeatures) {
-    static const char *const unstable[] = {SPEC_SPARSE_VECTOR_STR, SPEC_COMPOUND_STR};
-    for (size_t i = 0; i < sizeof(unstable) / sizeof(*unstable); i++) {
-      if (!strcasecmp(next, unstable[i])) {
-        return true;
-      }
     }
   }
   return false;
@@ -1576,8 +1566,6 @@ static int parseGeometryField(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Quer
   return 1;
 }
 
-/* Parse a field definition from argv, at *offset. We advance offset as we progress.
- *  Returns 1 on successful parse, 0 otherwise */
 /* Check a COMPOUND definition, from FT.CREATE or from an RDB: the rules every later step relies on.
  * Returns false with a NUL-terminated reason in `err`. */
 static bool CompoundDef_Validate(const CompoundDef *def, char *err, size_t errLen) {
@@ -1586,53 +1574,39 @@ static bool CompoundDef_Validate(const CompoundDef *def, char *err, size_t errLe
     snprintf(err, errLen, __VA_ARGS__); \
     return false;                       \
   } while (0)
-  if (def->numSubFields == 0 || def->numSubFields > COMPOUND_MAX_SUBFIELDS) {
-    REJECT("expected between 1 and %d sub-fields", COMPOUND_MAX_SUBFIELDS);
+  if (def->numSubFields < COMPOUND_MIN_SUBFIELDS || def->numSubFields > COMPOUND_MAX_SUBFIELDS) {
+    REJECT("expected between %d and %d sub-fields", COMPOUND_MIN_SUBFIELDS, COMPOUND_MAX_SUBFIELDS);
   }
+  bool hasKey = false;
   for (uint8_t i = 0; i < def->numSubFields; i++) {
     const CompoundSubField *sub = &def->subFields[i];
-    if (!sub->name || !*sub->name || !sub->path || sub->path[0] != '$') {
-      REJECT("each sub-field needs a name and a path relative to the element, starting with `$`");
+    if (!sub->name || !*sub->name) {
+      REJECT("each sub-field needs a name");
     }
     for (uint8_t j = 0; j < i; j++) {
       if (!strcmp(def->subFields[j].name, sub->name)) REJECT("duplicate sub-field `%s`", sub->name);
     }
+    if (sub->source == CompoundSource_Key) {
+      if (hasKey) {
+        REJECT("at most one sub-field can be KEY");
+      }
+      hasKey = true;
+      if (sub->type != INDEXFLD_T_TAG) {
+        REJECT("the KEY sub-field `%s` must be TAG", sub->name);
+      }
+    } else if (sub->source != CompoundSource_Path || !sub->path || sub->path[0] != '$') {
+      REJECT("the path of sub-field `%s` must start with `$`, relative to the element", sub->name);
+    }
     if (sub->type != INDEXFLD_T_TAG && sub->type != INDEXFLD_T_NUMERIC) {
       REJECT("sub-field `%s` must be TAG or NUMERIC", sub->name);
     }
-    if (sub->type != INDEXFLD_T_TAG && (sub->caseSensitive || sub->maxCardinality)) {
-      REJECT("CASESENSITIVE and MAXCARD apply to TAG sub-fields, not `%s`", sub->name);
+    if (sub->type != INDEXFLD_T_TAG && sub->caseSensitive) {
+      REJECT("CASESENSITIVE applies to TAG sub-fields, not `%s`", sub->name);
     }
-    if (sub->type != INDEXFLD_T_NUMERIC && sub->hasRange) {
-      REJECT("RANGE applies to NUMERIC sub-fields, not `%s`", sub->name);
-    }
-    if (sub->hasRange && !(sub->rangeMin <= sub->rangeMax)) {
-      REJECT("RANGE of `%s` needs two numbers, the first not greater than the second", sub->name);
-    }
-  }
-  if (def->numLevels != def->numSubFields) {
-    REJECT("INDEX must list every sub-field exactly once");
-  }
-  if (def->numLevels < 2) {
-    REJECT("INDEX needs at least one routing sub-field before the last one");
-  }
-  bool used[COMPOUND_MAX_SUBFIELDS] = {0};
-  for (uint8_t i = 0; i < def->numLevels; i++) {
-    if (def->levels[i] >= def->numSubFields || used[def->levels[i]]) {
-      REJECT("INDEX must list every sub-field exactly once");
-    }
-    used[def->levels[i]] = true;
-    const CompoundSubField *sub = &def->subFields[def->levels[i]];
-    bool last = i + 1 == def->numLevels;
-    // Until garbage collection frees the values deleted or replaced documents held, a limit would
-    // keep counting them and reject later updates.
-    if (sub->maxCardinality) {
-      REJECT("MAXCARD (on `%s`) is not supported yet", sub->name);
-    }
-    // Routing levels are TAG: a numeric one could neither split nor filter its children, since
-    // nothing below it stores its value. RANGE applies only to NUMERIC, so it is last too.
-    if (!last && sub->type == INDEXFLD_T_NUMERIC) {
-      REJECT("NUMERIC sub-field `%s` must be last in INDEX", sub->name);
+    // Sub-fields route in the order listed, and routing levels are TAG: a numeric one could
+    // neither split nor filter its children, since nothing below it stores its value.
+    if (sub->type == INDEXFLD_T_NUMERIC && i + 1 != def->numSubFields) {
+      REJECT("NUMERIC sub-field `%s` must be listed last", sub->name);
     }
   }
   return true;
@@ -1640,10 +1614,10 @@ static bool CompoundDef_Validate(const CompoundDef *def, char *err, size_t errLe
 }
 
 #define COMPOUND_ERR(...)                                                                         \
-  do {                                                                                          \
+  do {                                                                                            \
     QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS, "Bad COMPOUND definition", \
-                                  ": " __VA_ARGS__);                                            \
-    return 0;                                                                                   \
+                                  ": " __VA_ARGS__);                                              \
+    return 0;                                                                                     \
   } while (0)
 
 /* Read one name or path argument: non-empty and free of NUL bytes, which C strings would cut. */
@@ -1652,17 +1626,48 @@ static int getCompoundString(ArgsCursor *ac, const char **out) {
   return AC_GetString(ac, out, &len, 0) == AC_OK && len > 0 && strlen(*out) == len;
 }
 
-/* Parse one sub-field: `<path> AS <name> TAG|NUMERIC [options]`. Its options end at the first
- * argument that is not one of them, the next sub-field's path or `INDEX`. Each option is given at
- * most once. */
+/* The next argument, when it is an option of another field type rather than the start of the next
+ * field. A sub-field takes only CASESENSITIVE, on TAG, and the field itself takes none, so such an
+ * option is reported rather than read as the next sub-field's path or the next field's name. */
+static const char *compoundOtherOption(const ArgsCursor *ac) {
+  if (AC_IsAtEnd(ac) || startsFieldDefinition(ac)) {
+    return NULL;
+  }
+  const char *next = AC_StringArg(ac, ac->offset, NULL);
+  static const char *const options[] = {SPEC_SORTABLE_STR,
+                                        SPEC_UNF_STR,
+                                        SPEC_NOINDEX_STR,
+                                        SPEC_TAG_SEPARATOR_STR,
+                                        SPEC_TAG_CASE_SENSITIVE_STR,
+                                        SPEC_WITHSUFFIXTRIE_STR,
+                                        SPEC_INDEXEMPTY_STR,
+                                        SPEC_INDEXMISSING_STR,
+                                        SPEC_NOSTEM_STR,
+                                        SPEC_WEIGHT_STR,
+                                        SPEC_PHONETIC_STR};
+  for (size_t i = 0; i < sizeof(options) / sizeof(*options); i++) {
+    if (next && !strcasecmp(next, options[i])) {
+      return next;
+    }
+  }
+  return NULL;
+}
+
+/* Parse one sub-field: `<path> AS <name> TAG [CASESENSITIVE]`, `<path> AS <name> NUMERIC`, or the
+ * same with `KEY` in place of the path. */
 static int parseCompoundSubField(ArgsCursor *ac, CompoundSubField *sub, QueryError *status) {
   const char *path, *name;
   if (!getCompoundString(ac, &path) || !AC_AdvanceIfMatch(ac, SPEC_AS_STR) ||
       !getCompoundString(ac, &name)) {
-    COMPOUND_ERR("expected `<path> AS <name>` for each sub-field, both non-empty");
+    COMPOUND_ERR("expected `<path> AS <name>` or `KEY AS <name>` for each sub-field");
   }
-  sub->path = rm_strdup(path);
   sub->name = rm_strdup(name);
+  if (!strcasecmp(path, SPEC_COMPOUND_KEY_STR)) {
+    sub->source = CompoundSource_Key;
+  } else {
+    sub->source = CompoundSource_Path;
+    sub->path = rm_strdup(path);
+  }
   if (AC_AdvanceIfMatch(ac, SPEC_TAG_STR)) {
     sub->type = INDEXFLD_T_TAG;
   } else if (AC_AdvanceIfMatch(ac, SPEC_NUMERIC_STR)) {
@@ -1670,32 +1675,23 @@ static int parseCompoundSubField(ArgsCursor *ac, CompoundSubField *sub, QueryErr
   } else {
     COMPOUND_ERR("sub-field `%s` must be TAG or NUMERIC", name);
   }
-  bool seenCase = false, seenMaxCard = false, seenRange = false;
-  while (!AC_IsAtEnd(ac)) {
-    if (sub->type == INDEXFLD_T_TAG && AC_AdvanceIfMatch(ac, SPEC_TAG_CASE_SENSITIVE_STR)) {
-      if (seenCase) COMPOUND_ERR("CASESENSITIVE given twice for `%s`", name);
-      seenCase = sub->caseSensitive = true;
-    } else if (sub->type == INDEXFLD_T_TAG && AC_AdvanceIfMatch(ac, SPEC_COMPOUND_MAXCARD_STR)) {
-      if (seenMaxCard) COMPOUND_ERR("MAXCARD given twice for `%s`", name);
-      seenMaxCard = true;
-      if (AC_GetSize(ac, &sub->maxCardinality, AC_F_GE1) != AC_OK) {
-        COMPOUND_ERR("MAXCARD of `%s` must be a positive integer", name);
-      }
-    } else if (sub->type == INDEXFLD_T_NUMERIC && AC_AdvanceIfMatch(ac, SPEC_COMPOUND_RANGE_STR)) {
-      if (seenRange) COMPOUND_ERR("RANGE given twice for `%s`", name);
-      seenRange = sub->hasRange = true;
-      if (AC_GetDouble(ac, &sub->rangeMin, 0) != AC_OK ||
-          AC_GetDouble(ac, &sub->rangeMax, 0) != AC_OK) {
-        COMPOUND_ERR("RANGE of `%s` needs two numbers", name);
-      }
-    } else {
-      break;
+  if (AC_AdvanceIfMatch(ac, SPEC_TAG_CASE_SENSITIVE_STR)) {
+    if (sub->type != INDEXFLD_T_TAG) {
+      COMPOUND_ERR("CASESENSITIVE applies to TAG sub-fields, not `%s`", name);
     }
+    sub->caseSensitive = true;
+  }
+  const char *option = compoundOtherOption(ac);
+  if (option) {
+    COMPOUND_ERR(
+        "sub-field `%s` does not take `%s`: the only sub-field option is CASESENSITIVE, "
+        "on TAG",
+        name, option);
   }
   return 1;
 }
 
-/* Parse `COMPOUND <n> <sub-field>... INDEX <n> <name>...`, check it, and build the field's index. */
+/* Parse `COMPOUND <n> <sub-field>...`, check it, and build the field's index. */
 static int parseCompoundField(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, QueryError *status) {
   // First, so a failed parse frees what was parsed through FieldSpec_Cleanup.
   FieldSpec_InitCompound(fs);
@@ -1707,35 +1703,16 @@ static int parseCompoundField(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Quer
     return 0;
   }
   size_t numSubFields;
-  if (AC_GetSize(ac, &numSubFields, AC_F_GE1) != AC_OK || numSubFields > COMPOUND_MAX_SUBFIELDS) {
-    COMPOUND_ERR("expected the number of sub-fields, between 1 and %d", COMPOUND_MAX_SUBFIELDS);
+  if (AC_GetSize(ac, &numSubFields, 0) != AC_OK || numSubFields < COMPOUND_MIN_SUBFIELDS ||
+      numSubFields > COMPOUND_MAX_SUBFIELDS) {
+    COMPOUND_ERR("expected the number of sub-fields, between %d and %d", COMPOUND_MIN_SUBFIELDS,
+                 COMPOUND_MAX_SUBFIELDS);
   }
   for (size_t i = 0; i < numSubFields; i++) {
     def->numSubFields = i + 1;
     if (!parseCompoundSubField(ac, &def->subFields[i], status)) {
       return 0;
     }
-  }
-
-  size_t numLevels;
-  if (!AC_AdvanceIfMatch(ac, SPEC_COMPOUND_INDEX_STR) ||
-      AC_GetSize(ac, &numLevels, AC_F_GE1) != AC_OK || numLevels > COMPOUND_MAX_SUBFIELDS) {
-    COMPOUND_ERR("expected `INDEX <n> <sub-field>...` after the sub-fields");
-  }
-  for (size_t i = 0; i < numLevels; i++) {
-    const char *name;
-    if (!getCompoundString(ac, &name)) {
-      COMPOUND_ERR("expected %zu sub-field names after INDEX", numLevels);
-    }
-    size_t found = def->numSubFields;
-    for (size_t j = 0; j < def->numSubFields; j++) {
-      if (!strcmp(def->subFields[j].name, name)) found = j;
-    }
-    if (found == def->numSubFields) {
-      COMPOUND_ERR("INDEX names an unknown sub-field `%s`", name);
-    }
-    def->levels[i] = found;
-    def->numLevels = i + 1;
   }
 
   char err[256];
@@ -1745,13 +1722,15 @@ static int parseCompoundField(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Quer
   if (!FieldSpec_CompileCompoundPaths(fs)) {
     COMPOUND_ERR("a sub-field path is not a valid JSONPath");
   }
-  if (!FieldSpec_BuildCompoundFieldIndex(fs, err, sizeof(err))) {
+  if (!FieldSpec_BuildCompoundIndex(fs, err, sizeof(err))) {
     COMPOUND_ERR("%s", err);
   }
   return 1;
 }
 #undef COMPOUND_ERR
 
+/* Parse a field definition from argv, at *offset. We advance offset as we progress.
+ *  Returns 1 on successful parse, 0 otherwise */
 static int parseFieldSpec(ArgsCursor *ac, IndexSpec *sp, StrongRef sp_ref, FieldSpec *fs, QueryError *status) {
   if (AC_IsAtEnd(ac)) {
     QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS, "Field", " `%s` does not have a type", HiddenString_GetUnsafe(fs->fieldName, NULL));
@@ -1781,11 +1760,6 @@ static int parseFieldSpec(ArgsCursor *ac, IndexSpec *sp, StrongRef sp_ref, Field
     // Like dense vectors, sparse vectors take no SORTABLE or NOINDEX options.
     return 1;
   } else if (AC_AdvanceIfMatch(ac, SPEC_COMPOUND_STR)) {  // compound field
-    // FT.CREATE and FT.ALTER both parse fields here; RDB load does not.
-    if (!RSGlobalConfig.enableUnstableFeatures) {
-      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, COMPOUND_UNSTABLE_ERR);
-      goto error;
-    }
     if (!SearchDisk_MarkUnsupportedFieldIfDiskEnabled(SPEC_COMPOUND_STR, fs, status)) goto error;
     if (!parseCompoundField(sp, fs, ac, status)) goto error;
     // Sub-fields carry their own options; the field takes no SORTABLE or NOINDEX.
@@ -3260,17 +3234,12 @@ static void FieldSpec_RdbSave(RedisModuleIO *rdb, FieldSpec *f, int contextFlags
     for (uint8_t i = 0; i < f->compoundOpts.def->numSubFields; i++) {
       const CompoundSubField *sub = &f->compoundOpts.def->subFields[i];
       RedisModule_SaveStringBuffer(rdb, sub->name, strlen(sub->name) + 1);
-      RedisModule_SaveStringBuffer(rdb, sub->path, strlen(sub->path) + 1);
+      RedisModule_SaveUnsigned(rdb, sub->source);
+      if (sub->source == CompoundSource_Path) {
+        RedisModule_SaveStringBuffer(rdb, sub->path, strlen(sub->path) + 1);
+      }
       RedisModule_SaveUnsigned(rdb, sub->type);
       RedisModule_SaveUnsigned(rdb, sub->caseSensitive);
-      RedisModule_SaveUnsigned(rdb, sub->maxCardinality);
-      RedisModule_SaveUnsigned(rdb, sub->hasRange);
-      RedisModule_SaveDouble(rdb, sub->rangeMin);
-      RedisModule_SaveDouble(rdb, sub->rangeMax);
-    }
-    RedisModule_SaveUnsigned(rdb, f->compoundOpts.def->numLevels);
-    for (uint8_t i = 0; i < f->compoundOpts.def->numLevels; i++) {
-      RedisModule_SaveUnsigned(rdb, f->compoundOpts.def->levels[i]);
     }
   }
 }
@@ -3293,7 +3262,8 @@ static char *loadCompoundString(RedisModuleIO *rdb) {
 static int loadCompoundField(RedisModuleIO *rdb, FieldSpec *f) {
   uint64_t format = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR);
   uint64_t numSubFields = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR);
-  if (format != COMPOUND_RDB_FORMAT || numSubFields == 0 || numSubFields > COMPOUND_MAX_SUBFIELDS) {
+  if (format != COMPOUND_RDB_FORMAT || numSubFields < COMPOUND_MIN_SUBFIELDS ||
+      numSubFields > COMPOUND_MAX_SUBFIELDS) {
     RedisModule_LogIOError(rdb, "warning", "Invalid COMPOUND field: format %llu, %llu sub-fields",
                            (unsigned long long)format, (unsigned long long)numSubFields);
     return REDISMODULE_ERR;
@@ -3302,9 +3272,23 @@ static int loadCompoundField(RedisModuleIO *rdb, FieldSpec *f) {
     CompoundSubField *sub = &f->compoundOpts.def->subFields[i];
     f->compoundOpts.def->numSubFields = i + 1;
     sub->name = loadCompoundString(rdb);
-    sub->path = loadCompoundString(rdb);
-    if (!sub->name || !sub->path) {
-      RedisModule_LogIOError(rdb, "warning", "Invalid COMPOUND sub-field name or path");
+    if (!sub->name) {
+      RedisModule_LogIOError(rdb, "warning", "Invalid COMPOUND sub-field name");
+      return REDISMODULE_ERR;
+    }
+    uint64_t source = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR);
+    if (source == CompoundSource_Path) {
+      sub->source = CompoundSource_Path;
+      sub->path = loadCompoundString(rdb);
+      if (!sub->path) {
+        RedisModule_LogIOError(rdb, "warning", "Invalid COMPOUND sub-field path");
+        return REDISMODULE_ERR;
+      }
+    } else if (source == CompoundSource_Key) {
+      sub->source = CompoundSource_Key;
+    } else {
+      RedisModule_LogIOError(rdb, "warning", "Invalid COMPOUND sub-field source %llu",
+                             (unsigned long long)source);
       return REDISMODULE_ERR;
     }
     uint64_t type = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR);
@@ -3315,28 +3299,6 @@ static int loadCompoundField(RedisModuleIO *rdb, FieldSpec *f) {
     }
     sub->type = (FieldType)type;
     sub->caseSensitive = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR) != 0;
-    sub->maxCardinality = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR);
-    sub->hasRange = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR) != 0;
-    sub->rangeMin = LoadDouble_IOError(rdb, return REDISMODULE_ERR);
-    sub->rangeMax = LoadDouble_IOError(rdb, return REDISMODULE_ERR);
-  }
-  uint64_t numLevels = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR);
-  if (numLevels < 2 || numLevels != numSubFields) {
-    RedisModule_LogIOError(rdb, "warning", "Invalid COMPOUND level count %llu",
-                           (unsigned long long)numLevels);
-    return REDISMODULE_ERR;
-  }
-  bool used[COMPOUND_MAX_SUBFIELDS] = {0};
-  for (uint64_t i = 0; i < numLevels; i++) {
-    uint64_t level = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR);
-    if (level >= numSubFields || used[level]) {
-      RedisModule_LogIOError(rdb, "warning", "Invalid COMPOUND level %llu",
-                             (unsigned long long)level);
-      return REDISMODULE_ERR;
-    }
-    used[level] = true;
-    f->compoundOpts.def->levels[i] = level;
-    f->compoundOpts.def->numLevels = i + 1;
   }
   char err[256];
   // The same rules FT.CREATE applies: an RDB, or a RESTORE payload, is not trusted further.
@@ -3344,7 +3306,7 @@ static int loadCompoundField(RedisModuleIO *rdb, FieldSpec *f) {
     RedisModule_LogIOError(rdb, "warning", "Invalid COMPOUND field: %s", err);
     return REDISMODULE_ERR;
   }
-  if (!FieldSpec_BuildCompoundFieldIndex(f, err, sizeof(err))) {
+  if (!FieldSpec_BuildCompoundIndex(f, err, sizeof(err))) {
     RedisModule_LogIOError(rdb, "warning", "Invalid COMPOUND field: %s", err);
     return REDISMODULE_ERR;
   }
@@ -4528,18 +4490,14 @@ static void fingerprintField(Sha1Context *hash, const FieldSpec *field, bool isD
       const CompoundSubField *sub = &field->compoundOpts.def->subFields[i];
       Sha1_UpdateU64(hash, strlen(sub->name));
       Sha1_UpdateBuffer(hash, sub->name, strlen(sub->name));
-      Sha1_UpdateU64(hash, strlen(sub->path));
-      Sha1_UpdateBuffer(hash, sub->path, strlen(sub->path));
+      Sha1_UpdateU64(hash, sub->source);
+      if (sub->source == CompoundSource_Path) {
+        Sha1_UpdateU64(hash, strlen(sub->path));
+        Sha1_UpdateBuffer(hash, sub->path, strlen(sub->path));
+      }
       Sha1_UpdateU64(hash, sub->type);
       Sha1_UpdateU64(hash, sub->caseSensitive);
-      Sha1_UpdateU64(hash, sub->maxCardinality);
-      Sha1_UpdateU64(hash, sub->hasRange);
-      Sha1_UpdateBuffer(hash, (const char *)&sub->rangeMin, sizeof(sub->rangeMin));
-      Sha1_UpdateBuffer(hash, (const char *)&sub->rangeMax, sizeof(sub->rangeMax));
     }
-    Sha1_UpdateU64(hash, field->compoundOpts.def->numLevels);
-    Sha1_UpdateBuffer(hash, (const char *)field->compoundOpts.def->levels,
-                      field->compoundOpts.def->numLevels);
   }
 }
 

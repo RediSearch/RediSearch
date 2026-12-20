@@ -63,15 +63,8 @@ struct IndexesScanner;
   "with `CONFIG SET search-enable-unstable-features yes`"
 
 #define SPEC_COMPOUND_STR "COMPOUND"
-#define SPEC_COMPOUND_INDEX_STR "INDEX"
-#define SPEC_COMPOUND_MAXCARD_STR "MAXCARD"
-#define SPEC_COMPOUND_RANGE_STR "RANGE"
-
-// COMPOUND fields are behind ENABLE_UNSTABLE_FEATURES, gated like sparse vectors: creating one is
-// rejected while the flag is off, and an existing one keeps loading and indexing.
-#define COMPOUND_UNSTABLE_ERR                                                  \
-  "COMPOUND is unavailable when `ENABLE_UNSTABLE_FEATURES` is off. Enable it " \
-  "with `CONFIG SET search-enable-unstable-features yes`"
+// A COMPOUND sub-field that takes the name of an object member.
+#define SPEC_COMPOUND_KEY_STR "KEY"
 
 #define SPEC_NOOFFSETS_STR "NOOFFSETS"
 #define SPEC_NOFIELDS_STR "NOFIELDS"

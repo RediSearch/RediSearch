@@ -9,20 +9,21 @@
 
 //! C bindings for the index of a COMPOUND field.
 //!
-//! The schema crosses the boundary once, as the `MAXCARD` of each routing level given to
-//! [`CompoundFieldIndex_New`]. Indexing is split in two, as for sparse vectors, so that reading the JSON
+//! The schema crosses the boundary once, as the number of routing levels and the terminal kind
+//! given to [`CompoundFieldIndex_New`]. Indexing is split in two, as for sparse vectors, so that reading the JSON
 //! document runs before the spec write lock is taken: the loader fills a [`CompoundRows`] element by
 //! element, and [`CompoundFieldIndex_IndexDocument`] checks and writes it under the lock.
 
-use std::{ffi::c_char, num::NonZeroUsize};
+use std::ffi::c_char;
 
-use ffi::t_docId;
 use compound_field_index::{
-    Element, FloatCompression, IndexParams, CompoundFieldIndex, TagLevel, TerminalKind, TerminalValue,
+    CompoundFieldIndex, Element, FloatCompression, IndexParams, TagLevel, TerminalKind,
+    TerminalValue,
 };
-use tag_index::Tag;
+use ffi::t_docId;
+use tag_index::{DocIdEncoding, Tag};
 
-/// The kind of the last attribute of `INDEX`, which every terminal stores.
+/// The kind of the last sub-field, which every terminal stores.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cheadergen::config(export, prefix_with_name)]
@@ -84,42 +85,28 @@ unsafe fn write_error(err: *mut c_char, err_len: usize, message: &str) {
     buf[n] = 0;
 }
 
-/// Build the index of a COMPOUND field from its routing levels and terminal kind.
+/// Build the empty index of a COMPOUND field with `num_levels` routing levels, one per TAG
+/// sub-field before the last, and the given terminal kind.
 ///
-/// Every routing level is a tag level; `max_cardinality` holds each one's `MAXCARD` limit per
-/// node, `0` for none. `compress_floats` applies to numeric terminals, and is read from the module
-/// configuration once, when the index is built. Returns null when the levels are rejected (too
-/// few or too many), after writing a NUL-terminated reason into `err`. Free a non-null result
-/// with [`CompoundFieldIndex_Free`].
+/// `compress_floats` applies to numeric terminals, and is read from the module configuration once,
+/// when the index is built. Returns null when `num_levels` is rejected (too few or too many),
+/// after writing a NUL-terminated reason into `err`. Free a non-null result with
+/// [`CompoundFieldIndex_Free`].
 ///
 /// # Safety
 ///
-/// 1. `max_cardinality` is [valid] for reads of `num_levels` elements, or `num_levels` is zero.
-/// 2. `err` is [valid] for writes of `err_len` bytes, or `err_len` is zero.
+/// 1. `err` is [valid] for writes of `err_len` bytes, or `err_len` is zero.
 ///
 /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn CompoundFieldIndex_New(
-    max_cardinality: *const usize,
     num_levels: usize,
     terminal: CompoundTerminalKind,
     compress_floats: bool,
     err: *mut c_char,
     err_len: usize,
 ) -> *mut CompoundFieldIndex {
-    let limits = if num_levels == 0 {
-        &[][..]
-    } else {
-        // SAFETY: guaranteed by 1.
-        unsafe { std::slice::from_raw_parts(max_cardinality, num_levels) }
-    };
-    let levels = limits
-        .iter()
-        .map(|&max| match NonZeroUsize::new(max) {
-            Some(max) => TagLevel::with_max_cardinality(max),
-            None => TagLevel::new(),
-        })
-        .collect();
+    let levels = (0..num_levels).map(|_| TagLevel::new()).collect();
     let kind = match terminal {
         CompoundTerminalKind::Numeric => TerminalKind::Numeric(if compress_floats {
             FloatCompression::On
@@ -131,7 +118,7 @@ pub unsafe extern "C" fn CompoundFieldIndex_New(
     match CompoundFieldIndex::new(levels, kind) {
         Ok(index) => Box::into_raw(Box::new(index)),
         Err(e) => {
-            // SAFETY: guaranteed by 2.
+            // SAFETY: guaranteed by 1.
             unsafe { write_error(err, err_len, &e.to_string()) };
             std::ptr::null_mut()
         }
@@ -151,8 +138,8 @@ pub unsafe extern "C" fn CompoundFieldIndex_Free(index: *mut CompoundFieldIndex)
     }
 }
 
-/// An empty set of elements for a field whose `INDEX` lists `num_levels` sub-fields, the terminal
-/// included; it only sizes the first allocation. Free it with [`CompoundRows_Free`].
+/// An empty set of elements for a field with `num_levels` sub-fields, the terminal included; it
+/// only sizes the first allocation. Free it with [`CompoundRows_Free`].
 #[unsafe(no_mangle)]
 pub extern "C" fn CompoundRows_New(num_levels: usize) -> *mut CompoundRows {
     Box::into_raw(Box::new(CompoundRows {
@@ -326,7 +313,9 @@ pub unsafe extern "C" fn CompoundFieldIndex_CheckDocument(
 
 /// Index every element of `rows` for the document `doc_id`.
 ///
-/// On success, writes what changed into `outcome` and returns `true`. On failure the index is
+/// `max_depth_range` and `raw_doc_ids` are the module settings a NUMERIC and a TAG field index
+/// with: `NUMERIC_TREE_MAX_DEPTH_RANGE` for numeric terminals, and `RAW_DOCID_ENCODING` for the
+/// posting lists tag terminals create. On success, writes what changed into `outcome` and returns `true`. On failure the index is
 /// unchanged; returns `false` after writing a NUL-terminated reason into `err`.
 ///
 /// # Safety
@@ -344,6 +333,7 @@ pub unsafe extern "C" fn CompoundFieldIndex_IndexDocument(
     doc_id: t_docId,
     rows: *const CompoundRows,
     max_depth_range: usize,
+    raw_doc_ids: bool,
     outcome: *mut CompoundIndexOutcome,
     err: *mut c_char,
     err_len: usize,
@@ -354,7 +344,18 @@ pub unsafe extern "C" fn CompoundFieldIndex_IndexDocument(
     let rows = unsafe { &*rows };
     let indexed = with_elements(index.routing().levels().len(), rows, |elements| {
         index
-            .index_document(doc_id, elements, IndexParams { max_depth_range })
+            .index_document(
+                doc_id,
+                elements,
+                IndexParams {
+                    max_depth_range,
+                    tag_encoding: if raw_doc_ids {
+                        DocIdEncoding::Raw
+                    } else {
+                        DocIdEncoding::Varint
+                    },
+                },
+            )
             .map_err(|e| e.to_string())
     })
     .and_then(|result| result);
@@ -387,7 +388,9 @@ pub unsafe extern "C" fn CompoundFieldIndex_IndexDocument(
 ///
 /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
 #[unsafe(no_mangle)]
-pub const unsafe extern "C" fn CompoundFieldIndex_NumTerminals(index: *const CompoundFieldIndex) -> usize {
+pub const unsafe extern "C" fn CompoundFieldIndex_NumTerminals(
+    index: *const CompoundFieldIndex,
+) -> usize {
     // SAFETY: guaranteed by 1.
     unsafe { &*index }.routing().num_terminals()
 }

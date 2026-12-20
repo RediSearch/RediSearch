@@ -57,7 +57,7 @@ typedef enum {
   (T == INDEXFLD_T_VECTOR         ? 4 :  \
   (T == INDEXFLD_T_GEOMETRY       ? 5 :  \
   (T == INDEXFLD_T_SPARSE_VECTOR  ? 6 :  \
-  (T == INDEXFLD_T_COMPOUND         ? 7 : -1))))))))
+  (T == INDEXFLD_T_COMPOUND       ? 7 : -1))))))))
 
 #define INDEXTYPE_FROM_POS(P) (1<<(P))
 // clang-format on
@@ -71,38 +71,42 @@ typedef enum {
 #define IXFLDPOS_SPARSE_VECTOR INDEXTYPE_TO_POS(INDEXFLD_T_SPARSE_VECTOR)
 #define IXFLDPOS_COMPOUND INDEXTYPE_TO_POS(INDEXFLD_T_COMPOUND)
 
-// The most sub-fields a COMPOUND field declares: the routing levels (`MAX_LEVELS` of the
-// `compound_index` crate) plus the terminal.
+// A COMPOUND field lists 2 to 4 sub-fields: up to 3 TAG sub-fields that route (`MAX_LEVELS` of the
+// `compound_index` crate), then the terminal.
+#define COMPOUND_MIN_SUBFIELDS 2
 #define COMPOUND_MAX_SUBFIELDS 4
+
+/* Where a COMPOUND sub-field reads its value from. */
+typedef enum {
+  // A path relative to the element, such as `$.color`.
+  CompoundSource_Path = 0,
+  // `KEY`: the element is a member of an object, and the value is its name.
+  CompoundSource_Key = 1,
+} CompoundSource;
 
 /* One attribute of a COMPOUND field's elements, such as `$.color AS color TAG`. */
 typedef struct CompoundSubField {
   char *name;
-  // Relative to the element, e.g. `$.color`.
+  CompoundSource source;
+  // `CompoundSource_Path`: relative to the element, such as `$.color`. NULL for `KEY`.
   char *path;
-  // Compiled `path`; NULL until compiled, which needs RedisJSON.
+  // Compiled `path`; NULL until compiled, which needs RedisJSON, and always NULL for `KEY`.
   JSONPath compiledPath;
   // INDEXFLD_T_TAG or INDEXFLD_T_NUMERIC.
   FieldType type;
   // TAG: CASESENSITIVE.
   bool caseSensitive;
-  // TAG: MAXCARD, 0 when unset.
-  size_t maxCardinality;
-  // NUMERIC: RANGE, when `hasRange`.
-  bool hasRange;
-  double rangeMin;
-  double rangeMax;
 } CompoundSubField;
 
-/* A COMPOUND field's definition: its sub-fields and their `INDEX` order. */
+/* A COMPOUND field's definition. Its sub-fields route in the order they are listed: each but the
+ * last is a routing level, and the last is the terminal. */
 typedef struct CompoundDef {
-  // The sub-fields, in declaration order.
   CompoundSubField subFields[COMPOUND_MAX_SUBFIELDS];
   uint8_t numSubFields;
-  // `INDEX` order: an index into `subFields` per level, the terminal last.
-  uint8_t levels[COMPOUND_MAX_SUBFIELDS];
-  uint8_t numLevels;
 } CompoundDef;
+
+/* Whether the field's elements are the members of an object: one sub-field is `KEY`. */
+bool CompoundDef_IsKeyed(const CompoundDef *def);
 
 RS_ENUM_BITWISE_HELPER(FieldType)
 
@@ -233,12 +237,12 @@ void FieldSpec_Cleanup(FieldSpec* fs);
  * the definition, so a failure part-way is freed correctly by FieldSpec_Cleanup. */
 void FieldSpec_InitCompound(FieldSpec *fs);
 
-/* Build a COMPOUND field's index from its sub-fields and levels, replacing any existing one.
- * Returns false, with a NUL-terminated reason in `err`, when the levels are rejected. */
-bool FieldSpec_BuildCompoundFieldIndex(FieldSpec *fs, char *err, size_t errLen);
+/* Build a COMPOUND field's empty index from its sub-fields, replacing any existing one. Returns
+ * false, with a NUL-terminated reason in `err`, when the index rejects the number of levels. */
+bool FieldSpec_BuildCompoundIndex(FieldSpec *fs, char *err, size_t errLen);
 
-/* Compile every sub-field path of a COMPOUND field that is not compiled yet. Needs RedisJSON.
- * Returns false when a path does not parse. */
+/* Compile every sub-field path of a COMPOUND field that is not compiled yet; `KEY` has none.
+ * Needs RedisJSON. Returns false when a path does not parse. */
 bool FieldSpec_CompileCompoundPaths(FieldSpec *fs);
 
 /* The sparse vector field's index, created first if `create_if_missing` and there is none.

@@ -11,32 +11,24 @@
 
 use std::ffi::{CStr, c_char};
 
+use inverted_index::opaque::InvertedIndex;
+
 use compound_field_index_ffi::{
-    CompoundFieldIndex_CheckDocument, CompoundFieldIndex_Free, CompoundFieldIndex_IndexDocument, CompoundFieldIndex_New,
-    CompoundFieldIndex_NumTerminals, CompoundIndexOutcome, CompoundRows_DiscardElement,
-    CompoundRows_FinishNumeric, CompoundRows_FinishTag, CompoundRows_Free, CompoundRows_New,
-    CompoundRows_PushTagKey, CompoundTerminalKind,
+    CompoundFieldIndex_CheckDocument, CompoundFieldIndex_Free, CompoundFieldIndex_IndexDocument,
+    CompoundFieldIndex_New, CompoundFieldIndex_NumTerminals, CompoundIndexOutcome,
+    CompoundRows_DiscardElement, CompoundRows_FinishNumeric, CompoundRows_FinishTag,
+    CompoundRows_Free, CompoundRows_New, CompoundRows_PushTagKey, CompoundTerminalKind,
 };
 
 extern crate redisearch_rs;
 
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
 
-/// A `color` tag level, without a cardinality limit, over a `terminal`.
+/// A `color` tag level over a `terminal`.
 fn new_index(terminal: CompoundTerminalKind) -> *mut compound_field_index::CompoundFieldIndex {
-    let no_limit = [0];
     let mut err = [0 as c_char; 64];
-    // SAFETY: the limit array and error buffer are valid for their lengths.
-    let index = unsafe {
-        CompoundFieldIndex_New(
-            no_limit.as_ptr(),
-            no_limit.len(),
-            terminal,
-            false,
-            err.as_mut_ptr(),
-            err.len(),
-        )
-    };
+    // SAFETY: the error buffer is valid for its length.
+    let index = unsafe { CompoundFieldIndex_New(1, terminal, false, err.as_mut_ptr(), err.len()) };
     assert!(!index.is_null());
     index
 }
@@ -61,6 +53,18 @@ fn index_document(
     rows: *const compound_field_index_ffi::CompoundRows,
     err_len: usize,
 ) -> Result<CompoundIndexOutcome, String> {
+    index_document_with(index, doc_id, rows, false, err_len)
+}
+
+/// [`index_document`], with tag terminals creating posting lists of raw doc ids when
+/// `raw_doc_ids` is set.
+fn index_document_with(
+    index: *mut compound_field_index::CompoundFieldIndex,
+    doc_id: u64,
+    rows: *const compound_field_index_ffi::CompoundRows,
+    raw_doc_ids: bool,
+    err_len: usize,
+) -> Result<CompoundIndexOutcome, String> {
     let mut outcome = CompoundIndexOutcome::default();
     let mut err = vec![0 as c_char; err_len.max(1)];
     // SAFETY: every pointer is live and valid for its length.
@@ -70,6 +74,7 @@ fn index_document(
             doc_id,
             rows,
             0,
+            raw_doc_ids,
             &mut outcome,
             err.as_mut_ptr(),
             err_len,
@@ -177,18 +182,20 @@ fn a_tag_value_with_a_nul_byte_is_rejected() {
 
 #[test]
 fn invalid_levels_are_rejected_with_a_reason() {
-    let too_many = [0; compound_field_index::MAX_LEVELS + 1];
-    let cases: &[(&str, &[usize], &str)] = &[
-        ("no routing level", &[], "at least one routing level"),
-        ("too many routing levels", &too_many, "at most"),
+    let cases = [
+        ("no routing level", 0, "at least one routing level"),
+        (
+            "too many routing levels",
+            compound_field_index::MAX_LEVELS + 1,
+            "at most",
+        ),
     ];
-    for (name, limits, expected) in cases {
+    for (name, num_levels, expected) in cases {
         let mut err = [0 as c_char; 128];
-        // SAFETY: the limit array and the error buffer are valid.
+        // SAFETY: the error buffer is valid for its length.
         let index = unsafe {
             CompoundFieldIndex_New(
-                limits.as_ptr(),
-                limits.len(),
+                num_levels,
                 CompoundTerminalKind::Numeric,
                 false,
                 err.as_mut_ptr(),
@@ -198,6 +205,35 @@ fn invalid_levels_are_rejected_with_a_reason() {
         assert!(index.is_null(), "{name}");
         let message = error_text(&err);
         assert!(message.contains(expected), "{name}: {message}");
+    }
+}
+
+#[test]
+fn raw_doc_ids_selects_the_encoding_of_new_tag_posting_lists() {
+    for raw_doc_ids in [false, true] {
+        let index = new_index(CompoundTerminalKind::Tag);
+        let rows = CompoundRows_New(2);
+        push_tag(rows, "red");
+        let value = "steel";
+        // SAFETY: `rows` is live, and `value` is valid for its length.
+        unsafe { CompoundRows_FinishTag(rows, value.as_ptr().cast(), value.len()) };
+        index_document_with(index, 1, rows, raw_doc_ids, 64).unwrap();
+
+        // SAFETY: `index` is live and not written concurrently.
+        let terminal = unsafe { &*index }.routing().get(&[b"red".as_slice()]);
+        let Some(compound_field_index::Terminal::Tag(tags)) = terminal else {
+            panic!("expected a tag terminal, got {terminal:?}");
+        };
+        let raw = matches!(
+            tags.find_value(b"steel"),
+            Some(InvertedIndex::RawDocIdsOnly(_))
+        );
+        assert_eq!(raw, raw_doc_ids);
+        // SAFETY: both were created above and are freed once.
+        unsafe {
+            CompoundRows_Free(rows);
+            CompoundFieldIndex_Free(index);
+        }
     }
 }
 

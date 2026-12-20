@@ -109,23 +109,25 @@ void FieldSpec_InitCompound(FieldSpec *fs) {
   fs->types |= INDEXFLD_T_COMPOUND;
 }
 
-bool FieldSpec_BuildCompoundFieldIndex(FieldSpec *fs, char *err, size_t errLen) {
-  RS_ASSERT(FIELD_IS(fs, INDEXFLD_T_COMPOUND));
-  RS_ASSERT(fs->compoundOpts.def->numLevels >= 1);
-  // Every level but the last routes, on a TAG sub-field; the last is the terminal.
-  uint8_t numRouting = fs->compoundOpts.def->numLevels - 1;
-  size_t maxCardinality[COMPOUND_MAX_SUBFIELDS] = {0};
-  for (uint8_t i = 0; i < numRouting; i++) {
-    const CompoundSubField *sub = &fs->compoundOpts.def->subFields[fs->compoundOpts.def->levels[i]];
-    RS_ASSERT(sub->type == INDEXFLD_T_TAG);
-    maxCardinality[i] = sub->maxCardinality;
+bool CompoundDef_IsKeyed(const CompoundDef *def) {
+  for (uint8_t i = 0; i < def->numSubFields; i++) {
+    if (def->subFields[i].source == CompoundSource_Key) {
+      return true;
+    }
   }
-  const CompoundSubField *terminal =
-      &fs->compoundOpts.def->subFields[fs->compoundOpts.def->levels[fs->compoundOpts.def->numLevels - 1]];
+  return false;
+}
+
+bool FieldSpec_BuildCompoundIndex(FieldSpec *fs, char *err, size_t errLen) {
+  RS_ASSERT(FIELD_IS(fs, INDEXFLD_T_COMPOUND));
+  const CompoundDef *def = fs->compoundOpts.def;
+  RS_ASSERT(def->numSubFields >= COMPOUND_MIN_SUBFIELDS);
+  // Every sub-field but the last routes, on a TAG value; the last is the terminal.
+  const CompoundSubField *terminal = &def->subFields[def->numSubFields - 1];
   CompoundTerminalKind kind =
       terminal->type == INDEXFLD_T_TAG ? CompoundTerminalKind_Tag : CompoundTerminalKind_Numeric;
-  struct CompoundFieldIndex *index = CompoundFieldIndex_New(maxCardinality, numRouting, kind,
-                                              RSGlobalConfig.numericCompress, err, errLen);
+  struct CompoundFieldIndex *index = CompoundFieldIndex_New(
+      def->numSubFields - 1, kind, RSGlobalConfig.numericCompress, err, errLen);
   if (!index) {
     return false;
   }
@@ -138,7 +140,7 @@ bool FieldSpec_CompileCompoundPaths(FieldSpec *fs) {
   RS_ASSERT(FIELD_IS(fs, INDEXFLD_T_COMPOUND));
   for (uint8_t i = 0; i < fs->compoundOpts.def->numSubFields; i++) {
     CompoundSubField *sub = &fs->compoundOpts.def->subFields[i];
-    if (!sub->compiledPath) {
+    if (sub->source == CompoundSource_Path && !sub->compiledPath) {
       sub->compiledPath = japi->pathParseNoErrorMsg(sub->path);
       if (!sub->compiledPath) {
         return false;

@@ -10,7 +10,7 @@
 #include "rqe_core.h"
 
 /**
- * The kind of the last attribute of `INDEX`, which every terminal stores.
+ * The kind of the last sub-field, which every terminal stores.
  */
 typedef enum CompoundTerminalKind {
   /**
@@ -90,7 +90,9 @@ void CompoundFieldIndex_Free(struct CompoundFieldIndex *index);
 /**
  * Index every element of `rows` for the document `doc_id`.
  *
- * On success, writes what changed into `outcome` and returns `true`. On failure the index is
+ * `max_depth_range` and `raw_doc_ids` are the module settings a NUMERIC and a TAG field index
+ * with: `NUMERIC_TREE_MAX_DEPTH_RANGE` for numeric terminals, and `RAW_DOCID_ENCODING` for the
+ * posting lists tag terminals create. On success, writes what changed into `outcome` and returns `true`. On failure the index is
  * unchanged; returns `false` after writing a NUL-terminated reason into `err`.
  *
  * # Safety
@@ -103,25 +105,24 @@ void CompoundFieldIndex_Free(struct CompoundFieldIndex *index);
  *
  * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
  */
-bool CompoundFieldIndex_IndexDocument(struct CompoundFieldIndex *index, t_docId doc_id, const struct CompoundRows *rows, size_t max_depth_range, struct CompoundIndexOutcome *outcome, char *err, size_t err_len);
+bool CompoundFieldIndex_IndexDocument(struct CompoundFieldIndex *index, t_docId doc_id, const struct CompoundRows *rows, size_t max_depth_range, bool raw_doc_ids, struct CompoundIndexOutcome *outcome, char *err, size_t err_len);
 
 /**
- * Build the index of a COMPOUND field from its routing levels and terminal kind.
+ * Build the empty index of a COMPOUND field with `num_levels` routing levels, one per TAG
+ * sub-field before the last, and the given terminal kind.
  *
- * Every routing level is a tag level; `max_cardinality` holds each one's `MAXCARD` limit per
- * node, `0` for none. `compress_floats` applies to numeric terminals, and is read from the module
- * configuration once, when the index is built. Returns null when the levels are rejected (too
- * few or too many), after writing a NUL-terminated reason into `err`. Free a non-null result
- * with [`CompoundFieldIndex_Free`].
+ * `compress_floats` applies to numeric terminals, and is read from the module configuration once,
+ * when the index is built. Returns null when `num_levels` is rejected (too few or too many),
+ * after writing a NUL-terminated reason into `err`. Free a non-null result with
+ * [`CompoundFieldIndex_Free`].
  *
  * # Safety
  *
- * 1. `max_cardinality` is [valid] for reads of `num_levels` elements, or `num_levels` is zero.
- * 2. `err` is [valid] for writes of `err_len` bytes, or `err_len` is zero.
+ * 1. `err` is [valid] for writes of `err_len` bytes, or `err_len` is zero.
  *
  * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
  */
-struct CompoundFieldIndex *CompoundFieldIndex_New(const size_t *max_cardinality, size_t num_levels, enum CompoundTerminalKind terminal, bool compress_floats, char *err, size_t err_len);
+struct CompoundFieldIndex *CompoundFieldIndex_New(size_t num_levels, enum CompoundTerminalKind terminal, bool compress_floats, char *err, size_t err_len);
 
 /**
  * The number of terminals, one per distinct path indexed.
@@ -178,8 +179,8 @@ void CompoundRows_FinishTag(struct CompoundRows *rows, const char *value, size_t
 void CompoundRows_Free(struct CompoundRows *rows);
 
 /**
- * An empty set of elements for a field whose `INDEX` lists `num_levels` sub-fields, the terminal
- * included; it only sizes the first allocation. Free it with [`CompoundRows_Free`].
+ * An empty set of elements for a field with `num_levels` sub-fields, the terminal included; it
+ * only sizes the first allocation. Free it with [`CompoundRows_Free`].
  */
 struct CompoundRows *CompoundRows_New(size_t num_levels);
 
