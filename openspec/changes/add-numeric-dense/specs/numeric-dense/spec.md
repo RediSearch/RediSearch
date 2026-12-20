@@ -62,6 +62,21 @@ Each eligible single-value FLOAT32 FLAT or unquantized tiered HNSW field SHALL m
 - **WHEN** an otherwise eligible FLAT candidate produces a NaN distance
 - **THEN** the scan ignores that candidate even if it appears before every finite distance
 
+### Requirement: Composite numeric filters
+
+Eligible FLAT and tiered HNSW searches SHALL accept nested AND, OR and NOT over scalar numeric ranges without a separate predicate-count cap. The filter SHALL preserve query grouping, inclusive and exclusive bounds, and missing-value behavior.
+
+#### Scenario: Repeated fields and negation
+
+- **WHEN** a query filters on `(@a:[0 3] | @b:[(4 +inf]) -@a:[2 2]`
+- **THEN** a vector with no `a` and `b = 5` SHALL match and a vector with `a = 2` SHALL fail
+- **AND** both references to `a` SHALL use one bound column
+
+#### Scenario: Unsupported branch
+
+- **WHEN** any nested branch depends on a field without complete slot coverage
+- **THEN** the query SHALL retain the original filter and SHALL NOT evaluate only the covered branches
+
 ### Requirement: Numeric membership in HNSW batches
 
 An eligible HNSW batch search SHALL evaluate the complete numeric predicate by slot when possible. Rejected nodes SHALL remain available for navigation and consume the ordinary candidate budget. Its ordered result IDs and scores SHALL agree with the ordinary intersection on the same graph and policy. It SHALL preserve batch sizing and the existing hybrid policy.

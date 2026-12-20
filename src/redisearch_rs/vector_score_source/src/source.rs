@@ -127,6 +127,8 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     /// leaves this clear so a retry re-issues it. Reset by `rewind`.
     unfiltered_consumed: bool,
     flat_filter: Option<ffi::VecSimFlatFilter>,
+    // Declared after batch_iter so the borrowed callback survives iterator destruction.
+    pub(crate) membership: Option<std::sync::Arc<dyn Send + Sync>>,
     pub(crate) used_flat_filter: bool,
     pub(crate) hnsw_filter: Option<(ffi::VecSimFlatFilter, usize)>,
     filter_in_traversal: bool,
@@ -222,6 +224,7 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
             expiration,
             unfiltered_consumed: false,
             flat_filter: None,
+            membership: None,
             used_flat_filter: false,
             hnsw_filter: None,
             filter_in_traversal: false,
@@ -247,6 +250,7 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
     /// 1. The caller must keep the index read lock held during each use of this
     ///    source until `release_index_handles` clears the filter or the source
     ///    is dropped. This excludes concurrent vector or column mutation.
+    /// 2. Callback data must be pinned by this source until the filter is cleared.
     pub unsafe fn set_flat_filter(&mut self, filter: ffi::VecSimFlatFilter) {
         self.flat_filter = Some(filter);
     }
@@ -276,8 +280,25 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         self.query_params.searchMode
     }
 
-    pub(crate) fn slot_mask(&self, filter: &ffi::VecSimFlatFilter, ids: &[usize]) -> Option<u64> {
-        self.index.hnsw_numeric_mask(filter, ids)
+    pub(crate) fn automatic_policy(&self) -> bool {
+        self.requested_search_mode() == ffi::VecSearchMode_EMPTY_MODE && self.fixed_batch_size == 0
+    }
+
+    pub(crate) fn membership_fields(&self) -> usize {
+        self.hnsw_filter
+            .as_ref()
+            .map(|(filter, _)| filter)
+            .or(self.flat_filter.as_ref())
+            .map_or(0, |filter| filter.fieldCount)
+    }
+
+    pub(crate) unsafe fn slot_mask(
+        &self,
+        filter: &ffi::VecSimFlatFilter,
+        ids: &[usize],
+    ) -> Option<u64> {
+        // SAFETY: The caller holds the descriptor owner across this call.
+        unsafe { self.index.hnsw_numeric_mask(filter, ids) }
     }
 
     pub(crate) fn is_ram_hnsw(&self) -> bool {
@@ -429,7 +450,7 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
                 && let Some(batch) = &mut self.batch_iter
             {
                 // SAFETY: The spec lock and upper bound are guaranteed by
-                // set_hnsw_slot_filter. Suspension discards the iterator.
+                // set_slot_filter. Suspension discards the iterator.
                 self.filter_in_traversal = unsafe { batch.enable_numeric(filter, *bound) };
             }
             // Seed the largest-batch tracker. A user-pinned size is constant, so
@@ -738,6 +759,7 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         // happen with collection finished or not yet started, so there is no
         // batch sequence left to continue, and `rewind` would clear it anyway.
         self.batch_iter = None;
+        self.membership = None;
 
         // The adhoc paths hold index state too — tiered-index shared locks, or a
         // one-shot disk context — but only between `begin_adhoc` and

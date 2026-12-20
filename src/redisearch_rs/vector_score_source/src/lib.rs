@@ -159,6 +159,11 @@ impl<E: ExpirationChecker> TopKSourceProfile for VectorScoreSource<'_, E> {
         map.kv_simple_string(c"Type", c"VECTOR");
         ctx.print_optional_counters(map);
 
+        if (self.used_flat_filter || self.used_slot_scan || self.fused_candidates > 0)
+            && self.membership_fields() > 0
+        {
+            map.kv_long_long(c"VecSim AST fields", self.membership_fields() as i64);
+        }
         if self.used_flat_filter {
             map.kv_simple_string(c"Vector search mode", c"FLAT-DENSE-NUMERIC");
             return;

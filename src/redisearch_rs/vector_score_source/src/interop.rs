@@ -143,27 +143,42 @@ pub unsafe fn set_hnsw_batch_filter(
     }
 }
 
-/// Install a slot predicate only when both tiers have complete columns.
+/// Install an owned predicate for FLAT or fully covered HNSW slots.
 /// Returns false if the caller should try an alternate plan.
 ///
 /// # Safety
 ///
 /// 1. Both conditions of [`set_hnsw_batch_filter`] must hold.
 /// 2. The locked index contains no label above `label_bound`.
+/// 3. Any callback and field list belong to `owner` and remain immutable.
+///    The callback only borrows bound columns for the duration of a call.
 ///
 /// # Panics
 ///
 /// Panics if the header's type tag is not [`IteratorType::Hybrid`].
-pub unsafe fn set_hnsw_slot_filter(
+pub unsafe fn set_slot_filter(
     header: NonNull<QueryIterator>,
     filter: ffi::VecSimFlatFilter,
     label_bound: usize,
+    owner: Option<std::sync::Arc<dyn Send + Sync>>,
 ) -> bool {
     // SAFETY: The wrapper layout and lifetime are guaranteed by 1.
     let it = unsafe { wrapper_mut(header) }.inner_mut();
-    if !it.source().is_ram_hnsw() || it.source().slot_mask(&filter, &[]).is_none() {
+    if !it.source().is_ram_hnsw() {
+        // Match NewVectorIterator's FLAT gate for an explicit policy or batch size.
+        if owner.is_some() && it.source().automatic_policy() {
+            it.source_mut().membership = owner;
+            // SAFETY: Conditions 1 and 3 pin both the index and callback.
+            unsafe { it.source_mut().set_flat_filter(filter) };
+            return true;
+        }
         return false;
     }
+    // SAFETY: Condition 3 pins the descriptor during this initial check.
+    if unsafe { it.source().slot_mask(&filter, &[]) }.is_none() {
+        return false;
+    }
+    it.source_mut().membership = owner;
     it.source_mut().hnsw_filter = Some((filter, label_bound));
     it.source_mut().probe_source = crate::source::ProbeSource::Slots;
     it.set_source_batch_filter(move |source, rows| {
@@ -174,7 +189,9 @@ pub unsafe fn set_hnsw_slot_filter(
         for (out, &(id, _)) in labels.iter_mut().zip(rows.iter()) {
             *out = usize::try_from(id).ok()?;
         }
-        let mut mask = source.slot_mask(&filter, &labels[..rows.len()])?;
+        let (filter, _) = source.hnsw_filter.as_ref()?;
+        // SAFETY: The source retains the owner while the descriptor is installed.
+        let mut mask = unsafe { source.slot_mask(filter, &labels[..rows.len()]) }?;
         let mut kept = 0;
         while mask != 0 {
             rows[kept] = rows[mask.trailing_zeros() as usize];

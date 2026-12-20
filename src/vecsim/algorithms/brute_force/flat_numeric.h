@@ -12,6 +12,7 @@
 #include "vecsim/vec_sim.h"
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <limits>
 
 // The owner serializes all mutations with the corresponding vector mutation.
@@ -95,43 +96,54 @@ public:
             auto *col = find(field);
             return col && col->size() == count;
         };
+        if (filter.test) {
+            return filter.context && filter.fields && filter.fieldCount &&
+                   std::all_of(filter.fields, filter.fields + filter.fieldCount, complete);
+        }
         return complete(filter.first.field) && (!filter.hasSecond || complete(filter.second.field));
     }
 
     // Resolve field numbers once, while holding the owning tier's data guard.
     struct Reader {
         const Column *first, *second;
-        VecSimFlatFilter filter;
+        const VecSimFlatFilter *filter;
+        std::optional<vecsim_stl::vector<const void *>> bound;
+
+        static double read(const void *column, size_t slot) {
+            return static_cast<const Column *>(column)->read(slot);
+        }
 
         bool matches(idType slot) const {
+            if (bound) {
+                return filter->test(filter->context, bound->data(), slot, read);
+            }
             auto inRange = [](const VecSimNumericRange &r, double value) {
                 return (value > r.min || (r.includeMin && value == r.min)) &&
                        (value < r.max || (r.includeMax && value == r.max));
             };
             const double value = first->read(slot);
-            bool hit = inRange(filter.first, value);
-            if (second && hit != filter.isUnion) {
-                hit = inRange(filter.second, first == second ? value : second->read(slot));
+            bool hit = inRange(filter->first, value);
+            if (second && hit != filter->isUnion) {
+                hit = inRange(filter->second, first == second ? value : second->read(slot));
             }
             return hit;
         }
     };
 
+    // The caller checks covers() before binding. The filter and read guard
+    // outlive this reader. Repeated fields share one entry in the binding.
     Reader reader(const VecSimFlatFilter &filter) const {
-        return {find(filter.first.field), filter.hasSecond ? find(filter.second.field) : nullptr,
-                filter};
-    }
-
-    bool matches(const VecSimFlatFilter &filter, idType slot) const {
-        auto test = [&](const VecSimNumericRange &r) {
-            double v = find(r.field)->read(slot);
-            return (v > r.min || (r.includeMin && v == r.min)) &&
-                   (v < r.max || (r.includeMax && v == r.max));
-        };
-        bool a = test(filter.first);
-        return !filter.hasSecond ? a
-               : filter.isUnion  ? a || test(filter.second)
-                                 : a && test(filter.second);
+        if (!filter.test) {
+            return {find(filter.first.field),
+                    filter.hasSecond ? find(filter.second.field) : nullptr, &filter, std::nullopt};
+        }
+        Reader result{nullptr, nullptr, &filter, std::nullopt};
+        auto &bound = result.bound.emplace(allocator);
+        bound.reserve(filter.fieldCount);
+        for (size_t i = 0; i < filter.fieldCount; ++i) {
+            bound.push_back(find(filter.fields[i]));
+        }
+        return result;
     }
 
     void write(size_t field, double value, idType slot, size_t count, size_t width,

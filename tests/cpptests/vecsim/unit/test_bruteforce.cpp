@@ -1946,6 +1946,26 @@ TEST(FlatNumericTest, slotsFollowMovesAndRespectVisibility) {
     EXPECT_EQ(reply->results[0].id, large + 2);
     VecSimQueryReply_Free(reply);
 
+    // A callback can only see a complete set of bound columns.
+    auto plan = filter;
+    size_t fields[] = {1, 99};
+    const double target = 5;
+    plan.context = &target;
+    plan.fields = fields;
+    plan.fieldCount = 2;
+    plan.test = [](const void *ctx, const void *const *columns, size_t slot,
+                   VecSimNumericRead read) {
+        return read(columns[0], slot) == *static_cast<const double *>(ctx);
+    };
+    EXPECT_EQ(VecSimIndex_FlatFilteredKnn(index, v, 2, &plan, SIZE_MAX, nullptr), nullptr);
+    plan.fieldCount = 1;
+    reply = VecSimIndex_FlatFilteredKnn(index, v, 2, &plan, SIZE_MAX, nullptr);
+    ASSERT_NE(reply, nullptr);
+    ASSERT_EQ(reply->results.size(), 2);
+    EXPECT_EQ(reply->results[0].id, large + 2);
+    EXPECT_EQ(reply->results[1].id, large + 5);
+    VecSimQueryReply_Free(reply);
+
     VecSimIndex_DeleteVector(index, large);
     EXPECT_EQ(charged, 2 * sizeof(double));
     reply = VecSimIndex_FlatFilteredKnn(index, v, 2, &filter, large + 3, nullptr);

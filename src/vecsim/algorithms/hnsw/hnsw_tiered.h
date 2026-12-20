@@ -381,16 +381,24 @@ public:
             return false;
         }
         mask = 0;
+        if (!count) {
+            return true;
+        }
+        const auto graph = b->reader(filter);
+        std::optional<VectorNumericColumns::Reader> buffered;
         for (size_t i = 0; i < count; ++i) {
             auto slot = back->numericSlot(labels[i]);
             bool hit;
             if (slot != INVALID_ID) {
-                hit = b->matches(filter, slot);
+                hit = graph.matches(slot);
             } else {
                 if (!flatLock || !this->frontendIndex->isLabelExists(labels[i])) {
                     return false;
                 }
-                hit = front->numericColumns->matches(filter, front->getIdOfLabel(labels[i]));
+                if (!buffered) {
+                    buffered.emplace(front->numericColumns->reader(filter));
+                }
+                hit = buffered->matches(front->getIdOfLabel(labels[i]));
             }
             mask |= uint64_t(hit) << i;
         }

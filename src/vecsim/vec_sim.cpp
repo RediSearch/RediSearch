@@ -350,11 +350,6 @@ extern "C" void VecSimIndex_SetSlotNumeric(VecSimIndex *index, size_t label, siz
                                 reserve, release);
 }
 
-static inline bool matchesNumericRange(const VecSimNumericRange &range, double value) {
-    return (value > range.min || (range.includeMin && value == range.min)) &&
-           (value < range.max || (range.includeMax && value == range.max));
-}
-
 extern "C" VecSimQueryReply *VecSimIndex_FlatFilteredKnn(VecSimIndex *index, const void *query,
                                                          size_t k, const VecSimFlatFilter *filter,
                                                          size_t maxLabel, void *stopCtx) {
@@ -362,13 +357,11 @@ extern "C" VecSimQueryReply *VecSimIndex_FlatFilteredKnn(VecSimIndex *index, con
     if (!flat || !flat->numericColumns || !filter || !k) {
         return nullptr;
     }
-    auto *first = flat->numericColumns->find(filter->first.field);
-    auto *second = filter->hasSecond ? flat->numericColumns->find(filter->second.field) : nullptr;
     const size_t count = flat->indexSize();
-    if (!first || first->size() != count ||
-        (filter->hasSecond && (!second || second->size() != count))) {
+    if (!flat->numericColumns->covers(*filter, count)) {
         return nullptr;
     }
+    const auto reader = flat->numericColumns->reader(*filter);
     auto *reply = new VecSimQueryReply(flat->getAllocator());
     auto &heap = reply->results;
     heap.reserve(std::min(k, count));
@@ -383,13 +376,7 @@ extern "C" VecSimQueryReply *VecSimIndex_FlatFilteredKnn(VecSimIndex *index, con
             reply->code = VecSim_QueryReply_Stopped;
             return reply;
         }
-        const double value = first->read(slot);
-        bool match = matchesNumericRange(filter->first, value);
-        if (second && match != filter->isUnion) {
-            match =
-                matchesNumericRange(filter->second, first == second ? value : second->read(slot));
-        }
-        if (!match) {
+        if (!reader.matches(slot)) {
             continue;
         }
         const auto label = flat->getVectorLabel(slot);

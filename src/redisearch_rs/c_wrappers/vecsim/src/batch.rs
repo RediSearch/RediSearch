@@ -75,6 +75,7 @@ impl<'index, 'params> BatchIterator<'index, 'params> {
     /// # Safety
     /// The caller holds the spec read lock until the iterator is dropped and
     /// supplies an upper bound on every label in the index, including the buffer.
+    /// Callback data and the field list must outlive the batch iterator.
     pub unsafe fn enable_numeric(&mut self, filter: &ffi::VecSimFlatFilter, bound: usize) -> bool {
         // SAFETY: The iterator is live and exclusive. The filter is copied.
         // The lock and bound are the caller's contract.

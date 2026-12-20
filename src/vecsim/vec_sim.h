@@ -25,9 +25,22 @@ typedef struct {
     bool includeMin, includeMax;
 } VecSimNumericRange;
 
+// Columns are borrowed for one callback under the owning tier's read guard.
+// The predicate may read a bound column at the supplied slot only. It must
+// neither retain those pointers nor call back into the index.
+typedef double (*VecSimNumericRead)(const void *column, size_t slot);
+typedef bool (*VecSimNumericTest)(const void *context, const void *const *columns, size_t slot,
+                                  VecSimNumericRead read);
+
 typedef struct VecSimFlatFilter {
     VecSimNumericRange first, second;
     bool hasSecond, isUnion;
+    // A null test selects the inline one/two-range path. For a general
+    // predicate, context and fields must outlive the query and its batches.
+    const void *context;
+    const size_t *fields;
+    size_t fieldCount;
+    VecSimNumericTest test;
 } VecSimFlatFilter;
 
 // Enable before the first batch under a stable label-domain bound. A false

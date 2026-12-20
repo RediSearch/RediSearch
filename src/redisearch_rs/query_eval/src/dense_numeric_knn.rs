@@ -33,6 +33,10 @@ use rqe_iterators::{
 
 use crate::{Evaluated, QueryEvalContext, QueryNode, QueryNodeRef};
 
+mod membership;
+
+pub(crate) use membership::SlotPlan;
+
 enum Predicate<T = NumericFilter> {
     Single(T),
     And(T, T),
@@ -49,20 +53,20 @@ impl Predicate {
     }
 }
 
-fn leaf(node: QueryNodeRef) -> Option<NumericFilter> {
+fn leaf(node: &QueryNodeRef) -> Option<NumericFilter> {
     match node.as_enum() {
         QueryNode::Numeric { nf } if nf.is_numeric_filter() => Some(*nf),
         _ => None,
     }
 }
 
-fn predicate(node: QueryNodeRef) -> Option<Predicate> {
+fn predicate(node: &QueryNodeRef) -> Option<Predicate> {
     let combine = match node.as_enum() {
         QueryNode::Phrase { exact: false } if node.num_children() == 2 => Predicate::And,
         QueryNode::Union if node.num_children() == 2 => Predicate::Or,
         _ => return leaf(node).map(Predicate::Single),
     };
-    Some(combine(leaf(node.child(0))?, leaf(node.child(1))?))
+    Some(combine(leaf(&node.child(0))?, leaf(&node.child(1))?))
 }
 
 struct Clause<T> {
@@ -107,7 +111,7 @@ type PreparedPredicate = Predicate<Clause<Arc<numeric_range_tree::DenseColumn>>>
 
 impl PreparedPredicate {
     fn dense(spec: &ffi::IndexSpec, filter: QueryNodeRef, scan: bool) -> Option<Self> {
-        predicate(filter)?.prepare(|filter| {
+        predicate(&filter)?.prepare(|filter| {
             let tree = numeric_field(spec, filter.field_index as usize)?.tree()?;
             let values = tree.dense_values()?;
             if tree.has_multivalued_docs() || (scan && tree.find(&filter).len() < 4) {
@@ -182,7 +186,7 @@ pub(crate) fn sortable_filter(
     if unsafe { spec.rule.as_ref() }?.type_ != document::DocumentType::Hash {
         return None;
     }
-    let prepared = predicate(filter)?.prepare(|nf| {
+    let prepared = predicate(&filter)?.prepare(|nf| {
         let field = numeric_field(spec, nf.field_index as usize)?;
         let slot = field.indexed_sort_slot()?;
         let tree = field.tree()?;
@@ -263,11 +267,11 @@ impl DensePlan {
 }
 
 /// Resolve logical fields once. Slots and column addresses stay inside the locked scan.
-pub(crate) fn flat_filter(
+pub(crate) fn slot_plan(
     ctx: &QueryEvalContext,
     filter: QueryNodeRef,
     vq: &ffi::VectorQuery,
-) -> Option<ffi::VecSimFlatFilter> {
+) -> Option<SlotPlan> {
     if !ctx.spec().hasDenseNumeric || !ctx.spec().hasVectorNumericSlots || !eligible(ctx, vq) {
         return None;
     }
@@ -284,13 +288,17 @@ pub(crate) fn flat_filter(
             includeMax: nf.max_inclusive,
         })
     };
-    let (a, b, union) = match predicate(filter)? {
+    // Keep the existing allocation-free path for the common filter shapes.
+    let Some(simple) = predicate(&filter) else {
+        return SlotPlan::from_tree(ctx.spec(), &filter);
+    };
+    let (a, b, union) = match simple {
         Predicate::Single(a) => (a, None, false),
         Predicate::And(a, b) => (a, Some(b), false),
         Predicate::Or(a, b) => (a, Some(b), true),
     };
     let first = range(a)?;
-    Some(ffi::VecSimFlatFilter {
+    Some(SlotPlan::inline(ffi::VecSimFlatFilter {
         first,
         second: match b {
             Some(b) => range(b)?,
@@ -298,7 +306,11 @@ pub(crate) fn flat_filter(
         },
         hasSecond: b.is_some(),
         isUnion: union,
-    })
+        context: std::ptr::null(),
+        fields: std::ptr::null(),
+        fieldCount: 0,
+        test: None,
+    }))
 }
 
 fn eligible(ctx: &QueryEvalContext, vq: &ffi::VectorQuery) -> bool {

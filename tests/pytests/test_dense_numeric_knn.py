@@ -403,6 +403,12 @@ def _check_independent_slots(env):
                           "@a:[0 4] | @a:[(24 +inf]", "@a:[13 16] | @b:[5 5]",
                           "@a:[0 3] @b:[0 3]"):
                 compare(field, shape)
+            nested = "(@a:[(4 15] | @b:[0 6]) -(@a:[10 11] @b:[2 4])"
+            compare(field, nested)
+            compare(field, "-@a:[0 +inf]")  # Includes documents missing a.
+            compare(field, nested + " @plain:[10 20]", fast=False)
+            compare(field, nested, "HYBRID_POLICY ADHOC_BF", False)
+            compare(field, nested, "HYBRID_POLICY BATCHES BATCH_SIZE 8", False)
             compare(field, "@b:[100 101]", fast=False)  # Empty child reduced before KNN.
             compare(field, "@plain:[1 200]", fast=False)
             compare(field, "@a:[0 20] @plain:[1 200]", fast=False)
@@ -519,6 +525,8 @@ def _check_hnsw_dense_batch_membership(env, flag):
                "TYPE", "FLOAT32", "DIM", 2, "DISTANCE_METRIC", "L2").ok()
     blob = struct.pack("<2f", 0, 0)
 
+    nested = "(@a:[(100 108] | @b:[99 115]) -(@a:[104 108] @b:[96 +inf])"
+
     def check(expr, *, dense=True, policy="HYBRID_POLICY BATCHES BATCH_SIZE 129"):
         args = (f"({expr})=>[KNN 4 @v $q EF_RUNTIME 200 {policy} AS dist]",
                 "SORTBY", "dist", "RETURN", 1, "dist", "PARAMS", 2, "q", blob, "DIALECT", 4)
@@ -529,6 +537,8 @@ def _check_hnsw_dense_batch_membership(env, flag):
         env.assertEqual(result, expected)
         env.assertEqual("VecSim numeric probes" in repr(profile), dense, message=profile)
         env.assertEqual("VecSim fused candidates" in repr(profile), dense, message=profile)
+        env.assertEqual("VecSim AST fields" in repr(profile),
+                        dense and (expr.count("@") > 2 or expr.startswith("-")), message=profile)
         env.assertFalse("Dense numeric probes" in repr(profile), message=profile)
         return result
 
@@ -555,6 +565,8 @@ def _check_hnsw_dense_batch_membership(env, flag):
         conn.hset("no_vector", "a", 999)
         frontend = get_tiered_frontend_debug_info(env, "idx", "v")
         env.assertEqual(frontend["INDEX_SIZE"], 150, message=frontend)
+        buffered_nested = check(nested)
+        env.assertEqual(scan(nested), buffered_nested)
         buffered = check("@a:[(100 108]")
         env.assertEqual(scan("@a:[(100 108]"), buffered)
 
@@ -565,6 +577,17 @@ def _check_hnsw_dense_batch_membership(env, flag):
         stats = env.cmd("_FT.DEBUG", "NUMIDX_SUMMARY", "idx", name)
         env.assertFalse("denseBytes" in stats, message=stats)
     env.assertEqual(check("@a:[(100 108]"), buffered)
+    env.assertEqual(check(nested, policy="HYBRID_POLICY BATCHES BATCH_SIZE 3"), buffered_nested)
+    env.assertEqual(scan(nested), buffered_nested)
+    # Negation includes missing values. A whole mixed subtree must fall back.
+    env.assertEqual(check("-@a:[-inf +inf]")[1::2], ["d:1", "d:3", "d:5", "d:7"])
+    check(nested + " @plain:[101 114]", dense=False)
+    scan(nested + " @plain:[101 114]", dense=False)
+    for expr in (" ".join(f"@a:[{i} +inf]" for i in range(64)),
+                 " | ".join(f"@a:[{i} {i}]" for i in range(64)),
+                 "-(@a:[(9 90] | (@a:[100 +inf] @b:[2 5]))",
+                 "(@a:[0 10] @b:[2 6]) | (@a:[80 99] @b:[95 +inf])"):
+        env.assertEqual(check(expr), scan(expr))
     # Several fully rejected batches must still advance the underlying iterator.
     env.assertEqual(check("@a:[(100 108]", policy="HYBRID_POLICY BATCHES BATCH_SIZE 8"), buffered)
     env.assertEqual(scan("@a:[(100 108]"), buffered)
@@ -589,11 +612,33 @@ def _check_hnsw_dense_batch_membership(env, flag):
         conn.hset("d:108", "v", struct.pack("<2f", 0.5, 0))
         conn.hset("d:1", "a", 10)
         conn.hset("d:101", mapping={"a": 103, "v": struct.pack("<2f", 0.25, 0)})
+        env.assertEqual(check(nested), scan(nested))
         env.assertEqual(check("@a:[(100 108]")[1::2], ["d:101", "d:108"])
         env.assertEqual(scan("@a:[(100 108]")[1::2], ["d:101", "d:108"])
     env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
     env.assertEqual(check("@a:[(100 108]")[1::2], ["d:101", "d:108"])
     env.assertEqual(scan("@a:[(100 108]")[1::2], ["d:101", "d:108"])
+
+    env.assertEqual(check(nested), scan(nested))
+    # Parameter resolution and a third independent column, with repeated values.
+    # Start with full coverage on a fresh index.
+    env.expect("FT.CREATE", "params", "ON", "HASH", "PREFIX", 1, "p:", "SCHEMA",
+               "a", "NUMERIC", "DENSE", "b", "NUMERIC", "DENSE", "c", "NUMERIC", "DENSE",
+               "v", "VECTOR", "HNSW", 6, "TYPE", "FLOAT32", "DIM", 2,
+               "DISTANCE_METRIC", "L2").ok()
+    for i in range(30):
+        conn.hset(f"p:{i}", mapping={"a": i, "b": i % 4, "c": i % 7, "v": struct.pack("<2f", i, 0)})
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    for policy in ("", "HYBRID_POLICY BATCHES", "HYBRID_POLICY ADHOC_BF"):
+        expr = "(@a:[($min +inf] | @b:[1 2]) -@c:[2 4] @a:[0 ($max]"
+        args = (f"({expr})=>[KNN 5 @v $q {policy} AS dist]", "SORTBY", "dist", "RETURN", 1, "dist",
+                "PARAMS", 6, "q", blob, "min", 5, "max", 24, "DIALECT", 4)
+        env.expect("CONFIG", "SET", flag, "no").ok()
+        expected = conn.execute_command("FT.SEARCH", "params", *args)
+        env.expect("CONFIG", "SET", flag, "yes").ok()
+        result, profile = conn.execute_command("FT.PROFILE", "params", "SEARCH", "QUERY", *args)
+        env.assertEqual(result, expected)
+        env.assertTrue("'VecSim AST fields', 3" in repr(profile), message=profile)
 
     # Equal scores straddle K across buffer and graph. The first four inserted
     # labels must remain the selected set even though the scan visits the buffer first.

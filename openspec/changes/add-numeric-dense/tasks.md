@@ -17,9 +17,11 @@
 - [x] Scan both tiers for exact matches on initial or switched ADHOC_BF execution.
 - [x] Retain the child for fallback and discard the predicate on lock release.
 - [x] Probe existing scalar HASH sort keys when they cover the entire HNSW filter.
+- [x] Reuse the resolved numeric tree for slot membership and keep inline comparisons for simple filters.
 
 ## 3. Verification
 
+- [x] Compare nested filters, negation, repeated fields and incomplete coverage with postings.
 - [x] Add tests for field selection, reload, updates, cursor handling, GC and budget exhaustion.
 - [x] Verify batch continuation, policy changes, timeouts and lock release.
 - [x] Verify compressed values, absent slots, updates, partial writes and JSON fallback.

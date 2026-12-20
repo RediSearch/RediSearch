@@ -68,7 +68,7 @@ pub(crate) fn eval<'index>(
         node.num_children() <= 1,
         "a vector node has at most one (filter) child"
     );
-    let mut flat_filter = None;
+    let mut slot_plan = None;
     let child = if node.num_children() == 0 {
         None
     } else {
@@ -76,7 +76,7 @@ pub(crate) fn eval<'index>(
         // filter, so the whole node yields nothing. The offset requirement is
         // not inherited; see `OffsetRequirement`.
         let filter = if config.dense_numeric_knn {
-            flat_filter = crate::dense_numeric_knn::flat_filter(ctx, node.as_ref().child(0), vq);
+            slot_plan = crate::dense_numeric_knn::slot_plan(ctx, node.as_ref().child(0), vq);
             // SAFETY: the query evaluation context keeps the request timeout live
             // for the resulting tree, including the iterator created below.
             let timeout = unsafe { ctx.build_timeout_context() };
@@ -102,8 +102,9 @@ pub(crate) fn eval<'index>(
             ctx.as_non_null().as_ptr(),
             vq,
             child.map_or(std::ptr::null_mut(), NonNull::as_ptr),
-            flat_filter
+            slot_plan
                 .as_ref()
+                .and_then(crate::dense_numeric_knn::SlotPlan::inline_filter)
                 .map_or(std::ptr::null(), std::ptr::from_ref),
         )
     };
@@ -124,11 +125,11 @@ pub(crate) fn eval<'index>(
     if config.dense_numeric_knn && kind == IteratorType::Hybrid && node.num_children() == 1 {
         // SAFETY: The hybrid header is live under the spec lock. The slot
         // predicate covers the whole child and suspension drops the callback.
-        let installed = flat_filter.is_some_and(|filter| unsafe {
+        let installed = slot_plan.is_some_and(|filter| unsafe {
             // The current spec high-water mark includes every vector label,
             // even when the query snapshot restricts which rows are visible.
             let bound = usize::try_from(ctx.spec().docs.maxDocId).unwrap_or(usize::MAX);
-            vector_score_source::interop::set_hnsw_slot_filter(it, filter, bound)
+            filter.install(it, bound)
         });
         if !installed
             && let Some(probe) =
