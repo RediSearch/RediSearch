@@ -7,7 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-/// Why [`NestedIndex::index_document`](crate::NestedIndex::index_document) rejected a document.
+/// Why [`CompoundFieldIndex::index_document`](crate::CompoundFieldIndex::index_document) rejected a document.
 /// A rejected document leaves the index unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum IndexError {

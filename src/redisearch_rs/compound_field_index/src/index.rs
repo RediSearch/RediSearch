@@ -54,14 +54,14 @@ pub struct IndexDelta {
     pub block_delta: i64,
 }
 
-/// The index of one NESTED field. See the [crate documentation](crate).
-pub struct NestedIndex {
+/// The index of one COMPOUND field. See the [crate documentation](crate).
+pub struct CompoundFieldIndex {
     routing: CompoundIndex<Terminal>,
     terminal_kind: TerminalKind,
     num_records: usize,
 }
 
-impl NestedIndex {
+impl CompoundFieldIndex {
     /// An empty index with the given routing levels and terminal kind.
     pub fn new(levels: Vec<TagLevel>, terminal_kind: TerminalKind) -> Result<Self, SchemaError> {
         Ok(Self {
@@ -133,7 +133,7 @@ impl NestedIndex {
                         // when it creates its tree.
                         delta.size_delta += tree.inverted_indexes_size() as i64;
                     }
-                    // A NESTED element has no field expiration. Several elements of one document
+                    // A COMPOUND element has no field expiration. Several elements of one document
                     // may share a terminal, which makes the document multi-valued there; doc ids
                     // increase across documents, so accepting a repeated doc id
                     // admits nothing else.
