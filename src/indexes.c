@@ -673,7 +673,6 @@ static IndexUpdateAction getHashUpdateAction(IndexSpec *spec, RedisModuleCtx *ct
     for (size_t j = 0; j < spec->numFields; ++j) {
       const FieldSpec *fs = &spec->fields[j];
       if (!FieldSpec_PathEquals(fs, field, length)) continue;
-      if (!RSGlobalConfig.optimizePartialUpdate) return IndexUpdate_Full;
 
       if (!spec->smap && isSortOnlyField(fs)) {
         action |= IndexUpdate_Sort;
@@ -698,6 +697,10 @@ static IndexUpdateAction getHashUpdateAction(IndexSpec *spec, RedisModuleCtx *ct
     if (ruleFieldEquals(spec->rule->payload_field, field, length)) {
       action |= IndexUpdate_Payload;
     }
+  }
+
+  if ((action & (IndexUpdate_Sort | IndexUpdate_Vector)) && !RSGlobalConfig.optimizePartialUpdate) {
+    return IndexUpdate_Full;
   }
 
   // Partial updates check document existence under the write lock.
