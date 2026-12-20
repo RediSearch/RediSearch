@@ -74,7 +74,8 @@ void HybridRequest_ReleaseDepletedUpstream(HybridRequest *req) {
   }
 }
 
-int HybridRequest_BuildDepletionPipeline(HybridRequest *req, bool depleteInBackground) {
+int HybridRequest_BuildDepletionPipeline(HybridRequest *req, const HybridPipelineParams *params,
+                                         bool depleteInBackground) {
     // Create synchronization context for coordinating depleter processors
     // This ensures thread-safe access when multiple depleters read from their pipelines
     StrongRef sync_ref = {0};
@@ -143,12 +144,8 @@ int HybridRequest_BuildDepletionPipeline(HybridRequest *req, bool depleteInBackg
 
         // Obtain the query processing context for the current AREQ
         QueryProcessingCtx *qctx = AREQ_QueryProcessingCtx(areq);
-        // Set the result limit for the current AREQ - hack for now, should use window value
-        if (IsHybridVectorSubquery(areq)){
-          qctx->resultLimit = areq->maxAggregateResults;
-        } else if (IsHybridSearchSubquery(areq)) {
-          qctx->resultLimit = areq->maxSearchResults;
-        }
+        // Each subquery yields at most WINDOW results to the merger.
+        qctx->resultLimit = HybridScoringContext_GetWindow(params->scoringCtx);
         if (depleteInBackground) {
           // Create a safe depleter processor to extract results from this pipeline
           // The safe depleter will feed results to the hybrid merger
@@ -290,7 +287,7 @@ int HybridRequest_BuildMergePipeline(HybridRequest *req, const RLookupKey *score
 
 int HybridRequest_BuildPipeline(HybridRequest *req, HybridPipelineParams *params, bool depleteInBackground, QueryError *status) {
     // Build the depletion pipeline for extracting results from individual search requests
-    if (HybridRequest_BuildDepletionPipeline(req, depleteInBackground) != REDISMODULE_OK) {
+    if (HybridRequest_BuildDepletionPipeline(req, params, depleteInBackground) != REDISMODULE_OK) {
       for (size_t i = 0; i < req->nrequests; i++) {
         QueryError *subErr = &req->requests[i]->base.reply.err;
         if (QueryError_HasError(subErr)) {

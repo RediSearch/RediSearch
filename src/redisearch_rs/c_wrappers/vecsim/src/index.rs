@@ -19,7 +19,7 @@ use ffi::{
     VecSimBool_VecSimBool_TRUE, VecSimIndex, VecSimIndex_AdhocBfCtx_Free,
     VecSimIndex_AdhocBfCtx_GetDistanceFrom, VecSimIndex_AdhocBfCtx_GetExactDistances,
     VecSimIndex_AdhocBfCtx_New, VecSimIndex_BasicInfo, VecSimIndex_GetDistanceFrom_Unsafe,
-    VecSimIndex_IndexSize, VecSimIndex_PreferAdHocSearch, VecSimIndex_RangeQuery,
+    VecSimIndex_IndexSize, VecSimIndex_PreferAdHocSearchOverBatch, VecSimIndex_RangeQuery,
     VecSimIndex_TopKQuery, VecSimIndexBasicInfo, VecSimMetric_VecSimMetric_Cosine,
     VecSimParams_GetQueryBlobSize, VecSimQueryParams, VecSimTieredIndex_AcquireSharedLocks,
     VecSimTieredIndex_ReleaseSharedLocks, VecSimType_VecSimType_BFLOAT16,
@@ -165,27 +165,50 @@ impl<'index> IndexRef<'index> {
         unsafe { VecSimIndex_BasicInfo(self.inner.as_ptr()) }.isDisk
     }
 
-    /// Whether the disk-HNSW query in `params` requests reranking of the
-    /// adhoc-BF top-k with exact distances, or `None` if this is not a disk
-    /// index.
+    /// Whether the disk query in `params` requests reranking of the adhoc-BF
+    /// top-k with exact distances, or `None` if this is not a disk index.
     ///
-    /// Only an explicitly enabled preference yields `Some(true)`; a disabled or
-    /// unset preference yields `Some(false)`.
+    /// Only an explicitly enabled disk-HNSW preference yields `Some(true)`; a
+    /// disabled or unset one yields `Some(false)`. Disk FLAT scans every vector
+    /// at full precision, so it has nothing to rerank and yields `Some(false)`.
     pub fn disk_rerank(&self, params: &VecSimQueryParams) -> Option<bool> {
-        if !self.is_disk() {
+        // SAFETY: `self.inner` upholds its invariant.
+        let info = unsafe { VecSimIndex_BasicInfo(self.inner.as_ptr()) };
+        if !info.isDisk {
             return None;
         }
-        // SAFETY: `is_disk()` holds, so `hnswDiskRuntimeParams` is the live
-        // variant of the runtime-params union.
+        if info.algo == VecSimAlgo_VecSimAlgo_BF {
+            return Some(false);
+        }
+        // SAFETY: the index is on disk and is not FLAT, so it is disk HNSW and
+        // `hnswDiskRuntimeParams` is the live variant of the runtime-params union.
         let raw = unsafe { params.__bindgen_anon_1.hnswDiskRuntimeParams.shouldRerank };
         Some(raw == VecSimBool_VecSimBool_TRUE)
     }
 
-    /// VecSim heuristic: should adhoc-BF be preferred over batch iteration
-    /// for the given filter-subset size and `k`?
-    pub fn prefer_adhoc(&self, subset_size: usize, k: usize, initial_check: bool) -> bool {
+    /// VecSim heuristic: should adhoc-BF be preferred over running the next
+    /// batch, for the given filter-subset size and `k`?
+    ///
+    /// [`VecSimIndex_PreferAdHocSearchOverBatch`] documents the arguments.
+    pub fn prefer_adhoc_over_batch(
+        &self,
+        subset_size: usize,
+        k: usize,
+        initial_check: bool,
+        next_batch_size: usize,
+        found: usize,
+    ) -> bool {
         // SAFETY: `self.inner` upholds its invariant.
-        unsafe { VecSimIndex_PreferAdHocSearch(self.inner.as_ptr(), subset_size, k, initial_check) }
+        unsafe {
+            VecSimIndex_PreferAdHocSearchOverBatch(
+                self.inner.as_ptr(),
+                subset_size,
+                k,
+                initial_check,
+                next_batch_size,
+                found,
+            )
+        }
     }
 
     /// Run a single-shot top-`k` query.

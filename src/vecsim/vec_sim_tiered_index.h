@@ -507,6 +507,16 @@ public:
                    : this->frontendIndex->preferAdHocSearch(subsetSize, k, initial_check);
     }
 
+    bool preferAdHocSearchOverBatch(size_t subsetSize, size_t k, bool initial_check,
+                                    size_t nextBatchSize, size_t found) const override {
+        // The same choice of index as preferAdHocSearch.
+        return this->backendIndex->indexSize() > this->frontendIndex->indexSize()
+                   ? this->backendIndex->preferAdHocSearchOverBatch(subsetSize, k, initial_check,
+                                                                    nextBatchSize, found)
+                   : this->frontendIndex->preferAdHocSearchOverBatch(subsetSize, k, initial_check,
+                                                                     nextBatchSize, found);
+    }
+
     // Return the current state of the global write mode (async/in-place).
     static VecSimWriteMode getWriteMode() { return VecSimIndexInterface::asyncWriteMode; }
 

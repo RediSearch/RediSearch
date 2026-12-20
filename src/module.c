@@ -411,6 +411,13 @@ int SpellCheckCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     goto end;
   }
 
+  // Terms shorter than MINPREFIX are rejected up front, before any reply is started.
+  if (SpellCheck_ValidateTermLengths(&qast, RSGlobalConfig.iteratorsConfigParams.minTermPrefix,
+                                     &status) != REDISMODULE_OK) {
+    RedisModule_ReplyWithError(ctx, QueryError_GetUserError(&status));
+    goto end;
+  }
+
   includeDict = array_new(const char *, DICT_INITIAL_SIZE);
   excludeDict = array_new(const char *, DICT_INITIAL_SIZE);
 
@@ -777,10 +784,7 @@ int DropIndexCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   // Save the index name for logging (before the index is freed)
   char *indexName = rm_strdup(IndexSpec_FormatName(sp, RSGlobalConfig.hideUserDataFromLog));
 
-  if (sp->diskSpec) {
-    SearchDisk_CloseIndexOnMainThread(ctx, sp);
-    SearchDisk_MarkIndexForDeletion(sp->diskSpec);
-  }
+  SearchDisk_CloseSpec(ctx, sp, true);
 
   // A temporary index takes its documents with it regardless of the argument.
   if (sp->flags & Index_Temporary) {
@@ -3849,7 +3853,7 @@ RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   // Disk-based indexes cannot be enabled after server startup
   if (SearchDisk_IsEnabled() &&
       !(RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_SERVER_STARTUP)) {
-    RedisModule_Log(ctx, "error", "Cannot load module with disk indexes after server startup");
+    RedisModule_Log(ctx, "warning", "Cannot load module with disk indexes after server startup");
     return REDISMODULE_ERR;
   }
 

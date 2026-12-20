@@ -35,6 +35,7 @@ typedef enum {
   InfoField_DoubleSum,
   InfoField_DoubleAverage,
   InfoField_Max,
+  InfoField_EmitDouble,
 } InfoFieldType;
 
 // Field specification
@@ -48,10 +49,11 @@ static InfoFieldSpec toplevelSpecs_g[] = {
     {.name = "max_doc_id", .type = InfoField_Max},
     {.name = "num_terms", .type = InfoField_WholeSum},
     {.name = "num_records", .type = InfoField_WholeSum},
+    // Disk indexes only; 1 if any shard's index keeps per-block score bounds.
+    {.name = "disk_score_skipping", .type = InfoField_Max},
     {.name = "inverted_sz_mb", .type = InfoField_DoubleSum},
     {.name = "total_inverted_index_blocks", .type = InfoField_WholeSum},
     {.name = "vector_index_sz_mb", .type = InfoField_DoubleSum},
-    {.name = "sparse_vector_index_sz_mb", .type = InfoField_DoubleSum},
     {.name = "offset_vectors_sz_mb", .type = InfoField_DoubleSum},
     {.name = "doc_table_size_mb", .type = InfoField_DoubleSum},
     {.name = "sortable_values_size_mb", .type = InfoField_DoubleSum},
@@ -60,34 +62,65 @@ static InfoFieldSpec toplevelSpecs_g[] = {
     {.name = "text_overhead_sz_mb", .type = InfoField_DoubleSum},
     {.name = "total_index_memory_sz_mb", .type = InfoField_DoubleSum},
     {.name = "geoshapes_sz_mb", .type = InfoField_DoubleSum},
+    {.name = "records_per_doc_avg", .type = InfoField_EmitDouble},
+    {.name = "bytes_per_record_avg", .type = InfoField_EmitDouble},
     {.name = "offsets_per_term_avg", .type = InfoField_DoubleAverage},
     {.name = "offset_bits_per_record_avg", .type = InfoField_DoubleAverage},
     {.name = "indexing", .type = InfoField_WholeSum},
     {.name = "percent_indexed", .type = InfoField_DoubleAverage},
     {.name = "hash_indexing_failures", .type = InfoField_WholeSum},
-    {.name = "total_indexing_time", .type = InfoField_DoubleSum},
     {.name = "number_of_uses", .type = InfoField_Max},
     {.name = "number_of_admin_ops", .type = InfoField_Max},
-    {.name = "cleaning", .type = InfoField_WholeSum}};
+    {.name = "cleaning", .type = InfoField_WholeSum},
+    {.name = "total_indexing_time", .type = InfoField_DoubleSum},
+    {.name = "sparse_vector_index_sz_mb", .type = InfoField_DoubleSum},
+};
 
 static InfoFieldSpec docTableSpecs[] = {
     {.name = "memtable_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
+    {.name = "deleted_ids_count", .type = InfoField_WholeSum},
 };
 
 static InfoFieldSpec textResourceSpecs[] = {
     {.name = "memtable_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
+    {.name = "active_memtable_bytes", .type = InfoField_WholeSum},
+    {.name = "immutable_memtable_count", .type = InfoField_WholeSum},
+    {.name = "immutable_memtable_entry_count", .type = InfoField_WholeSum},
+    {.name = "flush_pending_column_family_count", .type = InfoField_WholeSum},
+    {.name = "live_version_count", .type = InfoField_WholeSum},
+    {.name = "compaction_cycles_total", .type = InfoField_WholeSum},
+    {.name = "compaction_duration_ms_total", .type = InfoField_WholeSum},
 };
 
 static InfoFieldSpec tagResourceSpecs[] = {
     {.name = "memtable_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
+    {.name = "active_memtable_bytes", .type = InfoField_WholeSum},
+    {.name = "immutable_memtable_count", .type = InfoField_WholeSum},
+    {.name = "immutable_memtable_entry_count", .type = InfoField_WholeSum},
+    {.name = "flush_pending_column_family_count", .type = InfoField_WholeSum},
+    {.name = "live_version_count", .type = InfoField_WholeSum},
+    {.name = "compaction_cycles_total", .type = InfoField_WholeSum},
+    {.name = "compaction_duration_ms_total", .type = InfoField_WholeSum},
 };
 
 static InfoFieldSpec storageResourceSpecs[] = {
     {.name = "memtable_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
+};
+
+static InfoFieldSpec missingResourceSpecs[] = {
+    {.name = "memtable_bytes", .type = InfoField_WholeSum},
+    {.name = "storage_bytes", .type = InfoField_WholeSum},
+    {.name = "active_memtable_bytes", .type = InfoField_WholeSum},
+    {.name = "immutable_memtable_count", .type = InfoField_WholeSum},
+    {.name = "immutable_memtable_entry_count", .type = InfoField_WholeSum},
+    {.name = "flush_pending_column_family_count", .type = InfoField_WholeSum},
+    {.name = "live_version_count", .type = InfoField_WholeSum},
+    {.name = "compaction_cycles_total", .type = InfoField_WholeSum},
+    {.name = "compaction_duration_ms_total", .type = InfoField_WholeSum},
 };
 
 static InfoFieldSpec vectorResourceSpecs[] = {
@@ -96,6 +129,11 @@ static InfoFieldSpec vectorResourceSpecs[] = {
     {.name = "management_ram_bytes", .type = InfoField_WholeSum},
     {.name = "memtable_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
+    {.name = "active_memtable_bytes", .type = InfoField_WholeSum},
+    {.name = "immutable_memtable_count", .type = InfoField_WholeSum},
+    {.name = "immutable_memtable_entry_count", .type = InfoField_WholeSum},
+    {.name = "flush_pending_column_family_count", .type = InfoField_WholeSum},
+    {.name = "live_version_count", .type = InfoField_WholeSum},
 };
 
 static InfoFieldSpec gcSpecs[] = {
@@ -161,7 +199,7 @@ typedef struct {
   InfoValue dialectValues[NUM_DIALECT_FIELDS_SPEC];
   InfoValue textResources[ARRAY_SIZE(textResourceSpecs)];
   InfoValue tagResources[ARRAY_SIZE(tagResourceSpecs)];
-  InfoValue missingResources[ARRAY_SIZE(storageResourceSpecs)];
+  InfoValue missingResources[ARRAY_SIZE(missingResourceSpecs)];
   InfoValue numericResources[ARRAY_SIZE(storageResourceSpecs)];
   InfoValue geoResources[ARRAY_SIZE(storageResourceSpecs)];
   InfoValue vectorResources[ARRAY_SIZE(vectorResourceSpecs)];
@@ -192,6 +230,8 @@ static void convertField(InfoValue *dst, MRReply *src, InfoFieldType type) {
       dst->u.total_l += tmp;
       break;
     }
+    case InfoField_EmitDouble:
+      return;
     case InfoField_DoubleSum: {
       double d;
       MRReply_ToDouble(src, &d);
@@ -348,7 +388,7 @@ static void handleSpecialField(InfoFields *fields, const char *name, MRReply *va
                          tagResourceSpecs, ARRAY_SIZE(tagResourceSpecs), 1, error);
         } else if (group && !strcmp(group, "missing")) {
           processKvArray(fields, MRReply_ArrayElement(value, i + 1), fields->missingResources,
-                         storageResourceSpecs, ARRAY_SIZE(storageResourceSpecs), 1, error);
+                         missingResourceSpecs, ARRAY_SIZE(missingResourceSpecs), 1, error);
         } else if (group && !strcmp(group, "geo")) {
           processKvArray(fields, MRReply_ArrayElement(value, i + 1), fields->geoResources,
                          storageResourceSpecs, ARRAY_SIZE(storageResourceSpecs), 1, error);
@@ -426,7 +466,7 @@ static void replyKvArray(RedisModule_Reply *reply, InfoFields *fields, InfoValue
     int type = specs[ii].type;
     if (type == InfoField_WholeSum || type == InfoField_Max) {
       RedisModule_ReplyKV_LongLong(reply, key, source->u.total_l);
-    } else if (type == InfoField_DoubleSum) {
+    } else if (type == InfoField_DoubleSum || type == InfoField_EmitDouble) {
       RedisModule_ReplyKV_Double(reply, key, source->u.total_d);
     } else if (type == InfoField_DoubleAverage) {
       if (source->u.avg.count) {
@@ -440,7 +480,7 @@ static void replyKvArray(RedisModule_Reply *reply, InfoFields *fields, InfoValue
   }
 }
 
-static void replyIndexAverages(RedisModule_Reply *reply, InfoFields *fields) {
+static void computeIndexAverages(InfoFields *fields) {
   InfoValue *values = fields->toplevelValues;
   const InfoValue *docs =
       findInfoTypeAndValue(values, toplevelSpecs_g, NUM_FIELDS_SPEC, "num_docs").value;
@@ -451,11 +491,15 @@ static void replyIndexAverages(RedisModule_Reply *reply, InfoFields *fields) {
 
   if (records && docs && records->isSet && docs->isSet) {
     double average = docs->u.total_l ? (double)records->u.total_l / docs->u.total_l : NAN;
-    RedisModule_ReplyKV_Double(reply, "records_per_doc_avg", average);
+    InfoValue *value = findInfoTypeAndValue(values, toplevelSpecs_g, NUM_FIELDS_SPEC,
+                                           "records_per_doc_avg").value;
+    *value = (InfoValue){.isSet = 1, .u.total_d = average};
   }
   if (size && records && size->isSet && records->isSet) {
     double average = records->u.total_l ? MB_TO_BYTES(size->u.total_d / records->u.total_l) : NAN;
-    RedisModule_ReplyKV_Double(reply, "bytes_per_record_avg", average);
+    InfoValue *value = findInfoTypeAndValue(values, toplevelSpecs_g, NUM_FIELDS_SPEC,
+                                           "bytes_per_record_avg").value;
+    *value = (InfoValue){.isSet = 1, .u.total_d = average};
   }
 }
 
@@ -495,34 +539,47 @@ static void generateFieldsReply(InfoFields *fields, RedisModule_Reply *reply, bo
   replyKvArray(reply, fields, fields->dialectValues, dialectSpecs, NUM_DIALECT_FIELDS_SPEC);
   RedisModule_Reply_MapEnd(reply);
 
+  computeIndexAverages(fields);
   replyKvArray(reply, fields, fields->toplevelValues, toplevelSpecs_g, NUM_FIELDS_SPEC);
-  replyIndexAverages(reply, fields);
+
+  // Global index error stats
+  RedisModule_Reply_SimpleString(reply, IndexError_ObjectName);
+  IndexError_Reply(&fields->indexError, reply, 0, obfuscate, INDEX_ERROR_WITH_OOM_STATUS);
+
+  if (fields->fieldSpecInfo_arr) {
+    RedisModule_ReplyKV_Array(reply, "field statistics"); //Field statistics
+    for (size_t i = 0; i < array_len(fields->fieldSpecInfo_arr); ++i) {
+      AggregatedFieldSpecInfo_Reply(&fields->fieldSpecInfo_arr[i], reply, 0, obfuscate);
+    }
+    RedisModule_Reply_ArrayEnd(reply); // >Field statistics
+  }
+
   if (fields->textResources[0].isSet || fields->docTable[0].isSet ||
       fields->missingResources[0].isSet || fields->tagResources[0].isSet ||
       fields->numericResources[0].isSet || fields->geoResources[0].isSet ||
       fields->vectorResources[0].isSet) {
     RedisModule_ReplyKV_Map(reply, "column_families");
-    if (fields->docTable[0].isSet) {
-      RedisModule_ReplyKV_Map(reply, "doc_table");
-      replyKvArray(reply, fields, fields->docTable, docTableSpecs, ARRAY_SIZE(docTableSpecs));
-      RedisModule_Reply_MapEnd(reply);
-    }
     if (fields->textResources[0].isSet) {
       RedisModule_ReplyKV_Map(reply, "text");
       replyKvArray(reply, fields, fields->textResources, textResourceSpecs,
                    ARRAY_SIZE(textResourceSpecs));
       RedisModule_Reply_MapEnd(reply);
     }
-    if (fields->tagResources[0].isSet) {
-      RedisModule_ReplyKV_Map(reply, "tag");
-      replyKvArray(reply, fields, fields->tagResources, tagResourceSpecs,
-                   ARRAY_SIZE(tagResourceSpecs));
+    if (fields->docTable[0].isSet) {
+      RedisModule_ReplyKV_Map(reply, "doc_table");
+      replyKvArray(reply, fields, fields->docTable, docTableSpecs, ARRAY_SIZE(docTableSpecs));
       RedisModule_Reply_MapEnd(reply);
     }
     if (fields->missingResources[0].isSet) {
       RedisModule_ReplyKV_Map(reply, "missing");
-      replyKvArray(reply, fields, fields->missingResources, storageResourceSpecs,
-                   ARRAY_SIZE(storageResourceSpecs));
+      replyKvArray(reply, fields, fields->missingResources, missingResourceSpecs,
+                   ARRAY_SIZE(missingResourceSpecs));
+      RedisModule_Reply_MapEnd(reply);
+    }
+    if (fields->tagResources[0].isSet) {
+      RedisModule_ReplyKV_Map(reply, "tag");
+      replyKvArray(reply, fields, fields->tagResources, tagResourceSpecs,
+                   ARRAY_SIZE(tagResourceSpecs));
       RedisModule_Reply_MapEnd(reply);
     }
     if (fields->numericResources[0].isSet) {
@@ -545,19 +602,6 @@ static void generateFieldsReply(InfoFields *fields, RedisModule_Reply *reply, bo
     }
     RedisModule_Reply_MapEnd(reply);
   }
-
-  // Global index error stats
-  RedisModule_Reply_SimpleString(reply, IndexError_ObjectName);
-  IndexError_Reply(&fields->indexError, reply, 0, obfuscate, INDEX_ERROR_WITH_OOM_STATUS);
-
-  if (fields->fieldSpecInfo_arr) {
-    RedisModule_ReplyKV_Array(reply, "field statistics"); //Field statistics
-    for (size_t i = 0; i < array_len(fields->fieldSpecInfo_arr); ++i) {
-      AggregatedFieldSpecInfo_Reply(&fields->fieldSpecInfo_arr[i], reply, 0, obfuscate);
-    }
-    RedisModule_Reply_ArrayEnd(reply); // >Field statistics
-  }
-
 
   RedisModule_Reply_MapEnd(reply);
 }

@@ -10,6 +10,7 @@
 #pragma once
 
 #include <functional>
+#include <unordered_set>
 #include <cmath>
 #include <cstring>
 #include <exception>
@@ -317,3 +318,36 @@ std::vector<std::string> getTieredHNSWFields();
         FAIL() << "exception '" << MESSAGE << "' not thrown with expected type '"                  \
                << #EXCEPTION_TYPE << "'!";                                                         \
     }
+
+// Follow outgoing level-zero edges in a quiescent single-value HNSW index.
+void assertReachableLabels(VecSimIndex *index);
+
+// The parallel fixtures store vector i as [i, ..., i] under label i % labels.
+// Keep one validator per query so duplicates across iterator pages are visible.
+class ParallelVectorResults {
+    size_t labels;
+    size_t vectors;
+    size_t dim;
+    double query;
+    double previous = 0;
+    std::unordered_set<size_t> seen;
+
+public:
+    ParallelVectorResults(size_t labels, size_t vectors, size_t dim, double query)
+        : labels(labels), vectors(vectors), dim(dim), query(query) {}
+
+    void check(size_t id, double score) {
+        ASSERT_LT(id, labels);
+        ASSERT_TRUE(seen.insert(id).second);
+        ASSERT_GE(score, previous);
+        previous = score;
+        double expected = INFINITY;
+        for (size_t i = id; i < vectors; i += labels) {
+            double diff = i - query;
+            expected = std::min(expected, dim * diff * diff);
+        }
+        ASSERT_EQ(score, expected);
+    }
+
+    size_t size() const { return seen.size(); }
+};
