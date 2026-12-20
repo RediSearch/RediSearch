@@ -539,7 +539,8 @@ def test_flex_disk_hnsw_turboquant_admission(env):
             create(width, width).ok()
             create(f'{width}_large_dim', width, dim=1_000_064).ok()
             for data_type, dim, metric, error in (
-                ('FLOAT16', 64, 'IP', 'are only supported for FLOAT32 vectors'),
+                ('FLOAT16', 64, 'IP', 'are only supported for FLOAT32 and FLOAT64 vectors'),
+                ('FLOAT64', 64, 'IP', 'on disk are only supported for FLOAT32 vectors'),
                 ('FLOAT32', 64, 'L2', 'support only the IP and COSINE distance metrics'),
                 ('FLOAT32', 96, 'IP', 'require DIM to be a multiple of 64'),
             ):
