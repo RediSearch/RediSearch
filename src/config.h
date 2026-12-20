@@ -236,8 +236,7 @@ typedef struct {
   uint8_t indexingMemoryLimit;
   // Enable to execute unstable features
   bool enableUnstableFeatures;
-  // When enabled (default), using new relabel API instead of deleting and
-  // re-adding to index.
+  // Allow HASH update shortcuts and reuse unchanged index entries during reindexing.
   bool optimizePartialUpdate;
   // Control user data obfuscation in logs
   bool hideUserDataFromLog;

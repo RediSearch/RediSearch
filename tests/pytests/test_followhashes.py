@@ -1290,6 +1290,34 @@ def testDocIndexedInTwoIndexes():
 
 
 @skip(cluster=True)
+def testPartialUpdateConfigControlsHashShortcuts(env):
+    """Disabling partial updates forces a full reindex even for unrelated HASH writes."""
+    env.expect('FT.CREATE', 'idx', 'SCORE_FIELD', 'score', 'PAYLOAD_FIELD', 'payload',
+               'SCHEMA', 'body', 'TEXT', 'rank', 'NUMERIC', 'SORTABLE', 'NOINDEX').ok()
+    conn = getConnectionByEnv(env)
+    conn.execute_command('HSET', 'a', 'body', 'hello', 'rank', 1, 'score', '0.1', 'payload', 'old')
+    config = 'search-optimize-partial-update'
+    original = env.cmd('CONFIG', 'GET', config)[1]
+    try:
+        for setting, rank, score, payload in [('no', 3, '0.5', 'new'), ('yes', 2, '0.75', 'next')]:
+            env.expect('CONFIG', 'SET', config, setting).ok()
+            for field, value in [('extra', rank), ('score', score), ('payload', payload), ('rank', rank)]:
+                before = env.cmd(debug_cmd(), 'DOCIDTOID', 'idx', 'a')
+                conn.execute_command('HSET', 'a', field, value)
+                after = env.cmd(debug_cmd(), 'DOCIDTOID', 'idx', 'a')
+                if setting == 'no':
+                    env.assertGreater(after, before, message=field)
+                else:
+                    env.assertEqual(after, before, message=field)
+            env.expect('FT.SEARCH', 'idx', 'hello', 'SCORER', 'DOCSCORE', 'WITHSCORES',
+                       'WITHPAYLOADS', 'NOCONTENT').equal([1, 'a', score, payload])
+            env.expect('FT.SEARCH', 'idx', 'hello', 'SORTBY', 'rank', 'WITHSORTKEYS',
+                       'NOCONTENT').equal([1, 'a', f'#{rank}'])
+    finally:
+        env.expect('CONFIG', 'SET', config, original).ok()
+
+
+@skip(cluster=True)
 def testNumericSortOnlyUpdate(env):
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'body', 'TEXT', 'rank', 'NUMERIC',
                'SORTABLE', 'NOINDEX').ok()

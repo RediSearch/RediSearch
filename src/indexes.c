@@ -655,7 +655,8 @@ static IndexUpdateAction getHashUpdateAction(IndexSpec *spec, RedisModuleCtx *ct
                                              RedisModuleString *key,
                                              RedisModuleString **changedFields,
                                              size_t numChangedFields) {
-  if (!changedFields || spec->diskSpec || spec->rule->filter_exp) {
+  if (!RSGlobalConfig.optimizePartialUpdate || !changedFields || spec->diskSpec ||
+      spec->rule->filter_exp) {
     return IndexUpdate_Full;
   }
 
@@ -697,10 +698,6 @@ static IndexUpdateAction getHashUpdateAction(IndexSpec *spec, RedisModuleCtx *ct
     if (ruleFieldEquals(spec->rule->payload_field, field, length)) {
       action |= IndexUpdate_Payload;
     }
-  }
-
-  if ((action & (IndexUpdate_Sort | IndexUpdate_Vector)) && !RSGlobalConfig.optimizePartialUpdate) {
-    return IndexUpdate_Full;
   }
 
   // Partial updates check document existence under the write lock.
