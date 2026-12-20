@@ -80,6 +80,8 @@ typedef struct {
  * matches the whole inner expression. */
 typedef struct {
   t_fieldIndex fieldIndex;  // the COMPOUND field, as in QueryTagNode
+  // Whether the field's last sub-field, its terminal, is NUMERIC, so `$as` can load its value.
+  bool numericTerminal;
   // The numeric filters evaluation builds for the group's terminals, an `arr`. They belong to the
   // node, and so live as long as the AST, which outlives the iterators reading them.
   struct NumericFilter **filters;

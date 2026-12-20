@@ -542,6 +542,8 @@ returned once. `~group=>{$as: x}` is optional: with no match, `x` is absent and 
 `$as` is rejected on a TAG terminal, on one condition inside the group
 (`@items:( @price:[0 9]=>{$as: p} )`) and under negation. It is the only way to read a
 sub-field's value: `RETURN`, `SORTBY` and `GROUPBY` cannot name sub-fields directly.
+`$as` itself is behind `ENABLE_UNSTABLE_FEATURES`, on groups as on NUMERIC and TAG clauses, until
+index loading graduates; COMPOUND groups without it need no flag.
 
 ### Step 3: estimates and guardrails
 
@@ -687,6 +689,10 @@ There is no feature gate, so PRs 3 to 5 land together, with no release branch cu
    API, the wire messages, stale deltas and a reshape between scan and apply, and, under Miri,
    that an iterator never reads a terminal freed after its token is revoked.
 6. **Matched value**: `$as` on a whole group with a NUMERIC terminal (§5).
+   Tests: flow tests that the value comes from an element matching the whole group (with
+   distractor elements matching part of it), through `FT.AGGREGATE`, `FT.SEARCH RETURN` and
+   `SORTBY`, on a group that matches nothing, after updates and deletes, in `FT.EXPLAIN`, and the
+   rejections: a TAG terminal, a clause inside the group, a negated group.
 7. **Bracket shorthand** (§5).
 
 ### Follow-ups tracked from review

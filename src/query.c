@@ -409,6 +409,11 @@ bool QueryParseCtx_OpensCompoundGroup(const QueryParseCtx *q, const char *name, 
 QueryNode *NewCompoundNode(const FieldSpec *fs, QueryNode *inner) {
   QueryNode *ret = NewQueryNode(QN_COMPOUND);
   ret->compound.fieldIndex = fs ? fs->index : RS_INVALID_FIELD_INDEX;
+  if (fs) {
+    const CompoundDef *def = fs->compoundOpts.def;
+    ret->compound.numericTerminal =
+        def->subFields[def->numSubFields - 1].type == INDEXFLD_T_NUMERIC;
+  }
   QueryNode_AddChild(ret, inner);
   return ret;
 }
@@ -1326,6 +1331,9 @@ static sds QueryNode_DumpSds(sds s, const IndexSpec *spec, const QueryNode *qs, 
       s = QueryNode_DumpChildren(s, spec, qs, depth + 1);
       s = doPad(s, depth);
       s = sdscat(s, "}");
+      if (IndexLoading_NodeLoads(qs)) {
+        s = sdscatprintf(s, " => {$as: %s}", qs->opts.distField);
+      }
     } break;
     case QN_SPARSE_VECTOR: {
       const FieldSpec *svFs = spec->fields + qs->svn.fieldIndex;

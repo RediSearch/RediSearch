@@ -32,7 +32,7 @@ use rqe_iterators::utils::{NoTimeoutChecker, TimeoutChecker, TimeoutContextReque
 use rqe_iterators::{NumericIteratorVariant, c2rust::CRQEIterator, union_opaque::build_union};
 use tag_index::{IterMode, Tag, TrieLookup};
 
-use crate::{Config, Evaluated, QueryEvalContext, QueryNodeMut};
+use crate::{Config, Evaluated, QueryEvalContext, QueryNodeMut, index_load};
 
 /// Why a group could not be evaluated.
 #[derive(Debug, thiserror::Error)]
@@ -95,6 +95,9 @@ pub(crate) fn eval<'index>(
     // SAFETY: the definition is built with the field and freed with it, so it lives as long as
     // the spec the query holds.
     let def = unsafe { def.as_ref() };
+    // Reserved before anything can find the group empty, so the pipeline learns the alias even
+    // when nothing matches. The parser admits `$as` only on a group whose terminal is NUMERIC.
+    let load = index_load::reserve_alias_request(ctx, &node)?;
     // A field whose index could not be built matches nothing.
     let index = NonNull::new(opts.compoundIndex.cast::<CompoundFieldIndex>())?;
     // SAFETY: the index belongs to the field; the query's spec read lock keeps it
@@ -149,7 +152,14 @@ pub(crate) fn eval<'index>(
                 weight,
                 composition,
             );
-            Some(Evaluated::RustCompound(iter))
+            // Every reader under a numeric group reads its terminal's values, so each hit carries
+            // the value of an element that matched the whole group. As for a NUMERIC clause, a
+            // document with several matching elements yields any one of them.
+            Some(index_load::wrap_in_value_loader(
+                ctx,
+                load,
+                Evaluated::RustCompound(iter),
+            ))
         }
         Err(err) => {
             ctx.status().set_error(err.code(), &err.to_string());
