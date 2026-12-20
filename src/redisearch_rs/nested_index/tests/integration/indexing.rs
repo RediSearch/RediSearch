@@ -88,7 +88,10 @@ fn numeric_deltas_add_up_to_the_trees_postings() {
     // Enough distinct values to split leaves, with inner ranges kept two levels deep, so the
     // tree re-adds entries on splits and drops some on rebalances. The `unittest` feature makes
     // the tree check each add's record delta against its own records.
-    let params = IndexParams { max_depth_range: 2 };
+    let params = IndexParams {
+        max_depth_range: 2,
+        ..PARAMS
+    };
     let mut index = priced();
     let total = sum((1..=2_000u64).map(|doc| {
         index
@@ -164,9 +167,9 @@ fn float_compression_stores_values_in_less_memory() {
             NestedIndex::new(vec![TagLevel::new()], TerminalKind::Numeric(compression)).unwrap();
         let path = [tag("red")];
         let total = sum((1..=500u64).map(|doc| {
-            // Not exact as an f32, but within the compression threshold of one: stored as an
-            // f64 without compression and as an f32 with it.
-            let value = TerminalValue::Numeric(doc as f64 + 0.1);
+            // Not exact as an f32 and with no short decimal form, but within the compression
+            // threshold of an f32: stored as an f64 without compression and as an f32 with it.
+            let value = TerminalValue::Numeric(doc as f64 + 1.0 / 3.0);
             index
                 .index_document(doc, &[Element { path: &path, value }], PARAMS)
                 .unwrap()

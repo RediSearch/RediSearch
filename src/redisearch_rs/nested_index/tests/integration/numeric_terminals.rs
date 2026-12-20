@@ -37,8 +37,7 @@ fn tag_levels(n: usize) -> PriceIndex {
 /// Indexes one element of `doc`: routes `path` to its tree, creating an empty one for a new
 /// path, then posts `price` there.
 fn post(index: &mut PriceIndex, path: &[&[u8]], doc: u64, price: f64) {
-    let tree = index
-        .get_or_insert_with(path, || NumericRangeTree::new(false));
+    let tree = index.get_or_insert_with(path, || NumericRangeTree::new(false));
     // Several elements of one document may share a path, which makes it multi-valued there.
     tree.add(doc, price, false, true, 0);
 }

@@ -9,6 +9,7 @@
 
 use compound_index::{CompoundIndex, SchemaError, TagLevel};
 use rqe_core::DocId;
+use tag_index::DocIdEncoding;
 
 use crate::{IndexError, Terminal, TerminalKind, TerminalValue};
 
@@ -28,6 +29,9 @@ pub struct IndexParams {
     /// The deepest level at which a numeric range tree keeps ranges on its inner nodes, as for a
     /// NUMERIC field (`NUMERIC_TREE_MAX_DEPTH_RANGE`).
     pub max_depth_range: usize,
+    /// How a tag terminal encodes the document ids of a posting list it creates, as for a TAG
+    /// field (`RAW_DOCID_ENCODING`).
+    pub tag_encoding: DocIdEncoding,
 }
 
 /// What indexing one document changed, in the units a top-level field reports to the spec's
@@ -115,12 +119,10 @@ impl NestedIndex {
         let mut delta = IndexDelta::default();
         for element in elements {
             let mut created = false;
-            let terminal = self
-                .routing
-                .get_or_insert_with(element.path, || {
-                    created = true;
-                    Terminal::new(kind)
-                });
+            let terminal = self.routing.get_or_insert_with(element.path, || {
+                created = true;
+                Terminal::new(kind)
+            });
             if created {
                 delta.new_terminals += 1;
             }
@@ -141,7 +143,7 @@ impl NestedIndex {
                     delta.block_delta += i64::from(added.block_count_delta);
                 }
                 (Terminal::Tag(tags), TerminalValue::Tag(tag)) => {
-                    let written = tags.index(&[tag], doc_id, false);
+                    let written = tags.index(&[tag], doc_id, false, params.tag_encoding);
                     tags.commit(&[tag]);
                     delta.records += i64::from(written.num_records);
                     delta.size_delta += written.size_delta as i64;

@@ -220,7 +220,7 @@ pub trait TagIndexMode: sealed::Sealed {
 pub struct InMemoryMode;
 
 /// Encoding to use when allocating a new posting list.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocIdEncoding {
     /// Variable-length document IDs.
     Varint,

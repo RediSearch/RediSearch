@@ -10,9 +10,12 @@
 use nested_index::{
     Element, FloatCompression, IndexParams, NestedIndex, TagLevel, TerminalKind, TerminalValue,
 };
-use tag_index::Tag;
+use tag_index::{DocIdEncoding, Tag};
 
-pub const PARAMS: IndexParams = IndexParams { max_depth_range: 0 };
+pub const PARAMS: IndexParams = IndexParams {
+    max_depth_range: 0,
+    tag_encoding: DocIdEncoding::Varint,
+};
 
 pub const fn tag(value: &str) -> &[u8] {
     value.as_bytes()
