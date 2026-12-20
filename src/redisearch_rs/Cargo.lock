@@ -2220,6 +2220,7 @@ version = "0.0.1"
 dependencies = [
  "build_utils",
  "c_trie",
+ "compound_field_index",
  "dict",
  "doc_key_map_ffi",
  "fat_array",
@@ -2251,6 +2252,7 @@ dependencies = [
  "search_disk",
  "sparse_vector_index",
  "string_utils",
+ "tag_index",
  "thiserror",
  "trie_rs",
  "vector_score_source",

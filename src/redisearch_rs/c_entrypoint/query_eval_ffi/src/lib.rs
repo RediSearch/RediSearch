@@ -19,9 +19,8 @@ use ffi::{
 use inverted_index::NumericFilter;
 use query_error::{QueryErrorCode, opaque::OpaqueQueryError};
 use query_eval::{
-    Config, DocIdCoverage, IteratorOptimization, NestedLimits, NumericSortBy, OptimizeError,
-    QueryEvalContext, QueryIteratorTree, QueryNodeMut, QueryNodeRef, Strategy,
-    scorers::BuiltInScorer,
+    Config, DocIdCoverage, IteratorOptimization, NumericSortBy, OptimizeError, QueryEvalContext,
+    QueryIteratorTree, QueryNodeMut, QueryNodeRef, Strategy, scorers::BuiltInScorer,
 };
 use rqe_iterators::IteratorsConfig;
 use slots_tracker::SlotRangeArray;
@@ -52,7 +51,7 @@ fn eval_config(iterators: &IteratorsConfig) -> Config {
         min_term_prefix: iterators.min_term_prefix,
         max_prefix_expansions: iterators.max_prefix_expansions as usize,
         min_union_iter_heap: iterators.min_union_iter_heap as usize,
-        nested_limits: NestedLimits::default(),
+        max_compound_branches: Config::default().max_compound_branches,
     }
 }
 
@@ -155,6 +154,24 @@ pub unsafe extern "C" fn QueryIteratorTree_Free(tree: Option<NonNull<QueryIterat
         // exclusively owns (precondition 2).
         drop(unsafe { Box::from_raw(tree.as_ptr()) });
     }
+}
+
+/// Replace `tree`'s iterators with one that matches nothing, via
+/// [`QueryIteratorTree::replace_with_empty`]. The handle stays valid.
+///
+/// # Safety
+///
+/// 1. `tree` must be a tree returned by [`QAST_Iterate`] that has not been
+///    released yet.
+/// 2. `tree` must not be accessed through any other pointer, from this or
+///    another thread, for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn QueryIteratorTree_ReplaceWithEmpty(
+    tree: NonNull<QueryIteratorTree<'static>>,
+) {
+    // SAFETY: `tree` is a live tree (precondition 1), not aliased for the call
+    // (precondition 2).
+    unsafe { &mut *tree.as_ptr() }.replace_with_empty();
 }
 
 /// Profile `tree` in place, via [`QueryIteratorTree::into_profiled`].

@@ -46,11 +46,11 @@ mod index_load;
 mod nodes;
 mod optimizer;
 
-pub use config::{Config, NestedLimits};
+pub use config::Config;
 pub use optimizer::{IteratorOptimization, NumericSortBy, OptimizeError, Strategy};
 
 use nodes::{
-    fuzzy, geo, geometry, ids, missing, nested, not, null, numeric, optional, phrase, prefix,
+    compound, fuzzy, geo, geometry, ids, missing, not, null, numeric, optional, phrase, prefix,
     sparse_vector, tag, token, union, vector, wildcard, wildcard_query,
 };
 
@@ -245,6 +245,14 @@ impl<'index> QueryIteratorTree<'index> {
         self.coverage
     }
 
+    /// Replace the whole tree with an iterator that matches nothing, freeing the built one.
+    ///
+    /// For a request that timed out while building the tree: a tree built in part could answer
+    /// a NOT with documents that do not match, so the request reads none.
+    pub fn replace_with_empty(&mut self) {
+        self.set_root(into_child_iterator(None));
+    }
+
     /// Replace the root iterator with `root`, freeing the previous one.
     fn set_root(&mut self, root: CRQEIterator) {
         self.coverage = DocIdCoverage::of(&root);
@@ -357,7 +365,7 @@ fn eval_node_with_offsets<'index>(
             fuzzy::eval(ctx, &node, tok, max_dist, config, offsets)
         }
         QueryNode::Tag { field_index, .. } => tag::eval(ctx, node, field_index, config),
-        QueryNode::Nested { field_index } => nested::eval(ctx, node, field_index, config),
+        QueryNode::Compound { field_index } => compound::eval(ctx, node, field_index, config),
         QueryNode::SparseVector { field_index, blob } => {
             // The blob borrows the request's PARAMS, not the node, so it is
             // detached from the node borrow before the node is passed on.

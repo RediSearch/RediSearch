@@ -1967,9 +1967,7 @@ bool AREQ_EmptyTreeOnBuildTimeout(AREQ *req, QueryError *status) {
   }
   RS_ASSERT(req->iteratorTree);
   QueryError_ClearError(status);
-  QueryIterator *built = QueryIteratorTree_Root(req->iteratorTree);
-  QueryIteratorTree_SetRoot(req->iteratorTree, NewEmptyIterator());
-  built->Free(built);
+  QueryIteratorTree_ReplaceWithEmpty(req->iteratorTree);
   return true;
 }
 

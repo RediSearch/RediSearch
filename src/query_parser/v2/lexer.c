@@ -1255,7 +1255,7 @@ _eof_trans:
     tok.pos = ts-q->raw;
     tok.len = te - (ts + 1);
     tok.s = ts+1;
-    int modifier = QueryParseCtx_OpensNestedGroup(q, tok.s, tok.len, te, eof) ? NESTED_MODIFIER
+    int modifier = QueryParseCtx_OpensCompoundGroup(q, tok.s, tok.len, te, eof) ? COMPOUND_MODIFIER
                                                                               : MODIFIER;
     RSQuery_Parse_v2(pParser, modifier, tok, q);
     if (!QPCTX_ISOK(q)) {
@@ -1476,7 +1476,7 @@ _eof_trans:
     tok.pos = ts-q->raw;
     tok.len = te - (ts + 1);
     tok.s = ts+1;
-    int modifier = QueryParseCtx_OpensNestedGroup(q, tok.s, tok.len, te, eof) ? NESTED_MODIFIER
+    int modifier = QueryParseCtx_OpensCompoundGroup(q, tok.s, tok.len, te, eof) ? COMPOUND_MODIFIER
                                                                               : MODIFIER;
     RSQuery_Parse_v2(pParser, modifier, tok, q);
     if (!QPCTX_ISOK(q)) {
@@ -1606,7 +1606,7 @@ _eof_trans:
     tok.pos = ts-q->raw;
     tok.len = te - (ts + 1);
     tok.s = ts+1;
-    int modifier = QueryParseCtx_OpensNestedGroup(q, tok.s, tok.len, te, eof) ? NESTED_MODIFIER
+    int modifier = QueryParseCtx_OpensCompoundGroup(q, tok.s, tok.len, te, eof) ? COMPOUND_MODIFIER
                                                                               : MODIFIER;
     RSQuery_Parse_v2(pParser, modifier, tok, q);
     if (!QPCTX_ISOK(q)) {

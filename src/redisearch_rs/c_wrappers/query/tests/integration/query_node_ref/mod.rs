@@ -278,7 +278,7 @@ fn as_enum_all_payload_variants() {
         QueryNodeType::Vector,
         QueryNodeType::WildcardQuery,
         QueryNodeType::Missing,
-        QueryNodeType::Nested,
+        QueryNodeType::Compound,
     ] {
         let mock = MockQueryNode::new(ty);
         let node = unsafe { QueryNodeRef::new(mock.as_non_null()) };
@@ -293,7 +293,7 @@ fn as_enum_all_payload_variants() {
                 | QueryNode::Vector { .. }
                 | QueryNode::WildcardQuery { .. }
                 | QueryNode::Missing { .. }
-                | QueryNode::Nested { .. }
+                | QueryNode::Compound { .. }
         );
         assert!(matches, "unexpected variant for {ty}");
     }

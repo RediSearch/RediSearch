@@ -12,13 +12,14 @@
 use std::ffi::{CStr, CString};
 use std::ptr;
 
-use inverted_index::NumericFilter;
-use nested_index::{
-    Element, FloatCompression, IndexParams, NestedIndex, Tag, TagLevel, TerminalKind, TerminalValue,
+use compound_field_index::{
+    CompoundFieldIndex, Element, FloatCompression, IndexParams, Tag, TagLevel, TerminalKind,
+    TerminalValue,
 };
+use inverted_index::NumericFilter;
 use query::mock::{MockQueryNode, TokenNodeType};
 use query_error::QueryErrorCode;
-use query_eval::{Config, EvalResult, NestedLimits, QueryEvalContext, QueryNodeMut, eval_node};
+use query_eval::{Config, EvalResult, QueryEvalContext, QueryNodeMut, eval_node};
 use query_types::QueryNodeType;
 use rqe_core::{DocId, FieldIndex};
 use rqe_iterators::RQEIterator;
@@ -26,7 +27,7 @@ use rqe_iterators_test_utils::{
     ContractChecker, GlobalGuard, TestContext, assert_current_contract,
 };
 
-/// A sub-field of the fixture's NESTED field.
+/// A sub-field of the fixture's COMPOUND field.
 struct SubField {
     name: &'static CStr,
     numeric: bool,
@@ -55,18 +56,18 @@ enum Value {
     Number(f64),
 }
 
-/// A spec with one NESTED field, `items`, whose index holds `docs`.
-struct NestedFixture {
+/// A spec with one COMPOUND field, `items`, whose index holds `docs`.
+struct CompoundFixture {
     _guard: GlobalGuard,
     /// Declared before the [`TestContext`] it borrows from, so it drops first.
     ctx: QueryEvalContext,
     /// Owns the spec; its teardown frees the field's definition and index, as
-    /// `FieldSpec_Cleanup` does for any NESTED field.
+    /// `FieldSpec_Cleanup` does for any COMPOUND field.
     context: TestContext,
     field_index: FieldIndex,
 }
 
-impl NestedFixture {
+impl CompoundFixture {
     /// `sub_fields` in `INDEX` order: every one but the last routes on a tag level.
     #[expect(
         clippy::multiple_unsafe_ops_per_block,
@@ -84,7 +85,7 @@ impl NestedFixture {
             TerminalKind::Tag
         };
         let levels = routing.iter().map(|_| TagLevel::new()).collect();
-        let mut index = NestedIndex::new(levels, kind).unwrap();
+        let mut index = CompoundFieldIndex::new(levels, kind).unwrap();
         for (doc_id, elements) in docs {
             let keys: Vec<Vec<&[u8]>> = elements
                 .iter()
@@ -110,17 +111,24 @@ impl NestedFixture {
                 })
                 .collect();
             index
-                .index_document(*doc_id, &elements, IndexParams { max_depth_range: 0 })
+                .index_document(
+                    *doc_id,
+                    &elements,
+                    IndexParams {
+                        max_depth_range: 0,
+                        tag_encoding: tag_index::DocIdEncoding::Varint,
+                    },
+                )
                 .unwrap();
         }
 
         // SAFETY: the allocators are installed by the test harness. The definition is
-        // allocated as `FieldSpec_InitNested` allocates it, and its strings as the parser's,
+        // allocated as `FieldSpec_InitCompound` allocates it, and its strings as the parser's,
         // because the spec's teardown frees them with the module allocator.
         unsafe {
             let calloc = redis_module::RedisModule_Calloc.unwrap();
             let strdup = redis_module::RedisModule_Strdup.unwrap();
-            let def = calloc(1, size_of::<ffi::NestedDef>()).cast::<ffi::NestedDef>();
+            let def = calloc(1, size_of::<ffi::CompoundDef>()).cast::<ffi::CompoundDef>();
             assert!(!def.is_null());
             for (i, sub) in sub_fields.iter().enumerate() {
                 let path = CString::new(format!("$.{}", sub.name.to_str().unwrap())).unwrap();
@@ -132,17 +140,15 @@ impl NestedFixture {
                 } else {
                     ffi::FieldType_INDEXFLD_T_TAG
                 };
-                (*def).levels[i] = i as u8;
             }
             (*def).numSubFields = sub_fields.len() as u8;
-            (*def).numLevels = sub_fields.len() as u8;
 
             let fs = &mut *field.as_ptr();
-            fs.set_types(ffi::FieldType_INDEXFLD_T_NESTED);
+            fs.set_types(ffi::FieldType_INDEXFLD_T_COMPOUND);
             // Both members are written: field creation left TAG defaults in the union.
-            fs.__bindgen_anon_1.nestedOpts.def = def;
-            fs.__bindgen_anon_1.nestedOpts.nestedIndex =
-                Box::into_raw(Box::new(index)).cast::<ffi::NestedIndex>();
+            fs.__bindgen_anon_1.compoundOpts.def = def;
+            fs.__bindgen_anon_1.compoundOpts.compoundIndex =
+                Box::into_raw(Box::new(index)).cast::<ffi::CompoundFieldIndex>();
         }
         // SAFETY: `field` was just added to the spec and is not borrowed elsewhere.
         let field_index = unsafe { field.as_ref() }.index;
@@ -313,8 +319,8 @@ impl Query {
 
     /// The group `@items:( <inner> )`, which becomes the root.
     fn group(&mut self, field: FieldIndex, inner: *mut ffi::RSQueryNode) {
-        let mut node = MockQueryNode::new(QueryNodeType::Nested);
-        node.set_nested_field_index(field);
+        let mut node = MockQueryNode::new(QueryNodeType::Compound);
+        node.set_compound_field_index(field);
         node.set_children(&[inner]);
         self.push(node);
     }
@@ -330,7 +336,7 @@ fn paired() -> Vec<(DocId, Vec<Vec<Value>>)> {
 
 #[test]
 fn a_group_matches_the_values_of_one_element() {
-    let mut fixture = NestedFixture::priced(&paired());
+    let mut fixture = CompoundFixture::priced(&paired());
     let field = fixture.field_index;
     let mut q = Query::default();
     let color = q.tag_values(field, 0, &["RED"]);
@@ -343,7 +349,7 @@ fn a_group_matches_the_values_of_one_element() {
 
 #[test]
 fn a_range_on_the_terminal_and_an_or_across_sub_fields() {
-    let mut fixture = NestedFixture::priced(&paired());
+    let mut fixture = CompoundFixture::priced(&paired());
     let field = fixture.field_index;
     let mut q = Query::default();
     let red = q.tag_values(field, 0, &["red"]);
@@ -368,7 +374,7 @@ fn a_tag_terminal_reads_listed_excluded_and_prefixed_values() {
         (1, vec![tags(&["red", "steel"]), tags(&["blue", "wood"])]),
         (2, vec![tags(&["red", "wood"]), tags(&["red", "stone"])]),
     ];
-    let mut fixture = NestedFixture::new(&[COLOR, MATERIAL], &docs);
+    let mut fixture = CompoundFixture::new(&[COLOR, MATERIAL], &docs);
     let field = fixture.field_index;
 
     // No condition on the terminal: every value of the reached terminal.
@@ -401,7 +407,7 @@ fn a_prefix_on_the_terminal_follows_the_prefix_settings() {
         (2, vec![tags(&["red", "stone"])]),
         (3, vec![tags(&["blue", "straw"])]),
     ];
-    let mut fixture = NestedFixture::new(&[COLOR, MATERIAL], &docs);
+    let mut fixture = CompoundFixture::new(&[COLOR, MATERIAL], &docs);
     let field = fixture.field_index;
     let group = |q: &mut Query, prefix: &str| {
         let affix = q.affix(prefix, true, false);
@@ -453,7 +459,7 @@ fn a_multi_word_tag_value_is_one_value() {
         (1, vec![priced("dark red", "m", 1.0)]),
         (2, vec![priced("dark", "m", 1.0)]),
     ];
-    let mut fixture = NestedFixture::priced(&docs);
+    let mut fixture = CompoundFixture::priced(&docs);
     let field = fixture.field_index;
     let mut q = Query::default();
     let dark = q.token("dark");
@@ -466,7 +472,7 @@ fn a_multi_word_tag_value_is_one_value() {
 
 #[test]
 fn a_stopword_only_clause_matches_nothing() {
-    let mut fixture = NestedFixture::priced(&paired());
+    let mut fixture = CompoundFixture::priced(&paired());
     let field = fixture.field_index;
     let mut q = Query::default();
     let null = q.push(MockQueryNode::new(QueryNodeType::Null));
@@ -477,7 +483,7 @@ fn a_stopword_only_clause_matches_nothing() {
 
 #[test]
 fn unsupported_clauses_are_errors() {
-    let mut fixture = NestedFixture::priced(&paired());
+    let mut fixture = CompoundFixture::priced(&paired());
     let field = fixture.field_index;
 
     // A suffix wildcard.
@@ -488,7 +494,7 @@ fn unsupported_clauses_are_errors() {
     let (code, message) = fixture.error(&mut q);
     assert_eq!(code, QueryErrorCode::Syntax);
     assert!(
-        message.contains("supported inside a NESTED group"),
+        message.contains("supported inside a COMPOUND group"),
         "{message}"
     );
     fixture.ctx.status().clear();
@@ -501,47 +507,21 @@ fn unsupported_clauses_are_errors() {
     assert_eq!(code, QueryErrorCode::Syntax);
 }
 
-/// A [`Config`] with `limits` lowered, so a small index reaches them.
-fn limited(limits: impl FnOnce(&mut NestedLimits)) -> Config {
-    let mut config = Config::default();
-    limits(&mut config.nested_limits);
-    config
-}
-
 #[test]
-fn each_group_limit_fails_the_query_and_names_itself() {
-    // Three terminals under size M: red, blue and green; each opens one numeric range.
+fn a_group_reads_every_terminal_it_reaches() {
+    // Three terminals under size M, red, blue and green: an open color level reads them all, with
+    // no cap on terminals or posting lists.
     let docs = vec![
         (1, vec![priced("red", "m", 1.0)]),
         (2, vec![priced("blue", "m", 2.0)]),
         (3, vec![priced("green", "m", 3.0)]),
     ];
-    let mut fixture = NestedFixture::priced(&docs);
+    let mut fixture = CompoundFixture::priced(&docs);
     let field = fixture.field_index;
-    let group = |q: &mut Query| {
-        let m = q.tag_values(field, 1, &["m"]);
-        q.group(field, m);
-    };
-    let cases: [(Config, &str); 2] = [
-        (limited(|l| l.max_terminals = 2), "more than 2 terminals"),
-        (limited(|l| l.max_readers = 2), "more than 2 posting lists"),
-    ];
-    for (config, expected) in cases {
-        let mut q = Query::default();
-        group(&mut q);
-        let (code, message) = fixture.error_with(&mut q, config);
-        assert_eq!(code, QueryErrorCode::Limit, "{expected}");
-        assert!(message.contains(expected), "{message}");
-        fixture.ctx.status().clear();
-    }
-    // At the limits, the group is answered.
     let mut q = Query::default();
-    group(&mut q);
-    let config = limited(|l| {
-        l.max_terminals = 3;
-        l.max_readers = 3;
-    });
-    assert_eq!(fixture.eval_with(&mut q, config), Some(vec![1, 2, 3]));
+    let m = q.tag_values(field, 1, &["m"]);
+    q.group(field, m);
+    assert_eq!(fixture.eval(&mut q), Some(vec![1, 2, 3]));
 }
 
 /// A `CLOCK_MONOTONIC_RAW` deadline one second after boot: in the past for any process that can
@@ -559,7 +539,7 @@ fn a_walk_past_the_deadline_fails_the_query_with_a_timeout() {
     let docs: Vec<_> = (0..500)
         .map(|doc| (doc + 1, vec![priced(&format!("c{doc}"), "m", 1.0)]))
         .collect();
-    let mut fixture = NestedFixture::priced(&docs);
+    let mut fixture = CompoundFixture::priced(&docs);
     let field = fixture.field_index;
     let group = |q: &mut Query| {
         let xl = q.tag_values(field, 1, &["xl"]);
@@ -580,16 +560,23 @@ fn a_walk_past_the_deadline_fails_the_query_with_a_timeout() {
 
 #[test]
 fn too_many_alternatives_fail_the_query() {
-    let mut fixture = NestedFixture::priced(&paired());
+    let mut fixture = CompoundFixture::priced(&paired());
     let field = fixture.field_index;
     let mut q = Query::default();
     let red = q.tag_values(field, 0, &["red"]);
     let m = q.tag_values(field, 1, &["m"]);
     let or = q.combine(QueryNodeType::Union, &[red, m]);
     q.group(field, or);
-    let (code, message) = fixture.error_with(&mut q, limited(|l| l.max_branches = 1));
+    let config = Config {
+        max_compound_branches: 1,
+        ..Config::default()
+    };
+    let (code, message) = fixture.error_with(&mut q, config);
     assert_eq!(code, QueryErrorCode::Limit);
-    assert!(message.contains("more than 1 alternatives"), "{message}");
+    assert!(
+        message.ends_with("COMPOUND group: the group expands to more than 1 alternatives"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -598,7 +585,7 @@ fn too_many_alternatives_fail_the_query() {
     reason = "one SAFETY argument covers taking the index out of the field"
 )]
 fn a_field_without_an_index_matches_nothing() {
-    let mut fixture = NestedFixture::priced(&paired());
+    let mut fixture = CompoundFixture::priced(&paired());
     let field = fixture.field_index;
     // SAFETY: the field belongs to the fixture's spec, and nothing reads it concurrently. The
     // index is freed here, so the spec's teardown, which frees a null index as a no-op, does
@@ -611,9 +598,9 @@ fn a_field_without_an_index_matches_nothing() {
             .as_ref()
             .expect("the fixture has a spec");
         let fs = &mut *spec.fields.add(field as usize);
-        let index = fs.__bindgen_anon_1.nestedOpts.nestedIndex;
-        drop(Box::from_raw(index.cast::<NestedIndex>()));
-        fs.__bindgen_anon_1.nestedOpts.nestedIndex = ptr::null_mut();
+        let index = fs.__bindgen_anon_1.compoundOpts.compoundIndex;
+        drop(Box::from_raw(index.cast::<CompoundFieldIndex>()));
+        fs.__bindgen_anon_1.compoundOpts.compoundIndex = ptr::null_mut();
     }
     let mut q = Query::default();
     let red = q.tag_values(field, 0, &["red"]);
@@ -628,7 +615,7 @@ fn an_excluded_infinite_end_leaves_out_infinite_values() {
         (2, vec![priced("red", "m", 5.0)]),
         (3, vec![priced("red", "m", f64::NEG_INFINITY)]),
     ];
-    let mut fixture = NestedFixture::priced(&docs);
+    let mut fixture = CompoundFixture::priced(&docs);
     let field = fixture.field_index;
     let cases = [
         ((0.0, true), (f64::INFINITY, false), vec![2]),

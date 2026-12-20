@@ -9,8 +9,12 @@
 
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 
-use nested_index::query::{Branch, Clause, Expr, PlanError, Predicate, TerminalFilter, plan};
-use nested_index::{Constraint, FloatCompression, NestedIndex, TagLevel, TagSet, TerminalKind};
+use compound_field_index::query::{
+    Branch, Clause, Expr, PlanError, Predicate, TerminalFilter, plan,
+};
+use compound_field_index::{
+    CompoundFieldIndex, Constraint, FloatCompression, TagLevel, TagSet, TerminalKind,
+};
 use proptest::prelude::*;
 
 use crate::util::{materials, priced};
@@ -62,7 +66,7 @@ const ANY_PRICE: TerminalFilter<'static> = TerminalFilter::Numeric {
 };
 
 fn plan_priced<'a>(expr: &Expr<'a>) -> Vec<Branch<'a>> {
-    plan(&priced(None), expr, 16).unwrap()
+    plan(&priced(), expr, 16).unwrap()
 }
 
 #[test]
@@ -223,7 +227,7 @@ fn a_tag_terminal_gets_the_tag_condition() {
 
 #[test]
 fn invalid_groups_are_rejected() {
-    let index = priced(None);
+    let index = priced();
     let cases = [
         (tags(3, &["x"]), PlanError::NoSuchLevel { level: 3 }),
         (
@@ -282,10 +286,7 @@ fn the_order_of_clauses_does_not_change_the_plan() {
         Expr::And([contradiction().to_vec(), vec![not(prefix(COLOR, "re"))]].concat()),
         Expr::And([vec![not(prefix(COLOR, "re"))], contradiction().to_vec()].concat()),
     ] {
-        assert_eq!(
-            plan(&priced(None), &expr, 16),
-            Err(PlanError::NegatedPrefix)
-        );
+        assert_eq!(plan(&priced(), &expr, 16), Err(PlanError::NegatedPrefix));
     }
 }
 
@@ -300,9 +301,9 @@ fn too_many_alternatives_are_rejected() {
     };
     // 3 × 3 = 9 alternatives.
     let expr = Expr::And(vec![three(), three()]);
-    assert!(plan(&priced(None), &expr, 9).is_ok());
+    assert!(plan(&priced(), &expr, 9).is_ok());
     assert_eq!(
-        plan(&priced(None), &expr, 8),
+        plan(&priced(), &expr, 8),
         Err(PlanError::TooManyBranches { max: 8 })
     );
 }
@@ -457,7 +458,7 @@ proptest! {
         expr in expr(),
         elements in prop::collection::vec(element(), 1..8),
     ) {
-        let branches = match plan(&priced(None), &expr, usize::MAX) {
+        let branches = match plan(&priced(), &expr, usize::MAX) {
             Ok(branches) => branches,
             // A prefix under a negation is not plannable; nothing to compare.
             Err(PlanError::NegatedPrefix) => return Ok(()),
@@ -476,7 +477,7 @@ proptest! {
 #[test]
 fn an_unconstrained_group_is_one_open_branch() {
     // `@items:( )` cannot be written, but an empty AND is every element.
-    let index = NestedIndex::new(
+    let index = CompoundFieldIndex::new(
         vec![TagLevel::new()],
         TerminalKind::Numeric(FloatCompression::Off),
     )
