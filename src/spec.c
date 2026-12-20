@@ -890,16 +890,18 @@ static int parseVectorField_hnsw(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Q
 
   const bool isTq = VecSim_IsTurboQuant(hnswParams->quantType);
   if (isTq) {
-    if (hnswParams->type != VecSimType_FLOAT32 && hnswParams->type != VecSimType_FLOAT64) {
+    // The disk TurboQuant path has no FLOAT64 codec yet.
+    if (isSpecOnDiskForValidation(sp)) {
+      if (hnswParams->type != VecSimType_FLOAT32) {
+        QueryError_SetError(
+            status, QUERY_ERROR_CODE_INVAL,
+            "COMPRESSION TQ2 and TQ3 on disk are only supported for FLOAT32 vectors");
+        return 0;
+      }
+    } else if (hnswParams->type != VecSimType_FLOAT32 && hnswParams->type != VecSimType_FLOAT64) {
       QueryError_SetError(
           status, QUERY_ERROR_CODE_INVAL,
           "COMPRESSION TQ2 and TQ3 are only supported for FLOAT32 and FLOAT64 vectors");
-      return 0;
-    }
-    // The disk TurboQuant path has no FLOAT64 codec yet.
-    if (hnswParams->type == VecSimType_FLOAT64 && isSpecOnDiskForValidation(sp)) {
-      QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
-                          "COMPRESSION TQ2 and TQ3 on disk are only supported for FLOAT32 vectors");
       return 0;
     }
     if (hnswParams->metric == VecSimMetric_L2) {
