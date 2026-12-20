@@ -77,7 +77,7 @@ typedef struct TimeoutCtx {
 typedef int(*TimeoutCb)(TimeoutCtx *);
 
 static inline int TimedOut(const struct timespec *timeout) {
-  static struct timespec now;
+  struct timespec now;
   clock_gettime(CLOCK_MONOTONIC_RAW, &now);
   if (__builtin_expect(rs_timer_ge(&now, timeout), 0)) {
     return TIMED_OUT;
