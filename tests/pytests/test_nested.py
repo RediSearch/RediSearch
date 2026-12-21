@@ -1400,12 +1400,23 @@ def testBadBracketShorthandsAreRejected(env):
     for index, query, message in [
             ('idx', '@items[red]:[0 30]', 'one value per routing level'),
             ('idx', '@items[red][M][S]:[0 30]', 'one value per routing level'),
+            ('idx', '@items[a][b][c][d]:[0 30]', 'at most 3 values'),
             ('idx', '@name[red]:[0 30]', 'needs a NESTED field'),
             ('tags', '@items[red]:[0 30]', 'last sub-field is NUMERIC'),
             ('idx', '@items:( @color[red]:[0 30] )', 'inside a NESTED group'),
             ('idx', '@items[red blue][M]:[0 30]', 'Syntax error'),
             ('idx', '@items[][M]:[0 30]', 'Syntax error')]:
         env.expect('FT.SEARCH', index, query, 'DIALECT', 2).error().contains(message)
+
+@skip(no_json=True)
+def testTooManyBracketsAreRejectedWithoutTheSchema(env):
+    """A query mentioning KNN is parsed on the coordinator without the schema. The bracket count
+    is bounded there too, past the 255 a sub-field index holds."""
+    create(env).ok()
+    for count in [4, 256, 300]:
+        query = '@items' + '[KNN]' * count + ':[0 30]'
+        env.expect('FT.SEARCH', 'idx', query, 'DIALECT', 2).error().contains('at most 3 values')
+        env.expect('FT.AGGREGATE', 'idx', query, 'DIALECT', 2).error().contains('at most 3 values')
 
 @skip(no_json=True, cluster=True)
 @with_unstable_features
