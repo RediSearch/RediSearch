@@ -392,23 +392,13 @@ static int cmp_scored_results(const void *p1, const void *p2, const void *udata)
   return cmpStrings(s1->result->id, s1->result->idLen, s2->result->id, s2->result->idLen);
 }
 
-static double parseNumeric(const char *str, const char *sortKey) {
+static double parseNumeric(const char *str) {
   RS_ASSERT(str[0] == '#');
   char *eptr;
   double d = fast_float_strtod(str + 1, &eptr);
-  RS_ASSERT(eptr != sortKey + 1 && *eptr == 0);
+  RS_ASSERT(eptr != str + 1 && *eptr == 0);
   return d;
 }
-
-#define GET_NUMERIC_SCORE(d, searchResult_var, score_exp) \
-  do {                                                    \
-    if (res->sortKeyNum != HUGE_VAL) {                    \
-      d = searchResult_var->sortKeyNum;                   \
-    } else {                                              \
-      const char *score = (score_exp);                    \
-      d = parseNumeric(score, res->sortKey);              \
-    }                                                     \
-  } while (0);
 
 static void ProcessKNNSearchResult(searchResult *res, searchReducerCtx *rCtx, double score,
                                    knnContext *knnCtx) {
@@ -508,8 +498,7 @@ static void ProcessKNNSearchReply(MRReply *arr, searchReducerCtx *rCtx) {
                         "missing knn required_field when parsing redisearch results");
         goto error;
       }
-      double d;
-      GET_NUMERIC_SCORE(d, res, MRReply_String(score_value, NULL));
+      double d = parseNumeric(MRReply_String(score_value, NULL));
       ProcessKNNSearchResult(res, rCtx, d, &reduceSpecialCaseCtxKnn->knn);
     }
     processResultFormat(&req->format, arr);
@@ -540,8 +529,7 @@ static void ProcessKNNSearchReply(MRReply *arr, searchReducerCtx *rCtx) {
         goto error;
       }
 
-      double d;
-      GET_NUMERIC_SCORE(d, res, MRReply_String(MRReply_ArrayElement(arr, j + scoreOffset), NULL));
+      double d = parseNumeric(MRReply_String(MRReply_ArrayElement(arr, j + scoreOffset), NULL));
       ProcessKNNSearchResult(res, rCtx, d, &reduceSpecialCaseCtxKnn->knn);
     }
   }
