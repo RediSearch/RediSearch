@@ -490,6 +490,37 @@ TYPED_TEST(IndexAllocatorTest, testIncomingEdgesSet) {
     VecSimIndex_Free(hnswIndex);
 }
 
+TYPED_TEST(IndexAllocatorTest, testBFUpdatedIdsMapAllocation) {
+    const size_t dim = 4;
+    const labelType label_offset = 10;
+    const idType deleted_id = 0;
+    const idType last_id = 2;
+    const labelType deleted_label = deleted_id + label_offset;
+    const labelType last_label = last_id + label_offset;
+    for (bool multi : {false, true}) {
+        SCOPED_TRACE(multi ? "multi" : "single");
+        const BFParams params = {.type = TypeParam::get_index_type(),
+                                 .dim = dim,
+                                 .metric = VecSimMetric_L2,
+                                 .multi = multi};
+        auto *bf_index = dynamic_cast<BruteForceIndex<TEST_DATA_T, TEST_DIST_T> *>(
+            BruteForceFactory::NewIndex(&params));
+        for (labelType label = deleted_label; label <= last_label; label++) {
+            GenerateAndAddVector<TEST_DATA_T>(bf_index, dim, label, label);
+        }
+        size_t memory_with_map = 0;
+        {
+            const auto updated_ids = bf_index->deleteVectorAndGetUpdatedIds(deleted_label);
+            ASSERT_EQ(updated_ids.size(), 1);
+            ASSERT_EQ(updated_ids.at(deleted_id).first, last_id);
+            ASSERT_EQ(updated_ids.at(deleted_id).second, last_label);
+            memory_with_map = VecSimIndex_StatsInfo(bf_index).memory;
+        }
+        ASSERT_GT(memory_with_map, VecSimIndex_StatsInfo(bf_index).memory);
+        VecSimIndex_Free(bf_index);
+    }
+}
+
 TYPED_TEST(IndexAllocatorTest, test_hnsw_reclaim_memory) {
     size_t d = 128;
 
