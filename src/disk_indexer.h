@@ -27,7 +27,8 @@ extern "C" {
  * Disk-mode doc-id assignment for a single document, called from `assignDocId`.
  *
  * Opens a fresh per-document write batch, stages the doc-table write onto it,
- * and assigns the new doc-id synchronously. The matching in-memory updates
+ * and assigns the new doc-id synchronously. A rejected resident metadata write
+ * sets ACTX_F_ERRORED for the commit fence. The matching in-memory updates
  * (`DocIdMeta_Set`, scoring stats, GC notification) are deferred to the apply
  * step in `DiskIndexer_IndexDocument`, which runs once the batch has committed.
  */

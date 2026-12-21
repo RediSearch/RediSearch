@@ -209,7 +209,15 @@ typedef uint16_t FieldSpecDedupeArray[SPEC_MAX_FIELDS];
 #define INDEX_DEFAULT_FLAGS \
   Index_StoreFreqs | Index_StoreTermOffsets | Index_StoreFieldFlags | Index_StoreByteOffsets
 
-#define INDEX_CURRENT_VERSION 33
+#define INDEX_CURRENT_VERSION 34
+#define INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION 34
+
+static inline IndexFlags IndexSpec_NormalizeDocTableMode(IndexFlags flags, int version) {
+  return version < INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION
+      ? (IndexFlags)(flags & ~Index_DiskDocTableRamSlim)
+      : flags;
+}
+
 #define INDEX_VECTOR_ALPHA_VERSION 33
 #define INDEX_SPARSE_VECTOR_VERSION 32
 #define INDEX_SST_TAG_VALUES_VERSION 31
@@ -579,8 +587,7 @@ bool IsReplayedCommand(RedisModuleCtx *ctx);
  * If an error occurred - we set an error string in err and return NULL.
  */
 IndexSpec *IndexSpec_CreateNew(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
-                               QueryError *status);
-
+                               bool *defaultedToRamSlim, QueryError *status);
 
 /**
  * Convert an IndexSpec to its RDB serialized form, by calling the `IndexSpecType` rdb_save function.
@@ -620,6 +627,7 @@ typedef struct {
   SchemaRuleArgs rule;
   ArgsCursor prefixes;
   ArgsCursor stopwords;
+  bool hasDocTable;
   bool unsupportedOption;  // The stopping token is a known option unsupported by Flex.
 } IndexSpecOptions;
 

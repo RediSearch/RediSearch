@@ -34,8 +34,15 @@ extern dict *specIdDict_g;  // Maps specId (uint64_t) -> RefManager* (same as sp
 // callers should use it rather than IndexSpec_CreateNew directly so the initial
 // scan is not silently skipped.
 // Returns the new spec, or NULL on error (with `status` set).
-IndexSpec *Indexes_CreateNewSpec(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
-                             QueryError *status);
+// On success, defaultedToRamSlim indicates whether replication must make the default explicit.
+IndexSpec *Indexes_CreateNewSpecEx(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
+                                   bool *defaultedToRamSlim, QueryError *status);
+
+static inline IndexSpec *Indexes_CreateNewSpec(RedisModuleCtx *ctx, RedisModuleString **argv,
+                                               int argc, QueryError *status) {
+  bool defaultedToRamSlim;
+  return Indexes_CreateNewSpecEx(ctx, argv, argc, &defaultedToRamSlim, status);
+}
 
 /**
  * Add an already-built spec to the global registry directly. For testing only.

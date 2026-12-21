@@ -14,12 +14,14 @@
 #include "query_eval_ffi.h"
 
 extern "C" {
+#include "commands.h"
 #include "info/info_command.h"
 #include "rules.h"
 #include "search_disk.h"
 #include "search_disk_api.h"
 #include "tag_index.h"
 #include "triemap_ffi.h"
+int CreateIndexCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 int RegisterDebugCommands(RedisModuleCommand *debugCommand);
 int TagValsCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 extern RedisSearchDiskAPI *disk;
@@ -255,6 +257,70 @@ TEST_F(DiskSchemaOpenTest, CreateForwardsIndexFlags) {
   EXPECT_EQ(flagsAtOpen, std::vector<IndexFlags>{sp->flags});
   EXPECT_FALSE(sp->flags & (Index_StoreTermOffsets | Index_StoreByteOffsets));
   EXPECT_FALSE(sp->flags & Index_StoreFieldFlags);
+}
+
+TEST_F(DiskSchemaOpenTest, OnlyCompatibleFlexDefaultsToRamSlim) {
+  QueryError err = QueryError_Default();
+  Restore support{api.docTable.supportedModes};
+  ASSERT_NE(create("unsupported", {"title", "TEXT"}, &err), nullptr);
+  EXPECT_FALSE(flagsAtOpen.back() & Index_DiskDocTableRamSlim);
+  ASSERT_EQ(create("unsupported_slim", {"title", "TEXT"}, &err, {"DOCTABLE", "RAM_SLIM"}), nullptr);
+  ASSERT_TRUE(QueryError_HasError(&err));
+  EXPECT_NE(strstr(QueryError_GetUserError(&err), "compatible Flex backend"), nullptr);
+  QueryError_ClearError(&err);
+
+  api.docTable.supportedModes = Index_DiskDocTableRamSlim;
+  ASSERT_NE(create("default_slim", {"title", "TEXT"}, &err), nullptr);
+  EXPECT_TRUE(flagsAtOpen.back() & Index_DiskDocTableRamSlim);
+  ASSERT_NE(create("explicit_disk", {"title", "TEXT"}, &err, {"DOCTABLE", "DISK"}), nullptr);
+  EXPECT_FALSE(flagsAtOpen.back() & Index_DiskDocTableRamSlim);
+}
+
+TEST_F(DiskSchemaOpenTest, ReplicationMakesOnlyImplicitRamSlimExplicit) {
+  Restore support{api.docTable.supportedModes};
+  api.docTable.supportedModes = Index_DiskDocTableRamSlim;
+  auto &commands = RMCK_GetPropagatedCommands(RSDummyContext);
+  Restore restoreCommands{commands};
+  commands.clear();
+  for (const auto *mode : {"", "DISK", "ram_slim"}) {
+    SCOPED_TRACE(mode);
+    const char *name = *mode ? mode : "implicit";
+    std::vector<const char *> argv{"FT.CREATE", name, "SKIPINITIALSCAN"};
+    if (*mode) argv.insert(argv.end(), {"DOCTABLE", mode});
+    argv.insert(argv.end(), {"PREFIX", "1", "DOCTABLE", "SCHEMA", "DOCTABLE", "TEXT"});
+    RMCK::ArgvList args(RSDummyContext, argv.data(), argv.size());
+    ASSERT_EQ(CreateIndexCommand(RSDummyContext, args, args.size()), REDISMODULE_OK);
+    auto ref = Indexes_LoadIndexSpecUnsafe(name);
+    ASSERT_NE(StrongRef_Get(ref), nullptr) << RMCK_GetLastError(RSDummyContext);
+    created.push_back(ref);
+    std::vector<std::string> expected(argv.begin(), argv.end());
+    expected[0] = CMD_FOR_COORDINATOR(RS_CREATE_IF_NX_CMD);
+    if (!*mode) expected.insert(expected.begin() + 2, {"DOCTABLE", "RAM_SLIM"});
+    ASSERT_EQ(commands.size(), 1u);
+    EXPECT_EQ(commands.front(), expected);
+    commands.clear();
+  }
+}
+
+TEST_F(DiskSchemaOpenTest, LegacyReplayKeepsDiskWhileExplicitRamSlimSurvives) {
+  Restore support{api.docTable.supportedModes};
+  Restore flags{RedisModule_GetContextFlags};
+  Restore clientId{RedisModule_GetClientId};
+  api.docTable.supportedModes = Index_DiskDocTableRamSlim;
+  RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
+  QueryError err = QueryError_Default();
+  ASSERT_NE(create("replicated_disk", {"title", "TEXT"}, &err), nullptr);
+  EXPECT_FALSE(flagsAtOpen.back() & Index_DiskDocTableRamSlim);
+  ASSERT_NE(create("replicated_slim", {"title", "TEXT"}, &err, {"DOCTABLE", "RAM_SLIM"}), nullptr);
+  EXPECT_TRUE(flagsAtOpen.back() & Index_DiskDocTableRamSlim);
+
+  RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_AOF; };
+  RedisModule_GetClientId = [](RedisModuleCtx *) -> unsigned long long { return UINT64_MAX; };
+  ASSERT_NE(create("aof_disk", {"title", "TEXT"}, &err), nullptr);
+  EXPECT_FALSE(flagsAtOpen.back() & Index_DiskDocTableRamSlim);
+  RedisModule_GetClientId = [](RedisModuleCtx *) { return 1ULL; };
+  ASSERT_NE(create("aof_client", {"title", "TEXT"}, &err), nullptr);
+  EXPECT_TRUE(flagsAtOpen.back() & Index_DiskDocTableRamSlim);
 }
 
 // `SCORE_SKIPPING YES` sets the index's score-skipping flag; `NO` or omitting it leaves it off.
@@ -549,6 +615,13 @@ TEST_F(DiskSchemaOpenLoadTest, RdbLoadFailsWhenOpeningFieldsFails) {
 
   EXPECT_EQ(openCalls.size(), 1u);
   EXPECT_EQ(closeOnMainThreadCalls, 0);
+}
+
+TEST_F(DiskSchemaOpenLoadTest, SavedDiskModeOverridesNewDefault) {
+  Restore support{api.docTable.supportedModes};
+  api.docTable.supportedModes = Index_DiskDocTableRamSlim;
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad("disk_mode", {"title", "TEXT"}, {"DOCTABLE", "DISK"}));
+  EXPECT_FALSE(loaded->flags & Index_DiskDocTableRamSlim);
 }
 
 TEST_F(DiskSchemaOpenLoadTest, RdbLoadForwardsIndexFlags) {
