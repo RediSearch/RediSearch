@@ -7,9 +7,8 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-use compound_field_index::{
-    CompoundFieldIndex, Element, FloatCompression, IndexParams, TagLevel, TerminalKind,
-    TerminalValue,
+use nested_index::{
+    Element, FloatCompression, IndexParams, NestedIndex, TagLevel, TerminalKind, TerminalValue,
 };
 use tag_index::{DocIdEncoding, Tag};
 
@@ -27,8 +26,8 @@ pub fn tag_value(value: &str) -> TerminalValue<'_> {
 }
 
 /// Two tag levels, `color` then `size`, over a numeric `price` terminal.
-pub fn priced() -> CompoundFieldIndex {
-    CompoundFieldIndex::new(
+pub fn priced() -> NestedIndex {
+    NestedIndex::new(
         vec![TagLevel::new(), TagLevel::new()],
         TerminalKind::Numeric(FloatCompression::Off),
     )
@@ -36,8 +35,8 @@ pub fn priced() -> CompoundFieldIndex {
 }
 
 /// A `color` tag level over a tag `material` terminal.
-pub fn materials() -> CompoundFieldIndex {
-    CompoundFieldIndex::new(vec![TagLevel::new()], TerminalKind::Tag).unwrap()
+pub fn materials() -> NestedIndex {
+    NestedIndex::new(vec![TagLevel::new()], TerminalKind::Tag).unwrap()
 }
 
 /// An element `(color, size) → price` of a [`priced`] index.

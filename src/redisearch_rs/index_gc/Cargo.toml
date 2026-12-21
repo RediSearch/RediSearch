@@ -33,7 +33,7 @@ global_config.workspace = true
 index_result.workspace = true
 inverted_index.workspace = true
 lending-iterator.workspace = true
-compound_field_index.workspace = true
+nested_index.workspace = true
 libc.workspace = true
 nix.workspace = true
 numeric_range_tree.workspace = true
@@ -72,4 +72,4 @@ index_gc = { path = ".", features = ["unittest"] }
 redisearch_rs = { path = "../c_entrypoint/redisearch_rs", features = ["mock_allocator"] }
 redis_mock.workspace = true
 # `unittest` lets a test write to a terminal behind the index's back, as a racing writer.
-compound_field_index = { workspace = true, features = ["unittest"] }
+nested_index = { workspace = true, features = ["unittest"] }

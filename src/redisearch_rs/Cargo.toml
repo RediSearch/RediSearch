@@ -7,7 +7,7 @@ members = [
     "c_wrappers/*",
     "cndict_loader",
     "cndict_loader_bencher",
-    "compound_field_index",
+    "nested_index",
     "compound_index",
     "deleted_docs",
     "document",
@@ -149,7 +149,7 @@ byte_offsets = { path = "./byte_offsets" }
 c_ffi_utils = { path = "./c_entrypoint/c_ffi_utils" }
 c_trie = { path = "./c_wrappers/c_trie" }
 cndict_loader = { path = "./cndict_loader" }
-compound_field_index = { path = "./compound_field_index" }
+nested_index = { path = "./nested_index" }
 compound_index = { path = "./compound_index" }
 document = { path = "./document" }
 dict = { path = "./c_wrappers/dict" }

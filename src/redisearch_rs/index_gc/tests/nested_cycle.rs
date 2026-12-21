@@ -7,17 +7,13 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-//! Collecting a COMPOUND field through a spec: a whole thread-GC cycle, and the fork parent's
+//! Collecting a NESTED field through a spec: a whole thread-GC cycle, and the fork parent's
 //! handling of a field's stream.
 
 #![cfg(not(miri))] // The fixture calls C trie and dict functions.
 
 use std::{ffi::CString, io::Cursor, mem, ptr};
 
-use compound_field_index::{
-    CompoundFieldIndex, Element, FloatCompression, IndexParams, TagLevel, TerminalKind,
-    TerminalValue,
-};
 use deleted_docs::DeletedDocs;
 use dict::{KeysDictType, MissingFieldDictType, OwnedDict};
 use ffi::IndexFlags_Index_DocIdsOnly;
@@ -25,15 +21,18 @@ use field_spec::{FieldSpecBuilder, FieldSpecType};
 use index_gc::{
     GcApplyStats, GcError, HandleOutcome,
     fork::wire::serialize,
-    scanners::compound::{
-        CompoundField, CompoundTerminalDelta, TerminalWork, apply_compound_terminal_with,
-        handle_compound_with, scan_terminal,
+    scanners::nested::{
+        NestedField, NestedTerminalDelta, TerminalWork, apply_nested_terminal_with,
+        handle_nested_with, scan_terminal,
     },
     spec_access::SpecWriteAccess,
     stats::GcStatsSink,
     thread::{SpecLockAccess, run_cycle},
 };
 use index_spec::{IndexSpecReadGuard, IndexSpecWriteGuard};
+use nested_index::{
+    Element, FloatCompression, IndexParams, NestedIndex, TagLevel, TerminalKind, TerminalValue,
+};
 use serde_bytes::ByteBuf;
 
 extern crate redisearch_rs;
@@ -45,8 +44,8 @@ const PARAMS: IndexParams = IndexParams {
 };
 
 /// `color` and `size` tag levels over numeric terminals.
-fn priced() -> CompoundFieldIndex {
-    CompoundFieldIndex::new(
+fn priced() -> NestedIndex {
+    NestedIndex::new(
         vec![TagLevel::new(), TagLevel::new()],
         TerminalKind::Numeric(FloatCompression::Off),
     )
@@ -54,7 +53,7 @@ fn priced() -> CompoundFieldIndex {
 }
 
 /// Index `doc_id` as one element `(color, size) → value`.
-fn put(index: &mut CompoundFieldIndex, doc_id: u64, color: &str, size: &str, value: f64) {
+fn put(index: &mut NestedIndex, doc_id: u64, color: &str, size: &str, value: f64) {
     let path = [color.as_bytes(), size.as_bytes()];
     let element = Element {
         path: &path,
@@ -72,12 +71,12 @@ fn wire(path: &[Vec<u8>]) -> Vec<ByteBuf> {
     path.iter().cloned().map(ByteBuf::from).collect()
 }
 
-type Writer = Box<dyn FnOnce(&mut CompoundFieldIndex)>;
+type Writer = Box<dyn FnOnce(&mut NestedIndex)>;
 
-/// A spec with one COMPOUND field, whose deleted set lists the documents to collect. Locks are
+/// A spec with one NESTED field, whose deleted set lists the documents to collect. Locks are
 /// simulated: the fixture has exclusive access, and can run a writer just before the first
 /// write lock that follows a scan, as a concurrent writer would.
-struct CompoundSpec {
+struct NestedSpec {
     spec: ffi::IndexSpec,
     _keys_dict: OwnedDict<KeysDictType>,
     _missing_dict: OwnedDict<MissingFieldDictType>,
@@ -93,16 +92,16 @@ struct CompoundSpec {
     before_read: Option<(usize, Writer)>,
 }
 
-impl CompoundSpec {
-    fn create(index: CompoundFieldIndex, deleted: impl IntoIterator<Item = u64>) -> Self {
+impl NestedSpec {
+    fn create(index: NestedIndex, deleted: impl IntoIterator<Item = u64>) -> Self {
         let keys_dict = OwnedDict::<KeysDictType>::create();
         let missing_dict = OwnedDict::<MissingFieldDictType>::create();
         let mut fs = FieldSpecBuilder::new(c"items")
-            .with_types(FieldSpecType::Compound.into())
+            .with_types(FieldSpecType::Nested.into())
             .finish();
         // Only the index is read by the GC; the definition stays null.
-        fs.__bindgen_anon_1.compoundOpts.def = ptr::null_mut();
-        fs.__bindgen_anon_1.compoundOpts.compoundIndex = Box::into_raw(Box::new(index)).cast();
+        fs.__bindgen_anon_1.nestedOpts.def = ptr::null_mut();
+        fs.__bindgen_anon_1.nestedOpts.nestedIndex = Box::into_raw(Box::new(index)).cast();
         let mut field_specs = vec![fs];
 
         // SAFETY: a zeroed IndexSpec is valid for the fields set below; the scanners use no
@@ -141,14 +140,14 @@ impl CompoundSpec {
         clippy::multiple_unsafe_ops_per_block,
         reason = "one SAFETY argument covers reading the union member and the pointer"
     )]
-    fn index(&mut self) -> &mut CompoundFieldIndex {
+    fn index(&mut self) -> &mut NestedIndex {
         // SAFETY: `create` installed the field's index, which the fixture owns until `Drop`.
         unsafe {
             self.field_specs[0]
                 .__bindgen_anon_1
-                .compoundOpts
-                .compoundIndex
-                .cast::<CompoundFieldIndex>()
+                .nestedOpts
+                .nestedIndex
+                .cast::<NestedIndex>()
                 .as_mut()
         }
         .expect("`create` installed an index")
@@ -161,7 +160,7 @@ impl CompoundSpec {
     }
 }
 
-impl SpecWriteAccess for CompoundSpec {
+impl SpecWriteAccess for NestedSpec {
     fn with_write<T>(
         &mut self,
         apply: impl FnOnce(&mut IndexSpecWriteGuard<'_>) -> Result<T, GcError>,
@@ -179,7 +178,7 @@ impl SpecWriteAccess for CompoundSpec {
     }
 }
 
-impl SpecLockAccess for CompoundSpec {
+impl SpecLockAccess for NestedSpec {
     fn with_read<T>(
         &mut self,
         scan: impl FnOnce(&IndexSpecReadGuard<'_>) -> T,
@@ -200,7 +199,7 @@ impl SpecLockAccess for CompoundSpec {
     }
 }
 
-impl Drop for CompoundSpec {
+impl Drop for NestedSpec {
     #[expect(
         clippy::multiple_unsafe_ops_per_block,
         reason = "one SAFETY argument covers freeing everything `create` allocated"
@@ -243,7 +242,7 @@ fn a_thread_cycle_collects_terminals_and_drops_the_emptied_ones() {
         .unwrap()
         .alive()
         .clone();
-    let mut spec = CompoundSpec::create(index, [2, 3]);
+    let mut spec = NestedSpec::create(index, [2, 3]);
     let mut recorder = Recorder::default();
 
     let report = run_cycle(&mut spec, &mut recorder, true).unwrap();
@@ -280,10 +279,10 @@ fn a_leaf_split_between_scan_and_apply_keeps_every_deleted_id() {
     for doc_id in 1..=at_edge {
         put(&mut index, doc_id, "red", "m", doc_id as f64);
     }
-    let mut spec = CompoundSpec::create(index, 1..=at_edge);
+    let mut spec = NestedSpec::create(index, 1..=at_edge);
     let next_doc = at_edge + 1;
     // A writer splits the leaf after the scan, so the scanned node is gone at apply.
-    spec.before_write = Some(Box::new(move |index: &mut CompoundFieldIndex| {
+    spec.before_write = Some(Box::new(move |index: &mut NestedIndex| {
         let tree = index
             .terminal_at_mut(&path("red", "m"))
             .unwrap()
@@ -318,19 +317,19 @@ fn the_fork_parent_skips_a_stale_delta_and_reads_the_rest_of_the_stream() {
     let mut deltas = Vec::new();
     index.routing().for_each_terminal(|path, terminal| {
         if let Some(work) = scan_terminal(terminal, live).work {
-            deltas.push(CompoundTerminalDelta {
+            deltas.push(NestedTerminalDelta {
                 path: wire(path),
                 work,
             });
         }
     });
     let blue = deltas.pop().expect("blue holds the gone document");
-    let mut spec = CompoundSpec::create(index, []);
+    let mut spec = NestedSpec::create(index, []);
 
     // A delta for a path no terminal is at, then the real one.
     let stale = wire(&path("green", "m"));
     let mut wire = Vec::new();
-    serialize(&mut wire, Some(CompoundField { field_index: 0 })).unwrap();
+    serialize(&mut wire, Some(NestedField { field_index: 0 })).unwrap();
     let stale_work = {
         let mut index = priced();
         put(&mut index, 1, "green", "m", 1.0);
@@ -338,19 +337,19 @@ fn the_fork_parent_skips_a_stale_delta_and_reads_the_rest_of_the_stream() {
     };
     serialize(
         &mut wire,
-        Some(CompoundTerminalDelta {
+        Some(NestedTerminalDelta {
             path: stale,
             work: stale_work,
         }),
     )
     .unwrap();
     serialize(&mut wire, Some(blue)).unwrap();
-    serialize(&mut wire, None::<CompoundTerminalDelta>).unwrap();
-    serialize(&mut wire, None::<CompoundField>).unwrap();
+    serialize(&mut wire, None::<NestedTerminalDelta>).unwrap();
+    serialize(&mut wire, None::<NestedField>).unwrap();
 
     let mut reader = Cursor::new(wire);
     let mut stats = GcApplyStats::default();
-    let outcome = handle_compound_with(&mut reader, &mut spec, &mut stats, true).unwrap();
+    let outcome = handle_nested_with(&mut reader, &mut spec, &mut stats, true).unwrap();
     assert_eq!(outcome, HandleOutcome::Collected);
     assert_eq!(stats.records_removed, 1);
     assert_eq!(
@@ -358,12 +357,12 @@ fn the_fork_parent_skips_a_stale_delta_and_reads_the_rest_of_the_stream() {
         1,
         "blue was dropped"
     );
-    let outcome = handle_compound_with(&mut reader, &mut spec, &mut stats, true).unwrap();
+    let outcome = handle_nested_with(&mut reader, &mut spec, &mut stats, true).unwrap();
     assert_eq!(outcome, HandleOutcome::Done);
 }
 
 /// The scan of the only terminal of `index`, with every document gone.
-fn work_of_only_terminal(index: &CompoundFieldIndex) -> TerminalWork {
+fn work_of_only_terminal(index: &NestedIndex) -> TerminalWork {
     let mut work = None;
     index
         .routing()
@@ -378,19 +377,17 @@ fn a_delta_never_lands_on_another_terminal() {
     let TerminalWork::Numeric { unique_id, nodes } = work_of_only_terminal(&index) else {
         panic!("the terminal is numeric");
     };
-    let mut spec = CompoundSpec::create(index, []);
-    let apply = |spec: &mut CompoundSpec, field_index, delta| {
+    let mut spec = NestedSpec::create(index, []);
+    let apply = |spec: &mut NestedSpec, field_index, delta| {
         spec.with_write(|guard| {
-            Ok(
-                apply_compound_terminal_with(guard, field_index, delta, None)
-                    .map(|applied| applied.stats),
-            )
+            Ok(apply_nested_terminal_with(guard, field_index, delta, None)
+                .map(|applied| applied.stats))
         })
         .unwrap()
     };
 
     // A tree other than the one scanned, as a replacement at the same path would be.
-    let wrong_tree = CompoundTerminalDelta {
+    let wrong_tree = NestedTerminalDelta {
         path: wire(&path("red", "m")),
         work: TerminalWork::Numeric {
             unique_id: unique_id.wrapping_add(1),
@@ -402,7 +399,7 @@ fn a_delta_never_lands_on_another_terminal() {
         Err(GcError::TargetGone(_))
     ));
     // Tag work on a numeric terminal.
-    let wrong_kind = CompoundTerminalDelta {
+    let wrong_kind = NestedTerminalDelta {
         path: wire(&path("red", "m")),
         work: TerminalWork::Tag(Vec::new()),
     };
@@ -411,7 +408,7 @@ fn a_delta_never_lands_on_another_terminal() {
         Err(GcError::TargetGone(_))
     ));
     // A field the spec does not have.
-    let no_field = CompoundTerminalDelta {
+    let no_field = NestedTerminalDelta {
         path: Vec::new(),
         work: TerminalWork::Tag(Vec::new()),
     };
@@ -424,22 +421,22 @@ fn a_delta_never_lands_on_another_terminal() {
 
 /// A `color` tag level over tag terminals, with document `doc_id` holding `value` under
 /// `color`.
-fn tagged(elements: impl IntoIterator<Item = (u64, String, String)>) -> CompoundFieldIndex {
-    let mut index = CompoundFieldIndex::new(vec![TagLevel::new()], TerminalKind::Tag).unwrap();
+fn tagged(elements: impl IntoIterator<Item = (u64, String, String)>) -> NestedIndex {
+    let mut index = NestedIndex::new(vec![TagLevel::new()], TerminalKind::Tag).unwrap();
     for (doc_id, color, value) in elements {
         let path = [color.as_bytes()];
         let element = Element {
             path: &path,
-            value: TerminalValue::Tag(compound_field_index::Tag::new(value.as_bytes()).unwrap()),
+            value: TerminalValue::Tag(nested_index::Tag::new(value.as_bytes()).unwrap()),
         };
         index.index_document(doc_id, &[element], PARAMS).unwrap();
     }
     index
 }
 
-/// Read holds a cycle over a spec with one COMPOUND field takes besides those of the compound
+/// Read holds a cycle over a spec with one NESTED field takes besides those of the nested
 /// chunks: the deleted set, one each for the (absent) terms, numeric trees, tag values and
-/// sparse vectors, the listing of the COMPOUND terminals, and one each for missing fields and
+/// sparse vectors, the listing of the NESTED terminals, and one each for missing fields and
 /// the existing-docs index.
 const OTHER_READ_LOCKS: u64 = 8;
 
@@ -456,7 +453,7 @@ fn a_read_hold_counts_the_posting_lists_it_visits() {
                 (doc_id, color.to_string(), format!("v{v:03}"))
             })
         });
-    let mut spec = CompoundSpec::create(tagged(elements), 1..=2 * per_terminal);
+    let mut spec = NestedSpec::create(tagged(elements), 1..=2 * per_terminal);
     let report = run_cycle(&mut spec, &mut Recorder::default(), true).unwrap();
     assert_eq!(report.read_locks, OTHER_READ_LOCKS + 2);
     assert_eq!(spec.index().routing().num_terminals(), 0);
@@ -466,16 +463,16 @@ fn a_read_hold_counts_the_posting_lists_it_visits() {
         let color = if doc_id % 2 == 0 { "red" } else { "blue" };
         (doc_id, color.to_string(), "v".to_string())
     });
-    let mut spec = CompoundSpec::create(tagged(elements), 1..=2 * per_terminal);
+    let mut spec = NestedSpec::create(tagged(elements), 1..=2 * per_terminal);
     let report = run_cycle(&mut spec, &mut Recorder::default(), true).unwrap();
     assert_eq!(report.read_locks, OTHER_READ_LOCKS + 1);
 }
 
 #[test]
 fn finishing_a_field_the_spec_does_not_have_is_skipped() {
-    let mut spec = CompoundSpec::create(priced(), []);
+    let mut spec = NestedSpec::create(priced(), []);
     let pruned = spec.with_write(|guard| {
-        Ok(index_gc::scanners::compound::finish_compound_field(
+        Ok(index_gc::scanners::nested::finish_nested_field(
             guard, 1, false,
         ))
     });
@@ -487,7 +484,7 @@ fn a_terminal_with_more_lists_than_a_hold_visits_is_walked_across_holds() {
     // One terminal of `2 * KEYS_PER_HOLD + 1` values: three holds.
     let lists = 2 * index_gc::thread::KEYS_PER_HOLD as u64 + 1;
     let elements = (1..=lists).map(|doc_id| (doc_id, "red".to_string(), format!("v{doc_id:04}")));
-    let mut spec = CompoundSpec::create(tagged(elements), 1..=lists);
+    let mut spec = NestedSpec::create(tagged(elements), 1..=lists);
     let mut recorder = Recorder::default();
     let report = run_cycle(&mut spec, &mut recorder, true).unwrap();
     assert_eq!(report.read_locks, OTHER_READ_LOCKS + 3);
@@ -499,7 +496,7 @@ fn a_terminal_with_more_lists_than_a_hold_visits_is_walked_across_holds() {
 #[test]
 fn a_posting_list_that_fails_to_decode_keeps_its_ids_for_the_next_cycle() {
     let elements = (1..=4).map(|doc_id| (doc_id, "red".to_string(), "v".to_string()));
-    let mut spec = CompoundSpec::create(tagged(elements), 1..=4);
+    let mut spec = NestedSpec::create(tagged(elements), 1..=4);
     let list = spec
         .index()
         .terminal_at_mut(&[b"red".to_vec()])
@@ -526,7 +523,7 @@ fn a_leaf_split_between_two_holds_of_a_walk_keeps_its_deleted_ids() {
     let per_hold = index_gc::thread::KEYS_PER_HOLD;
     let mut index = priced();
     let mut docs = 0;
-    let tree_nodes = |index: &CompoundFieldIndex| {
+    let tree_nodes = |index: &NestedIndex| {
         let terminal = index.routing().get(&[&b"red"[..], &b"m"[..]]);
         terminal.map_or(0, |terminal| {
             terminal
@@ -553,12 +550,12 @@ fn a_leaf_split_between_two_holds_of_a_walk_keeps_its_deleted_ids() {
         .doc_id_range()
         .unwrap();
     let deleted = last_leaf.clone().count() as u64;
-    let mut spec = CompoundSpec::create(index, last_leaf);
+    let mut spec = NestedSpec::create(index, last_leaf);
     // Before the walk's second hold, a writer splits that leaf: the hold then finds no range
     // to copy there, and no delta of the walk lands on it.
     spec.before_read = Some((
         OTHER_READ_LOCKS as usize,
-        Box::new(move |index: &mut CompoundFieldIndex| {
+        Box::new(move |index: &mut NestedIndex| {
             let tree = index
                 .terminal_at_mut(&path("red", "m"))
                 .unwrap()
@@ -595,7 +592,7 @@ fn a_cycle_with_nothing_deleted_finishes_a_collection_left_unfinished() {
         })
         .unwrap();
     assert!(index.has_collected());
-    let mut spec = CompoundSpec::create(index, []);
+    let mut spec = NestedSpec::create(index, []);
     let report = run_cycle(&mut spec, &mut Recorder::default(), true).unwrap();
     assert_eq!(spec.index().routing().num_terminals(), 0);
     assert!(!spec.index().has_collected());
@@ -603,8 +600,8 @@ fn a_cycle_with_nothing_deleted_finishes_a_collection_left_unfinished() {
 }
 
 /// Remove every posting of `terminal`, all its documents gone, and return how many.
-fn scan_and_apply_all(terminal: &mut compound_field_index::Terminal) -> usize {
-    let compound_field_index::PostingsMut::Numeric(tree) = terminal.postings_mut() else {
+fn scan_and_apply_all(terminal: &mut nested_index::Terminal) -> usize {
+    let nested_index::PostingsMut::Numeric(tree) = terminal.postings_mut() else {
         panic!("a numeric terminal");
     };
     let deltas: Vec<_> = tree
@@ -627,7 +624,7 @@ fn many_terminals_are_found_one_hold_at_a_time() {
     // `2 * KEYS_PER_HOLD + 1` terminals of one value each: three holds, none listing them all.
     let terminals = 2 * index_gc::thread::KEYS_PER_HOLD as u64 + 1;
     let elements = (1..=terminals).map(|doc_id| (doc_id, format!("c{doc_id:04}"), "v".to_string()));
-    let mut spec = CompoundSpec::create(tagged(elements), 1..=terminals);
+    let mut spec = NestedSpec::create(tagged(elements), 1..=terminals);
     let report = run_cycle(&mut spec, &mut Recorder::default(), true).unwrap();
     assert_eq!(report.read_locks, OTHER_READ_LOCKS + 3);
     assert_eq!(spec.index().routing().num_terminals(), 0);
@@ -636,26 +633,25 @@ fn many_terminals_are_found_one_hold_at_a_time() {
 
 #[test]
 fn the_fork_parent_applies_a_large_terminal_in_pieces() {
-    let values = 2 * index_gc::scanners::compound::WORK_PER_APPLY as u64 + 1;
+    let values = 2 * index_gc::scanners::nested::WORK_PER_APPLY as u64 + 1;
     let elements = (1..=values).map(|doc_id| (doc_id, "red".to_string(), format!("v{doc_id:04}")));
     let index = tagged(elements);
     let work = work_of_only_terminal(&index);
-    let mut spec = CompoundSpec::create(index, []);
+    let mut spec = NestedSpec::create(index, []);
     let mut wire = Vec::new();
-    serialize(&mut wire, Some(CompoundField { field_index: 0 })).unwrap();
+    serialize(&mut wire, Some(NestedField { field_index: 0 })).unwrap();
     serialize(
         &mut wire,
-        Some(CompoundTerminalDelta {
+        Some(NestedTerminalDelta {
             path: vec![ByteBuf::from(b"red".to_vec())],
             work,
         }),
     )
     .unwrap();
-    serialize(&mut wire, None::<CompoundTerminalDelta>).unwrap();
+    serialize(&mut wire, None::<NestedTerminalDelta>).unwrap();
 
     let mut stats = GcApplyStats::default();
-    let outcome =
-        handle_compound_with(&mut Cursor::new(wire), &mut spec, &mut stats, true).unwrap();
+    let outcome = handle_nested_with(&mut Cursor::new(wire), &mut spec, &mut stats, true).unwrap();
     assert_eq!(outcome, HandleOutcome::Collected);
     assert_eq!(stats.records_removed as u64, values);
     // Three pieces of the terminal's values, then the finish that drops it.

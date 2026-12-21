@@ -740,7 +740,7 @@ mod from_tree {
         let suspended =
             unsafe { suspended_after_one_read(tree_ptr, Some(owner.clone()), &ctx, &filter) };
 
-        // The owner revokes the token and frees the tree, as dropping an emptied COMPOUND
+        // The owner revokes the token and frees the tree, as dropping an emptied NESTED
         // terminal does.
         owner.revoke();
         // SAFETY: the iterator is suspended and holds raw pointers only.

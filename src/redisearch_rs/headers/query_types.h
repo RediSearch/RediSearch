@@ -28,7 +28,7 @@
 #define QN_NULL            QueryNodeType_Null
 #define QN_MISSING         QueryNodeType_Missing
 #define QN_SPARSE_VECTOR   QueryNodeType_SparseVector
-#define QN_COMPOUND          QueryNodeType_Compound
+#define QN_NESTED          QueryNodeType_Nested
 #define QN_MAX             QueryNodeType_Max
 
 /* Backward-compatible aliases for C code that uses the old enum constant names. */
@@ -200,9 +200,9 @@ enum QueryNodeType
   QueryNodeType_Missing = 18,
   QueryNodeType_SparseVector = 19,
   /**
-   * A `@field:( … )` group on a COMPOUND field. Its subtree reads the field's sub-fields.
+   * A `@field:( … )` group on a NESTED field. Its subtree reads the field's sub-fields.
    */
-  QueryNodeType_Compound = 20,
+  QueryNodeType_Nested = 20,
   QueryNodeType_Max = 21,
 };
 #ifndef __cplusplus
