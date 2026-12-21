@@ -25,6 +25,7 @@
 
 #include "vecsim/spaces/IP/IP_AVX512F_BW_VL_VNNI_SQ4_SQ4.h"
 #include "vecsim/spaces/L2/L2_AVX512F_BW_VL_VNNI_SQ4_SQ4.h"
+#include "vecsim/spaces/IP/IP_AVX512F_BW_VL_VNNI_SQ8FP64.h"
 
 namespace spaces {
 
@@ -118,6 +119,12 @@ dist_func_t<float> Choose_SQ8_SQ8_Cosine_implementation_AVX512F_BW_VL_VNNI(size_
 dist_func_t<float> Choose_SQ8_SQ8_L2_implementation_AVX512F_BW_VL_VNNI(size_t dim) {
     dist_func_t<float> ret_dist_func;
     CHOOSE_IMPLEMENTATION(ret_dist_func, dim, 64, SQ8_SQ8_L2SqrSIMD64_AVX512F_BW_VL_VNNI);
+    return ret_dist_func;
+}
+
+dist_func_t<double> Choose_SQ8FP64_IP_implementation_AVX512F_BW_VL_VNNI(size_t dim) {
+    dist_func_t<double> ret_dist_func;
+    CHOOSE_IMPLEMENTATION(ret_dist_func, dim, 64, SQ8FP64_InnerProductSIMD64_AVX512F_BW_VL_VNNI);
     return ret_dist_func;
 }
 

@@ -12,9 +12,9 @@
 #include <arm_sve.h>
 
 namespace spaces {
-// The anonymous namespace keeps these bodies local to the translation unit, so that a tier
-// compiled with a wider -march (SVE2) could include this header without its copies replacing
-// these at link time. Dependencies above must stay outside it.
+// SVE.cpp and SVE2.cpp both compile this header, under different -march flags. The anonymous
+// namespace keeps each tier's bodies to itself; without it they are weak symbols that both
+// objects define and link order picks the -march. Dependencies above must stay outside it.
 namespace {
 
 // Adds lhs * rhs (see SQ8FP64Kernel) for the active lanes of pg, starting at element offset.

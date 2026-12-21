@@ -13,12 +13,13 @@ namespace spaces {
 
 template <unsigned char residual> // 0..15
 double SQ8FP64_L2SqrSIMD16_AVX512F(const void *left, const void *right, size_t dim) {
-    return SQ8FP64_DistanceSIMD16_AVX512F<SQ8FP64Kernel::L2, residual>(left, right, dim);
+    return SQ8FP64_Distance_X86<SQ8FP64Ops_AVX512F, SQ8FP64Kernel::L2, residual>(left, right, dim);
 }
 
 template <unsigned char residual> // 0..15
 double SQ8FP64_FP64_L2SqrSIMD16_AVX512F(const void *left, const void *right, size_t dim) {
-    return SQ8FP64_DistanceSIMD16_AVX512F<SQ8FP64Kernel::L2Query, residual>(left, right, dim);
+    return SQ8FP64_Distance_X86<SQ8FP64Ops_AVX512F, SQ8FP64Kernel::L2Query, residual>(left, right,
+                                                                                      dim);
 }
 
 } // namespace spaces

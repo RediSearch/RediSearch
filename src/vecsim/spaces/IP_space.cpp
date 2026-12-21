@@ -691,13 +691,13 @@ dist_func_t<double> IP_SQ8FP64_GetDistFunc(size_t dim, unsigned char *alignment,
         *alignment = 0;
     }
     dist_func_t<double> ret_dist_func = IP_SQ8FP64;
-    // The NEON and AVX-512 kernels read their residual as a full 8-element block from the
-    // start. Below that the scalar kernel is at least as fast anyway.
-    if (dim < 8) {
-        return ret_dist_func;
-    }
     [[maybe_unused]] auto features = getCpuOptimizationFeatures(arch_opt);
 #ifdef CPU_FEATURES_ARCH_AARCH64
+#ifdef OPT_SVE2
+    if (features.sve2) {
+        return Choose_SQ8FP64_IP_implementation_SVE2(dim);
+    }
+#endif
 #ifdef OPT_SVE
     if (features.sve) {
         return Choose_SQ8FP64_IP_implementation_SVE(dim);
@@ -711,6 +711,18 @@ dist_func_t<double> IP_SQ8FP64_GetDistFunc(size_t dim, unsigned char *alignment,
 #endif
 
 #ifdef CPU_FEATURES_ARCH_X86_64
+    // The kernels read their residual as one full register from element 0, so they assume at
+    // least 8 elements. Below that the scalar kernel is at least as fast anyway.
+    if (dim < 8) {
+        return ret_dist_func;
+    }
+#ifdef OPT_AVX512_F_BW_VL_VNNI
+    // The integer kernel holds sum(a_i * b_i) in int32, exact up to UINT8_MAX_EXACT_SIMD_DIM.
+    if (dim >= 64 && dim <= UINT8_MAX_EXACT_SIMD_DIM && features.avx512f && features.avx512bw &&
+        features.avx512vl && features.avx512vnni) {
+        return Choose_SQ8FP64_IP_implementation_AVX512F_BW_VL_VNNI(dim);
+    }
+#endif
 #ifdef OPT_AVX512F
     if (features.avx512f) {
         return Choose_SQ8FP64_IP_implementation_AVX512F(dim);
@@ -719,6 +731,16 @@ dist_func_t<double> IP_SQ8FP64_GetDistFunc(size_t dim, unsigned char *alignment,
 #ifdef OPT_AVX2_FMA
     if (features.avx2 && features.fma3) {
         return Choose_SQ8FP64_IP_implementation_AVX2_FMA(dim);
+    }
+#endif
+#ifdef OPT_AVX2
+    if (features.avx2) {
+        return Choose_SQ8FP64_IP_implementation_AVX2(dim);
+    }
+#endif
+#ifdef OPT_SSE4
+    if (features.sse4_1) {
+        return Choose_SQ8FP64_IP_implementation_SSE4(dim);
     }
 #endif
 #endif // __x86_64__
@@ -731,13 +753,13 @@ dist_func_t<double> IP_SQ8FP64_FP64_GetDistFunc(size_t dim, unsigned char *align
         *alignment = 0;
     }
     dist_func_t<double> ret_dist_func = IP_SQ8FP64_FP64;
-    // The NEON and AVX-512 kernels read their residual as a full 8-element block from the
-    // start. Below that the scalar kernel is at least as fast anyway.
-    if (dim < 8) {
-        return ret_dist_func;
-    }
     [[maybe_unused]] auto features = getCpuOptimizationFeatures(arch_opt);
 #ifdef CPU_FEATURES_ARCH_AARCH64
+#ifdef OPT_SVE2
+    if (features.sve2) {
+        return Choose_SQ8FP64_FP64_IP_implementation_SVE2(dim);
+    }
+#endif
 #ifdef OPT_SVE
     if (features.sve) {
         return Choose_SQ8FP64_FP64_IP_implementation_SVE(dim);
@@ -751,6 +773,11 @@ dist_func_t<double> IP_SQ8FP64_FP64_GetDistFunc(size_t dim, unsigned char *align
 #endif
 
 #ifdef CPU_FEATURES_ARCH_X86_64
+    // The kernels read their residual as one full register from element 0, so they assume at
+    // least 8 elements. Below that the scalar kernel is at least as fast anyway.
+    if (dim < 8) {
+        return ret_dist_func;
+    }
 #ifdef OPT_AVX512F
     if (features.avx512f) {
         return Choose_SQ8FP64_FP64_IP_implementation_AVX512F(dim);
@@ -759,6 +786,16 @@ dist_func_t<double> IP_SQ8FP64_FP64_GetDistFunc(size_t dim, unsigned char *align
 #ifdef OPT_AVX2_FMA
     if (features.avx2 && features.fma3) {
         return Choose_SQ8FP64_FP64_IP_implementation_AVX2_FMA(dim);
+    }
+#endif
+#ifdef OPT_AVX2
+    if (features.avx2) {
+        return Choose_SQ8FP64_FP64_IP_implementation_AVX2(dim);
+    }
+#endif
+#ifdef OPT_SSE4
+    if (features.sse4_1) {
+        return Choose_SQ8FP64_FP64_IP_implementation_SSE4(dim);
     }
 #endif
 #endif // __x86_64__

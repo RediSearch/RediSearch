@@ -16,4 +16,10 @@ dist_func_t<float> Choose_SQ8_FP32_IP_implementation_SSE4(size_t dim);
 dist_func_t<float> Choose_SQ8_FP32_Cosine_implementation_SSE4(size_t dim);
 dist_func_t<float> Choose_SQ8_FP32_L2_implementation_SSE4(size_t dim);
 
+// FP64 SQ8 storage against FP64 SQ8 storage (SQ8FP64) or an FP64 query (SQ8FP64_FP64).
+dist_func_t<double> Choose_SQ8FP64_IP_implementation_SSE4(size_t dim);
+dist_func_t<double> Choose_SQ8FP64_L2_implementation_SSE4(size_t dim);
+dist_func_t<double> Choose_SQ8FP64_FP64_IP_implementation_SSE4(size_t dim);
+dist_func_t<double> Choose_SQ8FP64_FP64_L2_implementation_SSE4(size_t dim);
+
 } // namespace spaces

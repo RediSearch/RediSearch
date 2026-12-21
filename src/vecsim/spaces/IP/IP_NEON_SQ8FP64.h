@@ -9,6 +9,7 @@
 #pragma once
 #include "vecsim/spaces/space_includes.h"
 #include <algorithm>
+#include <cstring>
 #include "vecsim/spaces/sq8_fp64_operands.h"
 #include <arm_neon.h>
 
@@ -68,7 +69,8 @@ static inline float64x2_t SQ8FP64_KeepLanes_NEON(float64x2_t v, size_t lanes) {
     return v;
 }
 
-// Requires dim >= 8: the residual block reads the first 8 elements and zeroes the extra lanes.
+// The residual (dim % 8) is resolved at compile time and handled last, from zero-padded copies of
+// the tail, so the kernel is valid for any dim and the main loop may run zero times.
 template <SQ8FP64Kernel Kernel, unsigned char residual> // 0..7
 double SQ8FP64_DistanceSIMD8_NEON(const void *left, const void *right, size_t dim) {
     const SQ8FP64Operands op = SQ8FP64_GetOperands<Kernel>(left, right, dim);
@@ -76,19 +78,27 @@ double SQ8FP64_DistanceSIMD8_NEON(const void *left, const void *right, size_t di
     float64x2_t sum[4] = {vdupq_n_f64(0.0), vdupq_n_f64(0.0), vdupq_n_f64(0.0), vdupq_n_f64(0.0)};
     float64x2_t lhs[4];
     float64x2_t rhs[4];
-    size_t i = 0;
-    if constexpr (residual > 0) {
-        SQ8FP64_Factors_NEON<Kernel>(op, 0, lhs, rhs);
-        for (size_t k = 0; k < 4; ++k) {
-            const size_t lanes = residual > 2 * k ? std::min<size_t>(2, residual - 2 * k) : 0;
-            sum[k] = SQ8FP64_KeepLanes_NEON(vmulq_f64(lhs[k], rhs[k]), lanes);
-        }
-        i = residual;
-    }
-    for (; i < dim; i += 8) {
+    const size_t body = dim - residual;
+    for (size_t i = 0; i < body; i += 8) {
         SQ8FP64_Factors_NEON<Kernel>(op, i, lhs, rhs);
         for (size_t k = 0; k < 4; ++k) {
             sum[k] = vfmaq_f64(sum[k], lhs[k], rhs[k]);
+        }
+    }
+    if constexpr (residual > 0) {
+        constexpr bool query = Kernel == SQ8FP64Kernel::IPQuery || Kernel == SQ8FP64Kernel::L2Query;
+        uint8_t a_tail[8] = {};
+        alignas(16) uint8_t b_tail[query ? 8 * sizeof(double) : 8] = {};
+        std::memcpy(a_tail, op.a + body, residual);
+        std::memcpy(b_tail, op.b + body * (query ? sizeof(double) : 1),
+                    residual * (query ? sizeof(double) : 1));
+        SQ8FP64Operands tail = op;
+        tail.a = a_tail;
+        tail.b = b_tail;
+        SQ8FP64_Factors_NEON<Kernel>(tail, 0, lhs, rhs);
+        for (size_t k = 0; k < 4; ++k) {
+            const size_t lanes = residual > 2 * k ? std::min<size_t>(2, residual - 2 * k) : 0;
+            sum[k] = vaddq_f64(sum[k], SQ8FP64_KeepLanes_NEON(vmulq_f64(lhs[k], rhs[k]), lanes));
         }
     }
     const float64x2_t total = vaddq_f64(vaddq_f64(sum[0], sum[1]), vaddq_f64(sum[2], sum[3]));

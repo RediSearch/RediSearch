@@ -38,4 +38,7 @@ dist_func_t<float> Choose_SQ8_SQ8_IP_implementation_AVX512F_BW_VL_VNNI(size_t di
 dist_func_t<float> Choose_SQ8_SQ8_Cosine_implementation_AVX512F_BW_VL_VNNI(size_t dim);
 dist_func_t<float> Choose_SQ8_SQ8_L2_implementation_AVX512F_BW_VL_VNNI(size_t dim);
 
+// FP64 SQ8 storage against FP64 SQ8 storage, with an integer dot product.
+dist_func_t<double> Choose_SQ8FP64_IP_implementation_AVX512F_BW_VL_VNNI(size_t dim);
+
 } // namespace spaces
