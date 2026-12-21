@@ -259,9 +259,9 @@ fail.
    `FLD_VAR_T_NESTED` variant). JSON values follow a top-level JSON field, as the rules
    below say.
 2. **Preprocess** (`document.c`, `preprocessorMap[IXFLDPOS_NESTED]`): check the whole document
-   with `NestedIndex_CheckDocument`. A preprocessor failure drops the document before any
+   with `NestedRows_Check`. A preprocessor failure drops the document before any
    of its fields is written, while by the time the indexer runs the fields before it are already
-   written. The check reads only the rows and the definition, never what is indexed, so it needs
+   written. The check reads only the rows and the definition, never the index, so it needs
    no lock. The rules, as in the requirements:
 
    | Input | Result |

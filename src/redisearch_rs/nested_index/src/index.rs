@@ -89,24 +89,10 @@ impl NestedIndex {
         self.num_records
     }
 
-    /// Checks every element of a document without writing anything: each element's value must
-    /// have the terminal's type and not be NaN.
-    ///
-    /// [`NestedIndex::index_document`] runs the same checks. They read neither the routing
-    /// levels nor the indexed paths, so the outcome holds whatever is indexed in between. A caller
-    /// that must reject a document before writing its other fields calls this first.
+    /// Checks every element of a document without writing anything, as
+    /// [`TerminalKind::check_elements`] does for this index's terminal kind.
     pub fn check_document(&self, elements: &[Element<'_>]) -> Result<(), IndexError> {
-        for (position, element) in elements.iter().enumerate() {
-            if !self.terminal_kind.accepts(&element.value) {
-                return Err(IndexError::ValueMismatch { element: position });
-            }
-            if let TerminalValue::Numeric(value) = element.value
-                && value.is_nan()
-            {
-                return Err(IndexError::NotANumber { element: position });
-            }
-        }
-        Ok(())
+        self.terminal_kind.check_elements(elements)
     }
 
     /// Indexes every element of the document `doc_id`.

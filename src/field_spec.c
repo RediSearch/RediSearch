@@ -19,6 +19,7 @@
 #include "numeric_range_tree_ffi.h"
 #include "sparse_vector_index_ffi.h"
 #include "nested_index_ffi.h"
+#include "nested_field.h"
 #include "info/global_stats.h"
 #include "obfuscation/obfuscation_api.h"
 #include "search_disk.h"
@@ -118,16 +119,24 @@ bool NestedDef_IsKeyed(const NestedDef *def) {
   return false;
 }
 
-bool FieldSpec_BuildNestedIndex(FieldSpec *fs, char *err, size_t errLen) {
+size_t FieldSpec_NestedNumLevels(const FieldSpec *fs) {
   RS_ASSERT(FIELD_IS(fs, INDEXFLD_T_NESTED));
   const NestedDef *def = fs->nestedOpts.def;
   RS_ASSERT(def->numSubFields >= NESTED_MIN_SUBFIELDS);
   // Every sub-field but the last routes, on a TAG value; the last is the terminal.
-  const NestedSubField *terminal = &def->subFields[def->numSubFields - 1];
-  NestedTerminalKind kind =
-      terminal->type == INDEXFLD_T_TAG ? NestedTerminalKind_Tag : NestedTerminalKind_Numeric;
-  struct NestedIndex *index = NestedIndex_New(
-      def->numSubFields - 1, kind, RSGlobalConfig.numericCompress, err, errLen);
+  return def->numSubFields - 1;
+}
+
+NestedTerminalKind FieldSpec_NestedTerminalKind(const FieldSpec *fs) {
+  const NestedDef *def = fs->nestedOpts.def;
+  const NestedSubField *terminal = &def->subFields[FieldSpec_NestedNumLevels(fs)];
+  return terminal->type == INDEXFLD_T_TAG ? NestedTerminalKind_Tag : NestedTerminalKind_Numeric;
+}
+
+bool FieldSpec_BuildNestedIndex(FieldSpec *fs, char *err, size_t errLen) {
+  struct NestedIndex *index =
+      NestedIndex_New(FieldSpec_NestedNumLevels(fs), FieldSpec_NestedTerminalKind(fs),
+                      RSGlobalConfig.numericCompress, err, errLen);
   if (!index) {
     return false;
   }

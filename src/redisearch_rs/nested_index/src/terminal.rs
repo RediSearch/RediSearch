@@ -12,6 +12,8 @@ use std::fmt;
 use numeric_range_tree::NumericRangeTree;
 use tag_index::{InMemoryMode, Tag, TagIndex};
 
+use crate::{Element, IndexError};
+
 /// Whether a numeric terminal stores its values with float compression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FloatCompression {
@@ -39,6 +41,27 @@ impl TerminalKind {
             (self, value),
             (Self::Numeric(_), TerminalValue::Numeric(_)) | (Self::Tag, TerminalValue::Tag(_))
         )
+    }
+
+    /// Checks every element of a document without writing anything: each element's value must
+    /// have this kind's type and not be NaN.
+    ///
+    /// [`NestedIndex::index_document`](crate::NestedIndex::index_document) runs the same checks.
+    /// They need only the terminal kind, never the index itself, so a caller can run them before
+    /// it holds the index, and the outcome holds whatever is indexed in between. A caller that
+    /// must reject a document before writing its other fields calls this first.
+    pub fn check_elements(&self, elements: &[Element<'_>]) -> Result<(), IndexError> {
+        for (position, element) in elements.iter().enumerate() {
+            if !self.accepts(&element.value) {
+                return Err(IndexError::ValueMismatch { element: position });
+            }
+            if let TerminalValue::Numeric(value) = element.value
+                && value.is_nan()
+            {
+                return Err(IndexError::NotANumber { element: position });
+            }
+        }
+        Ok(())
     }
 }
 

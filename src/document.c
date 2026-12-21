@@ -20,6 +20,7 @@
 #include "sorting_vector_ffi.h"
 #include "sparse_vector_index_ffi.h"
 #include "nested_index_ffi.h"
+#include "nested_field.h"
 #include "spec.h"
 #include "tokenize.h"
 #include "rmalloc.h"
@@ -674,12 +675,12 @@ FIELD_PREPROCESSOR(nestedPreprocessor) {
   field->nestedRows = NULL;
   field->unionType = FLD_VAR_T_NULL;
   // Checked here rather than when writing: a preprocessor failure drops the whole document, while
-  // by write time its other fields are already indexed. This runs without the spec lock: the check
-  // reads only the elements and the field's definition, never what is indexed, so nothing indexed
-  // in between changes its outcome.
+  // by write time its other fields are already indexed. This runs without the spec lock, so it
+  // reads only the elements and the field's definition, never the index another thread may be
+  // writing; nothing indexed in between changes its outcome.
   char err[256];
-  if (!NestedIndex_CheckDocument(aCtx->spec->fields[fs->index].nestedOpts.nestedIndex,
-                                        fdata->nestedRows, err, sizeof(err))) {
+  if (!NestedRows_Check(fdata->nestedRows, FieldSpec_NestedNumLevels(fs),
+                        FieldSpec_NestedTerminalKind(fs), err, sizeof(err))) {
     QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL,
                                   "Could not index NESTED field", ": %s", err);
     return -1;
