@@ -22,7 +22,7 @@ pub enum FloatCompression {
     On,
 }
 
-/// The kind of every [`Terminal`] of a [`CompoundFieldIndex`](crate::CompoundFieldIndex), set by the type of the
+/// The kind of every [`Terminal`] of a [`NestedIndex`](crate::NestedIndex), set by the type of the
 /// last attribute in `INDEX`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalKind {
@@ -61,7 +61,7 @@ impl Terminal {
                 compression,
                 FloatCompression::On
             ))),
-            // No suffix trie: COMPOUND sub-fields reject WITHSUFFIXTRIE.
+            // No suffix trie: NESTED sub-fields reject WITHSUFFIXTRIE.
             TerminalKind::Tag => Self::Tag(TagIndex::<InMemoryMode>::new(false)),
         }
     }

@@ -1,5 +1,5 @@
 [package]
-name = "compound_field_index"
+name = "nested_index"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
@@ -31,7 +31,7 @@ proptest = { workspace = true, features = ["std"] }
 # `unittest` runs the tree's own delta and invariant checks on every add.
 numeric_range_tree = { workspace = true, features = ["unittest"] }
 timeout.workspace = true
-compound_field_index = { path = ".", features = ["unittest"] }
+nested_index = { path = ".", features = ["unittest"] }
 redis_mock.workspace = true
 
 # Crate required to invoke C symbols: its `#[used]` symbol table keeps the Rust FFI
