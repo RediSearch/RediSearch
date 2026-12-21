@@ -29,7 +29,7 @@ struct SQ8FP64IntOps_AVX512F_BW_VL_VNNI {
     };
 
     template <SQ8FP64Kernel Kernel>
-    static inline void add(Acc &acc, __m512i a, __m512i b) {
+    __attribute__((always_inline)) static inline void add(Acc &acc, __m512i a, __m512i b) {
         const __m512i zero = _mm512_setzero_si512();
         const __m512i a_lo = _mm512_unpacklo_epi8(a, zero);
         const __m512i a_hi = _mm512_unpackhi_epi8(a, zero);
@@ -48,18 +48,20 @@ struct SQ8FP64IntOps_AVX512F_BW_VL_VNNI {
     }
 
     template <SQ8FP64Kernel Kernel>
-    static inline void step(Acc &acc, const uint8_t *a, const uint8_t *b) {
+    __attribute__((always_inline)) static inline void step(Acc &acc, const uint8_t *a,
+                                                           const uint8_t *b) {
         add<Kernel>(acc, _mm512_loadu_si512(a), _mm512_loadu_si512(b));
     }
 
     // Masked-out bytes load as zero.
     template <SQ8FP64Kernel Kernel, unsigned char n>
-    static inline void tail(Acc &acc, const uint8_t *a, const uint8_t *b) {
+    __attribute__((always_inline)) static inline void tail(Acc &acc, const uint8_t *a,
+                                                           const uint8_t *b) {
         constexpr __mmask64 mask = (__mmask64{1} << n) - 1;
         add<Kernel>(acc, _mm512_maskz_loadu_epi8(mask, a), _mm512_maskz_loadu_epi8(mask, b));
     }
 
-    static inline SQ8FP64CodeSums reduce(const Acc &acc) {
+    __attribute__((always_inline)) static inline SQ8FP64CodeSums reduce(const Acc &acc) {
         SQ8FP64CodeSums s;
         s.a = _mm512_reduce_add_epi64(acc.sum_a);
         s.b = _mm512_reduce_add_epi64(acc.sum_b);

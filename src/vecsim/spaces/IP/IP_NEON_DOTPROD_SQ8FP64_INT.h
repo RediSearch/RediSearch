@@ -28,7 +28,8 @@ struct SQ8FP64IntOps_NEON_DOTPROD {
     };
 
     template <SQ8FP64Kernel Kernel>
-    static inline void half(Acc &acc, uint32x4_t &ab, uint8x16_t va, uint8x16_t vb) {
+    __attribute__((always_inline)) static inline void half(Acc &acc, uint32x4_t &ab, uint8x16_t va,
+                                                           uint8x16_t vb) {
         const uint8x16_t ones = vdupq_n_u8(1);
         ab = vdotq_u32(ab, va, vb);
         acc.sum_a = vdotq_u32(acc.sum_a, va, ones);
@@ -41,14 +42,16 @@ struct SQ8FP64IntOps_NEON_DOTPROD {
     }
 
     template <SQ8FP64Kernel Kernel>
-    static inline void step(Acc &acc, const uint8_t *a, const uint8_t *b) {
+    __attribute__((always_inline)) static inline void step(Acc &acc, const uint8_t *a,
+                                                           const uint8_t *b) {
         half<Kernel>(acc, acc.ab0, vld1q_u8(a), vld1q_u8(b));
         half<Kernel>(acc, acc.ab1, vld1q_u8(a + 16), vld1q_u8(b + 16));
     }
 
     // Reloads the block that ends at a + n and zeroes its first block - n codes.
     template <SQ8FP64Kernel Kernel, unsigned char n>
-    static inline void tail(Acc &acc, const uint8_t *a, const uint8_t *b) {
+    __attribute__((always_inline)) static inline void tail(Acc &acc, const uint8_t *a,
+                                                           const uint8_t *b) {
         const uint8_t *mask = SQ8FP64TailMask<block>::bytes.data() + n;
         const uint8x16_t keep0 = vld1q_u8(mask);
         const uint8x16_t keep1 = vld1q_u8(mask + 16);
@@ -59,7 +62,7 @@ struct SQ8FP64IntOps_NEON_DOTPROD {
                      vandq_u8(vld1q_u8(b + 16), keep1));
     }
 
-    static inline SQ8FP64CodeSums reduce(const Acc &acc) {
+    __attribute__((always_inline)) static inline SQ8FP64CodeSums reduce(const Acc &acc) {
         SQ8FP64CodeSums s;
         s.a = vaddvq_u32(acc.sum_a);
         s.b = vaddvq_u32(acc.sum_b);

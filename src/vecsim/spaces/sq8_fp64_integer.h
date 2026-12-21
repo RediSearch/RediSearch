@@ -35,8 +35,8 @@ struct SQ8FP64CodeSums {
 };
 
 template <SQ8FP64Kernel Kernel>
-static inline double SQ8FP64_CombineCodeSums(const SQ8FP64Operands &op, size_t dim,
-                                             const SQ8FP64CodeSums &s) {
+__attribute__((always_inline)) static inline double
+SQ8FP64_CombineCodeSums(const SQ8FP64Operands &op, size_t dim, const SQ8FP64CodeSums &s) {
     const double n = static_cast<double>(dim);
     if constexpr (Kernel == SQ8FP64Kernel::IP) {
         return SQ8FP64_Finish<Kernel>(n * op.min_a * op.min_b +

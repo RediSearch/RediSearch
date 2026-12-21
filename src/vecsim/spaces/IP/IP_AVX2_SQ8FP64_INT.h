@@ -30,7 +30,7 @@ struct SQ8FP64IntOps_AVX2 {
     // Codes are widened in-lane to 16 bits; madd_epi16 then sums pairs of products (at most
     // 2 * 255^2) into int32 lanes.
     template <SQ8FP64Kernel Kernel>
-    static inline void add(Acc &acc, __m256i va, __m256i vb) {
+    __attribute__((always_inline)) static inline void add(Acc &acc, __m256i va, __m256i vb) {
         const __m256i zero = _mm256_setzero_si256();
         const __m256i a_lo = _mm256_unpacklo_epi8(va, zero);
         const __m256i a_hi = _mm256_unpackhi_epi8(va, zero);
@@ -50,44 +50,45 @@ struct SQ8FP64IntOps_AVX2 {
         }
     }
 
-    static inline __m256i load(const uint8_t *p) {
+    __attribute__((always_inline)) static inline __m256i load(const uint8_t *p) {
         return _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p));
     }
 
     template <SQ8FP64Kernel Kernel>
-    static inline void step(Acc &acc, const uint8_t *a, const uint8_t *b) {
+    __attribute__((always_inline)) static inline void step(Acc &acc, const uint8_t *a,
+                                                           const uint8_t *b) {
         add<Kernel>(acc, load(a), load(b));
     }
 
     // Reloads the block that ends at a + n and zeroes its first block - n codes.
     template <SQ8FP64Kernel Kernel, unsigned char n>
-    static inline void tail(Acc &acc, const uint8_t *a, const uint8_t *b) {
+    __attribute__((always_inline)) static inline void tail(Acc &acc, const uint8_t *a,
+                                                           const uint8_t *b) {
         const __m256i keep = load(SQ8FP64TailMask<block>::bytes.data() + n);
         add<Kernel>(acc, _mm256_and_si256(load(a + n - block), keep),
                     _mm256_and_si256(load(b + n - block), keep));
     }
 
-    static inline int64_t sum32(__m256i v) {
-        alignas(32) int32_t lanes[8];
-        _mm256_store_si256(reinterpret_cast<__m256i *>(lanes), v);
-        int64_t sum = 0;
-        for (int32_t lane : lanes) {
-            sum += lane;
-        }
-        return sum;
+    // The int32 lanes of one sum add up to at most 255^2 * UINT8_MAX_EXACT_SIMD_DIM, so the
+    // reduction cannot wrap.
+    __attribute__((always_inline)) static inline int64_t sum32(__m256i v) {
+        __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+        s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
+        s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
+        return _mm_cvtsi128_si32(s);
     }
 
-    static inline int64_t sum64(__m256i v) {
-        alignas(32) int64_t lanes[4];
-        _mm256_store_si256(reinterpret_cast<__m256i *>(lanes), v);
-        return lanes[0] + lanes[1] + lanes[2] + lanes[3];
+    __attribute__((always_inline)) static inline int64_t sum64(__m256i v) {
+        __m128i s = _mm_add_epi64(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+        s = _mm_add_epi64(s, _mm_unpackhi_epi64(s, s));
+        return _mm_cvtsi128_si64(s);
     }
 
-    static inline SQ8FP64CodeSums reduce(const Acc &acc) {
+    __attribute__((always_inline)) static inline SQ8FP64CodeSums reduce(const Acc &acc) {
         SQ8FP64CodeSums s;
         s.a = sum64(acc.sum_a);
         s.b = sum64(acc.sum_b);
-        s.ab = sum32(acc.ab0) + sum32(acc.ab1);
+        s.ab = sum32(_mm256_add_epi32(acc.ab0, acc.ab1));
         s.aa = sum32(acc.aa);
         s.dd = sum32(acc.dd);
         return s;

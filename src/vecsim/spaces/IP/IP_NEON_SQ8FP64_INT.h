@@ -28,13 +28,14 @@ struct SQ8FP64IntOps_NEON {
     };
 
     // vmull_u8 products (at most 255^2) fit uint16; vpadalq_u16 sums them into uint32 lanes.
-    static inline void addProducts(uint32x4_t &lo, uint32x4_t &hi, uint8x16_t x, uint8x16_t y) {
+    __attribute__((always_inline)) static inline void addProducts(uint32x4_t &lo, uint32x4_t &hi,
+                                                                  uint8x16_t x, uint8x16_t y) {
         lo = vpadalq_u16(lo, vmull_u8(vget_low_u8(x), vget_low_u8(y)));
         hi = vpadalq_u16(hi, vmull_high_u8(x, y));
     }
 
     template <SQ8FP64Kernel Kernel>
-    static inline void add(Acc &acc, uint8x16_t va, uint8x16_t vb) {
+    __attribute__((always_inline)) static inline void add(Acc &acc, uint8x16_t va, uint8x16_t vb) {
         addProducts(acc.ab0, acc.ab1, va, vb);
         acc.sum_a = vpadalq_u16(acc.sum_a, vpaddlq_u8(va));
         acc.sum_b = vpadalq_u16(acc.sum_b, vpaddlq_u8(vb));
@@ -46,19 +47,21 @@ struct SQ8FP64IntOps_NEON {
     }
 
     template <SQ8FP64Kernel Kernel>
-    static inline void step(Acc &acc, const uint8_t *a, const uint8_t *b) {
+    __attribute__((always_inline)) static inline void step(Acc &acc, const uint8_t *a,
+                                                           const uint8_t *b) {
         add<Kernel>(acc, vld1q_u8(a), vld1q_u8(b));
     }
 
     // Reloads the block that ends at a + n and zeroes its first block - n codes.
     template <SQ8FP64Kernel Kernel, unsigned char n>
-    static inline void tail(Acc &acc, const uint8_t *a, const uint8_t *b) {
+    __attribute__((always_inline)) static inline void tail(Acc &acc, const uint8_t *a,
+                                                           const uint8_t *b) {
         const uint8x16_t keep = vld1q_u8(SQ8FP64TailMask<block>::bytes.data() + n);
         add<Kernel>(acc, vandq_u8(vld1q_u8(a + n - block), keep),
                     vandq_u8(vld1q_u8(b + n - block), keep));
     }
 
-    static inline SQ8FP64CodeSums reduce(const Acc &acc) {
+    __attribute__((always_inline)) static inline SQ8FP64CodeSums reduce(const Acc &acc) {
         SQ8FP64CodeSums s;
         s.a = vaddvq_u32(acc.sum_a);
         s.b = vaddvq_u32(acc.sum_b);
