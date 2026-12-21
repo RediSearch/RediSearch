@@ -93,6 +93,19 @@ def _config_get_value(conn, name):
     return res[name]
   return res[1]
 
+def testAlterReplicatesAliasOfIndexedField():
+  env = initEnv()
+  primary = env.getConnection()
+  replica = env.getSlaveConnection()
+  env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SCHEMA', 'price', 'NUMERIC').ok()
+  env.expect('FT.ALTER', 'idx', 'SCHEMA', 'ADD', 'price', 'AS', 'cost', 'NUMERIC').ok()
+  primary.hset('item', 'price', 7)
+  env.assertEqual(primary.execute_command('WAIT', 1, 10000), 1)
+  for node in (primary, replica):
+    env.assertEqual(node.execute_command('FT.SEARCH', 'idx', '@cost:[7 7]', 'NOCONTENT'),
+                    [1, 'item'])
+
+
 def testAlterReplicateWithDifferentScanSchedules():
   """Normal ALTERs preserve query membership with serial scans on both nodes or
   overlapping scans only on the primary or only on the replica."""

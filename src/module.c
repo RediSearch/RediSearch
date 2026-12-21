@@ -1035,10 +1035,14 @@ static int AlterIndexInternalCommand(RedisModuleCtx *ctx, RedisModuleString **ar
   CurrentThread_SetIndexSpec(ref);
 
   if (ifnx) {
-    const char *fieldName;
+    // Replay checks the schema name, just like IndexSpec_AddFields. Multiple
+    // aliases may share one source path. Leave the cursor intact for parsing.
+    ArgsCursor firstField = ac;
     size_t fieldNameSize;
-
-    AC_GetString(&ac, &fieldName, &fieldNameSize, AC_F_NOADVANCE);
+    const char *fieldName = AC_GetStringNC(&firstField, &fieldNameSize);
+    if (AC_AdvanceIfMatch(&firstField, SPEC_AS_STR) && !AC_IsAtEnd(&firstField)) {
+      fieldName = AC_GetStringNC(&firstField, &fieldNameSize);
+    }
     IndexSpec_LockRead(sctx.spec);
     const FieldSpec *field_exists = IndexSpec_GetFieldWithLength(sp, fieldName, fieldNameSize);
     IndexSpec_Unlock(sctx.spec);

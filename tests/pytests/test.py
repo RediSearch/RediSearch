@@ -3950,6 +3950,17 @@ def testAlterIfNX(env):
     env.assertEqual(res, [['identifier', 'n', 'attribute', 'n', 'type', 'NUMERIC'],
                           ['identifier', 'n1', 'attribute', 'n1', 'type', 'NUMERIC']])
 
+@skip(cluster=True)
+def testAlterIfNXFieldAlias(env):
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SCHEMA', 'price', 'NUMERIC').ok()
+    # Replay both an already indexed path and a path indexed only by its alias.
+    for path, alias in [('price', 'cost'), ('qty', 'units')]:
+        for _ in range(2):
+            env.expect('FT._ALTERIFNX', 'idx', 'SCHEMA', 'ADD', path, 'AS', alias, 'NUMERIC').ok()
+    env.cmd('HSET', 'item', 'price', 7, 'qty', 3)
+    env.expect('FT.SEARCH', 'idx', '@cost:[7 7] @units:[3 3]', 'NOCONTENT').equal([1, 'item'])
+
+
 def testAliasAddIfNX(env):
     env.expect('FT.CREATE idx ON HASH SCHEMA n NUMERIC').ok()
     env.expect('FT._ALIASADDIFNX a1 idx').ok()
