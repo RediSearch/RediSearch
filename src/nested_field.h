@@ -13,7 +13,7 @@
 // Kept out of field_spec.h, which bindgen reads: these return a type from a generated header.
 
 #include "field_spec.h"
-#include "nested_index_ffi.h"
+#include "compound_field_index_ffi.h"
 
 #ifdef __cplusplus
 extern "C" {

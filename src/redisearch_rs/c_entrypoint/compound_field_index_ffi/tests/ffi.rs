@@ -13,11 +13,11 @@ use std::ffi::{CStr, c_char};
 
 use inverted_index::opaque::InvertedIndex;
 
-use nested_index_ffi::{
-    NestedIndex_Free, NestedIndex_IndexDocument, NestedIndex_New, NestedIndex_NumTerminals,
-    NestedIndexOutcome, NestedRows_Check, NestedRows_DiscardElement, NestedRows_FinishNumeric,
-    NestedRows_FinishTag, NestedRows_Free, NestedRows_New, NestedRows_PushTagKey,
-    NestedTerminalKind,
+use compound_field_index_ffi::{
+    CompoundFieldIndex_Free, CompoundFieldIndex_IndexDocument, CompoundFieldIndex_New,
+    CompoundFieldIndex_NumTerminals, CompoundIndexOutcome, NestedRows_Check,
+    NestedRows_DiscardElement, NestedRows_FinishNumeric, NestedRows_FinishTag, NestedRows_Free,
+    NestedRows_New, NestedRows_PushTagKey, NestedTerminalKind,
 };
 
 extern crate redisearch_rs;
@@ -25,10 +25,10 @@ extern crate redisearch_rs;
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
 
 /// A `color` tag level over a `terminal`.
-fn new_index(terminal: NestedTerminalKind) -> *mut nested_index::NestedIndex {
+fn new_index(terminal: NestedTerminalKind) -> *mut compound_field_index::CompoundFieldIndex {
     let mut err = [0 as c_char; 64];
     // SAFETY: the error buffer is valid for its length.
-    let index = unsafe { NestedIndex_New(1, terminal, false, err.as_mut_ptr(), err.len()) };
+    let index = unsafe { CompoundFieldIndex_New(1, terminal, false, err.as_mut_ptr(), err.len()) };
     assert!(!index.is_null());
     index
 }
@@ -41,35 +41,35 @@ fn error_text(err: &[c_char]) -> String {
         .into_owned()
 }
 
-fn push_tag(rows: *mut nested_index_ffi::NestedRows, value: &str) {
+fn push_tag(rows: *mut compound_field_index_ffi::NestedRows, value: &str) {
     // SAFETY: `rows` is live, and `value` is valid for its length.
     unsafe { NestedRows_PushTagKey(rows, value.as_ptr().cast(), value.len()) };
 }
 
 /// Index `rows` as document `doc_id`, returning the outcome or the error text.
 fn index_document(
-    index: *mut nested_index::NestedIndex,
+    index: *mut compound_field_index::CompoundFieldIndex,
     doc_id: u64,
-    rows: *const nested_index_ffi::NestedRows,
+    rows: *const compound_field_index_ffi::NestedRows,
     err_len: usize,
-) -> Result<NestedIndexOutcome, String> {
+) -> Result<CompoundIndexOutcome, String> {
     index_document_with(index, doc_id, rows, false, err_len)
 }
 
 /// [`index_document`], with tag terminals creating posting lists of raw doc ids when
 /// `raw_doc_ids` is set.
 fn index_document_with(
-    index: *mut nested_index::NestedIndex,
+    index: *mut compound_field_index::CompoundFieldIndex,
     doc_id: u64,
-    rows: *const nested_index_ffi::NestedRows,
+    rows: *const compound_field_index_ffi::NestedRows,
     raw_doc_ids: bool,
     err_len: usize,
-) -> Result<NestedIndexOutcome, String> {
-    let mut outcome = NestedIndexOutcome::default();
+) -> Result<CompoundIndexOutcome, String> {
+    let mut outcome = CompoundIndexOutcome::default();
     let mut err = vec![0 as c_char; err_len.max(1)];
     // SAFETY: every pointer is live and valid for its length.
     let ok = unsafe {
-        NestedIndex_IndexDocument(
+        CompoundFieldIndex_IndexDocument(
             index,
             doc_id,
             rows,
@@ -89,7 +89,7 @@ fn index_document_with(
 
 /// Check `rows` for a numeric field with one routing level, as [`new_index`] builds, returning
 /// the error text on rejection.
-fn check_document(rows: *const nested_index_ffi::NestedRows) -> Result<(), String> {
+fn check_document(rows: *const compound_field_index_ffi::NestedRows) -> Result<(), String> {
     let mut err = [0 as c_char; 128];
     // SAFETY: every pointer is live and valid for its length.
     let ok = unsafe {
@@ -123,11 +123,11 @@ fn rows_index_each_finished_element_and_skip_discarded_ones() {
     assert_eq!(outcome.new_terminals, 2);
     assert_eq!(outcome.records, 2);
     // SAFETY: `index` is live.
-    assert_eq!(unsafe { NestedIndex_NumTerminals(index) }, 2);
+    assert_eq!(unsafe { CompoundFieldIndex_NumTerminals(index) }, 2);
     // SAFETY: both were created above and are freed once.
     unsafe {
         NestedRows_Free(rows);
-        NestedIndex_Free(index);
+        CompoundFieldIndex_Free(index);
     }
 }
 
@@ -142,11 +142,11 @@ fn a_rejected_document_reports_why_and_changes_nothing() {
     let err = index_document(index, 1, rows, 64).unwrap_err();
     assert!(err.contains("NaN"), "{err}");
     // SAFETY: `index` is live.
-    assert_eq!(unsafe { NestedIndex_NumTerminals(index) }, 0);
+    assert_eq!(unsafe { CompoundFieldIndex_NumTerminals(index) }, 0);
     // SAFETY: both were created above and are freed once.
     unsafe {
         NestedRows_Free(rows);
-        NestedIndex_Free(index);
+        CompoundFieldIndex_Free(index);
     }
 }
 
@@ -164,7 +164,7 @@ fn errors_are_truncated_to_the_buffer() {
     // SAFETY: both were created above and are freed once.
     unsafe {
         NestedRows_Free(rows);
-        NestedIndex_Free(index);
+        CompoundFieldIndex_Free(index);
     }
 }
 
@@ -182,7 +182,7 @@ fn a_tag_value_with_a_nul_byte_is_rejected() {
     // SAFETY: both were created above and are freed once.
     unsafe {
         NestedRows_Free(rows);
-        NestedIndex_Free(index);
+        CompoundFieldIndex_Free(index);
     }
 }
 
@@ -192,7 +192,7 @@ fn invalid_levels_are_rejected_with_a_reason() {
         ("no routing level", 0, "at least one routing level"),
         (
             "too many routing levels",
-            nested_index::MAX_LEVELS + 1,
+            compound_field_index::MAX_LEVELS + 1,
             "at most",
         ),
     ];
@@ -200,7 +200,7 @@ fn invalid_levels_are_rejected_with_a_reason() {
         let mut err = [0 as c_char; 128];
         // SAFETY: the error buffer is valid for its length.
         let index = unsafe {
-            NestedIndex_New(
+            CompoundFieldIndex_New(
                 num_levels,
                 NestedTerminalKind::Numeric,
                 false,
@@ -227,7 +227,7 @@ fn raw_doc_ids_selects_the_encoding_of_new_tag_posting_lists() {
 
         // SAFETY: `index` is live and not written concurrently.
         let terminal = unsafe { &*index }.routing().get(&[b"red".as_slice()]);
-        let Some(nested_index::Terminal::Tag(tags)) = terminal else {
+        let Some(compound_field_index::Terminal::Tag(tags)) = terminal else {
             panic!("expected a tag terminal, got {terminal:?}");
         };
         let raw = matches!(
@@ -238,7 +238,7 @@ fn raw_doc_ids_selects_the_encoding_of_new_tag_posting_lists() {
         // SAFETY: both were created above and are freed once.
         unsafe {
             NestedRows_Free(rows);
-            NestedIndex_Free(index);
+            CompoundFieldIndex_Free(index);
         }
     }
 }
@@ -257,7 +257,7 @@ fn a_zero_length_error_buffer_is_left_untouched() {
     // SAFETY: both were created above and are freed once.
     unsafe {
         NestedRows_Free(rows);
-        NestedIndex_Free(index);
+        CompoundFieldIndex_Free(index);
     }
 }
 
@@ -273,11 +273,11 @@ fn an_element_without_one_key_per_level_is_rejected_not_a_panic() {
     let err = index_document(index, 1, rows, 128).unwrap_err();
     assert_eq!(err, "element 0: expected 1 routing values, got 2");
     // SAFETY: `index` is live.
-    assert_eq!(unsafe { NestedIndex_NumTerminals(index) }, 0);
+    assert_eq!(unsafe { CompoundFieldIndex_NumTerminals(index) }, 0);
     // SAFETY: both were created above and are freed once.
     unsafe {
         NestedRows_Free(rows);
-        NestedIndex_Free(index);
+        CompoundFieldIndex_Free(index);
     }
 }
 
@@ -298,7 +298,7 @@ fn a_tag_terminal_counts_its_records() {
     // SAFETY: both were created above and are freed once.
     unsafe {
         NestedRows_Free(rows);
-        NestedIndex_Free(index);
+        CompoundFieldIndex_Free(index);
     }
 }
 
@@ -318,11 +318,11 @@ fn check_document_agrees_with_index_document_and_writes_nothing() {
     let err = check_document(bad).unwrap_err();
     assert_eq!(err, index_document(index, 1, bad, 128).unwrap_err());
     // SAFETY: `index` is live.
-    assert_eq!(unsafe { NestedIndex_NumTerminals(index) }, 0);
+    assert_eq!(unsafe { CompoundFieldIndex_NumTerminals(index) }, 0);
     // SAFETY: all were created above and are freed once.
     unsafe {
         NestedRows_Free(good);
         NestedRows_Free(bad);
-        NestedIndex_Free(index);
+        CompoundFieldIndex_Free(index);
     }
 }
