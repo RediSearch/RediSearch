@@ -256,6 +256,35 @@ def test_search_knn_sortby_other_field_resp2():
 def test_search_knn_sortby_other_field_resp3():
     _search_knn_sortby_other_field(protocol=3)
 
+def _search_knn_sortby_other_field_default_limit(protocol):
+    env = Env(protocol=protocol, moduleArgs='DEFAULT_DIALECT 2')
+    conn = getConnectionByEnv(env)
+
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'price', 'NUMERIC',
+               'v', 'VECTOR', 'FLAT', '6', 'TYPE', 'FLOAT32', 'DIM', '2',
+               'DISTANCE_METRIC', 'L2').ok()
+    # The 11 nearest share a shard; a cheaper, farther document sits on another.
+    for i in range(11):
+        conn.execute_command('HSET', f'{{a}}:{i:02d}', 'price', 100 + i,
+                             'v', np.array([float(i), 0.0], dtype=np.float32).tobytes())
+    conn.execute_command('HSET', '{b}:far', 'price', 1,
+                         'v', np.array([100.0, 0.0], dtype=np.float32).tobytes())
+
+    blob = np.array([0.0, 0.0], dtype=np.float32).tobytes()
+    for limit in ([], ['LIMIT', '0', '10']):
+        res = env.cmd('FT.SEARCH', 'idx', '*=>[KNN 11 @v $B AS dist]', 'PARAMS', '2', 'B', blob,
+                      'SORTBY', 'price', 'ASC', 'NOCONTENT', *limit)
+        ids = [row['id'] for row in res['results']] if protocol == 3 else res[1:]
+        env.assertEqual(ids, [f'{{a}}:{i:02d}' for i in range(10)], message=f'{limit}')
+
+@skip(redis_less_than="7.0.0")
+def test_search_knn_sortby_other_field_default_limit_resp2():
+    _search_knn_sortby_other_field_default_limit(protocol=2)
+
+@skip(redis_less_than="7.0.0")
+def test_search_knn_sortby_other_field_default_limit_resp3():
+    _search_knn_sortby_other_field_default_limit(protocol=3)
+
 @skip(redis_less_than="7.0.0")
 def test_search_timeout():
     num_range = 1000
