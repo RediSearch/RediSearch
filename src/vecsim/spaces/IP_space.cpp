@@ -692,54 +692,65 @@ dist_func_t<double> IP_SQ8FP64_GetDistFunc(size_t dim, unsigned char *alignment,
     }
     dist_func_t<double> ret_dist_func = IP_SQ8FP64;
     [[maybe_unused]] auto features = getCpuOptimizationFeatures(arch_opt);
+    // The integer kernels keep their code sums in 32-bit lanes, exact up to this bound.
+    [[maybe_unused]] const bool exact_integer = dim <= UINT8_MAX_EXACT_SIMD_DIM;
 #ifdef CPU_FEATURES_ARCH_AARCH64
 #ifdef OPT_SVE2
     if (features.sve2) {
-        return Choose_SQ8FP64_IP_implementation_SVE2(dim);
+        return exact_integer ? Choose_SQ8FP64_INT_IP_implementation_SVE2(dim)
+                             : Choose_SQ8FP64_IP_implementation_SVE2(dim);
     }
 #endif
 #ifdef OPT_SVE
     if (features.sve) {
-        return Choose_SQ8FP64_IP_implementation_SVE(dim);
+        return exact_integer ? Choose_SQ8FP64_INT_IP_implementation_SVE(dim)
+                             : Choose_SQ8FP64_IP_implementation_SVE(dim);
+    }
+#endif
+#ifdef OPT_NEON_DOTPROD
+    if (exact_integer && features.asimddp) {
+        return Choose_SQ8FP64_INT_IP_implementation_NEON_DOTPROD(dim);
     }
 #endif
 #ifdef OPT_NEON
     if (features.asimd) {
-        return Choose_SQ8FP64_IP_implementation_NEON(dim);
+        return exact_integer ? Choose_SQ8FP64_INT_IP_implementation_NEON(dim)
+                             : Choose_SQ8FP64_IP_implementation_NEON(dim);
     }
 #endif
 #endif
 
 #ifdef CPU_FEATURES_ARCH_X86_64
-    // The kernels read their residual as one full register from element 0, so they assume at
-    // least 8 elements. Below that the scalar kernel is at least as fast anyway.
-    if (dim < 8) {
-        return ret_dist_func;
-    }
 #ifdef OPT_AVX512_F_BW_VL_VNNI
-    // The integer kernel holds sum(a_i * b_i) in int32, exact up to UINT8_MAX_EXACT_SIMD_DIM.
-    if (dim >= 64 && dim <= UINT8_MAX_EXACT_SIMD_DIM && features.avx512f && features.avx512bw &&
-        features.avx512vl && features.avx512vnni) {
-        return Choose_SQ8FP64_IP_implementation_AVX512F_BW_VL_VNNI(dim);
+    if (exact_integer && features.avx512f && features.avx512bw && features.avx512vl &&
+        features.avx512vnni) {
+        return Choose_SQ8FP64_INT_IP_implementation_AVX512F_BW_VL_VNNI(dim);
     }
 #endif
+#ifdef OPT_AVX2
+    if (exact_integer && features.avx2) {
+        return Choose_SQ8FP64_INT_IP_implementation_AVX2(dim);
+    }
+#endif
+    // Each double kernel reads its first register from element 0, so it needs at least its
+    // lane count of elements.
 #ifdef OPT_AVX512F
-    if (features.avx512f) {
+    if (dim >= 8 && features.avx512f) {
         return Choose_SQ8FP64_IP_implementation_AVX512F(dim);
     }
 #endif
 #ifdef OPT_AVX2_FMA
-    if (features.avx2 && features.fma3) {
+    if (dim >= 4 && features.avx2 && features.fma3) {
         return Choose_SQ8FP64_IP_implementation_AVX2_FMA(dim);
     }
 #endif
 #ifdef OPT_AVX2
-    if (features.avx2) {
+    if (dim >= 4 && features.avx2) {
         return Choose_SQ8FP64_IP_implementation_AVX2(dim);
     }
 #endif
 #ifdef OPT_SSE4
-    if (features.sse4_1) {
+    if (dim >= 2 && features.sse4_1) {
         return Choose_SQ8FP64_IP_implementation_SSE4(dim);
     }
 #endif
@@ -773,28 +784,25 @@ dist_func_t<double> IP_SQ8FP64_FP64_GetDistFunc(size_t dim, unsigned char *align
 #endif
 
 #ifdef CPU_FEATURES_ARCH_X86_64
-    // The kernels read their residual as one full register from element 0, so they assume at
-    // least 8 elements. Below that the scalar kernel is at least as fast anyway.
-    if (dim < 8) {
-        return ret_dist_func;
-    }
+    // Each double kernel reads its first register from element 0, so it needs at least its
+    // lane count of elements.
 #ifdef OPT_AVX512F
-    if (features.avx512f) {
+    if (dim >= 8 && features.avx512f) {
         return Choose_SQ8FP64_FP64_IP_implementation_AVX512F(dim);
     }
 #endif
 #ifdef OPT_AVX2_FMA
-    if (features.avx2 && features.fma3) {
+    if (dim >= 4 && features.avx2 && features.fma3) {
         return Choose_SQ8FP64_FP64_IP_implementation_AVX2_FMA(dim);
     }
 #endif
 #ifdef OPT_AVX2
-    if (features.avx2) {
+    if (dim >= 4 && features.avx2) {
         return Choose_SQ8FP64_FP64_IP_implementation_AVX2(dim);
     }
 #endif
 #ifdef OPT_SSE4
-    if (features.sse4_1) {
+    if (dim >= 2 && features.sse4_1) {
         return Choose_SQ8FP64_FP64_IP_implementation_SSE4(dim);
     }
 #endif

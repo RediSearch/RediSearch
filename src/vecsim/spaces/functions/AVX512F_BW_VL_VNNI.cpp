@@ -122,9 +122,16 @@ dist_func_t<float> Choose_SQ8_SQ8_L2_implementation_AVX512F_BW_VL_VNNI(size_t di
     return ret_dist_func;
 }
 
-dist_func_t<double> Choose_SQ8FP64_IP_implementation_AVX512F_BW_VL_VNNI(size_t dim) {
+dist_func_t<double> Choose_SQ8FP64_INT_IP_implementation_AVX512F_BW_VL_VNNI(size_t dim) {
     dist_func_t<double> ret_dist_func;
-    CHOOSE_IMPLEMENTATION(ret_dist_func, dim, 64, SQ8FP64_InnerProductSIMD64_AVX512F_BW_VL_VNNI);
+    CHOOSE_IMPLEMENTATION(ret_dist_func, dim, 64,
+                          SQ8FP64_INT_InnerProductSIMD64_AVX512F_BW_VL_VNNI);
+    return ret_dist_func;
+}
+
+dist_func_t<double> Choose_SQ8FP64_INT_L2_implementation_AVX512F_BW_VL_VNNI(size_t dim) {
+    dist_func_t<double> ret_dist_func;
+    CHOOSE_IMPLEMENTATION(ret_dist_func, dim, 64, SQ8FP64_INT_L2SqrSIMD64_AVX512F_BW_VL_VNNI);
     return ret_dist_func;
 }
 

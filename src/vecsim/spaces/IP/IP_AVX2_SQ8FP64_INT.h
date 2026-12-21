@@ -1,0 +1,94 @@
+/*
+ * Copyright (c) 2006-Present, Redis Ltd.
+ * All rights reserved.
+ *
+ * Licensed under your choice of the Redis Source Available License 2.0
+ * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
+ * GNU Affero General Public License v3 (AGPLv3).
+ */
+#pragma once
+#include <immintrin.h>
+#include "vecsim/spaces/sq8_fp64_integer.h"
+
+// Stored-to-stored FP64 SQ8 IP and L2 from exact integer code sums (see sq8_fp64_integer.h).
+namespace spaces {
+
+struct SQ8FP64IntOps_AVX2 {
+    static constexpr size_t block = 32;
+    static constexpr bool masked_tail = false;
+
+    struct Acc {
+        // The low and high byte halves feed separate dot accumulators.
+        __m256i ab0 = _mm256_setzero_si256();
+        __m256i ab1 = _mm256_setzero_si256();
+        __m256i aa = _mm256_setzero_si256();
+        __m256i dd = _mm256_setzero_si256();
+        __m256i sum_a = _mm256_setzero_si256();
+        __m256i sum_b = _mm256_setzero_si256();
+    };
+
+    // Codes are widened in-lane to 16 bits; madd_epi16 then sums pairs of products (at most
+    // 2 * 255^2) into int32 lanes.
+    template <SQ8FP64Kernel Kernel>
+    static inline void step(Acc &acc, const uint8_t *a, const uint8_t *b) {
+        const __m256i zero = _mm256_setzero_si256();
+        const __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(a));
+        const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b));
+        const __m256i a_lo = _mm256_unpacklo_epi8(va, zero);
+        const __m256i a_hi = _mm256_unpackhi_epi8(va, zero);
+        const __m256i b_lo = _mm256_unpacklo_epi8(vb, zero);
+        const __m256i b_hi = _mm256_unpackhi_epi8(vb, zero);
+        acc.ab0 = _mm256_add_epi32(acc.ab0, _mm256_madd_epi16(a_lo, b_lo));
+        acc.ab1 = _mm256_add_epi32(acc.ab1, _mm256_madd_epi16(a_hi, b_hi));
+        acc.sum_a = _mm256_add_epi64(acc.sum_a, _mm256_sad_epu8(va, zero));
+        acc.sum_b = _mm256_add_epi64(acc.sum_b, _mm256_sad_epu8(vb, zero));
+        if constexpr (Kernel == SQ8FP64Kernel::L2) {
+            acc.aa = _mm256_add_epi32(acc.aa, _mm256_add_epi32(_mm256_madd_epi16(a_lo, a_lo),
+                                                               _mm256_madd_epi16(a_hi, a_hi)));
+            const __m256i d_lo = _mm256_sub_epi16(a_lo, b_lo);
+            const __m256i d_hi = _mm256_sub_epi16(a_hi, b_hi);
+            acc.dd = _mm256_add_epi32(acc.dd, _mm256_add_epi32(_mm256_madd_epi16(d_lo, d_lo),
+                                                               _mm256_madd_epi16(d_hi, d_hi)));
+        }
+    }
+
+    static inline int64_t sum32(__m256i v) {
+        alignas(32) int32_t lanes[8];
+        _mm256_store_si256(reinterpret_cast<__m256i *>(lanes), v);
+        int64_t sum = 0;
+        for (int32_t lane : lanes) {
+            sum += lane;
+        }
+        return sum;
+    }
+
+    static inline int64_t sum64(__m256i v) {
+        alignas(32) int64_t lanes[4];
+        _mm256_store_si256(reinterpret_cast<__m256i *>(lanes), v);
+        return lanes[0] + lanes[1] + lanes[2] + lanes[3];
+    }
+
+    static inline SQ8FP64CodeSums reduce(const Acc &acc) {
+        SQ8FP64CodeSums s;
+        s.a = sum64(acc.sum_a);
+        s.b = sum64(acc.sum_b);
+        s.ab = sum32(acc.ab0) + sum32(acc.ab1);
+        s.aa = sum32(acc.aa);
+        s.dd = sum32(acc.dd);
+        return s;
+    }
+};
+
+template <unsigned char residual> // 0..31
+double SQ8FP64_INT_InnerProductSIMD32_AVX2(const void *left, const void *right, size_t dim) {
+    return SQ8FP64_IntegerDistance<SQ8FP64IntOps_AVX2, SQ8FP64Kernel::IP, residual>(left, right,
+                                                                                    dim);
+}
+
+template <unsigned char residual> // 0..31
+double SQ8FP64_INT_L2SqrSIMD32_AVX2(const void *left, const void *right, size_t dim) {
+    return SQ8FP64_IntegerDistance<SQ8FP64IntOps_AVX2, SQ8FP64Kernel::L2, residual>(left, right,
+                                                                                    dim);
+}
+
+} // namespace spaces

@@ -38,6 +38,7 @@
 #include "vecsim/spaces/IP/IP_SVE_SQ8FP64.h"
 #include "vecsim/spaces/L2/L2_SVE_SQ8FP64.h"
 
+#include "vecsim/spaces/IP/IP_SVE_SQ8FP64_INT.h"
 namespace spaces {
 
 #include "implementation_chooser.h"
@@ -217,6 +218,14 @@ dist_func_t<double> Choose_SQ8FP64_FP64_L2_implementation_SVE(size_t dim) {
     dist_func_t<double> ret_dist_func;
     CHOOSE_SVE_IMPLEMENTATION(ret_dist_func, SQ8FP64_FP64_L2SqrSIMD_SVE, dim, svcntd);
     return ret_dist_func;
+}
+
+dist_func_t<double> Choose_SQ8FP64_INT_IP_implementation_SVE(size_t) {
+    return SQ8FP64_IntegerDistance_SVE<SQ8FP64Kernel::IP>;
+}
+
+dist_func_t<double> Choose_SQ8FP64_INT_L2_implementation_SVE(size_t) {
+    return SQ8FP64_IntegerDistance_SVE<SQ8FP64Kernel::L2>;
 }
 
 #include "implementation_chooser_cleanup.h"

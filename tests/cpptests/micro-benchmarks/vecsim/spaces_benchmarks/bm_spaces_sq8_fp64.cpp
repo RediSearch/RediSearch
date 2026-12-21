@@ -66,7 +66,7 @@ class BM_VecSimSpaces_SQ8FP64 : public BM_VecSimSpaces_SQ8FP64_Base<false> {};
 class BM_VecSimSpaces_SQ8FP64_FP64 : public BM_VecSimSpaces_SQ8FP64_Base<true> {};
 
 // Dimensions of the FP64 disk workloads, for comparison with the scalar run below and with the
-// SQ8_FP32 exact-chunk runs at 16, 64, 256 and 1024. Every x86 tier needs at least 8 elements.
+// SQ8_FP32 exact-chunk runs at 16, 64, 256 and 1024. AVX512F needs at least 8 elements.
 #define SQ8FP64_WORKLOAD_DIMS(bm) bm->Arg(8)->Arg(16)->Arg(128)->Arg(768)->Arg(1536)
 
 #define INITIALIZE_SQ8FP64_METRIC(bm_class, type_prefix, arch, metric, supported)                  \
@@ -79,20 +79,32 @@ class BM_VecSimSpaces_SQ8FP64_FP64 : public BM_VecSimSpaces_SQ8FP64_Base<true> {
     INITIALIZE_SQ8FP64_METRIC(BM_VecSimSpaces_SQ8FP64_FP64, SQ8FP64_FP64, arch, L2, supported);    \
     INITIALIZE_SQ8FP64_METRIC(BM_VecSimSpaces_SQ8FP64_FP64, SQ8FP64_FP64, arch, IP, supported)
 
+// Stored-to-stored kernels from exact integer code sums.
+#define INITIALIZE_SQ8FP64_INT_BENCHMARKS(arch, supported)                                         \
+    INITIALIZE_SQ8FP64_METRIC(BM_VecSimSpaces_SQ8FP64, SQ8FP64_INT, arch, L2, supported);          \
+    INITIALIZE_SQ8FP64_METRIC(BM_VecSimSpaces_SQ8FP64, SQ8FP64_INT, arch, IP, supported)
+
 #ifdef CPU_FEATURES_ARCH_AARCH64
 cpu_features::Aarch64Features opt = cpu_features::GetAarch64Info().features;
 
 #ifdef OPT_SVE2
 bool sve2_supported = opt.sve2;
 INITIALIZE_SQ8FP64_BENCHMARKS(SVE2, sve2_supported);
+INITIALIZE_SQ8FP64_INT_BENCHMARKS(SVE2, sve2_supported);
 #endif
 #ifdef OPT_SVE
 bool sve_supported = opt.sve;
 INITIALIZE_SQ8FP64_BENCHMARKS(SVE, sve_supported);
+INITIALIZE_SQ8FP64_INT_BENCHMARKS(SVE, sve_supported);
 #endif
 #ifdef OPT_NEON
 bool neon_supported = opt.asimd;
 INITIALIZE_SQ8FP64_BENCHMARKS(NEON, neon_supported);
+INITIALIZE_SQ8FP64_INT_BENCHMARKS(NEON, neon_supported);
+#endif
+#ifdef OPT_NEON_DOTPROD
+bool neon_dotprod_supported = opt.asimddp;
+INITIALIZE_SQ8FP64_INT_BENCHMARKS(NEON_DOTPROD, neon_dotprod_supported);
 #endif
 #endif // AARCH64
 
@@ -100,15 +112,8 @@ INITIALIZE_SQ8FP64_BENCHMARKS(NEON, neon_supported);
 cpu_features::X86Features opt = cpu_features::GetX86Info().features;
 
 #ifdef OPT_AVX512_F_BW_VL_VNNI
-// Stored-to-stored IP only; the dispatcher uses it from 64 elements.
 bool avx512_bw_vl_vnni_supported = opt.avx512f && opt.avx512bw && opt.avx512vl && opt.avx512vnni;
-INITIALIZE_BENCHMARKS_SET_IP(BM_VecSimSpaces_SQ8FP64, SQ8FP64, AVX512F_BW_VL_VNNI, 64,
-                             avx512_bw_vl_vnni_supported);
-INITIALIZE_BM(BM_VecSimSpaces_SQ8FP64, SQ8FP64, AVX512F_BW_VL_VNNI, IP, workload,
-              avx512_bw_vl_vnni_supported)
-    ->Arg(128)
-    ->Arg(768)
-    ->Arg(1536);
+INITIALIZE_SQ8FP64_INT_BENCHMARKS(AVX512F_BW_VL_VNNI, avx512_bw_vl_vnni_supported);
 #endif
 #ifdef OPT_AVX512F
 bool avx512f_supported = opt.avx512f;
@@ -121,6 +126,7 @@ INITIALIZE_SQ8FP64_BENCHMARKS(AVX2_FMA, avx2_fma3_supported);
 #ifdef OPT_AVX2
 bool avx2_supported = opt.avx2;
 INITIALIZE_SQ8FP64_BENCHMARKS(AVX2, avx2_supported);
+INITIALIZE_SQ8FP64_INT_BENCHMARKS(AVX2, avx2_supported);
 #endif
 #ifdef OPT_SSE4
 bool sse4_supported = opt.sse4_1;

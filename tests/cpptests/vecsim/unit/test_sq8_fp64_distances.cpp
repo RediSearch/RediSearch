@@ -21,6 +21,7 @@
 #include "vecsim/spaces/L2_space.h"
 #include "vecsim/spaces/sq8_fp64.h"
 #include "vecsim/spaces/functions/AVX512F.h"
+#include "vecsim/spaces/functions/NEON_DOTPROD.h"
 #include "vecsim/spaces/functions/SVE2.h"
 #include "vecsim/spaces/functions/SSE4.h"
 #include "vecsim/spaces/functions/AVX2.h"
@@ -203,6 +204,23 @@ TEST(SQ8FP64Distances, DispatchAlignmentUnalignedBlobsAndInvalidMetric) {
 }
 using Chooser = spaces::dist_func_t<double> (*)(size_t);
 using DispatchFunc = spaces::dist_func_t<double> (*)(size_t, unsigned char *, const void *);
+using Features = decltype(spaces::getCpuOptimizationFeatures());
+
+constexpr size_t kExactDim = spaces::UINT8_MAX_EXACT_SIMD_DIM;
+constexpr size_t kAnyDim = std::numeric_limits<size_t>::max();
+
+// One SIMD implementation of a kernel. It is valid for dims in [min_dim, max_dim], and the
+// dispatcher may choose it there, from dispatch_from on, while `supported` holds.
+struct Tier {
+    const char *name;
+    Chooser choose;
+    bool (*supported)(const Features &);
+    void (*disable)(Features &);
+    size_t min_dim = 1;
+    size_t max_dim = kAnyDim;
+    size_t dispatch_from = 0;
+    bool integer() const { return max_dim == kExactDim; }
+};
 
 struct KernelUnderTest {
     const char *name;
@@ -211,22 +229,9 @@ struct KernelUnderTest {
     bool l2;
     spaces::dist_func_t<double> scalar;
     DispatchFunc dispatch;
-    // A null chooser means the kernel has no implementation at that tier.
-    Chooser sve2 = nullptr;
-    Chooser sve = nullptr;
-    Chooser neon = nullptr;
-    Chooser avx512_vnni = nullptr;
-    Chooser avx512f = nullptr;
-    Chooser avx2_fma = nullptr;
-    Chooser avx2 = nullptr;
-    Chooser sse4 = nullptr;
+    // In the dispatcher's order of preference.
+    std::vector<Tier> tiers;
 };
-
-#define SQ8FP64_SET_CHOOSERS(member, tier)                                                         \
-    kernels[0].member = spaces::Choose_SQ8FP64_IP_implementation_##tier;                           \
-    kernels[1].member = spaces::Choose_SQ8FP64_FP64_IP_implementation_##tier;                      \
-    kernels[2].member = spaces::Choose_SQ8FP64_L2_implementation_##tier;                           \
-    kernels[3].member = spaces::Choose_SQ8FP64_FP64_L2_implementation_##tier
 
 std::vector<KernelUnderTest> kernelsUnderTest() {
     std::vector<KernelUnderTest> kernels = {
@@ -235,30 +240,89 @@ std::vector<KernelUnderTest> kernelsUnderTest() {
         {"L2", false, true, spaces::L2_SQ8FP64, spaces::L2_SQ8FP64_GetDistFunc},
         {"L2Query", true, true, spaces::L2_SQ8FP64_FP64, spaces::L2_SQ8FP64_FP64_GetDistFunc},
     };
+    // Choosers indexed like `kernels`; the integer ones exist for the stored kinds only.
+    using Choosers = std::array<Chooser, 4>;
+    [[maybe_unused]] const auto add = [&](const char *name, const Choosers &fp,
+                                          const Choosers &integer, auto supported, auto disable,
+                                          size_t lanes) {
+        for (size_t k = 0; k < kernels.size(); ++k) {
+            if (integer[k]) {
+                kernels[k].tiers.push_back({name, integer[k], supported, disable, 1, kExactDim, 0});
+            }
+            if (fp[k]) {
+                // A tier with both kinds keeps its double kernel for dims beyond the bound.
+                const size_t dispatch_from = integer[k] ? kExactDim + 1 : 0;
+                kernels[k].tiers.push_back(
+                    {name, fp[k], supported, disable, lanes, kAnyDim, dispatch_from});
+            }
+        }
+    };
+    [[maybe_unused]] const Choosers none{};
+#define SQ8FP64_FP_CHOOSERS(tier)                                                                  \
+    Choosers{spaces::Choose_SQ8FP64_IP_implementation_##tier,                                      \
+             spaces::Choose_SQ8FP64_FP64_IP_implementation_##tier,                                 \
+             spaces::Choose_SQ8FP64_L2_implementation_##tier,                                      \
+             spaces::Choose_SQ8FP64_FP64_L2_implementation_##tier}
+#define SQ8FP64_INT_CHOOSERS(tier)                                                                 \
+    Choosers{spaces::Choose_SQ8FP64_INT_IP_implementation_##tier, nullptr,                         \
+             spaces::Choose_SQ8FP64_INT_L2_implementation_##tier, nullptr}
 #ifdef OPT_SVE2
-    SQ8FP64_SET_CHOOSERS(sve2, SVE2);
+    add(
+        "SVE2", SQ8FP64_FP_CHOOSERS(SVE2), SQ8FP64_INT_CHOOSERS(SVE2),
+        [](const Features &f) -> bool { return f.sve2; }, [](Features &f) { f.sve2 = 0; }, 1);
 #endif
 #ifdef OPT_SVE
-    SQ8FP64_SET_CHOOSERS(sve, SVE);
+    add(
+        "SVE", SQ8FP64_FP_CHOOSERS(SVE), SQ8FP64_INT_CHOOSERS(SVE),
+        [](const Features &f) -> bool { return f.sve; }, [](Features &f) { f.sve = 0; }, 1);
+#endif
+#ifdef OPT_NEON_DOTPROD
+    add(
+        "NEON_DOTPROD", none, SQ8FP64_INT_CHOOSERS(NEON_DOTPROD),
+        [](const Features &f) -> bool { return f.asimddp; }, [](Features &f) { f.asimddp = 0; }, 1);
 #endif
 #ifdef OPT_NEON
-    SQ8FP64_SET_CHOOSERS(neon, NEON);
+    add(
+        "NEON", SQ8FP64_FP_CHOOSERS(NEON), SQ8FP64_INT_CHOOSERS(NEON),
+        [](const Features &f) -> bool { return f.asimd; }, [](Features &f) { f.asimd = 0; }, 1);
 #endif
 #ifdef OPT_AVX512_F_BW_VL_VNNI
-    kernels[0].avx512_vnni = spaces::Choose_SQ8FP64_IP_implementation_AVX512F_BW_VL_VNNI;
-#endif
-#ifdef OPT_AVX512F
-    SQ8FP64_SET_CHOOSERS(avx512f, AVX512F);
-#endif
-#ifdef OPT_AVX2_FMA
-    SQ8FP64_SET_CHOOSERS(avx2_fma, AVX2_FMA);
+    add(
+        "AVX512F_BW_VL_VNNI", none, SQ8FP64_INT_CHOOSERS(AVX512F_BW_VL_VNNI),
+        [](const Features &f) -> bool {
+            return f.avx512f && f.avx512bw && f.avx512vl && f.avx512vnni;
+        },
+        [](Features &f) { f.avx512vnni = 0; }, 1);
 #endif
 #ifdef OPT_AVX2
-    SQ8FP64_SET_CHOOSERS(avx2, AVX2);
+    // Disabling avx2 here also rules out the AVX2 double tiers, as it does in the dispatcher.
+    add(
+        "AVX2 integer", none, SQ8FP64_INT_CHOOSERS(AVX2),
+        [](const Features &f) -> bool { return f.avx2; }, [](Features &f) { f.avx2 = 0; }, 1);
+#endif
+#ifdef OPT_AVX512F
+    add(
+        "AVX512F", SQ8FP64_FP_CHOOSERS(AVX512F), none,
+        [](const Features &f) -> bool { return f.avx512f; }, [](Features &f) { f.avx512f = 0; }, 8);
+#endif
+#ifdef OPT_AVX2_FMA
+    add(
+        "AVX2_FMA", SQ8FP64_FP_CHOOSERS(AVX2_FMA), none,
+        [](const Features &f) -> bool { return f.avx2 && f.fma3; }, [](Features &f) { f.fma3 = 0; },
+        4);
+#endif
+#ifdef OPT_AVX2
+    add(
+        "AVX2", SQ8FP64_FP_CHOOSERS(AVX2), none, [](const Features &f) -> bool { return f.avx2; },
+        [](Features &f) { f.avx2 = 0; }, 4);
 #endif
 #ifdef OPT_SSE4
-    SQ8FP64_SET_CHOOSERS(sse4, SSE4);
+    add(
+        "SSE4", SQ8FP64_FP_CHOOSERS(SSE4), none, [](const Features &f) -> bool { return f.sse4_1; },
+        [](Features &f) { f.sse4_1 = 0; }, 2);
 #endif
+#undef SQ8FP64_FP_CHOOSERS
+#undef SQ8FP64_INT_CHOOSERS
     return kernels;
 }
 
@@ -316,9 +380,9 @@ RandomInputs randomInputs(size_t dim) {
 }
 
 // Bound on |SIMD - scalar|. A SIMD kernel sums the same dim terms in another order, may fuse the
-// multiply-adds that build each term, and the integer IP kernel combines exact code sums instead
-// of summing products, so each term and each partial sum can round differently by a few ulps of
-// the largest magnitude it involves.
+// multiply-adds that build each term, and the integer kernels combine exact code sums instead of
+// summing products, so each term and each partial sum can round differently by a few ulps of the
+// largest magnitude it involves.
 double simdTolerance(const KernelUnderTest &kernel, const RandomInputs &in) {
     const size_t dim = in.codes_a.size();
     double magnitude = 1.0; // the IP kernels return 1 - sum
@@ -343,75 +407,37 @@ double simdTolerance(const KernelUnderTest &kernel, const RandomInputs &in) {
     return 4 * (dim + 2) * std::numeric_limits<double>::epsilon() * magnitude;
 }
 
-// Checks that every SIMD tier this CPU supports is chosen in order of preference and agrees with
-// the scalar kernel within `tolerance`, then that the scalar kernel remains as the fallback.
+bool inRange(const Tier &tier, size_t dim) { return dim >= tier.min_dim && dim <= tier.max_dim; }
+
+// Checks that the dispatcher picks every SIMD tier this CPU supports in order of preference, then
+// the scalar kernel, and that every supported tier agrees with the scalar kernel within
+// `tolerance`.
 void expectEveryTierMatchesScalar(const KernelUnderTest &kernel, size_t dim, const void *left,
                                   const void *right, double tolerance) {
-    auto features = spaces::getCpuOptimizationFeatures();
-    const double expected = kernel.scalar(left, right, dim);
-    const auto expectTier = [&](const char *tier, spaces::dist_func_t<double> chosen) {
+    const auto supported = spaces::getCpuOptimizationFeatures();
+    auto features = supported;
+    const auto expectChosen = [&](const char *tier, spaces::dist_func_t<double> chosen) {
         unsigned char alignment = 99;
-        const auto func = kernel.dispatch(dim, &alignment, &features);
-        ASSERT_EQ(func, chosen) << kernel.name << " " << tier << " dim " << dim;
-        EXPECT_EQ(alignment, 0) << kernel.name << " " << tier << " dim " << dim;
-        EXPECT_NEAR(func(left, right, dim), expected, tolerance)
+        ASSERT_EQ(kernel.dispatch(dim, &alignment, &features), chosen)
             << kernel.name << " " << tier << " dim " << dim;
+        EXPECT_EQ(alignment, 0) << kernel.name << " " << tier << " dim " << dim;
     };
-#ifdef OPT_SVE2
-    if (features.sve2) {
-        expectTier("SVE2", kernel.sve2(dim));
-        features.sve2 = 0;
+    for (const auto &tier : kernel.tiers) {
+        if (tier.supported(features) && inRange(tier, dim) && dim >= tier.dispatch_from) {
+            expectChosen(tier.name, tier.choose(dim));
+            tier.disable(features);
+        }
     }
-#endif
-#ifdef OPT_SVE
-    if (features.sve) {
-        expectTier("SVE", kernel.sve(dim));
-        features.sve = 0;
+    expectChosen("scalar", kernel.scalar);
+
+    const double expected = kernel.scalar(left, right, dim);
+    for (const auto &tier : kernel.tiers) {
+        if (tier.supported(supported) && inRange(tier, dim)) {
+            EXPECT_NEAR(tier.choose(dim)(left, right, dim), expected, tolerance)
+                << kernel.name << " " << tier.name << (tier.integer() ? " integer" : "") << " dim "
+                << dim;
+        }
     }
-#endif
-#ifdef OPT_NEON
-    if (features.asimd) {
-        expectTier("NEON", kernel.neon(dim));
-        features.asimd = 0;
-    }
-#endif
-#ifdef CPU_FEATURES_ARCH_X86_64
-    // Every x86 tier needs at least 8 elements.
-    if (dim >= 8) {
-#ifdef OPT_AVX512_F_BW_VL_VNNI
-        if (kernel.avx512_vnni && dim >= 64 && dim <= spaces::UINT8_MAX_EXACT_SIMD_DIM &&
-            features.avx512f && features.avx512bw && features.avx512vl && features.avx512vnni) {
-            expectTier("AVX512F_BW_VL_VNNI", kernel.avx512_vnni(dim));
-            features.avx512vnni = 0;
-        }
-#endif
-#ifdef OPT_AVX512F
-        if (features.avx512f) {
-            expectTier("AVX512F", kernel.avx512f(dim));
-            features.avx512f = 0;
-        }
-#endif
-#ifdef OPT_AVX2_FMA
-        if (features.avx2 && features.fma3) {
-            expectTier("AVX2_FMA", kernel.avx2_fma(dim));
-            features.fma3 = 0;
-        }
-#endif
-#ifdef OPT_AVX2
-        if (features.avx2) {
-            expectTier("AVX2", kernel.avx2(dim));
-            features.avx2 = 0;
-        }
-#endif
-#ifdef OPT_SSE4
-        if (features.sse4_1) {
-            expectTier("SSE4", kernel.sse4(dim));
-            features.sse4_1 = 0;
-        }
-#endif
-    }
-#endif
-    expectTier("scalar", kernel.scalar);
 }
 
 class SQ8FP64SIMDDistances : public testing::TestWithParam<size_t> {};
@@ -475,8 +501,8 @@ TEST_P(SQ8FP64SIMDDistances, L2KeepsSmallResidualsUnderLargeOffset) {
 }
 
 // Every residual class of the 2-, 4- and 8-lane x86 registers (blocks of 4, 8 and 16), of the
-// NEON block of 8 and of the 64-byte VNNI block, then sizes that run the main loops many times
-// and leave SVE partial chunks at any vector length.
+// 16-, 32- and 64-byte integer blocks and of the NEON block of 8, then sizes that run the main
+// loops many times and leave SVE partial chunks at any vector length.
 INSTANTIATE_TEST_SUITE_P(Residuals, SQ8FP64SIMDDistances, testing::Range(size_t{1}, size_t{41}));
 INSTANTIATE_TEST_SUITE_P(IntegerResiduals, SQ8FP64SIMDDistances,
                          testing::Range(size_t{64}, size_t{129}));
@@ -484,30 +510,104 @@ INSTANTIATE_TEST_SUITE_P(HighDim, SQ8FP64SIMDDistances,
                          testing::Values(size_t{255}, size_t{768}, size_t{1024}, size_t{1031},
                                          size_t{1536}));
 
-#ifdef CPU_FEATURES_ARCH_X86_64
-TEST(SQ8FP64Dispatch, ShortVectorsUseScalarKernelsOnX86) {
-    for (size_t dim = 1; dim < 8; ++dim) {
-        for (const auto &kernel : kernelsUnderTest()) {
-            unsigned char alignment = 99;
-            EXPECT_EQ(kernel.dispatch(dim, &alignment, nullptr), kernel.scalar)
-                << kernel.name << " dim " << dim;
-            EXPECT_EQ(alignment, 0) << kernel.name << " dim " << dim;
+// The integer kernels combine exact code sums with min and delta, so their rounding error is
+// relative to those terms, not to the result. On centered data the terms cancel to a result near
+// zero, and the error is no longer small relative to it. That is accepted on purpose: it stays a
+// few ulps of the terms (about 1e-11 at dim 4096), far below the SQ8 reconstruction error of up to
+// delta / 2 per element.
+class SQ8FP64CenteredDistances : public testing::TestWithParam<size_t> {};
+
+TEST_P(SQ8FP64CenteredDistances, StoredKernelsStayWithinTheCombinationBound) {
+    const size_t dim = GetParam();
+    std::mt19937_64 rng(dim);
+    std::uniform_int_distribution<int> code(127, 128);
+    std::vector<uint8_t> codes_a(dim);
+    std::vector<uint8_t> codes_b(dim);
+    for (size_t i = 0; i < dim; ++i) {
+        codes_a[i] = code(rng);
+        codes_b[i] = code(rng);
+    }
+    // Both vectors reconstruct to within one step of zero; a has the larger delta, as the L2
+    // kernels arrange.
+    const double delta_a = 2.0 / 255 * (1 + 1.0 / 64);
+    const double delta_b = 2.0 / 255;
+    const double min_a = -1.0 - 128 * (delta_a - delta_b);
+    const double min_b = -1.0 + delta_b / 3;
+    const UnalignedBlob a = storedBlob(codes_a, min_a, delta_a);
+    const UnalignedBlob b = storedBlob(codes_b, min_b, delta_b);
+
+    double sum_a = 0, sum_b = 0, sum_ab = 0, sum_aa = 0, sum_dd = 0;
+    for (size_t i = 0; i < dim; ++i) {
+        const double x = codes_a[i];
+        const double y = codes_b[i];
+        sum_a += x;
+        sum_b += y;
+        sum_ab += x * y;
+        sum_aa += x * x;
+        sum_dd += (x - y) * (x - y);
+    }
+    // The magnitudes of the terms each integer kernel combines (see sq8_fp64_integer.h).
+    const double n = static_cast<double>(dim);
+    const double ip_terms = n * std::abs(min_a * min_b) + std::abs(min_a) * delta_b * sum_b +
+                            std::abs(min_b) * delta_a * sum_a + delta_a * delta_b * sum_ab;
+    const double dm = std::abs(min_a - min_b);
+    const double ddelta = delta_a - delta_b;
+    const double l2_terms =
+        n * dm * dm + 2 * dm * (ddelta * sum_a + delta_b * std::abs(sum_a - sum_b)) +
+        ddelta * ddelta * sum_aa + 2 * ddelta * delta_b * std::abs(sum_aa - sum_ab) +
+        delta_b * delta_b * sum_dd;
+    const double eps = std::numeric_limits<double>::epsilon();
+    for (const auto &kernel : kernelsUnderTest()) {
+        if (kernel.query) {
+            continue;
+        }
+        const double tolerance = 8 * eps * (kernel.l2 ? l2_terms : ip_terms);
+        EXPECT_LT(tolerance, 1e-6 * delta_b * delta_b) << kernel.name;
+        expectEveryTierMatchesScalar(kernel, dim, a.data(), b.data(), tolerance);
+        expectEveryTierMatchesScalar(kernel, dim, b.data(), a.data(), tolerance);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(Centered, SQ8FP64CenteredDistances,
+                         testing::Values(size_t{64}, size_t{768}, size_t{1536}, size_t{4096}));
+
+// At the largest dim whose code sums fit int32, all-255 codes give the largest sums; with min 0
+// and delta 1 every kernel, scalar included, must return the exact integer result.
+TEST(SQ8FP64Dispatch, IntegerKernelsAreExactAtTheirBoundAndStopThere) {
+    const size_t dim = kExactDim;
+    const UnalignedBlob full = storedBlob(std::vector<uint8_t>(dim, 255), 0.0, 1.0);
+    const UnalignedBlob empty = storedBlob(std::vector<uint8_t>(dim, 0), 0.0, 1.0);
+    const double max_sum = 255.0 * 255.0 * static_cast<double>(dim);
+    ASSERT_LT(max_sum, 0x1p31);
+    const auto features = spaces::getCpuOptimizationFeatures();
+    for (const auto &kernel : kernelsUnderTest()) {
+        if (kernel.query) {
+            continue;
+        }
+        struct Case {
+            const void *left;
+            const void *right;
+            double expected;
+        };
+        const std::vector<Case> cases =
+            kernel.l2 ? std::vector<Case>{{full.data(), empty.data(), max_sum},
+                                          {full.data(), full.data(), 0.0}}
+                      : std::vector<Case>{{full.data(), full.data(), 1.0 - max_sum}};
+        for (const auto &c : cases) {
+            EXPECT_EQ(kernel.scalar(c.left, c.right, dim), c.expected) << kernel.name;
+            for (const auto &tier : kernel.tiers) {
+                if (tier.integer() && tier.supported(features)) {
+                    EXPECT_EQ(tier.choose(dim)(c.left, c.right, dim), c.expected)
+                        << kernel.name << " " << tier.name;
+                }
+            }
+        }
+        const auto beyond = kernel.dispatch(dim + 1, nullptr, &features);
+        for (const auto &tier : kernel.tiers) {
+            if (tier.integer()) {
+                EXPECT_NE(beyond, tier.choose(dim + 1)) << kernel.name << " " << tier.name;
+            }
         }
     }
 }
-#endif
-
-#ifdef OPT_AVX512_F_BW_VL_VNNI
-TEST(SQ8FP64Dispatch, IntegerInnerProductStaysWithinItsExactBound) {
-    auto features = spaces::getCpuOptimizationFeatures();
-    if (!(features.avx512f && features.avx512bw && features.avx512vl && features.avx512vnni)) {
-        GTEST_SKIP() << "needs AVX512F, BW, VL and VNNI";
-    }
-    const size_t limit = spaces::UINT8_MAX_EXACT_SIMD_DIM;
-    EXPECT_EQ(spaces::IP_SQ8FP64_GetDistFunc(limit, nullptr, &features),
-              spaces::Choose_SQ8FP64_IP_implementation_AVX512F_BW_VL_VNNI(limit));
-    EXPECT_EQ(spaces::IP_SQ8FP64_GetDistFunc(limit + 1, nullptr, &features),
-              spaces::Choose_SQ8FP64_IP_implementation_AVX512F(limit + 1));
-}
-#endif
 } // namespace
