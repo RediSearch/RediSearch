@@ -62,6 +62,59 @@ use top_k::{Ascending, TopKIterator, TopKMetrics, TopKMode, TopKSourceProfile};
 pub type VectorTopKIterator<'index, E = FieldExpirationChecker, I = CRQEIterator> =
     TopKIterator<'index, VectorScoreSource<'index, E>, I>;
 
+/// Install a complete numeric predicate on a newly constructed vector iterator.
+/// The regular child remains available for unsupported indexes and incomplete coverage.
+///
+/// # Safety
+/// 1. The predicate covers the whole metric-free child under the spec read lock.
+///    The iterator must be suspended before releasing that lock.
+/// 2. No label in the locked index exceeds label_bound.
+/// 3. Non-inline descriptors point into owner, including fieldCount initialized
+///    field indices. The callback only reads the supplied slot under its tier guard.
+pub unsafe fn set_slot_filter(
+    it: &mut VectorTopKIterator<'_>,
+    filter: ffi::VecSimFlatFilter,
+    label_bound: usize,
+    owner: Option<std::sync::Arc<dyn Send + Sync>>,
+) -> bool {
+    if !it.source().is_ram_hnsw() {
+        // Explicit policies and fixed batch sizes keep the normal child path.
+        if it.source().automatic_flat() {
+            it.source_mut().membership = owner;
+            // SAFETY: Conditions 1 and 3 pin both the index and callback.
+            unsafe { it.source_mut().set_flat_filter(filter) };
+            return true;
+        }
+        return false;
+    }
+    // SAFETY: Condition 3 pins the full field list and restricts reads to the locked slot.
+    if unsafe { it.source().slot_mask(&filter, &[]) }.is_none() {
+        return false;
+    }
+    it.source_mut().membership = owner;
+    it.source_mut().hnsw_filter = Some((filter, label_bound));
+    it.set_source_batch_filter(move |source, rows| {
+        let mut labels = [0usize; u64::BITS as usize];
+        if rows.len() > labels.len() {
+            return None;
+        }
+        for (out, &(id, _)) in labels.iter_mut().zip(rows.iter()) {
+            *out = usize::try_from(id).ok()?;
+        }
+        let (filter, _) = source.hnsw_filter.as_ref()?;
+        // SAFETY: The source retains the immutable owner and callback from 3.
+        let mut mask = unsafe { source.slot_mask(filter, &labels[..rows.len()]) }?;
+        let mut kept = 0;
+        while mask != 0 {
+            rows[kept] = rows[mask.trailing_zeros() as usize];
+            mask &= mask - 1;
+            kept += 1;
+        }
+        Some(kept)
+    });
+    true
+}
+
 /// Lower distance score is better (vector L2/IP/Cosine).
 const fn asc() -> Ascending {
     Ascending
@@ -158,6 +211,22 @@ impl<E: ExpirationChecker> TopKSourceProfile for VectorScoreSource<'_, E> {
         map.kv_simple_string(c"Type", c"VECTOR");
         ctx.print_optional_counters(map);
 
+        if (self.used_flat_filter || self.used_slot_scan || self.fused_candidates > 0)
+            && self.membership_fields() > 0
+        {
+            map.kv_long_long(c"VecSim AST fields", self.membership_fields() as i64);
+        }
+        if self.used_flat_filter {
+            map.kv_simple_string(c"Vector search mode", c"FLAT-DENSE-NUMERIC");
+            return;
+        }
+
+        if self.used_slot_scan {
+            map.kv_long_long(c"VecSim numeric scans", 1);
+        }
+        if self.fused_candidates > 0 {
+            map.kv_long_long(c"VecSim fused candidates", self.fused_candidates as i64);
+        }
         let switches = metrics.strategy_switches;
         let mode_enum = top_k_mode_to_vecsim(mode, switches);
         // SAFETY: `mode_enum` is one of the four VecSearchMode values above, each
@@ -169,6 +238,10 @@ impl<E: ExpirationChecker> TopKSourceProfile for VectorScoreSource<'_, E> {
             || (matches!(mode, TopKMode::AdhocBF) && switches > 0);
         if is_batch_mode {
             map.kv_long_long(c"Batches number", self.num_iterations as i64);
+            if metrics.batch_filter_probes > 0 {
+                let label = c"VecSim numeric probes";
+                map.kv_long_long(label, metrics.batch_filter_probes as i64);
+            }
             map.kv_long_long(c"Largest batch size", self.max_batch_size as i64);
             map.kv_long_long(
                 c"Largest batch iteration (zero based)",

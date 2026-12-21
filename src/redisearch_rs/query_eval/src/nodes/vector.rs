@@ -75,6 +75,12 @@ pub(crate) fn eval<'index>(
         node.num_children() <= 1,
         "a vector node has at most one (filter) child"
     );
+    // The child may be rewritten by evaluation. Copy resolved bounds first.
+    let slots = if ctx.opts().denseNumericKnn && node.num_children() == 1 {
+        crate::dense_numeric_knn::SlotPlan::prepare(ctx, &node.as_ref().child(0), vq)
+    } else {
+        None
+    };
     let child = if node.num_children() == 0 {
         None
     } else {
@@ -106,6 +112,22 @@ pub(crate) fn eval<'index>(
         }
         return None;
     };
+
+    if let Some(plan) = slots {
+        // SAFETY: NewVectorIterator returned a live, exclusively held header.
+        if unsafe { it.as_ref() }.type_ == IteratorType::Hybrid {
+            // SAFETY: For a hybrid KNN result NewVectorIterator always boxes a
+            // VectorTopKIterator with the default field checker and a C child.
+            // The wrapper remains exclusively owned until we publish the result.
+            let wrapper = unsafe {
+                RQEIteratorWrapper::<VectorTopKIterator<'_>>::mut_ref_from_header_ptr(it)
+            };
+            let bound = usize::try_from(ctx.spec().docs.maxDocId).unwrap_or(usize::MAX);
+            // SAFETY: 1. This is the original locked metric-only child. 2. The
+            // live document high-water mark includes labels beyond a cursor snapshot.
+            unsafe { plan.install(wrapper.inner_mut(), bound) };
+        }
+    }
 
     if let Some(id) = request_id {
         bind_yield_request(ctx, id, it);

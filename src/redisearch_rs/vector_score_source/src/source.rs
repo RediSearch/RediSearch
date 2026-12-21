@@ -111,13 +111,21 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
 
     /// Field-expiration filter for the vector field, consulted at yield time
     /// via [`ScoreSource::is_expired`]. Use [`NoOpChecker`](rqe_iterators::NoOpChecker) to disable.
-    expiration: E,
+    pub(crate) expiration: E,
     /// `true` once the unfiltered top-k query has succeeded; subsequent calls
     /// short-circuit to `Ok(None)` so the source honors the single-shot
     /// contract without re-issuing the HNSW query (which would also re-poll
     /// the timeout context and could spuriously fail). A timed-out query
     /// leaves this clear so a retry re-issues it. Reset by `rewind`.
     unfiltered_consumed: bool,
+    flat_filter: Option<ffi::VecSimFlatFilter>,
+    // Declared after batch_iter so the borrowed callback survives iterator destruction.
+    pub(crate) membership: Option<std::sync::Arc<dyn Send + Sync>>,
+    pub(crate) used_flat_filter: bool,
+    pub(crate) hnsw_filter: Option<(ffi::VecSimFlatFilter, usize)>,
+    filter_in_traversal: bool,
+    pub(crate) fused_candidates: usize,
+    pub(crate) used_slot_scan: bool,
     /// Highest doc id a candidate may have to take a heap slot. Set by
     /// [`with_max_doc_id`](Self::with_max_doc_id).
     max_doc_id: DocId,
@@ -138,7 +146,8 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
 // thread). The `index`, `timeout`, `own_key` and `key_handle` pointers are non-owning; the
 // constructor contract requires the first two to outlive the source, and the caller keeps the
 // key pointers valid for as long. The query vector is owned or immutably borrowed for the
-// source's lifetime.
+// source's lifetime. The predicate contains scalar data or pointers pinned by
+// the immutable membership owner, which is Send + Sync.
 unsafe impl<E: ExpirationChecker + Send> Send for VectorScoreSource<'_, E> {}
 
 impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
@@ -201,6 +210,13 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
             k_remaining: k,
             expiration,
             unfiltered_consumed: false,
+            flat_filter: None,
+            membership: None,
+            used_flat_filter: false,
+            hnsw_filter: None,
+            filter_in_traversal: false,
+            fused_candidates: 0,
+            used_slot_scan: false,
             max_doc_id: DocId::MAX,
             own_key: Box::new(ptr::null_mut()),
             key_handle: KeyHandleSlot::new(),
@@ -238,6 +254,17 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         // SAFETY: (1), (2) and (3) are [`KeyHandleSlot::set`]'s (1), (2) and (3) for
         // the slot this source owns.
         unsafe { self.key_handle.set(key_handle) };
+    }
+
+    /// Supply a complete numeric predicate for a single locked scan.
+    ///
+    /// # Safety
+    /// 1. The caller must keep the index read lock held during each use of this
+    ///    source until `release_index_handles` clears the filter or the source
+    ///    is dropped. This excludes concurrent vector or column mutation.
+    /// 2. Callback data must be pinned by this source until the filter is cleared.
+    pub unsafe fn set_flat_filter(&mut self, filter: ffi::VecSimFlatFilter) {
+        self.flat_filter = Some(filter);
     }
 
     /// Return the request-owned timeout as the opaque context expected by VecSim.
@@ -287,6 +314,37 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         self.query_params.searchMode
     }
 
+    pub(crate) fn automatic_flat(&self) -> bool {
+        self.index.is_ram_flat_float()
+            && self.requested_search_mode() == ffi::VecSearchMode_EMPTY_MODE
+            && self.fixed_batch_size == 0
+    }
+
+    pub(crate) fn membership_fields(&self) -> usize {
+        self.hnsw_filter
+            .as_ref()
+            .map(|(filter, _)| filter)
+            .or(self.flat_filter.as_ref())
+            .map_or(0, |filter| filter.fieldCount)
+    }
+
+    /// # Safety
+    /// 1. An out-of-line descriptor must identify fieldCount initialized fields
+    ///    and their live callback context for this invocation.
+    /// 2. The callback may read only the current slot under the tier guard.
+    pub(crate) unsafe fn slot_mask(
+        &self,
+        filter: &ffi::VecSimFlatFilter,
+        ids: &[usize],
+    ) -> Option<u64> {
+        // SAFETY: Conditions 1 and 2 establish the mask accessor contract.
+        unsafe { self.index.hnsw_numeric_mask(filter, ids) }
+    }
+
+    pub(crate) fn is_ram_hnsw(&self) -> bool {
+        self.index.is_ram_hnsw()
+    }
+
     /// Returns the size to request for the next batch, capped at the index
     /// size and never below 1.
     fn compute_next_batch_size(&self) -> NonZeroUsize {
@@ -320,6 +378,74 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
 
 impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> {
     type Batch = VecSimScoreBatch;
+
+    fn begin_filtered_batches(&mut self) {
+        self.filter_in_traversal = self.hnsw_filter.is_some();
+    }
+
+    fn filtered_batch_probes(&self) -> usize {
+        if self.filter_in_traversal {
+            self.batch_iter.as_ref().map_or(0, |it| it.numeric_probes())
+        } else {
+            0
+        }
+    }
+
+    fn try_filtered_adhoc(&mut self) -> Option<Result<Option<Self::Batch>, RQEIteratorError>> {
+        let (filter, _) = self.hnsw_filter.as_ref()?;
+        // A batch iterator can pin the main guard. Drop it before taking the
+        // ad hoc locks in their normal order, including after an AUTO switch.
+        self.batch_iter = None;
+        // SAFETY: The installer guarantees the locked spec until suspension.
+        // The vector belongs to this live index. The request owns the stop
+        // context and serializes access through this mutable source.
+        // The source holds the field list and callback context through this scan.
+        let reply = unsafe {
+            self.index.filtered_knn(
+                &self.query_vector,
+                self.k,
+                filter,
+                self.max_doc_id,
+                self.stop_ctx_ptr(),
+            )
+        };
+        match reply {
+            Ok(None) => None,
+            Ok(Some(reply)) => {
+                self.used_slot_scan = true;
+                Some(Ok(reply.into_results().map(VecSimScoreBatch::new)))
+            }
+            Err(QueryError::Stopped) => Some(Err(RQEIteratorError::Stopped)),
+        }
+    }
+    fn try_filtered_top_k(&mut self) -> Option<Result<Option<Self::Batch>, RQEIteratorError>> {
+        let filter = self.flat_filter.as_ref()?;
+        // SAFETY:
+        // 1. The only way to install a filter is the unsafe setter, which requires
+        //    the read lock until suspension clears the filter or the source is dropped.
+        // 2. This source holds the query blob prepared for its own vector index.
+        // 3. The constructor requires serialized clock access and a stable timeout
+        //    source. The request owns the context for this synchronous call.
+        // 4. The source retains the descriptor owner for the duration of the scan.
+        let reply = unsafe {
+            self.index.filtered_knn(
+                &self.query_vector,
+                self.k,
+                filter,
+                self.max_doc_id,
+                self.stop_ctx_ptr(),
+            )
+        };
+        match reply {
+            Ok(None) => None,
+            Ok(Some(reply)) => {
+                self.used_flat_filter = true;
+                Some(Ok(reply.into_results().map(VecSimScoreBatch::new)))
+            }
+            Err(QueryError::Stopped) => Some(Err(RQEIteratorError::Stopped)),
+        }
+    }
+
     fn all_results_unfiltered_batch(&mut self) -> Result<Option<Self::Batch>, RQEIteratorError> {
         // Single-shot top-k query for the unfiltered path; called exactly once
         // per evaluation by `prepare_unfiltered_direct`.
@@ -374,6 +500,14 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
             if self.batch_iter.is_none() {
                 return Ok(None);
             }
+            if self.filter_in_traversal
+                && let Some((filter, bound)) = &self.hnsw_filter
+                && let Some(batch) = &mut self.batch_iter
+            {
+                // SAFETY: The spec lock and upper bound are guaranteed by
+                // set_slot_filter. Suspension discards the iterator.
+                self.filter_in_traversal = unsafe { batch.enable_numeric(filter, *bound) };
+            }
             // Seed the largest-batch tracker. A user-pinned size is constant, so
             // it is also the maximum; a dynamic size starts at 0 and grows below.
             // Raise only, so a scan restarted mid-evaluation cannot lower it.
@@ -412,6 +546,7 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         let reply = batch_iter
             .next(batch_size, ReplyOrder::ById)
             .map_err(|QueryError::Stopped| RQEIteratorError::Stopped)?;
+        self.fused_candidates += self.filtered_batch_probes();
         Ok(reply
             .and_then(|r| r.into_results())
             .map(VecSimScoreBatch::new))
@@ -536,6 +671,7 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         self.k_remaining = self.k;
         self.child_num_estimated = self.initial_child_num_estimated;
         self.unfiltered_consumed = false;
+        self.filter_in_traversal = false;
     }
 
     fn build_result<'r>(&self, doc_id: DocId, score: f64) -> RSIndexResult<'r>
@@ -664,6 +800,10 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
     }
 
     fn release_index_handles(&mut self) {
+        // TTL and slot visibility may have changed before the next read.
+        self.flat_filter = None;
+        self.hnsw_filter = None;
+        self.filter_in_traversal = false;
         // The batch iterator is the one thing here that outlives its guarantee:
         // it stores a raw VecSim index pointer and dereferences it on `next`
         // *and* on `Drop`, so carrying it across a lock release makes even
@@ -672,6 +812,7 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         // happen with collection finished or not yet started, so there is no
         // batch sequence left to continue, and `rewind` would clear it anyway.
         self.batch_iter = None;
+        self.membership = None;
 
         // The adhoc paths hold index state too — tiered-index shared locks, or a
         // one-shot disk context — but only between `begin_adhoc` and

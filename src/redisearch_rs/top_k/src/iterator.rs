@@ -108,8 +108,32 @@ pub enum TopKMode {
 pub struct TopKMetrics {
     /// Number of batches fetched from the source (Batches mode only).
     pub num_batches: usize,
+    /// Candidates checked directly against the filter rather than merge-joined.
+    pub batch_filter_probes: usize,
     /// Number of times the collection strategy was switched.
     pub strategy_switches: usize,
+}
+
+/// Stable in-place compaction of a batch chunk. The return value is the
+/// length of the retained prefix. The predicate owns all its input handles.
+type BatchFilter<S> = dyn Fn(&S, &mut [(DocId, f64)]) -> Option<usize> + Send;
+
+/// A probe can lose coverage while tiered vectors migrate. Reuse the normal
+/// postings intersection on the unmodified slice, including its first row.
+struct RetryBatch<'a>(&'a [(DocId, f64)]);
+
+impl ScoreBatch for RetryBatch<'_> {
+    fn next(&mut self) -> Result<Option<(DocId, f64)>, RQEIteratorError> {
+        Ok(self.0.split_first().map(|(first, tail)| {
+            self.0 = tail;
+            *first
+        }))
+    }
+
+    fn skip_to(&mut self, target: DocId) -> Result<Option<(DocId, f64)>, RQEIteratorError> {
+        self.0 = &self.0[self.0.partition_point(|&(id, _)| id < target)..];
+        self.next()
+    }
 }
 
 /// What collection keeps of each matching child record for the yield phase.
@@ -205,6 +229,7 @@ pub struct RawTopK<'query, Rf: Ref, S: ScoreSource, I, O: ScoreOrdering = Ascend
     heap: TopKHeap<'query, O>,
     /// Holds the in-progress batch for the Unfiltered path.
     direct_batch: Option<S::Batch>,
+    batch_filter: Option<Box<BatchFilter<S>>>,
     k: NonZeroUsize,
     /// When `true`, filtered modes skip deep-copying the child's rich result
     /// subtree and yield only its yielded values, with the source's score attached.
@@ -400,6 +425,7 @@ const _: () = {
     assert!(offset_of!(A, mode) == offset_of!(S, mode));
     assert!(offset_of!(A, initial_mode) == offset_of!(S, initial_mode));
     assert!(offset_of!(A, heap) == offset_of!(S, heap));
+    assert!(offset_of!(A, batch_filter) == offset_of!(S, batch_filter));
     assert!(offset_of!(A, direct_batch) == offset_of!(S, direct_batch));
     assert!(offset_of!(A, k) == offset_of!(S, k));
     assert!(offset_of!(A, can_trim_deep_results) == offset_of!(S, can_trim_deep_results));
@@ -470,6 +496,7 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
             mode,
             initial_mode: mode,
             direct_batch: None,
+            batch_filter: None,
             k,
             can_trim_deep_results: false,
             phase: Phase::NotStarted,
@@ -493,9 +520,46 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
     /// [`ScoreSource::attach_yielded_score`].
     /// Leave `false` (the default) whenever a downstream scorer or highlighter
     /// reads the child's term records.
+    /// Changes apply only before collection (including after a rewind).
+    /// Buffered results must be yielded using the capture mode that built them.
     pub fn with_trim_deep_results(mut self, trim: bool) -> Self {
+        if !matches!(self.phase, Phase::NotStarted) {
+            return self;
+        }
+        // This builder can be called again after installing the predicate.
+        // Rich results require real child records at collection time.
+        if !trim {
+            self.batch_filter = None;
+        }
         self.can_trim_deep_results = trim;
         self
+    }
+
+    /// Replace only the batch intersection. The predicate must cover the
+    /// entire child, including visibility, and the child must yield no metrics.
+    /// The original child still supplies estimates and any ad-hoc scan.
+    /// The callback receives a nonempty slice of at most 64 ordered pairs.
+    /// Compact matches into its prefix in order and return the prefix length.
+    pub fn set_batch_filter(
+        &mut self,
+        filter: impl Fn(&mut [(DocId, f64)]) -> usize + Send + 'static,
+    ) {
+        self.set_source_batch_filter(move |_, rows| Some(filter(rows)));
+    }
+
+    /// Like [`Self::set_batch_filter`], with a borrow of the active source.
+    /// Source-backed data must stay within the callback. Return
+    /// [`None`] with the input unchanged to retry through the child.
+    pub fn set_source_batch_filter(
+        &mut self,
+        filter: impl Fn(&S, &mut [(DocId, f64)]) -> Option<usize> + Send + 'static,
+    ) {
+        if self.can_trim_deep_results
+            && self.child.is_some()
+            && matches!(self.mode, TopKMode::Batches | TopKMode::ForcedBatches)
+        {
+            self.batch_filter = Some(Box::new(filter));
+        }
     }
 
     /// Returns the current execution mode.
@@ -537,11 +601,7 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
     /// Drive collection based on the current mode.
     fn collect(&mut self) -> Result<(), RQEIteratorError> {
         self.phase = Phase::Collecting;
-        let result = match self.mode {
-            TopKMode::Unfiltered => self.prepare_unfiltered_direct(),
-            TopKMode::Batches | TopKMode::ForcedBatches => self.collect_batches(),
-            TopKMode::AdhocBF => self.collect_adhoc(),
-        };
+        let result = self.collect_inner();
         if result.is_err() {
             // An aborted scan is not resumable: the collection paths append to the
             // heap without de-duping against it, so a second pass would re-admit
@@ -554,6 +614,22 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
             self.source.rewind();
         }
         result
+    }
+
+    fn collect_inner(&mut self) -> Result<(), RQEIteratorError> {
+        if self.child.is_some()
+            && self.can_trim_deep_results
+            && let Some(batch) = self.source.try_filtered_top_k()
+        {
+            self.direct_batch = batch?;
+            self.phase = Phase::YieldingDirect;
+            return Ok(());
+        }
+        match self.mode {
+            TopKMode::Unfiltered => self.prepare_unfiltered_direct(),
+            TopKMode::Batches | TopKMode::ForcedBatches => self.collect_batches(),
+            TopKMode::AdhocBF => self.collect_adhoc(),
+        }
     }
 
     /// Set up the unfiltered direct-yield path.
@@ -576,16 +652,23 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
 
     /// Collect results by intersecting score-ordered batches with the child filter.
     fn collect_batches(&mut self) -> Result<(), RQEIteratorError> {
+        if self.batch_filter.is_some() {
+            self.source.begin_filtered_batches();
+        }
         loop {
             let Some(mut batch) = self.source.next_batch()? else {
                 break;
             };
             self.metrics.num_batches += 1;
+            let prefiltered = self.source.filtered_batch_probes();
+            self.metrics.batch_filter_probes += prefiltered;
 
             // Borrow-checker split: we can't hold `&mut self.child` and call
             // `self.heap.push` at the same time.  Pass fields explicitly.
             let capture = self.child_capture();
-            if let Some(child) = self.child.as_mut() {
+            if let Some(child) = self.child.as_mut()
+                && self.batch_filter.is_none()
+            {
                 intersect_batch_with_child(
                     child,
                     &mut batch,
@@ -594,8 +677,6 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
                     capture,
                 )?;
             } else {
-                // No filter child: every source batch record is a candidate, so feed
-                // the whole batch through the heap, which retains the top k.
                 // Keep decoding and heap updates in separate hot loops: fusing them
                 // regresses some numeric top-k benchmarks.
                 let mut chunk = [(0, 0.0); 64];
@@ -615,7 +696,34 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
                             }
                         }
                     }
-                    for &(doc_id, score) in &chunk[..len] {
+                    if len == 0 {
+                        read_result?;
+                        break;
+                    }
+                    // Keep len as the number consumed: even an entirely rejected
+                    // chunk can have more matches later in this same batch.
+                    let kept = if prefiltered > 0 {
+                        len
+                    } else if let Some(filter) = &self.batch_filter {
+                        self.source.check_timeout()?;
+                        if let Some(kept) = filter(&self.source, &mut chunk[..len]) {
+                            self.metrics.batch_filter_probes += len;
+                            kept
+                        } else {
+                            let child = self.child.as_mut().expect("batch filter requires a child");
+                            intersect_batch_with_child(
+                                child,
+                                &mut RetryBatch(&chunk[..len]),
+                                &mut self.source,
+                                &mut self.heap,
+                                capture,
+                            )?;
+                            0
+                        }
+                    } else {
+                        len
+                    };
+                    for &(doc_id, score) in &chunk[..kept] {
                         if self.source.accept_candidate(doc_id, score)? {
                             offer_accepted(&mut self.heap, &mut self.source, doc_id, score, || {
                                 None
@@ -681,6 +789,13 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
     /// wrap the adhoc code. This allows [`ScoreSource::lookup_score`]
     /// to reuse expensive resources.
     fn collect_adhoc(&mut self) -> Result<(), RQEIteratorError> {
+        if self.can_trim_deep_results
+            && let Some(batch) = self.source.try_filtered_adhoc()
+        {
+            self.direct_batch = batch?;
+            self.phase = Phase::YieldingDirect;
+            return Ok(());
+        }
         let capture = self.child_capture();
         let child = self
             .child
@@ -745,16 +860,15 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
         &mut self,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         loop {
+            // A cursor retry must see the first unserved hit. Advancing the
+            // direct batch consumes it, so poll before every step, including EOF.
+            self.source.check_timeout()?;
             let item = self
                 .direct_batch
                 .as_mut()
                 .map(S::Batch::next)
                 .transpose()?
                 .flatten();
-
-            // Poll once per step, after classifying the entry and before yielding
-            // it — gates valid results, EOF, and expired skips alike.
-            self.source.check_timeout()?;
 
             match item {
                 Some((doc_id, score)) => {
@@ -797,13 +911,13 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
                 self.current = None;
                 return Ok(None);
             }
+            // A cursor may retry with a fresh deadline. Keep the unserved
+            // record and its position intact if this check interrupts yielding.
+            self.source.check_timeout()?;
             let entry = &mut self.results[self.yield_pos];
             let ScoredResult { doc_id, score } = entry.scored;
             let record = entry.record.take();
             self.yield_pos += 1;
-
-            // Poll once per step, before yielding or skipping an entry.
-            self.source.check_timeout()?;
 
             // Filtered mode carries the child's captured data. Without trimming,
             // the stored record is the child's full subtree, kept so BM25 inputs
@@ -886,6 +1000,7 @@ where
         // would outlive the read guard it was made under. Hand it the chance to
         // let go before the lock drops.
         self.suspended_estimate = self.k.get().min(self.source.num_estimated());
+        self.batch_filter = None;
         self.source.release_index_handles();
 
         // Nothing else is touched: the yield position (`phase`, `results`,

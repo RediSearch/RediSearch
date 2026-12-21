@@ -123,6 +123,7 @@ static int parseSortby(PLN_ArrangeStep *arng, ArgsCursor *ac, QueryError *status
 void initializeAREQ(AREQ *req) {
   AGPLN_Init(AREQ_AGGPlan(req));
   RSSearchOptions_Init(&req->searchopts);
+  req->searchopts.denseNumericKnn = req->base.reqConfig.denseNumericKnn;
 }
 
 void FieldList_Free(FieldList *fields) {

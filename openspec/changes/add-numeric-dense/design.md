@@ -42,3 +42,14 @@ when a buffered row moves into the graph and moves the last row into a
 deleted slot during compaction. Allocation failures disable direct reads
 from an incomplete column. The storage layer offers exact scans, label
 membership masks and a batch predicate under the relevant tier guards.
+
+## Execution
+
+Only the final integration selects the alternative plan. Use the resolved child
+for in-memory HASH KNN with K from 1 through 128, no TTL or pending slot
+deletions and no downstream demand for rich records. Always build the original
+iterator. FLAT uses a direct exact scan in automatic mode. HNSW BATCHES keeps
+the original traversal budget and checks membership by slot. ADHOC_BF scans
+both tiers under the index guards. AUTO can restart as an exact scan.
+Suspend discards direct access before releasing the spec lock. FT.PROFILE
+reports direct scans, candidate probes and bound fields when used.
