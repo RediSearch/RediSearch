@@ -1,5 +1,5 @@
 [package]
-name = "nested_index_ffi"
+name = "compound_field_index_ffi"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
@@ -16,12 +16,12 @@ bench = false
 [dependencies]
 cheadergen.workspace = true
 ffi.workspace = true
-nested_index.workspace = true
+compound_field_index.workspace = true
 tag_index.workspace = true
 workspace_hack.workspace = true
 
 [dev-dependencies]
-nested_index = { workspace = true, features = ["unittest"] }
+compound_field_index = { workspace = true, features = ["unittest"] }
 inverted_index.workspace = true
 redis_mock.workspace = true
 # Defines the Rust half of the C symbols the bundle the tests link calls into.

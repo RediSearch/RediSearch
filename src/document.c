@@ -19,7 +19,7 @@
 #include "numeric_range_tree_ffi.h"
 #include "sorting_vector_ffi.h"
 #include "sparse_vector_index_ffi.h"
-#include "nested_index_ffi.h"
+#include "compound_field_index_ffi.h"
 #include "nested_field.h"
 #include "spec.h"
 #include "tokenize.h"
@@ -689,10 +689,10 @@ FIELD_PREPROCESSOR(nestedPreprocessor) {
 }
 
 FIELD_BULK_INDEXER(nestedIndexer) {
-  struct NestedIndex *idx = ctx->spec->fields[fs->index].nestedOpts.nestedIndex;
-  NestedIndexOutcome rv = {0};
+  struct CompoundFieldIndex *idx = ctx->spec->fields[fs->index].nestedOpts.compoundIndex;
+  CompoundIndexOutcome rv = {0};
   char err[256];
-  if (!NestedIndex_IndexDocument(
+  if (!CompoundFieldIndex_IndexDocument(
           idx, aCtx->doc->docId, fdata->nestedRows, RSGlobalConfig.numericTreeMaxDepthRange,
           RSGlobalConfig.invertedIndexRawDocidEncoding, &rv, err, sizeof(err))) {
     QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL,

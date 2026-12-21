@@ -12,10 +12,11 @@
 use std::ffi::{CStr, CString};
 use std::ptr;
 
-use inverted_index::NumericFilter;
-use nested_index::{
-    Element, FloatCompression, IndexParams, NestedIndex, Tag, TagLevel, TerminalKind, TerminalValue,
+use compound_field_index::{
+    CompoundFieldIndex, Element, FloatCompression, IndexParams, Tag, TagLevel, TerminalKind,
+    TerminalValue,
 };
+use inverted_index::NumericFilter;
 use query::mock::{MockQueryNode, TokenNodeType};
 use query_error::QueryErrorCode;
 use query_eval::{Config, EvalResult, QueryEvalContext, QueryNodeMut, eval_node};
@@ -84,7 +85,7 @@ impl NestedFixture {
             TerminalKind::Tag
         };
         let levels = routing.iter().map(|_| TagLevel::new()).collect();
-        let mut index = NestedIndex::new(levels, kind).unwrap();
+        let mut index = CompoundFieldIndex::new(levels, kind).unwrap();
         for (doc_id, elements) in docs {
             let keys: Vec<Vec<&[u8]>> = elements
                 .iter()
@@ -146,8 +147,8 @@ impl NestedFixture {
             fs.set_types(ffi::FieldType_INDEXFLD_T_NESTED);
             // Both members are written: field creation left TAG defaults in the union.
             fs.__bindgen_anon_1.nestedOpts.def = def;
-            fs.__bindgen_anon_1.nestedOpts.nestedIndex =
-                Box::into_raw(Box::new(index)).cast::<ffi::NestedIndex>();
+            fs.__bindgen_anon_1.nestedOpts.compoundIndex =
+                Box::into_raw(Box::new(index)).cast::<ffi::CompoundFieldIndex>();
         }
         // SAFETY: `field` was just added to the spec and is not borrowed elsewhere.
         let field_index = unsafe { field.as_ref() }.index;
@@ -319,7 +320,7 @@ impl Query {
     /// The group `@items:( <inner> )`, which becomes the root.
     fn group(&mut self, field: FieldIndex, inner: *mut ffi::RSQueryNode) {
         let mut node = MockQueryNode::new(QueryNodeType::Nested);
-        node.set_nested_index(field);
+        node.set_compound_field_index(field);
         node.set_children(&[inner]);
         self.push(node);
     }
@@ -597,9 +598,9 @@ fn a_field_without_an_index_matches_nothing() {
             .as_ref()
             .expect("the fixture has a spec");
         let fs = &mut *spec.fields.add(field as usize);
-        let index = fs.__bindgen_anon_1.nestedOpts.nestedIndex;
-        drop(Box::from_raw(index.cast::<NestedIndex>()));
-        fs.__bindgen_anon_1.nestedOpts.nestedIndex = ptr::null_mut();
+        let index = fs.__bindgen_anon_1.nestedOpts.compoundIndex;
+        drop(Box::from_raw(index.cast::<CompoundFieldIndex>()));
+        fs.__bindgen_anon_1.nestedOpts.compoundIndex = ptr::null_mut();
     }
     let mut q = Query::default();
     let red = q.tag_values(field, 0, &["red"]);

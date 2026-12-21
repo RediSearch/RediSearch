@@ -9,7 +9,7 @@
 
 //! A document is indexed whole or not at all, checked over generated documents.
 
-use nested_index::{Constraint, NestedIndex};
+use compound_field_index::{CompoundFieldIndex, Constraint};
 use proptest::prelude::*;
 use timeout::NoTimeoutChecker;
 
@@ -28,7 +28,7 @@ fn element() -> impl Strategy<Value = (&'static str, &'static str, f64)> {
 }
 
 /// The numeric entries across every terminal.
-fn total_entries(index: &NestedIndex) -> usize {
+fn total_entries(index: &CompoundFieldIndex) -> usize {
     index
         .routing()
         .collect_terminals(

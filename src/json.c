@@ -29,7 +29,7 @@
 #include "search_disk_types.h"
 #include "util/arr/arr.h"
 #include "util/strconv.h"
-#include "nested_index_ffi.h"
+#include "compound_field_index_ffi.h"
 
 struct RedisModuleCtx;
 

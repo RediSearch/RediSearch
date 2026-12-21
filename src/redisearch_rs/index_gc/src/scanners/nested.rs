@@ -13,7 +13,7 @@
 //! index is. Once a field's terminals are collected, the ones left without postings are
 //! dropped with the routing nodes above them, so a deleted element's path stops costing
 //! memory and walks. Dropping a terminal revokes its
-//! [`Terminal::alive`](nested_index::Terminal::alive) token, which the query iterators reading
+//! [`Terminal::alive`](compound_field_index::Terminal::alive) token, which the query iterators reading
 //! it check before reading it again; that is what makes freeing it safe.
 
 use std::collections::HashSet;
@@ -22,10 +22,10 @@ use std::ops::RangeInclusive;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
+use compound_field_index::{CompoundFieldIndex, PostingsMut, PostingsRef, Terminal};
 use field_spec::{FieldSpec, FieldSpecType};
 use index_spec::{IndexSpecReadGuard, IndexSpecWriteGuard};
 use inverted_index::{DocId, DocLiveness};
-use nested_index::{NestedIndex, PostingsMut, PostingsRef, Terminal};
 use numeric_range_tree::{NodeIndex, NumericIndex};
 use rqe_core::FieldIndex;
 use serde::{Deserialize, Serialize};
@@ -39,7 +39,7 @@ use crate::{ForkPipe, GcApplyStats, GcError, HandleOutcome};
 
 /// The pointer `fs` owns its index through, or `None` when the field is not NESTED or its
 /// index could not be built.
-fn nested_index_ptr(fs: &FieldSpec) -> Option<NonNull<NestedIndex>> {
+fn compound_field_index_ptr(fs: &FieldSpec) -> Option<NonNull<CompoundFieldIndex>> {
     if !fs.types().contains(FieldSpecType::Nested) {
         return None;
     }
@@ -48,22 +48,22 @@ fn nested_index_ptr(fs: &FieldSpec) -> Option<NonNull<NestedIndex>> {
     // live reference, so the cast pointer is valid.
     let raw_fs = unsafe { raw_fs.as_ref() }.expect("a reference is never null");
     // SAFETY: the field is NESTED, so `nestedOpts` is the active union member.
-    let index = unsafe { raw_fs.__bindgen_anon_1.nestedOpts.nestedIndex };
-    NonNull::new(index.cast::<NestedIndex>())
+    let index = unsafe { raw_fs.__bindgen_anon_1.nestedOpts.compoundIndex };
+    NonNull::new(index.cast::<CompoundFieldIndex>())
 }
 
-/// The index of `fs`; see [`nested_index_ptr`].
-fn fetch_nested_index(fs: &FieldSpec) -> Option<&NestedIndex> {
-    // SAFETY: the pointer is the `NestedIndex` the FFI allocated for this field, owned by it and
+/// The index of `fs`; see [`compound_field_index_ptr`].
+fn fetch_compound_field_index(fs: &FieldSpec) -> Option<&CompoundFieldIndex> {
+    // SAFETY: the pointer is the `CompoundFieldIndex` the FFI allocated for this field, owned by it and
     // kept alive by the caller's spec lock, under which nothing writes to it.
-    nested_index_ptr(fs).map(|index| unsafe { index.as_ref() })
+    compound_field_index_ptr(fs).map(|index| unsafe { index.as_ref() })
 }
 
-/// [`fetch_nested_index`], exclusively.
-fn fetch_nested_index_mut(fs: &mut FieldSpec) -> Option<&mut NestedIndex> {
-    // SAFETY: as in `fetch_nested_index`; the caller's write lock, which `&mut fs` stands for,
+/// [`fetch_compound_field_index`], exclusively.
+fn fetch_compound_field_index_mut(fs: &mut FieldSpec) -> Option<&mut CompoundFieldIndex> {
+    // SAFETY: as in `fetch_compound_field_index`; the caller's write lock, which `&mut fs` stands for,
     // makes the borrow unique.
-    nested_index_ptr(fs).map(|mut index| unsafe { index.as_mut() })
+    compound_field_index_ptr(fs).map(|mut index| unsafe { index.as_mut() })
 }
 
 fn field_index_of(position: usize) -> FieldIndex {
@@ -101,7 +101,7 @@ pub enum TerminalWork {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct NestedTerminalDelta {
     /// The terminal's path, its tag value on each routing level, as
-    /// [`NestedIndex::collect_terminal`] takes it.
+    /// [`CompoundFieldIndex::collect_terminal`] takes it.
     pub path: Vec<ByteBuf>,
     /// What to collect from it.
     pub work: TerminalWork,
@@ -177,11 +177,11 @@ pub fn scan_terminal(terminal: &Terminal, live: impl DocLiveness + Copy) -> Term
 }
 
 /// The NESTED fields of the spec that have an index.
-pub fn nested_indexes(spec: &IndexSpecReadGuard) -> Vec<FieldIndex> {
+pub fn compound_field_indexes(spec: &IndexSpecReadGuard) -> Vec<FieldIndex> {
     spec.field_specs()
         .iter()
         .enumerate()
-        .filter(|(_, fs)| fetch_nested_index(fs).is_some())
+        .filter(|(_, fs)| fetch_compound_field_index(fs).is_some())
         .map(|(position, _)| field_index_of(position))
         .collect()
 }
@@ -191,13 +191,13 @@ pub fn nested_indexes(spec: &IndexSpecReadGuard) -> Vec<FieldIndex> {
 /// is none, or the field is gone. Seeks rather than walks, so a walk over many terminals resumes
 /// across lock releases at a cost independent of how far it got.
 ///
-/// [`CompoundIndex::for_each_terminal`]: nested_index::CompoundIndex::for_each_terminal
+/// [`CompoundIndex::for_each_terminal`]: compound_field_index::CompoundIndex::for_each_terminal
 pub fn next_nested_terminal(
     spec: &IndexSpecReadGuard,
     field_index: FieldIndex,
     after: Option<&[Vec<u8>]>,
 ) -> Option<Vec<Vec<u8>>> {
-    let index = fetch_nested_index(spec.field_specs().get(usize::from(field_index))?)?;
+    let index = fetch_compound_field_index(spec.field_specs().get(usize::from(field_index))?)?;
     let mut next = None;
     index.routing().for_each_terminal_after(after, |path, _| {
         next = Some(path.to_vec());
@@ -335,7 +335,7 @@ pub fn snapshot_nested_chunk(
     let terminal = spec
         .field_specs()
         .get(usize::from(field_index))
-        .and_then(fetch_nested_index)
+        .and_then(fetch_compound_field_index)
         .and_then(|index| index.routing().terminal_at(path));
     let Some(terminal) = terminal else {
         cursor.done = true;
@@ -418,7 +418,7 @@ pub fn nested_ranges_added_since(
     let tree = spec
         .field_specs()
         .get(usize::from(field_index))
-        .and_then(fetch_nested_index)
+        .and_then(fetch_compound_field_index)
         .and_then(|index| index.routing().terminal_at(path))
         .and_then(Terminal::numeric);
     let Some(tree) = tree else {
@@ -447,17 +447,17 @@ fn terminal_ranges(terminal: &Terminal) -> Vec<RangeInclusive<DocId>> {
 }
 
 /// The NESTED field at `field_index`, under the write lock.
-fn nested_index_mut<'g>(
+fn compound_field_index_mut<'g>(
     guard: &'g mut IndexSpecWriteGuard<'_>,
     field_index: FieldIndex,
-) -> Result<&'g mut NestedIndex, GcError> {
+) -> Result<&'g mut CompoundFieldIndex, GcError> {
     let fs = guard
         .field_specs_mut()
         .get_mut(usize::from(field_index))
         .ok_or(GcError::TargetGone(
             "the spec has no field at the scanned position",
         ))?;
-    fetch_nested_index_mut(fs).ok_or(GcError::TargetGone("the field has no NESTED index"))
+    fetch_compound_field_index_mut(fs).ok_or(GcError::TargetGone("the field has no NESTED index"))
 }
 
 /// What [`apply_nested_terminal_with`] did to one terminal.
@@ -471,7 +471,7 @@ pub struct TerminalApplied {
 }
 
 /// Apply one terminal's GC work to the NESTED field at `field_index`, through
-/// [`NestedIndex::collect_terminal`], which keeps the terminal for
+/// [`CompoundFieldIndex::collect_terminal`], which keeps the terminal for
 /// [`finish_nested_field`].
 ///
 /// With `live`, a last block that grew since the scan is rescanned instead of denied; it must
@@ -483,7 +483,7 @@ pub fn apply_nested_terminal_with(
     delta: NestedTerminalDelta,
     live: Option<&dyn DocLiveness>,
 ) -> Result<TerminalApplied, GcError> {
-    let index = nested_index_mut(guard, field_index)?;
+    let index = compound_field_index_mut(guard, field_index)?;
     let path: Vec<Vec<u8>> = delta.path.into_iter().map(ByteBuf::into_vec).collect();
     let track = live.is_some();
     let applied = index.collect_terminal(&path, |terminal| {
@@ -561,8 +561,8 @@ fn apply_work(
 pub fn nested_field_has_collected(spec: &IndexSpecReadGuard, field_index: FieldIndex) -> bool {
     spec.field_specs()
         .get(usize::from(field_index))
-        .and_then(fetch_nested_index)
-        .is_some_and(NestedIndex::has_collected)
+        .and_then(fetch_compound_field_index)
+        .is_some_and(CompoundFieldIndex::has_collected)
 }
 
 /// Terminals one [`finish_nested_field`] call finishes, so one write hold stays short however
@@ -579,7 +579,7 @@ pub fn finish_nested_field(
     compact: bool,
 ) -> Result<(GcApplyStats, bool), GcError> {
     let mut stats = GcApplyStats::default();
-    let index = nested_index_mut(guard, field_index)?;
+    let index = compound_field_index_mut(guard, field_index)?;
     let pruned = index.finish_collection(TERMINALS_PER_FINISH, |terminal| {
         if compact && let PostingsMut::Numeric(tree) = terminal.postings_mut() {
             stats.record(compact_if_sparse(tree));
@@ -604,7 +604,9 @@ pub fn nested_fields_with_collected(spec: &IndexSpecReadGuard) -> Vec<FieldIndex
     spec.field_specs()
         .iter()
         .enumerate()
-        .filter(|(_, fs)| fetch_nested_index(fs).is_some_and(NestedIndex::has_collected))
+        .filter(|(_, fs)| {
+            fetch_compound_field_index(fs).is_some_and(CompoundFieldIndex::has_collected)
+        })
         .map(|(position, _)| field_index_of(position))
         .collect()
 }
@@ -622,7 +624,7 @@ pub fn collect_nested(
     live: impl DocLiveness + Copy,
 ) -> io::Result<()> {
     for (position, fs) in spec.field_specs().iter().enumerate() {
-        let Some(index) = fetch_nested_index(fs) else {
+        let Some(index) = fetch_compound_field_index(fs) else {
             continue;
         };
         serialize(

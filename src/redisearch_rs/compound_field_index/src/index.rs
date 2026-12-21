@@ -58,18 +58,18 @@ pub struct IndexDelta {
 }
 
 /// The index of one NESTED field. See the [crate documentation](crate).
-pub struct NestedIndex {
+pub struct CompoundFieldIndex {
     routing: CompoundIndex<Terminal>,
     terminal_kind: TerminalKind,
     num_records: usize,
     /// The id of the last document indexed, or 0 before the first; no document has id 0.
     last_doc_id: DocId,
     /// The terminals a collector reached and has not finished; see
-    /// [`NestedIndex::finish_collection`].
+    /// [`CompoundFieldIndex::finish_collection`].
     collected: BTreeSet<Vec<Vec<u8>>>,
 }
 
-/// What [`NestedIndex::finish_collection`] freed.
+/// What [`CompoundFieldIndex::finish_collection`] freed.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PrunedTerminals {
     /// The terminals dropped.
@@ -81,7 +81,7 @@ pub struct PrunedTerminals {
     pub blocks: usize,
 }
 
-impl NestedIndex {
+impl CompoundFieldIndex {
     /// An empty index with the given routing levels and terminal kind.
     pub fn new(levels: Vec<TagLevel>, terminal_kind: TerminalKind) -> Result<Self, SchemaError> {
         Ok(Self {
@@ -95,9 +95,9 @@ impl NestedIndex {
 
     /// Lets a garbage collector remove postings from the terminal at `path`, as
     /// [`CompoundIndex::for_each_terminal`] reported it: `collect` returns its result and the
-    /// records it removed, which leave [`NestedIndex::num_records`]. The terminal is kept even
+    /// records it removed, which leave [`CompoundFieldIndex::num_records`]. The terminal is kept even
     /// if emptied, so a collector working through it in several passes still finds it;
-    /// [`NestedIndex::finish_collection`] drops it. `None` when no terminal is at `path`.
+    /// [`CompoundFieldIndex::finish_collection`] drops it. `None` when no terminal is at `path`.
     pub fn collect_terminal<R>(
         &mut self,
         path: &[Vec<u8>],
@@ -110,18 +110,18 @@ impl NestedIndex {
         Some(result)
     }
 
-    /// Whether terminals collected through [`NestedIndex::collect_terminal`] wait for
-    /// [`NestedIndex::finish_collection`].
+    /// Whether terminals collected through [`CompoundFieldIndex::collect_terminal`] wait for
+    /// [`CompoundFieldIndex::finish_collection`].
     pub fn has_collected(&self) -> bool {
         !self.collected.is_empty()
     }
 
-    /// Ends the collection of up to `max` of the terminals [`NestedIndex::collect_terminal`]
+    /// Ends the collection of up to `max` of the terminals [`CompoundFieldIndex::collect_terminal`]
     /// reached: `finish` sees each, for instance to compact it, then the ones left without
     /// records are dropped, with the routing nodes left without terminals. Each dropped terminal
     /// revokes its [`Terminal::alive`] token, so iterators reading it stop. Bounding the work
     /// lets a collector spread it over several lock holds, calling this again while
-    /// [`NestedIndex::has_collected`].
+    /// [`CompoundFieldIndex::has_collected`].
     ///
     /// The terminals reached stay listed until finished, so a collection interrupted before its
     /// finish is finished by the next one.
@@ -158,7 +158,7 @@ impl NestedIndex {
         self.routing.terminal_at_mut(path)
     }
 
-    /// Takes `records` off [`NestedIndex::num_records`], once a garbage collector removed them.
+    /// Takes `records` off [`CompoundFieldIndex::num_records`], once a garbage collector removed them.
     ///
     /// A collector removes only records that were written, so taking off more is an accounting
     /// bug. It fails a debug build; a release build, where it runs inside the server, logs it and
@@ -202,7 +202,7 @@ impl NestedIndex {
     /// Indexes every element of the document `doc_id`.
     ///
     /// Everything is checked first: `doc_id` must be greater than every doc id indexed before, as
-    /// for any posting list, and the elements must pass [`NestedIndex::check_document`]. Only then
+    /// for any posting list, and the elements must pass [`CompoundFieldIndex::check_document`]. Only then
     /// is anything written, so an error leaves the index unchanged.
     ///
     /// Several elements of one document may share a path; their values all land in the same

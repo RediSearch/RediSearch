@@ -18,7 +18,7 @@
 #include "tag_index.h"
 #include "numeric_range_tree_ffi.h"
 #include "sparse_vector_index_ffi.h"
-#include "nested_index_ffi.h"
+#include "compound_field_index_ffi.h"
 #include "nested_field.h"
 #include "info/global_stats.h"
 #include "obfuscation/obfuscation_api.h"
@@ -86,8 +86,8 @@ void FieldSpec_Cleanup(FieldSpec* fs) {
     fs->sparseVecOpts.sparseVecIndex = NULL;
   }
   if (FIELD_IS(fs, INDEXFLD_T_NESTED)) {
-    NestedIndex_Free(fs->nestedOpts.nestedIndex);
-    fs->nestedOpts.nestedIndex = NULL;
+    CompoundFieldIndex_Free(fs->nestedOpts.compoundIndex);
+    fs->nestedOpts.compoundIndex = NULL;
     NestedDef *def = fs->nestedOpts.def;
     for (uint8_t i = 0; def && i < def->numSubFields; i++) {
       NestedSubField *sub = &def->subFields[i];
@@ -106,7 +106,7 @@ void FieldSpec_InitNested(FieldSpec *fs) {
   // Field creation writes TAG defaults into the shared union; overwrite them before anything
   // can fail and reach FieldSpec_Cleanup.
   fs->nestedOpts.def = rm_calloc(1, sizeof(*fs->nestedOpts.def));
-  fs->nestedOpts.nestedIndex = NULL;
+  fs->nestedOpts.compoundIndex = NULL;
   fs->types |= INDEXFLD_T_NESTED;
 }
 
@@ -133,15 +133,15 @@ NestedTerminalKind FieldSpec_NestedTerminalKind(const FieldSpec *fs) {
   return terminal->type == INDEXFLD_T_TAG ? NestedTerminalKind_Tag : NestedTerminalKind_Numeric;
 }
 
-bool FieldSpec_BuildNestedIndex(FieldSpec *fs, char *err, size_t errLen) {
-  struct NestedIndex *index =
-      NestedIndex_New(FieldSpec_NestedNumLevels(fs), FieldSpec_NestedTerminalKind(fs),
+bool FieldSpec_BuildCompoundIndex(FieldSpec *fs, char *err, size_t errLen) {
+  struct CompoundFieldIndex *index =
+      CompoundFieldIndex_New(FieldSpec_NestedNumLevels(fs), FieldSpec_NestedTerminalKind(fs),
                       RSGlobalConfig.numericCompress, err, errLen);
   if (!index) {
     return false;
   }
-  NestedIndex_Free(fs->nestedOpts.nestedIndex);
-  fs->nestedOpts.nestedIndex = index;
+  CompoundFieldIndex_Free(fs->nestedOpts.compoundIndex);
+  fs->nestedOpts.compoundIndex = index;
   return true;
 }
 

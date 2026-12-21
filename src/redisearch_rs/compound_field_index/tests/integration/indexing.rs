@@ -7,15 +7,19 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-use nested_index::{
-    Element, FloatCompression, IndexDelta, IndexError, IndexParams, NestedIndex, TagLevel,
+use compound_field_index::{
+    CompoundFieldIndex, Element, FloatCompression, IndexDelta, IndexError, IndexParams, TagLevel,
     Terminal, TerminalKind, TerminalValue,
 };
 use numeric_range_tree::NumericRangeTree;
 
 use crate::util::{PARAMS, elements, item, materials, priced, tag, tag_value};
 
-fn numeric_terminal<'a>(index: &'a NestedIndex, color: &str, size: &str) -> &'a NumericRangeTree {
+fn numeric_terminal<'a>(
+    index: &'a CompoundFieldIndex,
+    color: &str,
+    size: &str,
+) -> &'a NumericRangeTree {
     let terminal = index.routing().get(&[tag(color), tag(size)]);
     terminal.and_then(Terminal::numeric).unwrap_or_else(|| {
         panic!("expected a numeric terminal at ({color}, {size}), got {terminal:?}")
@@ -23,7 +27,7 @@ fn numeric_terminal<'a>(index: &'a NestedIndex, color: &str, size: &str) -> &'a 
 }
 
 fn tag_terminal<'a>(
-    index: &'a NestedIndex,
+    index: &'a CompoundFieldIndex,
     color: &str,
 ) -> &'a tag_index::TagIndex<tag_index::InMemoryMode> {
     let terminal = index.routing().get(&[tag(color)]);
@@ -164,7 +168,8 @@ fn tag_deltas_add_up_to_the_posting_lists() {
 fn float_compression_stores_values_in_less_memory() {
     let size_with = |compression| {
         let mut index =
-            NestedIndex::new(vec![TagLevel::new()], TerminalKind::Numeric(compression)).unwrap();
+            CompoundFieldIndex::new(vec![TagLevel::new()], TerminalKind::Numeric(compression))
+                .unwrap();
         let path = [tag("red")];
         let total = sum((1..=500u64).map(|doc| {
             // Not exact as an f32 and with no short decimal form, but within the compression
@@ -232,7 +237,7 @@ fn rejected_documents_leave_the_index_unchanged() {
     let red = [tag("red")];
     let nan = TerminalValue::Numeric(f64::NAN);
     let one = TerminalValue::Numeric(1.0);
-    let cases: Vec<(&str, NestedIndex, Vec<Element<'_>>, IndexError)> = vec![
+    let cases: Vec<(&str, CompoundFieldIndex, Vec<Element<'_>>, IndexError)> = vec![
         (
             "a tag value for a numeric terminal",
             priced(),
@@ -387,7 +392,7 @@ fn a_document_id_that_does_not_increase_is_rejected_before_any_write() {
             value: tag_value("steel"),
         }]
     };
-    let cases: Vec<(&str, NestedIndex, Vec<Element<'_>>, Vec<Element<'_>>)> = vec![
+    let cases: Vec<(&str, CompoundFieldIndex, Vec<Element<'_>>, Vec<Element<'_>>)> = vec![
         ("numeric", priced(), numeric(&red_m), numeric(&blue_l)),
         ("tag", materials(), material(&red), material(&blue)),
     ];
