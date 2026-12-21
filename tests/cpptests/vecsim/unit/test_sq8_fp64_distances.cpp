@@ -576,14 +576,19 @@ TEST_P(SQ8FP64CenteredDistances, StoredKernelsStayWithinTheCombinationBound) {
 INSTANTIATE_TEST_SUITE_P(Centered, SQ8FP64CenteredDistances,
                          testing::Values(size_t{64}, size_t{768}, size_t{1536}, size_t{4096}));
 
-// At the largest dim whose code sums fit int32, all-255 codes give the largest sums; with min 0
-// and delta 1 every kernel, scalar included, must return the exact integer result.
+// At the largest dim whose code sums fit int32, all-255 codes give the largest sums. Distinct
+// deltas and nonzero mins make every code sum count toward the result, and with integer mins and
+// deltas every kernel, scalar included, must return the exact integer result.
 TEST(SQ8FP64Dispatch, IntegerKernelsAreExactAtTheirBoundAndStopThere) {
     const size_t dim = kExactDim;
-    const UnalignedBlob full = storedBlob(std::vector<uint8_t>(dim, 255), 0.0, 1.0);
-    const UnalignedBlob empty = storedBlob(std::vector<uint8_t>(dim, 0), 0.0, 1.0);
-    const double max_sum = 255.0 * 255.0 * static_cast<double>(dim);
-    ASSERT_LT(max_sum, 0x1p31);
+    const double n = static_cast<double>(dim);
+    // `a` holds 1 + 2 * 255 = 511; the L2 operands hold 255 or 0, the IP ones 256 or 1.
+    const UnalignedBlob a = storedBlob(std::vector<uint8_t>(dim, 255), 1.0, 2.0);
+    const UnalignedBlob l2_full = storedBlob(std::vector<uint8_t>(dim, 255), 0.0, 1.0);
+    const UnalignedBlob l2_empty = storedBlob(std::vector<uint8_t>(dim, 0), 0.0, 1.0);
+    const UnalignedBlob ip_full = storedBlob(std::vector<uint8_t>(dim, 255), 1.0, 1.0);
+    const UnalignedBlob ip_empty = storedBlob(std::vector<uint8_t>(dim, 0), 1.0, 1.0);
+    ASSERT_LT(255.0 * 255.0 * n, 0x1p31);
     const auto features = spaces::getCpuOptimizationFeatures();
     for (const auto &kernel : kernelsUnderTest()) {
         if (kernel.query) {
@@ -595,9 +600,13 @@ TEST(SQ8FP64Dispatch, IntegerKernelsAreExactAtTheirBoundAndStopThere) {
             double expected;
         };
         const std::vector<Case> cases =
-            kernel.l2 ? std::vector<Case>{{full.data(), empty.data(), max_sum},
-                                          {full.data(), full.data(), 0.0}}
-                      : std::vector<Case>{{full.data(), full.data(), 1.0 - max_sum}};
+            kernel.l2 ? std::vector<Case>{{a.data(), l2_full.data(), 256.0 * 256.0 * n},
+                                          {l2_full.data(), a.data(), 256.0 * 256.0 * n},
+                                          {a.data(), l2_empty.data(), 511.0 * 511.0 * n},
+                                          {l2_empty.data(), a.data(), 511.0 * 511.0 * n}}
+                      : std::vector<Case>{{a.data(), ip_full.data(), 1.0 - 511.0 * 256.0 * n},
+                                          {ip_full.data(), a.data(), 1.0 - 511.0 * 256.0 * n},
+                                          {a.data(), ip_empty.data(), 1.0 - 511.0 * n}};
         for (const auto &c : cases) {
             EXPECT_EQ(kernel.scalar(c.left, c.right, dim), c.expected) << kernel.name;
             for (const auto &tier : kernel.tiers) {
@@ -606,6 +615,20 @@ TEST(SQ8FP64Dispatch, IntegerKernelsAreExactAtTheirBoundAndStopThere) {
                         << kernel.name << " " << tier.name;
                 }
             }
+        }
+        // The dispatcher picks the most preferred supported tier at the bound, which is an
+        // integer one wherever this CPU supports any, and no integer tier past it.
+        const auto preferred =
+            std::find_if(kernel.tiers.begin(), kernel.tiers.end(),
+                         [&](const Tier &tier) { return tier.supported(features); });
+        if (preferred != kernel.tiers.end()) {
+            EXPECT_EQ(kernel.dispatch(dim, nullptr, &features), preferred->choose(dim))
+                << kernel.name << " " << preferred->name;
+            const bool any_integer =
+                std::any_of(kernel.tiers.begin(), kernel.tiers.end(), [&](const Tier &tier) {
+                    return tier.integer() && tier.supported(features);
+                });
+            EXPECT_EQ(preferred->integer(), any_integer) << kernel.name << " " << preferred->name;
         }
         const auto beyond = kernel.dispatch(dim + 1, nullptr, &features);
         for (const auto &tier : kernel.tiers) {
