@@ -21,7 +21,7 @@
 struct TagIndex;
 struct NumericRangeTree;
 struct SparseVectorIndex;
-struct NestedIndex;
+struct CompoundFieldIndex;
 
 #ifdef __cplusplus
 #define RS_ENUM_BITWISE_HELPER(T)   \
@@ -194,7 +194,7 @@ typedef struct FieldSpec {
       // as the field is known to be NESTED, before anything else is parsed or loaded.
       struct NestedDef *def;
       // The routing levels and terminals. Opaque Rust object, built with the field.
-      struct NestedIndex *nestedIndex;
+      struct CompoundFieldIndex *compoundIndex;
     } nestedOpts;
   };
 
@@ -239,7 +239,7 @@ void FieldSpec_InitNested(FieldSpec *fs);
 
 /* Build a NESTED field's empty index from its sub-fields, replacing any existing one. Returns
  * false, with a NUL-terminated reason in `err`, when the index rejects the number of levels. */
-bool FieldSpec_BuildNestedIndex(FieldSpec *fs, char *err, size_t errLen);
+bool FieldSpec_BuildCompoundIndex(FieldSpec *fs, char *err, size_t errLen);
 
 /* Compile every sub-field path of a NESTED field that is not compiled yet; `KEY` has none.
  * Needs RedisJSON. Returns false when a path does not parse. */

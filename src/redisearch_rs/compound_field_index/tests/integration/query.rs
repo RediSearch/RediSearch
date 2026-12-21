@@ -9,8 +9,12 @@
 
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 
-use nested_index::query::{Branch, Clause, Expr, PlanError, Predicate, TerminalFilter, plan};
-use nested_index::{Constraint, FloatCompression, NestedIndex, TagLevel, TagSet, TerminalKind};
+use compound_field_index::query::{
+    Branch, Clause, Expr, PlanError, Predicate, TerminalFilter, plan,
+};
+use compound_field_index::{
+    CompoundFieldIndex, Constraint, FloatCompression, TagLevel, TagSet, TerminalKind,
+};
 use proptest::prelude::*;
 
 use crate::util::{materials, priced};
@@ -473,7 +477,7 @@ proptest! {
 #[test]
 fn an_unconstrained_group_is_one_open_branch() {
     // `@items:( )` cannot be written, but an empty AND is every element.
-    let index = NestedIndex::new(
+    let index = CompoundFieldIndex::new(
         vec![TagLevel::new()],
         TerminalKind::Numeric(FloatCompression::Off),
     )

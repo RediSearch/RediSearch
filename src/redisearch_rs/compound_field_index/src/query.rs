@@ -18,7 +18,7 @@ use std::ops::Bound;
 
 use compound_index::{Constraint, TagSet};
 
-use crate::{NestedIndex, TerminalKind};
+use crate::{CompoundFieldIndex, TerminalKind};
 
 /// A condition on one level of a group, in `INDEX` order: the routing levels first, the terminal
 /// last.
@@ -115,7 +115,7 @@ pub enum PlanError {
 /// Branches that can match nothing, such as `@color:{red} @color:{blue}`, are dropped, so an
 /// empty result means the group matches no document.
 pub fn plan<'a>(
-    index: &NestedIndex,
+    index: &CompoundFieldIndex,
     expr: &Expr<'a>,
     max_branches: usize,
 ) -> Result<Vec<Branch<'a>>, PlanError> {

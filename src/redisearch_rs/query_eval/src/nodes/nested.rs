@@ -9,20 +9,22 @@
 
 //! Evaluation of `QN_NESTED` query nodes: a `@field:( … )` group on a NESTED field.
 //!
-//! The group's inner expression is translated into a [`nested_index::query::Expr`], planned into
+//! The group's inner expression is translated into a [`compound_field_index::query::Expr`], planned into
 //! branches, and each branch walks the field's routing levels. Every terminal reached opens the
 //! iterators that apply the branch's condition on the last attribute, and the group is the UNION
 //! of all of them. A document matches when one of its elements matches the whole expression; see
-//! `docs/design/nested-compound-index.md`, §5.
+//! `docs/design/compound-index.md`, §5.
 
 use std::ops::Bound;
 use std::ptr::{self, NonNull};
 
 use ::query::{QueryNode, WildcardMode};
+use compound_field_index::query::{
+    Branch, Clause, Expr, PlanError, Predicate, TerminalFilter, plan,
+};
+use compound_field_index::{CollectError, CompoundFieldIndex, Constraint, Terminal};
 use field::{FieldExpirationPredicate, FieldFilterContext, FieldMaskOrIndex};
 use inverted_index::NumericFilter;
-use nested_index::query::{Branch, Clause, Expr, PlanError, Predicate, TerminalFilter, plan};
-use nested_index::{CollectError, Constraint, NestedIndex, Terminal};
 use query_error::QueryErrorCode;
 use query_types::QueryNodeType;
 use rqe_core::FieldIndex;
@@ -94,7 +96,7 @@ pub(crate) fn eval<'index>(
     // the spec the query holds.
     let def = unsafe { def.as_ref() };
     // A field whose index could not be built matches nothing.
-    let index = NonNull::new(opts.nestedIndex.cast::<NestedIndex>())?;
+    let index = NonNull::new(opts.compoundIndex.cast::<CompoundFieldIndex>())?;
     // SAFETY: the index belongs to the field; the query's spec read lock keeps it
     // alive and excludes writers during evaluation.
     let index = unsafe { index.as_ref() };
@@ -166,7 +168,7 @@ const WALK_TIMEOUT_GRANULARITY: u32 = 100;
 /// Each iterator holds its terminal's [`Terminal::alive`] token and checks it before reading the
 /// terminal again, as the collector frees terminals it empties.
 fn open(
-    index: &NestedIndex,
+    index: &CompoundFieldIndex,
     def: &ffi::NestedDef,
     node: &mut QueryNodeMut<'_>,
     sctx: NonNull<ffi::RedisSearchCtx>,

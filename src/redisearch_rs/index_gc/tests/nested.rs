@@ -11,11 +11,12 @@
 
 use std::io::Cursor;
 
+use compound_field_index::{
+    CompoundFieldIndex, Element, FloatCompression, IndexParams, Tag, TagLevel, TerminalKind,
+    TerminalValue,
+};
 use index_gc::fork::wire::{deserialize, serialize};
 use index_gc::scanners::nested::{NestedField, NestedTerminalDelta, TerminalWork, scan_terminal};
-use nested_index::{
-    Element, FloatCompression, IndexParams, NestedIndex, Tag, TagLevel, TerminalKind, TerminalValue,
-};
 use serde_bytes::ByteBuf;
 
 extern crate redisearch_rs;
@@ -30,9 +31,9 @@ const PARAMS: IndexParams = IndexParams {
 fn index_with(
     terminal: TerminalKind,
     value: impl Fn(u64) -> TerminalValue<'static>,
-) -> NestedIndex {
+) -> CompoundFieldIndex {
     let levels = vec![TagLevel::new(), TagLevel::new()];
-    let mut index = NestedIndex::new(levels, terminal).unwrap();
+    let mut index = CompoundFieldIndex::new(levels, terminal).unwrap();
     let path: [&[u8]; 2] = [b"red", b"m"];
     for doc_id in 1..=2 {
         let element = Element {
@@ -44,7 +45,7 @@ fn index_with(
     index
 }
 
-fn only_terminal(index: &NestedIndex) -> (Vec<Vec<u8>>, Option<TerminalWork>) {
+fn only_terminal(index: &CompoundFieldIndex) -> (Vec<Vec<u8>>, Option<TerminalWork>) {
     let mut found = Vec::new();
     index.routing().for_each_terminal(|path, terminal| {
         found.push((path.to_vec(), scan_terminal(terminal, |id| id != 2).work))

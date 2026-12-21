@@ -35,7 +35,7 @@
 //! whether a doc id posted twice is stored twice. A route never fails, so a document's elements
 //! are indexed whole.
 //!
-//! The design is described in `docs/design/nested-compound-index.md`.
+//! The design is described in `docs/design/compound-index.md`.
 
 mod constraint;
 mod error;
