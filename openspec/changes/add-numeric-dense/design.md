@@ -14,3 +14,11 @@ Both search-enable-unstable-features and search-_dense-numeric-knn default
 to off. Request creation snapshots whether both are enabled before handing
 work to a worker. Changing either switch affects subsequent queries only.
 Indexing maintains eligible columns independently of the query switches.
+
+## Predicate API
+
+The query evaluator consumes a resolved QueryNodeRef. It accepts scalar ranges,
+non-exact intersections, unions and negation. SimplePredicate keeps one or two
+ranges inline. NumericPredicate binds distinct schema fields in first-use
+order and owns the expression. Its caller supplies values by ordinal. No parser,
+index or vector pointer escapes into the expression.
