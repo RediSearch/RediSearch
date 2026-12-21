@@ -112,7 +112,6 @@ def testGetConfigOptions(env):
     check_config('_BG_INDEX_MEM_PCT_THR')
     check_config('BM25STD_TANH_FACTOR')
     check_config('_BG_INDEX_OOM_PAUSE_TIME')
-    check_config('_QUERY_OOM_HEADROOM_PCT')
     check_config('INDEXER_YIELD_EVERY_OPS')
     check_config('BG_INDEX_SLEEP_DURATION_US')
     check_config('ON_OOM')
@@ -149,7 +148,6 @@ def testSetConfigOptions(env):
     env.expect(config_cmd(), 'set', '_BG_INDEX_MEM_PCT_THR', 1).equal('OK')
     env.expect(config_cmd(), 'set', 'BM25STD_TANH_FACTOR', 1).equal('OK')
     env.expect(config_cmd(), 'set', '_BG_INDEX_OOM_PAUSE_TIME', 1).equal('OK')
-    env.expect(config_cmd(), 'set', '_QUERY_OOM_HEADROOM_PCT', 25).equal('OK')
     env.expect(config_cmd(), 'set', 'INDEXER_YIELD_EVERY_OPS', 1).equal('OK')
     env.expect(config_cmd(), 'set', 'BG_INDEX_SLEEP_DURATION_US', 5).equal('OK')
     env.expect(config_cmd(), 'set', 'ON_OOM', 1).error().contains('Invalid ON_OOM value')
@@ -237,7 +235,6 @@ def testAllConfig(env):
     env.assertEqual(res_dict['_BG_INDEX_MEM_PCT_THR'][0], '100')
     env.assertEqual(res_dict['BM25STD_TANH_FACTOR'][0], '4')
     env.assertEqual(res_dict['_BG_INDEX_OOM_PAUSE_TIME'][0], '5' if RS_TEST_ENTERPRISE else '0')
-    env.assertEqual(res_dict['_QUERY_OOM_HEADROOM_PCT'][0], '50')
     env.assertEqual(res_dict['INDEXER_YIELD_EVERY_OPS'][0], '1000')
     env.assertEqual(res_dict['ON_OOM'][0], 'return')
     env.assertEqual(res_dict['_MIN_TRIM_DELAY_MS'][0], '2000')
@@ -271,7 +268,6 @@ def testInitConfig():
     _test_config_num('_BG_INDEX_MEM_PCT_THR', 100)
     _test_config_num('BM25STD_TANH_FACTOR', 4)
     _test_config_num('_BG_INDEX_OOM_PAUSE_TIME', 0)
-    _test_config_num('_QUERY_OOM_HEADROOM_PCT', 0)
     _test_config_num('BG_INDEX_SLEEP_DURATION_US', 5)
 
 
@@ -666,7 +662,6 @@ numericConfigs = [
     ('search-_bg-index-mem-pct-thr', '_BG_INDEX_MEM_PCT_THR', 100, 0, 100, False, False),
     ('search-bm25std-tanh-factor', 'BM25STD_TANH_FACTOR', 4, 1, 10000, False, False),
     ('search-_bg-index-oom-pause-time','_BG_INDEX_OOM_PAUSE_TIME', (5 if RS_TEST_ENTERPRISE else 0), 0, UINT32_MAX, False, False),
-    ('search-_query-oom-headroom-pct', '_QUERY_OOM_HEADROOM_PCT', 50, 0, 1000, False, False),
     ('search-indexer-yield-every-ops', 'INDEXER_YIELD_EVERY_OPS', 1000, 1, UINT32_MAX, False, False),
     ('search-bg-index-sleep-duration-us', 'BG_INDEX_SLEEP_DURATION_US', 1, 1, 999999, False, False),
     ('search-_trimming-state-check-delay-ms', '_TRIMMING_STATE_CHECK_DELAY_MS', 100, 1, UINT32_MAX, False, False),
@@ -1806,6 +1801,7 @@ configOnlyNumericConfigs = [
     ('search-min-maintenance-workers', 1, 0, MAX_WORKER_THREADS, 'MIN_MAINTENANCE_WORKERS'),
     ('search-gc-threads', 1, 1, 64, '_GC_THREADS'),
     ('search-gc-clean-ratio-ppm', 1000, 0, 1_000_000, 'GC_CLEAN_RATIO_PPM'),
+    ('search-_query-oom-headroom-pct', 50, 0, 1000, '_QUERY_OOM_HEADROOM_PCT'),
     ('search-thread-gc-run-interval', 7, 1, LLONG_MAX // 4 // 1000 // 1000, 'THREAD_GC_RUN_INTERVAL'),
     ('search-thread-gc-clean-threshold', 100, 0, LLONG_MAX, 'THREAD_GC_CLEAN_THRESHOLD'),
 ]
