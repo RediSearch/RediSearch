@@ -897,6 +897,23 @@ typedef struct DocTableDiskAPI {
    * Requires a live, non-NULL pool created with isProfiled=true and no concurrent mutation.
    */
   uint64_t (*asyncReadPoolGetAsyncWaitTime)(RedisSearchDiskAsyncReadPool pool);
+
+  /**
+   * Returns whether resident metadata answers admission for docId. When it does,
+   * visible specifies whether the row exists. Pass a zero-initialized dmd for
+   * scalar admission. Pin its key for resolveDocumentKeys only when a consumer
+   * will need it. A visibility-only caller passes NULL dmd and pinKey=false.
+   * The callback writes scalars only, and leaves dmd untouched unless it returns a visible row.
+   */
+  bool (*getResidentMetadata)(RedisSearchDiskIndexSpec* index, RedisSearchDiskQueryView* view,
+                             t_docId docId, const t_expirationTimePoint* now, bool pinKey,
+                             RSDocumentMetadata* dmd, bool* visible);
+
+  /** Resolves the keys of admitted rows using their binding in view, on a query worker.
+   *  Any keys installed before a failure still belong to their caller-owned rows. */
+  bool (*resolveDocumentKeys)(RedisSearchDiskIndexSpec* index, RedisSearchDiskQueryView* view,
+                              RSDocumentMetadata* const* rows, size_t count,
+                              AllocateKeyCallback allocateKey);
   // Mask of resident IndexFlags the backend accepts on create and restore. Zero keeps DISK.
   uint32_t supportedModes;
 } DocTableDiskAPI;

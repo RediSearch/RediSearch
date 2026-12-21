@@ -362,6 +362,10 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     REPLY_KVINT("memtable_bytes", resources.doc_table.memtable_bytes);
     REPLY_KVINT("storage_bytes", resources.doc_table.storage_bytes);
     REPLY_KVINT("deleted_ids_count", resources.doc_table.deleted_ids_count);
+    if (sp->flags & Index_DiskDocTableRamSlim) {
+      REPLY_KVINT("resident_metadata_bytes", resources.doc_table.resident_metadata_bytes);
+      REPLY_KVINT("resident_documents", resources.doc_table.resident_documents);
+    }
     REPLY_MAP_END;
     REPLY_KVMAP("text");
     REPLY_KVINT("memtable_bytes", text.memtable_bytes);

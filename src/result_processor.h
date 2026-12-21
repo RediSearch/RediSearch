@@ -75,6 +75,7 @@ typedef enum {
   RP_SAFE_DEPLETER,
   RP_DEPLETER,
   RP_DISK_ASYNC_LOADER,
+  RP_DOCUMENT_KEY_RESOLVER,
   RP_MAX, // Marks the last non-debug RP type
   // Debug only result processors
   RP_TIMEOUT,
@@ -208,6 +209,17 @@ void RPQueryIterator_GetCandidateCounts(ResultProcessor *rp, uint64_t *discarded
  * Call once after attaching the processor to its query context, before execution.
  */
 void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp);
+
+/**
+ * Enable resident lookups after verifying that downstream stages consume only doc IDs
+ * and totalResults. Resident rows may omit metadata and IndexResult, and may arrive
+ * out of doc-ID order when mixed with key-bearing disk results.
+ */
+void RPQueryIterator_EnableResidentCount(ResultProcessor *rp);
+
+/** Select RAM admission and place a resolver before the first key consumer. */
+void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearchCtx *sctx,
+                                           bool needsKeyAtOutput, bool countOnly, bool allowDeferredKeys);
 
 /**
  * For profiled queries only: write accumulated metadata completion-wait time to out_ns in

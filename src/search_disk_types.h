@@ -268,6 +268,8 @@ typedef struct DocTableResourceMetrics {
   uint64_t memtable_bytes;
   uint64_t storage_bytes;
   uint64_t deleted_ids_count;
+  uint64_t resident_metadata_bytes;  // Module heap owned by the resident doc table.
+  uint64_t resident_documents;       // Live metadata rows in that table.
 } DocTableResourceMetrics;
 
 typedef struct MissingResourceMetrics {

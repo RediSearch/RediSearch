@@ -623,6 +623,25 @@ bool SearchDisk_GetDocumentMetadata(RedisSearchDiskIndexSpec *handle, const Redi
     return disk->docTable.getDocumentMetadata(handle, docId, dmd, &sdsnewlen, current_time, view, failure_reason);
 }
 
+bool SearchDisk_GetResidentVisibility(const RedisSearchCtx *sctx, t_docId docId, bool *visible) {
+    return SearchDisk_GetResidentMetadata(sctx, docId, false, NULL, visible);
+}
+
+bool SearchDisk_GetResidentMetadata(const RedisSearchCtx *sctx, t_docId docId, bool pinKey,
+                                    RSDocumentMetadata *dmd, bool *visible) {
+    return disk->docTable.getResidentMetadata &&
+           disk->docTable.getResidentMetadata(sctx->spec->diskSpec, sctx->diskQueryView, docId,
+                                             &sctx->currentTime, pinKey, dmd, visible);
+}
+
+bool SearchDisk_ResolveDocumentKeys(const RedisSearchCtx *sctx, RSDocumentMetadata *const *rows,
+                                    size_t count) {
+    return disk->docTable.resolveDocumentKeys &&
+           disk->docTable.resolveDocumentKeys(sctx->spec->diskSpec, sctx->diskQueryView, rows,
+                                            count, &sdsnewlen);
+}
+
+
 bool SearchDisk_DocIdDeleted(RedisSearchDiskIndexSpec *handle, t_docId docId) {
     RS_ASSERT(disk && handle);
     return disk->docTable.isDocIdDeleted(handle, docId);
