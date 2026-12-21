@@ -1962,10 +1962,10 @@ RSConfigOptions RSGlobalConfigOptions = {
          .setValue = set_EnableUnstableFeatures,
          .getValue = get_EnableUnstableFeatures},
         {.name = "OPTIMIZE_PARTIAL_UPDATE",
-         .helpText = "When enabled (default), an update that leaves a VECTOR field's value"
-                     " unchanged, or an FT.ALTER backfill that leaves a GEOSHAPE field's value"
-                     " unchanged, moves the field's existing index entry onto the document's new"
-                     " doc-id instead of deleting and re-adding it.",
+         .helpText = "When enabled (default), Search can skip unrelated HASH writes or update"
+                     " eligible fields in place. During reindexing it can reuse unchanged VECTOR"
+                     " entries and, on FT.ALTER backfill, unchanged GEOSHAPE entries."
+                     " Disabling this forces full reindexing even for unrelated HASH writes.",
          .setValue = set_OptimizePartialUpdate,
          .getValue = get_OptimizePartialUpdate},
         {.name = "_BG_INDEX_MEM_PCT_THR",
