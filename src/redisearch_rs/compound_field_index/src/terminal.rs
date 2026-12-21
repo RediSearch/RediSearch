@@ -22,7 +22,7 @@ pub enum FloatCompression {
     On,
 }
 
-/// The kind of every [`Terminal`] of a [`NestedIndex`](crate::NestedIndex), set by the type of the
+/// The kind of every [`Terminal`] of a [`CompoundFieldIndex`](crate::CompoundFieldIndex), set by the type of the
 /// last attribute in `INDEX`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalKind {

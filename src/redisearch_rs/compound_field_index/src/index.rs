@@ -55,7 +55,7 @@ pub struct IndexDelta {
 }
 
 /// The index of one NESTED field. See the [crate documentation](crate).
-pub struct NestedIndex {
+pub struct CompoundFieldIndex {
     routing: CompoundIndex<Terminal>,
     terminal_kind: TerminalKind,
     num_records: usize,
@@ -63,7 +63,7 @@ pub struct NestedIndex {
     last_doc_id: DocId,
 }
 
-impl NestedIndex {
+impl CompoundFieldIndex {
     /// An empty index with the given routing levels and terminal kind.
     pub fn new(levels: Vec<TagLevel>, terminal_kind: TerminalKind) -> Result<Self, SchemaError> {
         Ok(Self {

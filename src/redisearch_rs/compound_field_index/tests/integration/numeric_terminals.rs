@@ -8,7 +8,7 @@
 */
 
 //! The routing layer with a [`NumericRangeTree`] as its terminal, used directly rather than
-//! through [`nested_index::NestedIndex`]: tag levels route each element to the tree of its path,
+//! through [`compound_field_index::CompoundFieldIndex`]: tag levels route each element to the tree of its path,
 //! and every distinct path owns a tree of its own.
 //!
 //! Indexing is [route, then post](compound_index#route-then-post): find or create the path's

@@ -546,10 +546,10 @@ There is no feature gate, so PRs 3 to 5 land together, with no release branch cu
 1. **Design and routing layer**: this document and the `compound_index` crate: tag levels, path
    insert, and the constraint walk with its terminal bound and timeout check. Pure Rust, tested
    under `miri`, with property tests against brute-force filters.
-2. **Terminals**: the `nested_index` crate. `Terminal` is a `NumericRangeTree`, the tree
+2. **Terminals**: the `compound_field_index` crate. `Terminal` is a `NumericRangeTree`, the tree
    top-level NUMERIC fields use, or the Rust `TagIndex<InMemoryMode>`. Top-level TAG fields still
    use the C tag index, so reading tag terminals in the read side (4) is the first production use
-   of the Rust `TagIndex` reader and iterator. `NestedIndex` pairs the routing layer with its
+   of the Rust `TagIndex` reader and iterator. `CompoundFieldIndex` pairs the routing layer with its
    terminal kind, and `index_document` checks every element of a document (value type, NaN)
    before writing any of them. Rust tests linked against the C bundle. Opening iterators on
    terminals needs the search context and a revalidation design, so it moves to the read side
@@ -587,7 +587,7 @@ There is no feature gate, so PRs 3 to 5 land together, with no release branch cu
 | Follow-up | Owner |
 |---|---|
 | An insert under a tag level does three trie lookups (find, insert, find). Add an entry-style API to `TrieMap`, or route an element with one trie walk per level | After the stack, where ingest cost is measured |
-| Float compression is fixed when a `NestedIndex` is created, from `TerminalKind`. A top-level NUMERIC field reads the global setting when its tree is first created. Decide whether NESTED follows the field rule (read the setting per new terminal) or the index rule (fix it at `FT.CREATE`) | Write side (3) |
+| Float compression is fixed when a `CompoundFieldIndex` is created, from `TerminalKind`. A top-level NUMERIC field reads the global setting when its tree is first created. Decide whether NESTED follows the field rule (read the setting per new terminal) or the index rule (fix it at `FT.CREATE`) | Write side (3) |
 | Reading tag terminals is the first production use of the Rust `TagIndex` reader and iterator, `open_reader` and `TrieLookup`. Budget test coverage for it | Read side (4) |
 | A suspended query holds iterators on terminals, and GC can free a whole terminal while it is suspended, a use-after-free. Revalidation must detect it, for example with a revision counter on the compound index that GC bumps when it drops a terminal, checked before an iterator touches its terminal | Read side (4), with GC (5) bumping the counter |
 | Whether to support a second numeric attribute (§2, "Numeric attributes: only the terminal"): an adaptive numeric routing level or a filter attribute | Driven by workloads with two numeric attributes |
