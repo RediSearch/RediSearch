@@ -355,7 +355,7 @@ impl Readers {
             Bound::Unbounded => (f64::INFINITY, true),
         };
         // Allocated as `NewNumericFilter` allocates, so `NumericFilter_Free` frees it with the node.
-        let filter = NonNull::from(Box::leak(Box::new(NumericFilter {
+        let filter = Box::into_raw(Box::new(NumericFilter {
             min,
             max,
             min_inclusive,
@@ -364,12 +364,12 @@ impl Readers {
             field_index: self.field_index,
             geo_filter: ptr::null(),
             ..NumericFilter::default()
-        })));
+        }));
         // SAFETY: guaranteed by 1; the node takes ownership of the filter.
-        unsafe { ffi::QueryNestedNode_AddFilter(node.as_ptr(), filter.as_ptr().cast()) };
-        // SAFETY: the filter lives as long as the AST, which 2. bounds the reference by, and is
-        // never written again.
-        unsafe { filter.as_ref() }
+        unsafe { ffi::QueryNestedNode_AddFilter(node.as_ptr(), filter.cast()) };
+        // SAFETY: `filter` came from `Box::into_raw`, so it is valid and aligned. It lives as long
+        // as the AST, which 2. bounds the reference by, and is never written again.
+        unsafe { &*filter }
     }
 }
 

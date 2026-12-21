@@ -62,23 +62,6 @@ extern "C" {
 #endif // __cplusplus
 
 /**
- * Check every element of `rows` against `index` without writing anything, as
- * [`NestedIndex_IndexDocument`] will.
- *
- * Returns `true` when the document would be indexed. Otherwise returns `false` after writing a
- * NUL-terminated reason into `err`.
- *
- * # Safety
- *
- * 1. `index` is a [valid] pointer returned by [`NestedIndex_New`], not written concurrently.
- * 2. `rows` is a [valid] pointer returned by [`NestedRows_New`], with no unfinished element.
- * 3. `err` is [valid] for writes of `err_len` bytes, or `err_len` is zero.
- *
- * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
- */
-bool NestedIndex_CheckDocument(const struct NestedIndex *index, const struct NestedRows *rows, char *err, size_t err_len);
-
-/**
  * Free an index built by [`NestedIndex_New`]. A null `index` is a no-op.
  *
  * # Safety
@@ -134,6 +117,25 @@ struct NestedIndex *NestedIndex_New(size_t num_levels, enum NestedTerminalKind t
  * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
  */
 size_t NestedIndex_NumTerminals(const struct NestedIndex *index);
+
+/**
+ * Check every element of `rows` for a NESTED field with `num_levels` routing levels and the given
+ * terminal kind, without writing anything, as [`NestedIndex_IndexDocument`] will.
+ *
+ * The check needs only the field's shape, never its index, so it runs before the spec lock is
+ * taken while another thread may be writing the index.
+ *
+ * Returns `true` when the document would be indexed. Otherwise returns `false` after writing a
+ * NUL-terminated reason into `err`.
+ *
+ * # Safety
+ *
+ * 1. `rows` is a [valid] pointer returned by [`NestedRows_New`], with no unfinished element.
+ * 2. `err` is [valid] for writes of `err_len` bytes, or `err_len` is zero.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+bool NestedRows_Check(const struct NestedRows *rows, size_t num_levels, enum NestedTerminalKind terminal, char *err, size_t err_len);
 
 /**
  * Drop the keys pushed since the last finished element, for an element the loader skips.

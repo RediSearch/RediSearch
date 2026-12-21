@@ -33,6 +33,20 @@ pub enum NestedTerminalKind {
     Tag = 1,
 }
 
+impl NestedTerminalKind {
+    /// The terminal kind, with float compression for a numeric terminal when `compress_floats`.
+    const fn to_kind(self, compress_floats: bool) -> TerminalKind {
+        match self {
+            Self::Numeric => TerminalKind::Numeric(if compress_floats {
+                FloatCompression::On
+            } else {
+                FloatCompression::Off
+            }),
+            Self::Tag => TerminalKind::Tag,
+        }
+    }
+}
+
 /// What indexing one document changed, for the spec's statistics.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -106,15 +120,7 @@ pub unsafe extern "C" fn NestedIndex_New(
     err_len: usize,
 ) -> *mut NestedIndex {
     let levels = (0..num_levels).map(|_| TagLevel::new()).collect();
-    let kind = match terminal {
-        NestedTerminalKind::Numeric => TerminalKind::Numeric(if compress_floats {
-            FloatCompression::On
-        } else {
-            FloatCompression::Off
-        }),
-        NestedTerminalKind::Tag => TerminalKind::Tag,
-    };
-    match NestedIndex::new(levels, kind) {
+    match NestedIndex::new(levels, terminal.to_kind(compress_floats)) {
         Ok(index) => Box::into_raw(Box::new(index)),
         Err(e) => {
             // SAFETY: guaranteed by 1.
@@ -272,38 +278,41 @@ fn with_elements<R>(
     Ok(f(&elements))
 }
 
-/// Check every element of `rows` against `index` without writing anything, as
-/// [`NestedIndex_IndexDocument`] will.
+/// Check every element of `rows` for a NESTED field with `num_levels` routing levels and the given
+/// terminal kind, without writing anything, as [`NestedIndex_IndexDocument`] will.
+///
+/// The check needs only the field's shape, never its index, so it runs before the spec lock is
+/// taken while another thread may be writing the index.
 ///
 /// Returns `true` when the document would be indexed. Otherwise returns `false` after writing a
 /// NUL-terminated reason into `err`.
 ///
 /// # Safety
 ///
-/// 1. `index` is a [valid] pointer returned by [`NestedIndex_New`], not written concurrently.
-/// 2. `rows` is a [valid] pointer returned by [`NestedRows_New`], with no unfinished element.
-/// 3. `err` is [valid] for writes of `err_len` bytes, or `err_len` is zero.
+/// 1. `rows` is a [valid] pointer returned by [`NestedRows_New`], with no unfinished element.
+/// 2. `err` is [valid] for writes of `err_len` bytes, or `err_len` is zero.
 ///
 /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn NestedIndex_CheckDocument(
-    index: *const NestedIndex,
+pub unsafe extern "C" fn NestedRows_Check(
     rows: *const NestedRows,
+    num_levels: usize,
+    terminal: NestedTerminalKind,
     err: *mut c_char,
     err_len: usize,
 ) -> bool {
     // SAFETY: guaranteed by 1.
-    let index = unsafe { &*index };
-    // SAFETY: guaranteed by 2.
     let rows = unsafe { &*rows };
-    let checked = with_elements(index.routing().levels().len(), rows, |elements| {
-        index.check_document(elements).map_err(|e| e.to_string())
+    // Float compression changes how a value is stored, never whether it is accepted.
+    let kind = terminal.to_kind(false);
+    let checked = with_elements(num_levels, rows, |elements| {
+        kind.check_elements(elements).map_err(|e| e.to_string())
     })
     .and_then(|result| result);
     match checked {
         Ok(()) => true,
         Err(message) => {
-            // SAFETY: guaranteed by 3.
+            // SAFETY: guaranteed by 2.
             unsafe { write_error(err, err_len, &message) };
             false
         }
