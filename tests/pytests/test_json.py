@@ -1831,3 +1831,16 @@ def testSortableEmptyArrayIndexesDocument(env):
                     env.assertEqual(sorted(rows[1:]), ['empty', 'overwritten'],
                                     message=[idx_case, order, res])
             env.flush()
+
+
+@skip(no_json=True)
+def testDenseNumericRequiresHash(env):
+    """JSON arrays must never reach the scalar-only accelerator."""
+    env.expect("FT.CREATE", "dense_json", "ON", "JSON", "SCHEMA",
+               "$.n", "AS", "n", "NUMERIC", "DENSE").error().contains("ON HASH")
+    env.expect("FT.CREATE", "json_plain", "ON", "JSON", "SCHEMA",
+               "$.n", "AS", "n", "NUMERIC").ok()
+    env.expect("FT.ALTER", "json_plain", "SCHEMA", "ADD",
+               "$.m", "AS", "m", "NUMERIC", "DENSE").error().contains("ON HASH")
+    env.expect("JSON.SET", "doc", "$", '{"n":[7]}').ok()
+    env.expect("FT.SEARCH", "json_plain", "@n:[7 7]", "NOCONTENT").equal([1, "doc"])

@@ -156,6 +156,9 @@ def test_unsupported_flex_arguments(env):
 @with_simulate_in_flex(True)
 def test_unsupported_schema_options(env):
     """Test that unsupported schema field options fail in Flex mode"""
+    env.expect('FT.CREATE', 'dense', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+               'field', 'NUMERIC', 'DENSE').error().contains('Disk index does not support DENSE fields')
+
     # Test SORTABLE is not supported
     env.expect('FT.CREATE', 'idx1', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA', 'field', 'TEXT', 'SORTABLE') \
         .error().contains('Disk index does not support SORTABLE fields')

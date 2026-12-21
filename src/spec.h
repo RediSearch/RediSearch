@@ -73,6 +73,7 @@ struct IndexesScanner;
 #define SPEC_WEIGHT_STR "WEIGHT"
 #define SPEC_NOSTEM_STR "NOSTEM"
 #define SPEC_PHONETIC_STR "PHONETIC"
+#define SPEC_DENSE_STR "DENSE"
 #define SPEC_SORTABLE_STR "SORTABLE"
 #define SPEC_UNF_STR "UNF"
 #define SPEC_STOPWORDS_STR "STOPWORDS"
@@ -202,7 +203,8 @@ extern bool isFlex;
 #define INDEX_DEFAULT_FLAGS \
   Index_StoreFreqs | Index_StoreTermOffsets | Index_StoreFieldFlags | Index_StoreByteOffsets
 
-#define INDEX_CURRENT_VERSION 33
+#define INDEX_CURRENT_VERSION 34
+#define INDEX_DENSE_NUMERIC_VERSION 34
 #define INDEX_VECTOR_ALPHA_VERSION 33
 #define INDEX_SPARSE_VECTOR_VERSION 32
 #define INDEX_SST_TAG_VALUES_VERSION 31
@@ -344,6 +346,7 @@ typedef struct IndexSpec {
   // build is distinguishable from a completed one (which reports 1.0). Only meaningful
   // when scan_failed_OOM is set.
   size_t scan_failed_OOM_scanned_keys;
+  bool hasDenseNumeric;  // Derived from committed field options, including after RDB load.
   bool monitorDocumentExpiration;
   bool monitorFieldExpiration;
   bool isDuplicate;               // Marks that this index is a duplicate of an existing one

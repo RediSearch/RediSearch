@@ -268,6 +268,9 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     if (reply_SPEC_TAG_CASE_SENSITIVE_STR) {
         RedisModule_Reply_SimpleString(reply, SPEC_TAG_CASE_SENSITIVE_STR);
     }
+    if (FieldSpec_IsDense(fs)) {
+      RedisModule_Reply_SimpleString(reply, SPEC_DENSE_STR);
+    }
     if (FieldSpec_IsSortable(fs)) {
       RedisModule_Reply_SimpleString(reply, SPEC_SORTABLE_STR);
     }
