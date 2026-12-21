@@ -155,7 +155,9 @@ private:
  * The quantization is done by finding the minimum and maximum values of the input vector,
  * and then scaling the values to fit in the storage type's code range.
  *
- * FP64 stores only double min/delta and an owned raw-double query, without reductions.
+ * FP64 stores only double min/delta, without code sums, and an owned double query with a double
+ * sum(y) for IP and Cosine; its mean-centred form adds the same mean terms as FP32, in double
+ * (vecsim_types::sq8_fp64).
  * The layouts and formulas below describe FP32/FP16 storage and queries.
  *
  * Storage layout:
@@ -275,29 +277,36 @@ concept QuantInputFP32 =
     std::same_as<DataType, float> &&
     (std::same_as<StorageType, vecsim_types::sq8> || std::same_as<StorageType, vecsim_types::sq4>);
 
-template <typename DataType, typename StorageType, bool WithNorm>
-concept QuantInputUntrainedFP64 = std::same_as<DataType, double> &&
-                                  std::same_as<StorageType, vecsim_types::sq8_fp64> && !WithNorm;
+template <typename DataType, typename StorageType>
+concept QuantInputFP64 =
+    std::same_as<DataType, double> && std::same_as<StorageType, vecsim_types::sq8_fp64>;
 
+// WithNorm stays in the signature so callers can name the centred and uncentred forms alike;
+// every input type supports both.
 template <typename DataType, typename StorageType, bool WithNorm>
-concept QuantPreprocessorInput =
-    QuantInputFP16<DataType, StorageType> || QuantInputFP32<DataType, StorageType> ||
-    QuantInputUntrainedFP64<DataType, StorageType, WithNorm>;
+concept QuantPreprocessorInput = QuantInputFP16<DataType, StorageType> ||
+                                 QuantInputFP32<DataType, StorageType> ||
+                                 QuantInputFP64<DataType, StorageType>;
 
 template <typename DataType, VecSimMetric Metric, bool WithNorm = false,
           typename StorageType = vecsim_types::sq8>
     requires QuantPreprocessorInput<DataType, StorageType, WithNorm>
 class QuantPreprocessor : public PreprocessorInterface {
+    using MetadataType = typename StorageType::metadata_type;
+
 public:
-    // Center L2 queries in FP32 even when the original input is FP16.
-    using QueryType = std::conditional_t<WithNorm && Metric == VecSimMetric_L2, float, DataType>;
+    // The mean and its correction terms share the metadata precision: FP32, or FP64 for FP64 input.
+    using MeanType = MetadataType;
+    // Center L2 queries at metadata precision, so FP16 input is centred in FP32.
+    using QueryType =
+        std::conditional_t<WithNorm && Metric == VecSimMetric_L2, MetadataType, DataType>;
 
 private:
     using OUTPUT_TYPE = uint8_t;
-    using MetadataType = typename StorageType::metadata_type;
     static constexpr bool has_sums =
+        StorageType::has_code_sums &&
         StorageType::template storage_metadata_count<Metric, WithNorm>() >
-        vecsim_types::quantized_metadata::SUM;
+            vecsim_types::quantized_metadata::SUM;
 
     static_assert(Metric == VecSimMetric_L2 || Metric == VecSimMetric_IP ||
                       Metric == VecSimMetric_Cosine,
@@ -323,6 +332,39 @@ private:
                             MetadataType prepared) const;
     void assign_storage_metadata(OUTPUT_TYPE *quantized, MetadataType minimum, MetadataType delta,
                                  CodeSums sums, MetadataType x_mean_ip) const;
+
+    // Writes sum(y) and, for centred IP, y_mean_ip, accumulated in double: assign_query_metadata
+    // sums in FP32, which would discard FP64 precision. IP queries are not centred, so sum(y) is
+    // over the values the kernel reads.
+    void assign_fp64_query_metadata(const DataType *values, void *output_metadata) const
+        requires(std::same_as<MetadataType, double> && Metric != VecSimMetric_L2)
+    {
+        static_assert(vecsim_types::quantized_metadata::SUM_QUERY == 0);
+        double y_sum = 0.0;
+        for (size_t i = 0; i < this->dim; ++i) {
+            y_sum += values[i];
+        }
+        double metadata[StorageType::template query_metadata_count<Metric, WithNorm>()];
+        metadata[vecsim_types::quantized_metadata::SUM_QUERY] = y_sum;
+        if constexpr (WithNorm) {
+            static_assert(Metric == VecSimMetric_IP, "Centred Cosine is built as IP");
+            double m0{}, m1{}, m2{}, m3{};
+            size_t i = 0;
+            const size_t dim_round_down = this->dim & ~size_t(3);
+            for (; i < dim_round_down; i += 4) {
+                m0 += mean[i] * values[i];
+                m1 += mean[i + 1] * values[i + 1];
+                m2 += mean[i + 2] * values[i + 2];
+                m3 += mean[i + 3] * values[i + 3];
+            }
+            double y_mean_ip = (m0 + m1) + (m2 + m3);
+            for (; i < this->dim; ++i) {
+                y_mean_ip += mean[i] * values[i];
+            }
+            metadata[StorageType::template query_mean_ip_index<Metric>()] = y_mean_ip;
+        }
+        memcpy(output_metadata, metadata, sizeof(metadata));
+    }
 
     // Computes and writes query metadata (FP32) in a single pass over the query values.
     // Without norm:
@@ -405,7 +447,7 @@ private:
 
 public:
     // Install the final mean before any vectors are stored, with queries excluded by the caller.
-    void setMean(std::span<const float> values) noexcept
+    void setMean(std::span<const MeanType> values) noexcept
         requires(WithNorm)
     {
         assert(values.size() == mean.size());
@@ -416,9 +458,9 @@ public:
     QuantPreprocessor(std::shared_ptr<VecSimAllocator> alloc, size_t dim)
         requires(!WithNorm);
 
-    // WithNorm constructor: accepts a pre-computed mean vector (FP32, length == dim).
+    // WithNorm constructor: accepts a pre-computed mean vector (MeanType, length == dim).
     QuantPreprocessor(std::shared_ptr<VecSimAllocator> allocator, size_t dim,
-                      const vecsim_stl::vector<float> &mean_vec)
+                      const vecsim_stl::vector<MeanType> &mean_vec)
         requires(WithNorm)
         : PreprocessorInterface(allocator), mean(mean_vec), dim(dim),
           storage_bytes_count(StorageType::template storage_bytes_count<Metric, WithNorm>(dim)),
@@ -488,7 +530,8 @@ public:
     /**
      * Preprocesses the query vector for asymmetric distance computation.
      *
-     * FP64 queries contain only copied double values. Other query blobs append FP32 metadata.
+     * FP64 query metadata is double, laid out as vecsim_types::sq8_fp64 describes.
+     * Other query blobs append FP32 metadata.
      * Normalized L2 centers queries (y - mean), so its kernel directly computes
      * ||(x - mean) - (y - mean)||² without cancellation-prone correction terms. Other modes keep
      * the original query values.
@@ -520,7 +563,7 @@ public:
 
 private:
     // Mean vector for WithNorm=true; zero-size placeholder otherwise (no runtime overhead).
-    [[no_unique_address]] std::conditional_t<WithNorm, vecsim_stl::vector<float>, std::monostate>
+    [[no_unique_address]] std::conditional_t<WithNorm, vecsim_stl::vector<MeanType>, std::monostate>
         mean;
 
     const size_t dim;
@@ -699,9 +742,9 @@ void QuantPreprocessor<DataType, Metric, WithNorm, StorageType>::assign_storage_
                 static_cast<MetadataType>(d_dim * d_min * d_min + 2.0 * d_min * d_delta * sums.sum +
                                           d_delta * d_delta * sums.squares);
         }
-        if constexpr (WithNorm && Metric == VecSimMetric_IP) {
-            metadata[StorageType::template mean_ip_index<Metric>()] = x_mean_ip;
-        }
+    }
+    if constexpr (WithNorm && Metric == VecSimMetric_IP) {
+        metadata[StorageType::template mean_ip_index<Metric>()] = x_mean_ip;
     }
     // The metadata following the code bytes may be unaligned.
     void *meta_dst = quantized + StorageType::data_bytes_count(this->dim);
@@ -721,7 +764,7 @@ void QuantPreprocessor<DataType, Metric, WithNorm, StorageType>::preprocessQuery
     QueryType *query_values = static_cast<QueryType *>(blob);
     if constexpr (WithNorm && Metric == VecSimMetric_L2) {
         for (size_t i = 0; i < this->dim; ++i) {
-            query_values[i] = to_fp32<DataType>(input[i]) - this->mean[i];
+            query_values[i] = convert_input(input[i]) - this->mean[i];
         }
     } else {
         memcpy(query_values, original_blob, body_bytes);
@@ -729,17 +772,12 @@ void QuantPreprocessor<DataType, Metric, WithNorm, StorageType>::preprocessQuery
 
     if constexpr (StorageType::template query_metadata_count<Metric, WithNorm>() > 0) {
         void *metadata_dst = static_cast<uint8_t *>(blob) + body_bytes;
-        if constexpr (std::is_same_v<StorageType, vecsim_types::sq4> && Metric == VecSimMetric_L2) {
+        if constexpr (std::is_same_v<StorageType, vecsim_types::sq8_fp64>) {
+            assign_fp64_query_metadata(query_values, metadata_dst);
+        } else if constexpr (std::is_same_v<StorageType, vecsim_types::sq4> &&
+                             Metric == VecSimMetric_L2) {
             const MetadataType padding[2] = {};
             memcpy(metadata_dst, padding, sizeof(padding));
-        } else if constexpr (std::is_same_v<StorageType, vecsim_types::sq8_fp64>) {
-            // assign_query_metadata sums in FP32, which would discard FP64 precision.
-            static_assert(vecsim_types::quantized_metadata::SUM_QUERY == 0);
-            double y_sum = 0.0;
-            for (size_t i = 0; i < this->dim; ++i) {
-                y_sum += query_values[i];
-            }
-            memcpy(metadata_dst, &y_sum, sizeof(y_sum));
         } else {
             assign_query_metadata(query_values, input, metadata_dst);
         }

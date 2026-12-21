@@ -15,6 +15,9 @@ namespace vecsim_types {
 
 // Reconstruction metadata shared by scalar-quantized storage formats.
 struct quantized_metadata {
+    // Whether storage metadata carries the sum (and, for L2, sum of squares) of the codes.
+    static constexpr bool has_code_sums = true;
+
     static float prepare_delta(float delta);
     static float encode(float offset, float prepared);
 
