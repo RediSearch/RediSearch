@@ -2152,11 +2152,11 @@ static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, IndexSpec *sp
   SchemaRuleArgs *rule_args = &options.rule;
   ArgsCursor *rule_prefixes = &options.prefixes;
   ArgsCursor *acStopwords = &options.stopwords;
+  // Older primaries recorded DISK creates without a DOCTABLE option.
+  const bool supportsSlim = SearchDisk_SupportsDocTableMode(Index_DiskDocTableRamSlim);
   if (rc != REDISMODULE_OK) {
     goto failure;
   }
-  // Older primaries recorded DISK creates without a DOCTABLE option.
-  const bool supportsSlim = SearchDisk_SupportsDocTableMode(Index_DiskDocTableRamSlim);
   *defaultedToRamSlim = !options.hasDocTable && supportsSlim && !(ctx && IsReplayedCommand(ctx));
   if (*defaultedToRamSlim) {
     spec->flags |= Index_DiskDocTableRamSlim;
