@@ -372,7 +372,7 @@ fn resume_with_the_tag_untouched_reads_on() {
 }
 
 /// With a lookup built [`with_owner`](TrieLookup::with_owner), the owner may free the whole
-/// index while the reader is suspended, as the GC drops an emptied COMPOUND terminal: once the
+/// index while the reader is suspended, as the GC drops an emptied NESTED terminal: once the
 /// token is revoked, the reader aborts on resume without reading the freed index.
 #[test]
 fn resume_after_the_owner_freed_the_index_aborts() {

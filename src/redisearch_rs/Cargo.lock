@@ -470,42 +470,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "compound_field_index"
-version = "0.0.1"
-dependencies = [
- "build_utils",
- "compound_field_index",
- "compound_index",
- "index_result",
- "inverted_index",
- "numeric_range_tree",
- "proptest",
- "redis_mock",
- "redisearch_rs",
- "rqe_core",
- "rqe_iterators",
- "tag_index",
- "thiserror",
- "timeout",
- "tracing",
- "workspace_hack",
-]
-
-[[package]]
-name = "compound_field_index_ffi"
-version = "0.0.1"
-dependencies = [
- "cheadergen",
- "compound_field_index",
- "ffi",
- "inverted_index",
- "redis_mock",
- "redisearch_rs",
- "tag_index",
- "workspace_hack",
-]
-
-[[package]]
 name = "compound_index"
 version = "0.0.1"
 dependencies = [
@@ -1251,7 +1215,6 @@ version = "0.0.1"
 dependencies = [
  "build_utils",
  "c_trie",
- "compound_field_index",
  "criterion",
  "deleted_docs",
  "dict",
@@ -1266,6 +1229,7 @@ dependencies = [
  "inverted_index",
  "lending-iterator",
  "libc",
+ "nested_index",
  "nix",
  "nul_terminated_bytes",
  "numeric_range_tree",
@@ -1674,6 +1638,42 @@ dependencies = [
  "redis-module",
  "tracing",
  "tracing_redismodule",
+ "workspace_hack",
+]
+
+[[package]]
+name = "nested_index"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "compound_index",
+ "index_result",
+ "inverted_index",
+ "nested_index",
+ "numeric_range_tree",
+ "proptest",
+ "redis_mock",
+ "redisearch_rs",
+ "rqe_core",
+ "rqe_iterators",
+ "tag_index",
+ "thiserror",
+ "timeout",
+ "tracing",
+ "workspace_hack",
+]
+
+[[package]]
+name = "nested_index_ffi"
+version = "0.0.1"
+dependencies = [
+ "cheadergen",
+ "ffi",
+ "inverted_index",
+ "nested_index",
+ "redis_mock",
+ "redisearch_rs",
+ "tag_index",
  "workspace_hack",
 ]
 
@@ -2224,7 +2224,6 @@ version = "0.0.1"
 dependencies = [
  "build_utils",
  "c_trie",
- "compound_field_index",
  "dict",
  "doc_key_map_ffi",
  "fat_array",
@@ -2236,6 +2235,7 @@ dependencies = [
  "inverted_index",
  "inverted_index_ffi",
  "lending-iterator",
+ "nested_index",
  "numeric_range_tree",
  "numeric_score_source",
  "proptest",
@@ -2543,7 +2543,6 @@ dependencies = [
  "buffer",
  "byte_offsets_ffi",
  "cndict_loader_ffi",
- "compound_field_index_ffi",
  "deleted_docs_ffi",
  "doc_key_map_ffi",
  "fnv_ffi",
@@ -2553,6 +2552,7 @@ dependencies = [
  "iterators_ffi",
  "language_ffi",
  "module_init_ffi",
+ "nested_index_ffi",
  "numeric_filter_ffi",
  "numeric_range_tree_ffi",
  "offset_vector_ffi",
@@ -2939,7 +2939,6 @@ dependencies = [
  "build_utils",
  "byte_offsets_ffi",
  "cndict_loader_ffi",
- "compound_field_index_ffi",
  "criterion",
  "deleted_docs_ffi",
  "doc_key_map_ffi",
@@ -2952,6 +2951,7 @@ dependencies = [
  "language_ffi",
  "memchr",
  "module_init_ffi",
+ "nested_index_ffi",
  "numeric_filter_ffi",
  "numeric_range_tree_ffi",
  "offset_vector_ffi",

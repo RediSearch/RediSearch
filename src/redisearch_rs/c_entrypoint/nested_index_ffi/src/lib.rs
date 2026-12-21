@@ -7,27 +7,26 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-//! C bindings for the index of a COMPOUND field.
+//! C bindings for the index of a NESTED field.
 //!
 //! The schema crosses the boundary once, as the number of routing levels and the terminal kind
-//! given to [`CompoundFieldIndex_New`]. Indexing is split in two, as for sparse vectors, so that reading the JSON
-//! document runs before the spec write lock is taken: the loader fills a [`CompoundRows`] element by
-//! element, and [`CompoundFieldIndex_IndexDocument`] checks and writes it under the lock.
+//! given to [`NestedIndex_New`]. Indexing is split in two, as for sparse vectors, so that reading the JSON
+//! document runs before the spec write lock is taken: the loader fills a [`NestedRows`] element by
+//! element, and [`NestedIndex_IndexDocument`] checks and writes it under the lock.
 
 use std::ffi::c_char;
 
-use compound_field_index::{
-    CompoundFieldIndex, Element, FloatCompression, IndexParams, TagLevel, TerminalKind,
-    TerminalValue,
-};
 use ffi::t_docId;
+use nested_index::{
+    Element, FloatCompression, IndexParams, NestedIndex, TagLevel, TerminalKind, TerminalValue,
+};
 use tag_index::{DocIdEncoding, Tag};
 
 /// The kind of the last sub-field, which every terminal stores.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cheadergen::config(export, prefix_with_name)]
-pub enum CompoundTerminalKind {
+pub enum NestedTerminalKind {
     /// A NUMERIC attribute, in a numeric range tree.
     Numeric = 0,
     /// A TAG attribute, in a tag index.
@@ -38,7 +37,7 @@ pub enum CompoundTerminalKind {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cheadergen::config(export)]
-pub struct CompoundIndexOutcome {
+pub struct NestedIndexOutcome {
     /// Terminals created.
     pub new_terminals: usize,
     /// The change in the number of records, for `numRecords`.
@@ -58,7 +57,7 @@ enum OwnedValue {
 /// The elements of one document, read from JSON before the spec lock is taken.
 ///
 /// Each element is its keys, pushed in level order, then its terminal value, which ends it.
-pub struct CompoundRows {
+pub struct NestedRows {
     /// Every element's routing tag values, back to back.
     keys: Vec<Vec<u8>>,
     /// One `(number of keys, value)` per finished element.
@@ -85,13 +84,13 @@ unsafe fn write_error(err: *mut c_char, err_len: usize, message: &str) {
     buf[n] = 0;
 }
 
-/// Build the empty index of a COMPOUND field with `num_levels` routing levels, one per TAG
+/// Build the empty index of a NESTED field with `num_levels` routing levels, one per TAG
 /// sub-field before the last, and the given terminal kind.
 ///
 /// `compress_floats` applies to numeric terminals, and is read from the module configuration once,
 /// when the index is built. Returns null when `num_levels` is rejected (too few or too many),
 /// after writing a NUL-terminated reason into `err`. Free a non-null result with
-/// [`CompoundFieldIndex_Free`].
+/// [`NestedIndex_Free`].
 ///
 /// # Safety
 ///
@@ -99,23 +98,23 @@ unsafe fn write_error(err: *mut c_char, err_len: usize, message: &str) {
 ///
 /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn CompoundFieldIndex_New(
+pub unsafe extern "C" fn NestedIndex_New(
     num_levels: usize,
-    terminal: CompoundTerminalKind,
+    terminal: NestedTerminalKind,
     compress_floats: bool,
     err: *mut c_char,
     err_len: usize,
-) -> *mut CompoundFieldIndex {
+) -> *mut NestedIndex {
     let levels = (0..num_levels).map(|_| TagLevel::new()).collect();
     let kind = match terminal {
-        CompoundTerminalKind::Numeric => TerminalKind::Numeric(if compress_floats {
+        NestedTerminalKind::Numeric => TerminalKind::Numeric(if compress_floats {
             FloatCompression::On
         } else {
             FloatCompression::Off
         }),
-        CompoundTerminalKind::Tag => TerminalKind::Tag,
+        NestedTerminalKind::Tag => TerminalKind::Tag,
     };
-    match CompoundFieldIndex::new(levels, kind) {
+    match NestedIndex::new(levels, kind) {
         Ok(index) => Box::into_raw(Box::new(index)),
         Err(e) => {
             // SAFETY: guaranteed by 1.
@@ -125,13 +124,13 @@ pub unsafe extern "C" fn CompoundFieldIndex_New(
     }
 }
 
-/// Free an index built by [`CompoundFieldIndex_New`]. A null `index` is a no-op.
+/// Free an index built by [`NestedIndex_New`]. A null `index` is a no-op.
 ///
 /// # Safety
 ///
-/// 1. `index` is null, or was returned by [`CompoundFieldIndex_New`] and not freed yet.
+/// 1. `index` is null, or was returned by [`NestedIndex_New`] and not freed yet.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn CompoundFieldIndex_Free(index: *mut CompoundFieldIndex) {
+pub unsafe extern "C" fn NestedIndex_Free(index: *mut NestedIndex) {
     if !index.is_null() {
         // SAFETY: guaranteed by 1.
         drop(unsafe { Box::from_raw(index) });
@@ -139,10 +138,10 @@ pub unsafe extern "C" fn CompoundFieldIndex_Free(index: *mut CompoundFieldIndex)
 }
 
 /// An empty set of elements for a field with `num_levels` sub-fields, the terminal included; it
-/// only sizes the first allocation. Free it with [`CompoundRows_Free`].
+/// only sizes the first allocation. Free it with [`NestedRows_Free`].
 #[unsafe(no_mangle)]
-pub extern "C" fn CompoundRows_New(num_levels: usize) -> *mut CompoundRows {
-    Box::into_raw(Box::new(CompoundRows {
+pub extern "C" fn NestedRows_New(num_levels: usize) -> *mut NestedRows {
+    Box::into_raw(Box::new(NestedRows {
         keys: Vec::with_capacity(num_levels),
         elements: Vec::new(),
         pending: 0,
@@ -153,9 +152,9 @@ pub extern "C" fn CompoundRows_New(num_levels: usize) -> *mut CompoundRows {
 ///
 /// # Safety
 ///
-/// 1. `rows` is null, or was returned by [`CompoundRows_New`] and not freed yet.
+/// 1. `rows` is null, or was returned by [`NestedRows_New`] and not freed yet.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn CompoundRows_Free(rows: *mut CompoundRows) {
+pub unsafe extern "C" fn NestedRows_Free(rows: *mut NestedRows) {
     if !rows.is_null() {
         // SAFETY: guaranteed by 1.
         drop(unsafe { Box::from_raw(rows) });
@@ -166,13 +165,13 @@ pub unsafe extern "C" fn CompoundRows_Free(rows: *mut CompoundRows) {
 ///
 /// # Safety
 ///
-/// 1. `rows` is a [valid] pointer returned by [`CompoundRows_New`].
+/// 1. `rows` is a [valid] pointer returned by [`NestedRows_New`].
 /// 2. `value` is [valid] for reads of `len` bytes, or `len` is zero.
 ///
 /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn CompoundRows_PushTagKey(
-    rows: *mut CompoundRows,
+pub unsafe extern "C" fn NestedRows_PushTagKey(
+    rows: *mut NestedRows,
     value: *const c_char,
     len: usize,
 ) {
@@ -188,13 +187,13 @@ pub unsafe extern "C" fn CompoundRows_PushTagKey(
 ///
 /// # Safety
 ///
-/// 1. `rows` is a [valid] pointer returned by [`CompoundRows_New`].
+/// 1. `rows` is a [valid] pointer returned by [`NestedRows_New`].
 /// 2. `value` is [valid] for reads of `len` bytes, or `len` is zero.
 ///
 /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn CompoundRows_FinishTag(
-    rows: *mut CompoundRows,
+pub unsafe extern "C" fn NestedRows_FinishTag(
+    rows: *mut NestedRows,
     value: *const c_char,
     len: usize,
 ) {
@@ -211,11 +210,11 @@ pub unsafe extern "C" fn CompoundRows_FinishTag(
 ///
 /// # Safety
 ///
-/// 1. `rows` is a [valid] pointer returned by [`CompoundRows_New`].
+/// 1. `rows` is a [valid] pointer returned by [`NestedRows_New`].
 ///
 /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn CompoundRows_FinishNumeric(rows: *mut CompoundRows, value: f64) {
+pub unsafe extern "C" fn NestedRows_FinishNumeric(rows: *mut NestedRows, value: f64) {
     // SAFETY: guaranteed by 1.
     let rows = unsafe { &mut *rows };
     rows.elements
@@ -227,11 +226,11 @@ pub unsafe extern "C" fn CompoundRows_FinishNumeric(rows: *mut CompoundRows, val
 ///
 /// # Safety
 ///
-/// 1. `rows` is a [valid] pointer returned by [`CompoundRows_New`].
+/// 1. `rows` is a [valid] pointer returned by [`NestedRows_New`].
 ///
 /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn CompoundRows_DiscardElement(rows: *mut CompoundRows) {
+pub unsafe extern "C" fn NestedRows_DiscardElement(rows: *mut NestedRows) {
     // SAFETY: guaranteed by 1.
     let rows = unsafe { &mut *rows };
     let keep = rows.keys.len() - rows.pending;
@@ -244,7 +243,7 @@ pub unsafe extern "C" fn CompoundRows_DiscardElement(rows: *mut CompoundRows) {
 /// level: the index panics on such a path, which must not happen inside the server.
 fn with_elements<R>(
     num_levels: usize,
-    rows: &CompoundRows,
+    rows: &NestedRows,
     f: impl FnOnce(&[Element<'_>]) -> R,
 ) -> Result<R, String> {
     debug_assert_eq!(rows.pending, 0, "every element is finished before use");
@@ -274,22 +273,22 @@ fn with_elements<R>(
 }
 
 /// Check every element of `rows` against `index` without writing anything, as
-/// [`CompoundFieldIndex_IndexDocument`] will.
+/// [`NestedIndex_IndexDocument`] will.
 ///
 /// Returns `true` when the document would be indexed. Otherwise returns `false` after writing a
 /// NUL-terminated reason into `err`.
 ///
 /// # Safety
 ///
-/// 1. `index` is a [valid] pointer returned by [`CompoundFieldIndex_New`], not written concurrently.
-/// 2. `rows` is a [valid] pointer returned by [`CompoundRows_New`], with no unfinished element.
+/// 1. `index` is a [valid] pointer returned by [`NestedIndex_New`], not written concurrently.
+/// 2. `rows` is a [valid] pointer returned by [`NestedRows_New`], with no unfinished element.
 /// 3. `err` is [valid] for writes of `err_len` bytes, or `err_len` is zero.
 ///
 /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn CompoundFieldIndex_CheckDocument(
-    index: *const CompoundFieldIndex,
-    rows: *const CompoundRows,
+pub unsafe extern "C" fn NestedIndex_CheckDocument(
+    index: *const NestedIndex,
+    rows: *const NestedRows,
     err: *mut c_char,
     err_len: usize,
 ) -> bool {
@@ -320,21 +319,21 @@ pub unsafe extern "C" fn CompoundFieldIndex_CheckDocument(
 ///
 /// # Safety
 ///
-/// 1. `index` is a [valid] pointer returned by [`CompoundFieldIndex_New`], held exclusively (under the
+/// 1. `index` is a [valid] pointer returned by [`NestedIndex_New`], held exclusively (under the
 ///    spec write lock).
-/// 2. `rows` is a [valid] pointer returned by [`CompoundRows_New`], with no unfinished element.
+/// 2. `rows` is a [valid] pointer returned by [`NestedRows_New`], with no unfinished element.
 /// 3. `outcome` is [valid] for writes.
 /// 4. `err` is [valid] for writes of `err_len` bytes, or `err_len` is zero.
 ///
 /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn CompoundFieldIndex_IndexDocument(
-    index: *mut CompoundFieldIndex,
+pub unsafe extern "C" fn NestedIndex_IndexDocument(
+    index: *mut NestedIndex,
     doc_id: t_docId,
-    rows: *const CompoundRows,
+    rows: *const NestedRows,
     max_depth_range: usize,
     raw_doc_ids: bool,
-    outcome: *mut CompoundIndexOutcome,
+    outcome: *mut NestedIndexOutcome,
     err: *mut c_char,
     err_len: usize,
 ) -> bool {
@@ -363,7 +362,7 @@ pub unsafe extern "C" fn CompoundFieldIndex_IndexDocument(
         Ok(delta) => {
             // SAFETY: guaranteed by 3.
             unsafe {
-                outcome.write(CompoundIndexOutcome {
+                outcome.write(NestedIndexOutcome {
                     new_terminals: delta.new_terminals,
                     records: delta.records,
                     size_delta: delta.size_delta,
@@ -384,13 +383,11 @@ pub unsafe extern "C" fn CompoundFieldIndex_IndexDocument(
 ///
 /// # Safety
 ///
-/// 1. `index` is a [valid] pointer returned by [`CompoundFieldIndex_New`], not written concurrently.
+/// 1. `index` is a [valid] pointer returned by [`NestedIndex_New`], not written concurrently.
 ///
 /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
 #[unsafe(no_mangle)]
-pub const unsafe extern "C" fn CompoundFieldIndex_NumTerminals(
-    index: *const CompoundFieldIndex,
-) -> usize {
+pub const unsafe extern "C" fn NestedIndex_NumTerminals(index: *const NestedIndex) -> usize {
     // SAFETY: guaranteed by 1.
     unsafe { &*index }.routing().num_terminals()
 }

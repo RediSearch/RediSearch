@@ -24,7 +24,7 @@ pub enum FloatCompression {
     On,
 }
 
-/// The kind of every [`Terminal`] of a [`CompoundFieldIndex`](crate::CompoundFieldIndex), set by the type of the
+/// The kind of every [`Terminal`] of a [`NestedIndex`](crate::NestedIndex), set by the type of the
 /// last attribute in `INDEX`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalKind {
@@ -92,7 +92,7 @@ impl Terminal {
                 let tree = NumericRangeTree::new(matches!(compression, FloatCompression::On));
                 Postings::Numeric(owned(tree))
             }
-            // No suffix trie: COMPOUND sub-fields reject WITHSUFFIXTRIE.
+            // No suffix trie: NESTED sub-fields reject WITHSUFFIXTRIE.
             TerminalKind::Tag => {
                 let tags = TagIndex::<InMemoryMode>::new(false);
                 Postings::Tag(owned(tags))
@@ -226,8 +226,8 @@ impl Terminal {
     }
 
     /// The postings, for writing. Outside this crate a terminal is only borrowed mutably within
-    /// [`CompoundFieldIndex::collect_terminal`](crate::CompoundFieldIndex::collect_terminal) and
-    /// [`CompoundFieldIndex::finish_collection`](crate::CompoundFieldIndex::finish_collection), which keep the
+    /// [`NestedIndex::collect_terminal`](crate::NestedIndex::collect_terminal) and
+    /// [`NestedIndex::finish_collection`](crate::NestedIndex::finish_collection), which keep the
     /// index's records counted.
     pub const fn postings_mut(&mut self) -> PostingsMut<'_> {
         match self.postings {

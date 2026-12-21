@@ -14,12 +14,12 @@
 //! [`Evaluated`](crate::Evaluated) outcome type, and the helpers for evaluating
 //! a child node — lives at the crate root rather than here.
 
-pub(crate) mod compound;
 pub(crate) mod fuzzy;
 pub(crate) mod geo;
 pub(crate) mod geometry;
 pub(crate) mod ids;
 pub(crate) mod missing;
+pub(crate) mod nested;
 pub(crate) mod not;
 pub(crate) mod null;
 pub(crate) mod numeric;
