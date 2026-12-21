@@ -7,8 +7,8 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 #pragma once
+#include <array>
 #include <cstdint>
-#include <cstring>
 #include "vecsim/spaces/sq8_fp64_operands.h"
 
 // Stored-to-stored FP64 SQ8 distances from exact integer sums over the codes, in one pass.
@@ -57,11 +57,26 @@ static inline double SQ8FP64_CombineCodeSums(const SQ8FP64Operands &op, size_t d
     }
 }
 
+// Zero for the first `block` bytes, then all ones: loading `block` bytes from offset n keeps the
+// last n bytes of a block.
+template <size_t block>
+struct SQ8FP64TailMask {
+    static constexpr std::array<uint8_t, 2 * block> bytes = [] {
+        std::array<uint8_t, 2 * block> mask{};
+        for (size_t i = block; i < 2 * block; ++i) {
+            mask[i] = 0xFF;
+        }
+        return mask;
+    }();
+};
+
 // The integer pass shared by the fixed-width tiers. Ops supplies:
-//   block (codes per step), Acc (its accumulators), step<Kernel>(acc, a, b) for one block,
-//   reduce(acc) -> SQ8FP64CodeSums, and masked_tail. With masked_tail, tail<Kernel, n>(acc, a, b)
-//   adds the last n codes; otherwise they come from zero-padded copies. Zero codes add nothing to
-//   any sum. Valid for any dim up to UINT8_MAX_EXACT_SIMD_DIM.
+//   block (codes per step), min_dim, Acc (its accumulators), step<Kernel>(acc, a, b) for one
+//   block, tail<Kernel, n>(acc, a, b) for the n < block codes that start at a and b, and
+//   reduce(acc) -> SQ8FP64CodeSums.
+// A tail either masks its loads or reloads the last full block and zeroes the codes the loop
+// already covered; zero codes add nothing to any sum. The latter needs dim >= block, which Ops
+// states as min_dim. Valid for dims in [Ops::min_dim, UINT8_MAX_EXACT_SIMD_DIM].
 template <typename Ops, SQ8FP64Kernel Kernel, unsigned char residual> // 0..block-1
 double SQ8FP64_IntegerDistance(const void *left, const void *right, size_t dim) {
     static_assert(residual < Ops::block);
@@ -71,14 +86,8 @@ double SQ8FP64_IntegerDistance(const void *left, const void *right, size_t dim) 
     for (size_t i = 0; i < body; i += Ops::block) {
         Ops::template step<Kernel>(acc, op.a + i, op.b + i);
     }
-    if constexpr (residual && Ops::masked_tail) {
+    if constexpr (residual) {
         Ops::template tail<Kernel, residual>(acc, op.a + body, op.b + body);
-    } else if constexpr (residual) {
-        uint8_t a_tail[Ops::block] = {};
-        uint8_t b_tail[Ops::block] = {};
-        std::memcpy(a_tail, op.a + body, residual);
-        std::memcpy(b_tail, op.b + body, residual);
-        Ops::template step<Kernel>(acc, a_tail, b_tail);
     }
     return SQ8FP64_CombineCodeSums<Kernel>(op, dim, Ops::reduce(acc));
 }

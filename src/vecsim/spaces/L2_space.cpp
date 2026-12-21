@@ -407,7 +407,8 @@ dist_func_t<double> L2_SQ8FP64_GetDistFunc(size_t dim, unsigned char *alignment,
     }
     dist_func_t<double> ret_dist_func = L2_SQ8FP64;
     [[maybe_unused]] auto features = getCpuOptimizationFeatures(arch_opt);
-    // The integer kernels keep their code sums in 32-bit lanes, exact up to this bound.
+    // The integer kernels keep their code sums in 32-bit lanes, exact up to this bound. Those
+    // whose tail reloads the last full block need at least one block (16 or 32 codes).
     [[maybe_unused]] const bool exact_integer = dim <= UINT8_MAX_EXACT_SIMD_DIM;
 #ifdef CPU_FEATURES_ARCH_AARCH64
 #ifdef OPT_SVE2
@@ -423,14 +424,14 @@ dist_func_t<double> L2_SQ8FP64_GetDistFunc(size_t dim, unsigned char *alignment,
     }
 #endif
 #ifdef OPT_NEON_DOTPROD
-    if (exact_integer && features.asimddp) {
+    if (dim >= 32 && exact_integer && features.asimddp) {
         return Choose_SQ8FP64_INT_L2_implementation_NEON_DOTPROD(dim);
     }
 #endif
 #ifdef OPT_NEON
     if (features.asimd) {
-        return exact_integer ? Choose_SQ8FP64_INT_L2_implementation_NEON(dim)
-                             : Choose_SQ8FP64_L2_implementation_NEON(dim);
+        return dim >= 16 && exact_integer ? Choose_SQ8FP64_INT_L2_implementation_NEON(dim)
+                                          : Choose_SQ8FP64_L2_implementation_NEON(dim);
     }
 #endif
 #endif
@@ -443,7 +444,7 @@ dist_func_t<double> L2_SQ8FP64_GetDistFunc(size_t dim, unsigned char *alignment,
     }
 #endif
 #ifdef OPT_AVX2
-    if (exact_integer && features.avx2) {
+    if (dim >= 32 && exact_integer && features.avx2) {
         return Choose_SQ8FP64_INT_L2_implementation_AVX2(dim);
     }
 #endif

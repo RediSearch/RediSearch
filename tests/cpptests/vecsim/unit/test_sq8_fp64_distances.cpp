@@ -210,7 +210,7 @@ constexpr size_t kExactDim = spaces::UINT8_MAX_EXACT_SIMD_DIM;
 constexpr size_t kAnyDim = std::numeric_limits<size_t>::max();
 
 // One SIMD implementation of a kernel. It is valid for dims in [min_dim, max_dim], and the
-// dispatcher may choose it there, from dispatch_from on, while `supported` holds.
+// dispatcher may choose it there while `supported` holds.
 struct Tier {
     const char *name;
     Chooser choose;
@@ -218,7 +218,6 @@ struct Tier {
     void (*disable)(Features &);
     size_t min_dim = 1;
     size_t max_dim = kAnyDim;
-    size_t dispatch_from = 0;
     bool integer() const { return max_dim == kExactDim; }
 };
 
@@ -244,16 +243,17 @@ std::vector<KernelUnderTest> kernelsUnderTest() {
     using Choosers = std::array<Chooser, 4>;
     [[maybe_unused]] const auto add = [&](const char *name, const Choosers &fp,
                                           const Choosers &integer, auto supported, auto disable,
-                                          size_t lanes) {
+                                          size_t lanes, size_t integer_min_dim = 1) {
         for (size_t k = 0; k < kernels.size(); ++k) {
             if (integer[k]) {
-                kernels[k].tiers.push_back({name, integer[k], supported, disable, 1, kExactDim, 0});
-            }
-            if (fp[k]) {
-                // A tier with both kinds keeps its double kernel for dims beyond the bound.
-                const size_t dispatch_from = integer[k] ? kExactDim + 1 : 0;
                 kernels[k].tiers.push_back(
-                    {name, fp[k], supported, disable, lanes, kAnyDim, dispatch_from});
+                    {name, integer[k], supported, disable, integer_min_dim, kExactDim});
+            }
+            // Where a tier has both kinds, choosing the integer kernel disables the flag the
+            // double kernel needs too, so the double one is chosen only outside the integer
+            // range, as in the dispatcher.
+            if (fp[k]) {
+                kernels[k].tiers.push_back({name, fp[k], supported, disable, lanes, kAnyDim});
             }
         }
     };
@@ -279,12 +279,13 @@ std::vector<KernelUnderTest> kernelsUnderTest() {
 #ifdef OPT_NEON_DOTPROD
     add(
         "NEON_DOTPROD", none, SQ8FP64_INT_CHOOSERS(NEON_DOTPROD),
-        [](const Features &f) -> bool { return f.asimddp; }, [](Features &f) { f.asimddp = 0; }, 1);
+        [](const Features &f) -> bool { return f.asimddp; }, [](Features &f) { f.asimddp = 0; }, 1,
+        32);
 #endif
 #ifdef OPT_NEON
     add(
         "NEON", SQ8FP64_FP_CHOOSERS(NEON), SQ8FP64_INT_CHOOSERS(NEON),
-        [](const Features &f) -> bool { return f.asimd; }, [](Features &f) { f.asimd = 0; }, 1);
+        [](const Features &f) -> bool { return f.asimd; }, [](Features &f) { f.asimd = 0; }, 1, 16);
 #endif
 #ifdef OPT_AVX512_F_BW_VL_VNNI
     add(
@@ -298,7 +299,7 @@ std::vector<KernelUnderTest> kernelsUnderTest() {
     // Disabling avx2 here also rules out the AVX2 double tiers, as it does in the dispatcher.
     add(
         "AVX2 integer", none, SQ8FP64_INT_CHOOSERS(AVX2),
-        [](const Features &f) -> bool { return f.avx2; }, [](Features &f) { f.avx2 = 0; }, 1);
+        [](const Features &f) -> bool { return f.avx2; }, [](Features &f) { f.avx2 = 0; }, 1, 32);
 #endif
 #ifdef OPT_AVX512F
     add(
@@ -423,7 +424,7 @@ void expectEveryTierMatchesScalar(const KernelUnderTest &kernel, size_t dim, con
         EXPECT_EQ(alignment, 0) << kernel.name << " " << tier << " dim " << dim;
     };
     for (const auto &tier : kernel.tiers) {
-        if (tier.supported(features) && inRange(tier, dim) && dim >= tier.dispatch_from) {
+        if (tier.supported(features) && inRange(tier, dim)) {
             expectChosen(tier.name, tier.choose(dim));
             tier.disable(features);
         }

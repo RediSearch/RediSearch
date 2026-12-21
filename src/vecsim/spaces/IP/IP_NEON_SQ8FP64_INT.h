@@ -15,7 +15,7 @@ namespace spaces {
 
 struct SQ8FP64IntOps_NEON {
     static constexpr size_t block = 16;
-    static constexpr bool masked_tail = false;
+    static constexpr size_t min_dim = block;
 
     struct Acc {
         // The low and high byte halves feed separate dot accumulators.
@@ -34,9 +34,7 @@ struct SQ8FP64IntOps_NEON {
     }
 
     template <SQ8FP64Kernel Kernel>
-    static inline void step(Acc &acc, const uint8_t *a, const uint8_t *b) {
-        const uint8x16_t va = vld1q_u8(a);
-        const uint8x16_t vb = vld1q_u8(b);
+    static inline void add(Acc &acc, uint8x16_t va, uint8x16_t vb) {
         addProducts(acc.ab0, acc.ab1, va, vb);
         acc.sum_a = vpadalq_u16(acc.sum_a, vpaddlq_u8(va));
         acc.sum_b = vpadalq_u16(acc.sum_b, vpaddlq_u8(vb));
@@ -45,6 +43,19 @@ struct SQ8FP64IntOps_NEON {
             const uint8x16_t d = vabdq_u8(va, vb); // (a - b)^2 == |a - b|^2
             addProducts(acc.dd, acc.dd, d, d);
         }
+    }
+
+    template <SQ8FP64Kernel Kernel>
+    static inline void step(Acc &acc, const uint8_t *a, const uint8_t *b) {
+        add<Kernel>(acc, vld1q_u8(a), vld1q_u8(b));
+    }
+
+    // Reloads the block that ends at a + n and zeroes its first block - n codes.
+    template <SQ8FP64Kernel Kernel, unsigned char n>
+    static inline void tail(Acc &acc, const uint8_t *a, const uint8_t *b) {
+        const uint8x16_t keep = vld1q_u8(SQ8FP64TailMask<block>::bytes.data() + n);
+        add<Kernel>(acc, vandq_u8(vld1q_u8(a + n - block), keep),
+                    vandq_u8(vld1q_u8(b + n - block), keep));
     }
 
     static inline SQ8FP64CodeSums reduce(const Acc &acc) {

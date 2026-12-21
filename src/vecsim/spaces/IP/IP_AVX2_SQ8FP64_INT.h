@@ -15,7 +15,7 @@ namespace spaces {
 
 struct SQ8FP64IntOps_AVX2 {
     static constexpr size_t block = 32;
-    static constexpr bool masked_tail = false;
+    static constexpr size_t min_dim = block;
 
     struct Acc {
         // The low and high byte halves feed separate dot accumulators.
@@ -30,10 +30,8 @@ struct SQ8FP64IntOps_AVX2 {
     // Codes are widened in-lane to 16 bits; madd_epi16 then sums pairs of products (at most
     // 2 * 255^2) into int32 lanes.
     template <SQ8FP64Kernel Kernel>
-    static inline void step(Acc &acc, const uint8_t *a, const uint8_t *b) {
+    static inline void add(Acc &acc, __m256i va, __m256i vb) {
         const __m256i zero = _mm256_setzero_si256();
-        const __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(a));
-        const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b));
         const __m256i a_lo = _mm256_unpacklo_epi8(va, zero);
         const __m256i a_hi = _mm256_unpackhi_epi8(va, zero);
         const __m256i b_lo = _mm256_unpacklo_epi8(vb, zero);
@@ -50,6 +48,23 @@ struct SQ8FP64IntOps_AVX2 {
             acc.dd = _mm256_add_epi32(acc.dd, _mm256_add_epi32(_mm256_madd_epi16(d_lo, d_lo),
                                                                _mm256_madd_epi16(d_hi, d_hi)));
         }
+    }
+
+    static inline __m256i load(const uint8_t *p) {
+        return _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p));
+    }
+
+    template <SQ8FP64Kernel Kernel>
+    static inline void step(Acc &acc, const uint8_t *a, const uint8_t *b) {
+        add<Kernel>(acc, load(a), load(b));
+    }
+
+    // Reloads the block that ends at a + n and zeroes its first block - n codes.
+    template <SQ8FP64Kernel Kernel, unsigned char n>
+    static inline void tail(Acc &acc, const uint8_t *a, const uint8_t *b) {
+        const __m256i keep = load(SQ8FP64TailMask<block>::bytes.data() + n);
+        add<Kernel>(acc, _mm256_and_si256(load(a + n - block), keep),
+                    _mm256_and_si256(load(b + n - block), keep));
     }
 
     static inline int64_t sum32(__m256i v) {

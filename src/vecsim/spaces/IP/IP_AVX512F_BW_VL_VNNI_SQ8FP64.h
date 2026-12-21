@@ -15,7 +15,7 @@ namespace spaces {
 
 struct SQ8FP64IntOps_AVX512F_BW_VL_VNNI {
     static constexpr size_t block = 64;
-    static constexpr bool masked_tail = true;
+    static constexpr size_t min_dim = 1;
 
     struct Acc {
         // The low and high byte halves feed separate dot accumulators, which breaks the vpdpwssd

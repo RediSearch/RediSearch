@@ -15,7 +15,7 @@ namespace spaces {
 
 struct SQ8FP64IntOps_NEON_DOTPROD {
     static constexpr size_t block = 32;
-    static constexpr bool masked_tail = false;
+    static constexpr size_t min_dim = block;
 
     struct Acc {
         // The two 16-byte halves of a block feed separate dot accumulators.
@@ -44,6 +44,19 @@ struct SQ8FP64IntOps_NEON_DOTPROD {
     static inline void step(Acc &acc, const uint8_t *a, const uint8_t *b) {
         half<Kernel>(acc, acc.ab0, vld1q_u8(a), vld1q_u8(b));
         half<Kernel>(acc, acc.ab1, vld1q_u8(a + 16), vld1q_u8(b + 16));
+    }
+
+    // Reloads the block that ends at a + n and zeroes its first block - n codes.
+    template <SQ8FP64Kernel Kernel, unsigned char n>
+    static inline void tail(Acc &acc, const uint8_t *a, const uint8_t *b) {
+        const uint8_t *mask = SQ8FP64TailMask<block>::bytes.data() + n;
+        const uint8x16_t keep0 = vld1q_u8(mask);
+        const uint8x16_t keep1 = vld1q_u8(mask + 16);
+        a += n - block;
+        b += n - block;
+        half<Kernel>(acc, acc.ab0, vandq_u8(vld1q_u8(a), keep0), vandq_u8(vld1q_u8(b), keep0));
+        half<Kernel>(acc, acc.ab1, vandq_u8(vld1q_u8(a + 16), keep1),
+                     vandq_u8(vld1q_u8(b + 16), keep1));
     }
 
     static inline SQ8FP64CodeSums reduce(const Acc &acc) {
