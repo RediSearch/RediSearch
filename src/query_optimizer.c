@@ -97,7 +97,7 @@ void QOptimizer_Parse(AREQ *req) {
   }
 }
 
-#define INVALUD_PTR ((void *)0xcafecafe) // Replace with BAD_POINTER
+#define INVALID_PTR ((void *)0xcafecafe) // Replace with BAD_POINTER
 
 /* the function receives the QueryNode tree root and attempts to:
  * 1. find TEXT fields that need to be scored for some scorers
@@ -120,10 +120,13 @@ static QueryNode *checkQueryTypes(QueryNode *node, t_fieldIndex targetFieldIndex
       }
       for (int i = 0; i < QueryNode_NumChildren(node); ++i) {
         QueryNode *cur = checkQueryTypes(node->children[i], targetFieldIndex, parent, reqScore);
+        if (cur == INVALID_PTR) {
+          return INVALID_PTR;
+        }
         // we want to return numeric node and have its parent so we can remove it later.
         if (cur && cur->type == QN_NUMERIC && *parent == NULL) {
-          if (ret != NULL || cur == INVALUD_PTR) {
-            return INVALUD_PTR;
+          if (ret != NULL) {
+            return INVALID_PTR;
           }
           ret = cur;
         }
@@ -183,7 +186,7 @@ void QOptimizer_QueryNodes(QueryNode *root, QOptimizer *opt) {
   // find the sortby numeric node and remove it from query node tree
   QueryNode *parentNode = NULL;
   QueryNode *numSortbyNode = checkQueryTypes(root, targetFieldIndex, &parentNode, &opt->scorerReq);
-  if (numSortbyNode && numSortbyNode != INVALUD_PTR) {
+  if (numSortbyNode && numSortbyNode != INVALID_PTR) {
     RS_LOG_ASSERT(numSortbyNode->type == QN_NUMERIC, "found it");
     // numeric is part of an intersect. remove it for optimizer reader
     if (parentNode) {

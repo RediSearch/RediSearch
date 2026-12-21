@@ -192,7 +192,7 @@ typedef struct BasicDiskAPI {
    *
    * @param disk Pointer to the disk context
    * @param memoryLimitBytes Current bigredis-max-ram value in bytes
-   * @param maxMemoryPercentage Current search-disk-cache-limit-percentage value
+   * @param maxMemoryPercentage Current search-disk-buffer-cache-percentage value
    * @return true if all derived capacities were applied. false if the values were rejected, in
    *         which case no capacity changed.
    */
@@ -672,6 +672,15 @@ typedef struct IndexDiskAPI {
    * reached the backend's L0 file threshold.
    */
   bool (*gcL0Pressure)(RedisSearchDiskIndexSpec *index);
+
+  /**
+   * @brief At least the score of every document visible to a `RedisSearchDiskQueryView`
+   * opened before the call, NaN never: +inf when the index cannot tell. Score skipping bounds
+   * the leaves whose contribution is a fixed fraction of the document's score with it, so a
+   * query reads it after opening its view. Never decreases while the index is open, so the
+   * value stays valid for the whole query. No I/O.
+   */
+  double (*maxDocScore)(RedisSearchDiskIndexSpec *index);
 } IndexDiskAPI;
 
 /** Disk index operations supporting slot migration. */
@@ -987,6 +996,18 @@ typedef struct VectorDiskAPI {
    */
   bool (*bindVectorIndexStorage)(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index,
                                   void *vecIndex, const VecSimParamsDisk *params);
+
+  /**
+   * @brief Report whether createVectorIndex stores vectors with this quantization.
+   *
+   * An engine older than the schema parser may build an unknown quantization as a
+   * different codec, so new fields are admitted only when this returns true. An engine that
+   * leaves it NULL predates TurboQuant: every other quantization is admitted.
+   *
+   * @param quantType Requested HNSW quantization
+   * @return true if the engine honours quantType
+   */
+  bool (*supportsQuantization)(VecSimQuantType quantType);
 } VectorDiskAPI;
 
 typedef struct MetricsDiskAPI {

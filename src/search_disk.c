@@ -112,9 +112,9 @@ static bool SearchDisk_HasMemoryForIndexCount(size_t count, bool restoring, Quer
         status, QUERY_ERROR_CODE_DISK_CREATION,
         restoring
             ? "Cannot restore disk index: write-buffer budget exceeds Search disk maximum memory; "
-              "raise search-disk-cache-limit-percentage or reduce the number of indexes"
+              "raise search-disk-buffer-cache-percentage or reduce the number of indexes"
             : "Cannot create disk index: write-buffer budget exceeds Search disk maximum memory; "
-              "raise search-disk-cache-limit-percentage or reduce the number of indexes");
+              "raise search-disk-buffer-cache-percentage or reduce the number of indexes");
     return false;
   }
   return true;
@@ -279,11 +279,14 @@ void SearchDisk_Close(RedisModuleCtx *ctx) {
     }
     SearchDisk_StopMetrics();
     pthread_rwlock_wrlock(&diskLifetimeLock_g);
-    disk->basic.close(ctx, disk_db);
+    RedisSearchDisk *closing = disk_db;
     disk_db = NULL;
     atomic_store(&asyncIOSupported_g, false);
     diskMemoryLimitBytes = 0;
     pthread_rwlock_unlock(&diskLifetimeLock_g);
+    // Closing the context can drain the clean pool. An index teardown on that pool
+    // must be able to acquire the read lock and see that the context is detached.
+    disk->basic.close(ctx, closing);
   }
 }
 
@@ -435,6 +438,16 @@ void SearchDisk_CloseIndexOnMainThread(RedisModuleCtx *ctx, IndexSpec *spec) {
   spec->diskRegistered = false;
 }
 
+void SearchDisk_CloseSpec(RedisModuleCtx *ctx, IndexSpec *spec, bool markForDeletion) {
+  if (!spec->diskSpec) {
+    return;
+  }
+  SearchDisk_CloseIndexOnMainThread(ctx, spec);
+  if (markForDeletion) {
+    SearchDisk_MarkIndexForDeletion(spec->diskSpec);
+  }
+}
+
 bool SearchDisk_CloseIndex(RedisSearchDiskIndexSpec *index) {
   RS_ASSERT(index);
   pthread_rwlock_rdlock(&diskLifetimeLock_g);
@@ -515,6 +528,11 @@ bool SearchDisk_IndexTerm(RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchH
   RS_ASSERT(disk && index && batch);
   return disk->index.indexTerm(index, batch, term, termLen, docId, fieldMask, freq, docStats,
                                offsets, offsetsLen);
+}
+
+double SearchDisk_GetMaxDocScore(RedisSearchDiskIndexSpec *index) {
+  RS_ASSERT(disk && index);
+  return disk->index.maxDocScore(index);
 }
 
 bool SearchDisk_IndexTags(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchHandle *batch, const char **values, size_t numValues, t_docId docId, t_fieldIndex fieldIndex) {
@@ -732,6 +750,17 @@ bool SearchDisk_SupportsMultiValue(FieldType types) {
 }
 
 // Vector API wrappers
+bool SearchDisk_SupportsVectorQuantization(VecSimQuantType quantType) {
+  if (!disk) {
+    return true;
+  }
+  // An engine without the callback predates TurboQuant.
+  if (!disk->vector.supportsQuantization) {
+    return !VecSim_IsTurboQuant(quantType);
+  }
+  return disk->vector.supportsQuantization(quantType);
+}
+
 void* SearchDisk_CreateVectorIndex(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index, const VecSimParamsDisk *params) {
     RS_ASSERT(disk && ctx && index && params);
     RS_ASSERT(disk->vector.createVectorIndex);
@@ -911,7 +940,7 @@ void SearchDisk_UpdateMemoryLimit(size_t memoryLimitBytes) {
   }
 }
 
-bool SearchDisk_UpdateCacheLimitPercentage(const char **reason) {
+bool SearchDisk_UpdateBufferCachePercentage(const char **reason) {
   RS_ASSERT(disk && disk_db && reason);
   size_t maxCount;
   // A value that the registered indexes do not fit would also fail their restore on the next load.
