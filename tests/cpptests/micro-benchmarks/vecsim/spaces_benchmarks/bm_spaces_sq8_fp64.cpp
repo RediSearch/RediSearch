@@ -7,6 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 #include <cstring>
+#include <numeric>
 #include <vector>
 #include "bm_spaces.h"
 #include "vecsim/spaces/sq8_fp64.h"
@@ -51,7 +52,9 @@ public:
             for (auto &element : query) {
                 element = value(rng);
             }
-            right.resize(dim * sizeof(double));
+            // The query's sum follows its values, as the IP query kernels expect.
+            query.push_back(std::accumulate(query.begin(), query.end(), 0.0));
+            right.resize(query.size() * sizeof(double));
             std::memcpy(right.data(), query.data(), right.size());
         } else {
             right = storedBlob();

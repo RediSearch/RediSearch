@@ -39,10 +39,11 @@ __attribute__((always_inline)) static inline double
 SQ8FP64_CombineCodeSums(const SQ8FP64Operands &op, size_t dim, const SQ8FP64CodeSums &s) {
     const double n = static_cast<double>(dim);
     if constexpr (Kernel == SQ8FP64Kernel::IP) {
-        return SQ8FP64_Finish<Kernel>(n * op.min_a * op.min_b +
-                                      op.min_a * op.delta_b * static_cast<double>(s.b) +
-                                      op.min_b * op.delta_a * static_cast<double>(s.a) +
-                                      op.delta_a * op.delta_b * static_cast<double>(s.ab));
+        return SQ8FP64_Finish<Kernel>(op, dim,
+                                      n * op.min_a * op.min_b +
+                                          op.min_a * op.delta_b * static_cast<double>(s.b) +
+                                          op.min_b * op.delta_a * static_cast<double>(s.a) +
+                                          op.delta_a * op.delta_b * static_cast<double>(s.ab));
     } else {
         static_assert(Kernel == SQ8FP64Kernel::L2);
         const double dm = op.min_a - op.min_b;

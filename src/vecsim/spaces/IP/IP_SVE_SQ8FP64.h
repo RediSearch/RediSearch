@@ -29,8 +29,7 @@ inline void SQ8FP64_Step_SVE(const SQ8FP64Operands &op, size_t offset, svbool_t 
         const svfloat64_t rhs = svmla_n_f64_x(pg, svdup_f64(op.min_b), y, op.delta_b);
         sum = svmla_f64_m(pg, sum, lhs, rhs);
     } else if constexpr (Kernel == SQ8FP64Kernel::IPQuery) {
-        const svfloat64_t lhs = svmla_n_f64_x(pg, svdup_f64(op.min_a), x, op.delta_a);
-        sum = svmla_f64_m(pg, sum, lhs, svld1_f64(pg, query));
+        sum = svmla_f64_m(pg, sum, x, svld1_f64(pg, query));
     } else if constexpr (Kernel == SQ8FP64Kernel::L2) {
         const svfloat64_t y = svcvt_f64_u64_x(pg, svld1ub_u64(pg, op.b + offset));
         const svfloat64_t scaled =
@@ -87,7 +86,7 @@ double SQ8FP64_DistanceSIMD_SVE(const void *left, const void *right, size_t dim)
 
     const svfloat64_t total =
         svadd_f64_x(all, svadd_f64_x(all, sum0, sum1), svadd_f64_x(all, sum2, sum3));
-    return SQ8FP64_Finish<Kernel>(svaddv_f64(all, total));
+    return SQ8FP64_Finish<Kernel>(op, dim, svaddv_f64(all, total));
 }
 
 template <bool partial_chunk, unsigned char additional_steps>

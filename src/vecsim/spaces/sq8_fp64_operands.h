@@ -22,11 +22,14 @@ namespace spaces {
 // Every FP64 SQ8 kernel sums lhs_i * rhs_i over the dimension, where x_i are the codes of `a`
 // and y_i are the codes (stored) or the FP64 values (query) of `b`:
 //   IP:       lhs_i = min_a + delta_a * x_i,  rhs_i = min_b + delta_b * y_i
-//   IPQuery:  lhs_i = min_a + delta_a * x_i,  rhs_i = y_i
+//   IPQuery:  lhs_i = x_i,                    rhs_i = y_i
 //   L2:       lhs_i = rhs_i = (min_a - min_b) + (delta_a - delta_b) * x_i + delta_b * (x_i - y_i)
 //   L2Query:  lhs_i = rhs_i = delta_a * x_i + (min_a - y_i)
-// The IP kernels return 1 - sum. The L2 residuals subtract the offsets before scaling, so a
-// small difference between vectors with a large common offset survives.
+// The IP kernels return 1 - sum; IPQuery first expands sum to min_a * sum(y) + delta_a * sum, with
+// sum(y) read from the query blob (see sq8_fp64::query_metadata_count), which saves a multiply
+// per element. The scalar reference sums the per-element products instead. The L2 residuals
+// subtract the offsets before scaling, so a small difference between vectors with a large common
+// offset survives.
 enum class SQ8FP64Kernel { IP, IPQuery, L2, L2Query };
 
 struct SQ8FP64Operands {
@@ -66,8 +69,11 @@ static inline SQ8FP64Operands SQ8FP64_GetOperands(const void *left, const void *
 }
 
 template <SQ8FP64Kernel Kernel>
-static inline double SQ8FP64_Finish(double sum) {
-    if constexpr (Kernel == SQ8FP64Kernel::IP || Kernel == SQ8FP64Kernel::IPQuery) {
+static inline double SQ8FP64_Finish(const SQ8FP64Operands &op, size_t dim, double sum) {
+    if constexpr (Kernel == SQ8FP64Kernel::IPQuery) {
+        const double y_sum = load_unaligned<double>(op.b + dim * sizeof(double));
+        return 1.0 - (op.min_a * y_sum + op.delta_a * sum);
+    } else if constexpr (Kernel == SQ8FP64Kernel::IP) {
         return 1.0 - sum;
     } else {
         return sum;

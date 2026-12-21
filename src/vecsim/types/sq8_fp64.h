@@ -54,7 +54,8 @@ constexpr size_t sq8_fp64::storage_metadata_count() {
 template <VecSimMetric Metric, bool WithNorm>
 constexpr size_t sq8_fp64::query_metadata_count() {
     static_assert(!WithNorm, "FP64 quantization does not support mean training");
-    return 0;
+    // IP and Cosine queries carry sum(y), so the SIMD kernels need not add min * y per element.
+    return Metric == VecSimMetric_L2 ? 0 : 1;
 }
 
 template <VecSimMetric Metric, bool WithNorm>

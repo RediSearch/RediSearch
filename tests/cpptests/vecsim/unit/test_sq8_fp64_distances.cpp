@@ -344,9 +344,13 @@ UnalignedBlob storedBlob(const std::vector<uint8_t> &codes, double minimum, doub
     return blob;
 }
 
+// The values followed by their sum, as the IP query kernels read it; L2 ignores the sum.
 UnalignedBlob queryBlob(const std::vector<double> &values) {
-    UnalignedBlob blob{std::vector<uint8_t>(1 + values.size() * sizeof(double))};
-    std::memcpy(blob.bytes.data() + 1, values.data(), values.size() * sizeof(double));
+    const size_t body = values.size() * sizeof(double);
+    UnalignedBlob blob{std::vector<uint8_t>(1 + body + sizeof(double))};
+    std::memcpy(blob.bytes.data() + 1, values.data(), body);
+    const double sum = std::accumulate(values.begin(), values.end(), 0.0);
+    std::memcpy(blob.bytes.data() + 1 + body, &sum, sizeof(sum));
     return blob;
 }
 

@@ -49,7 +49,7 @@ static inline void SQ8FP64_Factors(const SQ8FP64Operands &op,
         lhs = Ops::madd(k.k1, x, k.k0);
         rhs = Ops::madd(k.k3, Ops::codes(op.b + i), k.k2);
     } else if constexpr (Kernel == SQ8FP64Kernel::IPQuery) {
-        lhs = Ops::madd(k.k1, x, k.k0);
+        lhs = x;
         rhs = Ops::loadu(query);
     } else if constexpr (Kernel == SQ8FP64Kernel::L2) {
         const auto y = Ops::codes(op.b + i);
@@ -92,7 +92,7 @@ double SQ8FP64_Distance_X86(const void *left, const void *right, size_t dim) {
         SQ8FP64_Factors<Ops, Kernel>(op, k, i + lanes, lhs, rhs);
         sum1 = Ops::madd(lhs, rhs, sum1);
     }
-    return SQ8FP64_Finish<Kernel>(Ops::reduce(Ops::add(sum0, sum1)));
+    return SQ8FP64_Finish<Kernel>(op, dim, Ops::reduce(Ops::add(sum0, sum1)));
 }
 
 } // namespace spaces

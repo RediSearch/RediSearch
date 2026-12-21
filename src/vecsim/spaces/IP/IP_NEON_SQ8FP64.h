@@ -38,13 +38,12 @@ static inline void SQ8FP64_Factors_NEON(const SQ8FP64Operands &op, size_t i, flo
         SQ8FP64_Codes_NEON(op.b + i, y);
     }
     for (size_t k = 0; k < 4; ++k) {
-        if constexpr (Kernel == SQ8FP64Kernel::IP || Kernel == SQ8FP64Kernel::IPQuery) {
+        if constexpr (Kernel == SQ8FP64Kernel::IP) {
             lhs[k] = vfmaq_f64(vdupq_n_f64(op.min_a), vdupq_n_f64(op.delta_a), x[k]);
-            if constexpr (Kernel == SQ8FP64Kernel::IP) {
-                rhs[k] = vfmaq_f64(vdupq_n_f64(op.min_b), vdupq_n_f64(op.delta_b), y[k]);
-            } else {
-                rhs[k] = vld1q_f64(query + 2 * k);
-            }
+            rhs[k] = vfmaq_f64(vdupq_n_f64(op.min_b), vdupq_n_f64(op.delta_b), y[k]);
+        } else if constexpr (Kernel == SQ8FP64Kernel::IPQuery) {
+            lhs[k] = x[k];
+            rhs[k] = vld1q_f64(query + 2 * k);
         } else if constexpr (Kernel == SQ8FP64Kernel::L2) {
             const float64x2_t scaled = vfmaq_f64(vdupq_n_f64(op.min_a - op.min_b),
                                                  vdupq_n_f64(op.delta_a - op.delta_b), x[k]);
@@ -102,7 +101,7 @@ double SQ8FP64_DistanceSIMD8_NEON(const void *left, const void *right, size_t di
         }
     }
     const float64x2_t total = vaddq_f64(vaddq_f64(sum[0], sum[1]), vaddq_f64(sum[2], sum[3]));
-    return SQ8FP64_Finish<Kernel>(vaddvq_f64(total));
+    return SQ8FP64_Finish<Kernel>(op, dim, vaddvq_f64(total));
 }
 
 template <unsigned char residual> // 0..7
