@@ -1,27 +1,27 @@
-# COMPOUND fields: a multi-level index on JSON arrays and objects (TAG + NUMERIC)
+# NESTED fields: a multi-level index on JSON arrays and objects (TAG + NUMERIC)
 
 Status: in progress, landing as a stack of PRs (§7). The first PR adds this document and the
 routing layer, the `compound_index` crate.
 
-This is the design behind the COMPOUND field type. The user-facing contract (syntax, errors,
+This is the design behind the NESTED field type. The user-facing contract (syntax, errors,
 output) is the product requirements document; this document describes how it is built. Where
 they disagree, the requirements win and this document is fixed.
 
 Scope: TAG and NUMERIC attributes only, JSON documents only, RAM mode. §4 sketches how Flex
-could be supported later. There is no `ENABLE_UNSTABLE_FEATURES` gate: COMPOUND is a new field
+could be supported later. There is no `ENABLE_UNSTABLE_FEATURES` gate: NESTED is a new field
 type, and nothing changes for an index without one.
 
 ---
 
 ## 1. What it is
 
-A COMPOUND field indexes each **element** of a JSON array, or each member of a JSON object, as
+A NESTED field indexes each **element** of a JSON array, or each member of a JSON object, as
 one unit, so that a query can require several conditions to hold on the same element. Its
 sub-fields are routing levels, in the order they are listed, and each sub-field's type decides
 what the level below it looks like:
 
 ```
-$.items[*] AS items COMPOUND 3  $.color AS color TAG  $.size AS size TAG  $.price AS price NUMERIC
+$.items[*] AS items NESTED 3  $.color AS color TAG  $.size AS size TAG  $.price AS price NUMERIC
 
 color   TAG      → TrieMap: value → child
 size    TAG      → TrieMap: value → child
@@ -68,7 +68,7 @@ conditions give red {1,2,3} ∩ L {1,2} ∩ price>40 {1,2} = **{d1, d2}**. d1 ma
 ### Syntax
 
 ```
-<path> AS <name> COMPOUND <n> <sub-field> ...
+<path> AS <name> NESTED <n> <sub-field> ...
 
 <sub-field> := { <relative-path> | KEY } AS <sub-name> { TAG [CASESENSITIVE] | NUMERIC }
 ```
@@ -80,7 +80,7 @@ An array of objects, routing on color then size, a price range at the terminal:
 
 ```
 FT.CREATE idx:orders ON JSON PREFIX 1 order: SCHEMA
-  $.items[*] AS items COMPOUND 3
+  $.items[*] AS items NESTED 3
     $.color AS color TAG
     $.size  AS size  TAG CASESENSITIVE
     $.price AS price NUMERIC
@@ -90,7 +90,7 @@ An object of members, routing on the member name. `KEY` is the member's name and
 
 ```
 FT.CREATE idx:companies ON JSON PREFIX 1 company: SCHEMA
-  $.metrics AS metrics COMPOUND 2
+  $.metrics AS metrics NESTED 2
     KEY AS label TAG
     $   AS value NUMERIC
 ```
@@ -105,7 +105,7 @@ FT.CREATE idx:companies ON JSON PREFIX 1 company: SCHEMA
 
 ### Rules checked at `FT.CREATE`
 
-Errors start with `Bad COMPOUND definition:` and name the rule broken.
+Errors start with `Bad NESTED definition:` and name the rule broken.
 
 | Rule | Why |
 |---|---|
@@ -115,10 +115,10 @@ Errors start with `Bad COMPOUND definition:` and name the rule broken.
 | A sub-field's source is a path starting with `$`, relative to the element, or `KEY` | Sub-paths are compiled once and evaluated per element |
 | At most one `KEY` sub-field. It must be TAG and may sit at any level | A member has one name |
 | The only sub-field option is `CASESENSITIVE` on TAG, and the field itself takes none. An option of another field type after a sub-field (`SEPARATOR`, `SORTABLE`, `NOINDEX`, `INDEXMISSING`, `INDEXEMPTY`, `WITHSUFFIXTRIE`, ...) is rejected by name; any other word there reads as the next sub-field or field and fails as one | A separator splits one string into several tags, which gives an element several values on one level: the cross product of §3, "Limits and costs". The other options keep ingest and GC simple |
-| A COMPOUND field counts as **one** field toward the schema's field limit | Many attributes per entity is the reason the feature exists |
+| A NESTED field counts as **one** field toward the schema's field limit | Many attributes per entity is the reason the feature exists |
 | Not supported `ON HASH` | A hash field is a single flat value, with no arrays or objects to hold elements |
 
-`FT.ALTER ... SCHEMA ADD` accepts a COMPOUND field and indexes existing documents in the
+`FT.ALTER ... SCHEMA ADD` accepts a NESTED field and indexes existing documents in the
 background, as for any added field. Changing an existing field's sub-fields is not supported
 (drop and recreate the index).
 
@@ -148,27 +148,27 @@ Ways to support a second numeric attribute later:
 
 ### Code
 
-- `src/field_spec.h`: add `INDEXFLD_T_COMPOUND = 0x80`, extend `INDEXTYPE_TO_POS` and
-  `INDEXFLD_NUM_TYPES`, and add a `compoundOpts` member. `FieldSpec.types` is an 8-bit bitfield,
+- `src/field_spec.h`: add `INDEXFLD_T_NESTED = 0x80`, extend `INDEXTYPE_TO_POS` and
+  `INDEXFLD_NUM_TYPES`, and add a `nestedOpts` member. `FieldSpec.types` is an 8-bit bitfield,
   so 0x80 is its last free bit: the next field type after this one has to widen it.
   ```c
   struct {
-    struct CompoundDef *def;                    // up to 4 CompoundSubFields, each a name, a
+    struct NestedDef *def;                    // up to 4 NestedSubFields, each a name, a
                                                 // source (a compiled path, or KEY), a type and
                                                 // CASESENSITIVE; listed order is routing order,
                                                 // the terminal last
-    struct CompoundFieldIndex *compoundIndex;   // Rust-owned, opaque to C
-  } compoundOpts;
+    struct NestedIndex *nestedIndex;   // Rust-owned, opaque to C
+  } nestedOpts;
   ```
   The definition lives behind a pointer so `FieldSpec` does not grow for other field types.
   Sub-fields are **not** `FieldSpec`s. They get no field bit, no field index and no top-level
   name. They are only reachable inside `@items:( ... )` and the bracket shorthand (§5).
-- `src/spec.c`: `parseFieldSpec` gets an `AC_AdvanceIfMatch(ac, SPEC_COMPOUND_STR)` branch that
-  reads the `<n>` sub-fields. Paths are compiled once with `japi->pathParse`. `COMPOUND` also
+- `src/spec.c`: `parseFieldSpec` gets an `AC_AdvanceIfMatch(ac, SPEC_NESTED_STR)` branch that
+  reads the `<n>` sub-fields. Paths are compiled once with `japi->pathParse`. `NESTED` also
   ends the options of the field before it, as every other type keyword does.
-- The FFI crate `c_entrypoint/compound_field_index_ffi` builds the index from the number of
-  routing levels and the terminal kind, and takes a document's elements as `CompoundRows`.
-- `FT.INFO` lists the field with `type: COMPOUND`, its `sub_fields` (`identifier`, `attribute`,
+- The FFI crate `c_entrypoint/nested_index_ffi` builds the index from the number of
+  routing levels and the terminal kind, and takes a document's elements as `NestedRows`.
+- `FT.INFO` lists the field with `type: NESTED`, its `sub_fields` (`identifier`, `attribute`,
   `type`, `case_sensitive`) in routing order, and `terminals`, the number of distinct routing
   paths on the shard. `num_records` counts elements. Obfuscated output hides sub-field names.
 
@@ -238,7 +238,7 @@ Public types, used by the later PRs:
   iterators the UNION opens. A `TimeoutChecker` (the `timeout` crate's trait, which query
   iterators already use) is checked on every child the walk considers, entered or not, so the
   query timeout bounds the work of a query that leaves a level open and matches little. Past
-  either one, the walk fails rather than returning a truncated, wrong result. A COMPOUND group passes no
+  either one, the walk fails rather than returning a truncated, wrong result. A NESTED group passes no
   terminal bound, so for it only the timeout applies.
 - **`num_terminals`**: a running count of terminals, so `FT.INFO` reads it without a walk. It
   changes in exactly two places: +1 when an insert creates a path, −1 when GC (fifth PR) removes
@@ -256,11 +256,11 @@ fail.
    member's name as the `KEY` value. For each element, evaluate every compiled sub-path with
    `japi->getWithPath(element, subPath)`, check its type and normalise TAG values (case folding
    unless `CASESENSITIVE`; no separator split, see §2). That produces a row of
-   `(value₁ ... valueₙ)` per element, kept in the `DocumentField` as `CompoundRows` (a new
-   `FLD_VAR_T_COMPOUND_ROWS` variant). JSON values follow a top-level JSON field, as the rules
+   `(value₁ ... valueₙ)` per element, kept in the `DocumentField` as `NestedRows` (a new
+   `FLD_VAR_T_NESTED` variant). JSON values follow a top-level JSON field, as the rules
    below say.
-2. **Preprocess** (`document.c`, `preprocessorMap[IXFLDPOS_COMPOUND]`): check the whole document
-   with `CompoundFieldIndex_CheckDocument`. A preprocessor failure drops the document before any
+2. **Preprocess** (`document.c`, `preprocessorMap[IXFLDPOS_NESTED]`): check the whole document
+   with `NestedIndex_CheckDocument`. A preprocessor failure drops the document before any
    of its fields is written, while by the time the indexer runs the fields before it are already
    written. The check reads only the rows and the definition, never what is indexed, so it needs
    no lock. The rules, as in the requirements:
@@ -274,11 +274,11 @@ fail.
    | Sub-path yielding several values in one element | document rejected |
 
    A rejected document has none of its fields indexed and counts in `FT.INFO` index errors, with
-   a message naming the sub-field, such as ``COMPOUND NUMERIC sub-field `price` must hold a
+   a message naming the sub-field, such as ``NESTED NUMERIC sub-field `price` must hold a
    number``. There is no cap on elements per document or on distinct values per level, as for
    multi-value fields today.
-3. **Bulk add** (`IndexerBulkAdd`, new `case IXFLDPOS_COMPOUND`): under the spec write lock,
-   `CompoundFieldIndex_IndexDocument` repeats the check and, for each row, calls
+3. **Bulk add** (`IndexerBulkAdd`, new `case IXFLDPOS_NESTED`): under the spec write lock,
+   `NestedIndex_IndexDocument` repeats the check and, for each row, calls
    `get_or_insert_with` on the routing values and inserts into the terminal. Its deltas feed
    `invertedSize`, `numRecords` and the block count, as a top-level field's do:
    - NUMERIC terminal: `NumericRangeTree::add(doc_id, value, is_multivalued = true, ...)`.
@@ -298,7 +298,7 @@ This is the invariant every posting list in the codebase already relies on.
 
 - An update is a delete followed by an add, as today. Old entries become garbage under the old doc
   id.
-- GC: add a scanner `index_gc/src/scanners/compound.rs`. It walks the tree depth-first and, at each
+- GC: add a scanner `index_gc/src/scanners/nested.rs`. It walks the tree depth-first and, at each
   terminal, reuses the numeric and inverted-index GC routines. The fork-GC delta message carries
   the **path** (`value₁ ... valueₙ₋₁`) plus the existing per-terminal delta, so the parent finds the
   same terminal. After the deltas are applied, each emptied terminal is removed by its path, with
@@ -327,17 +327,17 @@ In RAM mode the RDB stores only the **spec** (`IndexSpec_RdbSave` → `FieldSpec
 rescan (`IndexSpec_ScanAndReindex`, [indexes.c](../../src/indexes.c)). The compound index follows
 the same rule: only its definition is saved, and the tree is rebuilt by the rescan.
 
-An index with a COMPOUND field saves at a new encoding version, `INDEX_COMPOUND_VERSION`: the
+An index with a NESTED field saves at a new encoding version, `INDEX_NESTED_VERSION`: the
 next free version on master when the write side lands, 34 (master is at 33, and no release has
 shipped past 29). Older versions refuse to load it. An index
-without a COMPOUND field keeps saving at the version it uses today, so nothing changes for it.
-The block below is read only when `encver >= INDEX_COMPOUND_VERSION`. The field's `types` already
-round-trips as an unsigned, so older loaders never see `INDEXFLD_T_COMPOUND`.
+without a NESTED field keeps saving at the version it uses today, so nothing changes for it.
+The block below is read only when `encver >= INDEX_NESTED_VERSION`. The field's `types` already
+round-trips as an unsigned, so older loaders never see `INDEXFLD_T_NESTED`.
 
 ```
 FieldSpec (existing header: name, path, types, options, sortIdx)
-if types & COMPOUND:
-  u64  compound_format        = 1
+if types & NESTED:
+  u64  nested_format        = 1
   u64  num_sub_fields                         (in routing order, terminal last)
   repeat: string name, u64 source (0 path, 1 KEY), [string path, if source is 0],
           u64 type, u64 case_sensitive
@@ -345,13 +345,13 @@ if types & COMPOUND:
 
 The block starts with its own format number, so its layout can change later without another
 index-wide bump. On load, re-run the §2 validation on the decoded definition (level types, the
-terminal kind, at most one `KEY`), reject strings with an embedded NUL and a COMPOUND type bit
+terminal kind, at most one `KEY`), reject strings with an embedded NUL and a NESTED type bit
 combined with another type or with `Dynamic` (they share the options union), and fail
 `IndexSpec_RdbLoad` with `REDISMODULE_ERR` on any mismatch.
 
 ### Flex (later)
 
-Flex is designed separately and is not covered here. A possible design: keep the **compound
+Flex is designed separately and is not covered here. A possible design: keep the **nested
 structure in memory** (the routing levels, the range trees' inner nodes and leaf bounds, and the
 stats), and store only the **posting lists** on disk. Each terminal, or each numeric leaf, gets a
 stable posting id, and its doc ids live in the disk engine under that id, the way
@@ -376,15 +376,15 @@ element satisfies everything inside it. Queries need DIALECT 2 or later.
 - Grammar ([parser.y](../../src/query_parser/v2/parser.y)): today `modifier COLON text_expr`, with
   `text_expr ::= LP text_expr RP`, owns `@field:( ... )`. A group needs a full `expr` (tags and
   ranges) inside the parentheses, which is an LALR conflict. When the lexer emits a `MODIFIER`
-  whose field resolves to COMPOUND, it emits `COMPOUND_MODIFIER` instead, and a new rule
-  `expr ::= COMPOUND_MODIFIER COLON LP expr RP` takes it. While the inner `expr` is parsed, field
+  whose field resolves to NESTED, it emits `NESTED_MODIFIER` instead, and a new rule
+  `expr ::= NESTED_MODIFIER COLON LP expr RP` takes it. While the inner `expr` is parsed, field
   lookups go to the field's sub-fields (a scope pushed on `QueryParseCtx`), so `@color` means
   `items.color`. Without a spec (coordinator-side parse), it falls back to text semantics, so
   the coordinator forwards the query unchanged and the shards parse it.
-- AST: a new `QN_COMPOUND { const FieldSpec *fs; QueryNode *inner; }`. Inner leaves are the
+- AST: a new `QN_NESTED { const FieldSpec *fs; QueryNode *inner; }`. Inner leaves are the
   existing `QN_TAG` and `QN_NUMERIC` nodes, each with a sub-field reference instead of a
   `FieldSpec`.
-- Eval: a new `query_eval/src/nodes/compound.rs`, next to `tag.rs` and `numeric.rs`.
+- Eval: a new `query_eval/src/nodes/nested.rs`, next to `tag.rs` and `numeric.rs`.
 
 ### Bracket shorthand
 
@@ -400,8 +400,8 @@ and the range on a NUMERIC terminal:
 ```
 
 It needs one bracket per routing level, takes `$params`, and escapes values as `{...}` does. The
-parser builds the same `QN_COMPOUND` node, so everything below applies to it unchanged. A wrong
-bracket count, an empty or two-word bracket, a TAG terminal, a field that is not COMPOUND, and
+parser builds the same `QN_NESTED` node, so everything below applies to it unchanged. A wrong
+bracket count, an empty or two-word bracket, a TAG terminal, a field that is not NESTED, and
 brackets inside a group are rejected.
 
 ### Step 1: normalise the inner expression into per-level constraints
@@ -422,7 +422,7 @@ An `|` across sub-fields inside the group (`@color:{red} | @size:{M}`) becomes *
 normal form**: each branch is its own conjunction, planned separately, and the branches are UNIONed.
 A group expands to at most 16 alternatives across sub-fields; `{red|blue|green}` on one
 sub-field counts once. Past it, the query fails with
-`COMPOUND group: the group expands to more than 16 alternatives`. A clause with a single branch
+`NESTED group: the group expands to more than 16 alternatives`. A clause with a single branch
 extends every conjunction in place, so planning a long AND is linear in its clauses; only a clause
 with several branches copies the conjunctions, and the bound allows few of those. A clause on
 something that isn't a sub-field of the group is a parse error.
@@ -518,14 +518,14 @@ sub-field's value: `RETURN`, `SORTBY` and `GROUPBY` cannot name sub-fields direc
   - The 16-alternative bound of step 1 is the only fixed, user-visible limit.
 - **Explain**: `FT.EXPLAIN` shows the group with its sub-fields qualified:
   ```
-  COMPOUND:@items {
+  NESTED:@items {
     INTERSECT {
       TAG:@items.color { red }
       NUMERIC {1.000000 <= @items.price <= 2.000000}
     }
   }
   ```
-- **Profile**: `FT.PROFILE` shows the group as a `UNION` of query type `COMPOUND`, with one child
+- **Profile**: `FT.PROFILE` shows the group as a `UNION` of query type `NESTED`, with one child
   per routing path read.
 
 ### Later: making wide walks cheaper
@@ -567,43 +567,43 @@ There is no feature gate, so PRs 3 to 5 land together, with no release branch cu
 1. **Design and routing layer**: this document and the `compound_index` crate: tag levels, path
    insert, and the constraint walk with its terminal bound and timeout check. Pure Rust, tested
    under `miri`, with property tests against brute-force filters.
-2. **Terminals**: the `compound_field_index` crate. `Terminal` is a `NumericRangeTree`, the tree
+2. **Terminals**: the `nested_index` crate. `Terminal` is a `NumericRangeTree`, the tree
    top-level NUMERIC fields use, or the Rust `TagIndex<InMemoryMode>`. Top-level TAG fields still
    use the C tag index, so reading tag terminals in the read side (4) is the first production use
-   of the Rust `TagIndex` reader and iterator. `CompoundFieldIndex` pairs the routing layer with its
+   of the Rust `TagIndex` reader and iterator. `NestedIndex` pairs the routing layer with its
    terminal kind, and `index_document` checks every element of a document (value type, NaN)
    before writing any of them. Rust tests linked against the C bundle. Opening iterators on
    terminals needs the search context and a revalidation design, so it moves to the read side
    (4).
 3. **Write side: schema and ingest**:
-   - `INDEXFLD_T_COMPOUND`, `compoundOpts`, and the FFI crate.
-   - `FT.CREATE` and `FT.ALTER` parsing and validation (`COMPOUND`, sub-fields in routing order,
+   - `INDEXFLD_T_NESTED`, `nestedOpts`, and the FFI crate.
+   - `FT.CREATE` and `FT.ALTER` parsing and validation (`NESTED`, sub-fields in routing order,
      `KEY`, `CASESENSITIVE`), and `FT.INFO`.
-   - The spec RDB block with `INDEX_COMPOUND_VERSION`.
+   - The spec RDB block with `INDEX_NESTED_VERSION`.
    - Ingest: element rows (array items or object members) in `json.c`, the preprocessor that
      checks the whole document, then bulk add and apply. Error cases: the §3 table.
    - Python tests: create and reject cases, indexing documents and checking `FT.INFO`, a reload,
      `FT.ALTER`, corrupt RDB payloads and query safety.
-   - Deferred: COMPOUND fields are not counted in `INFO MODULES` field statistics yet.
+   - Deferred: NESTED fields are not counted in `INFO MODULES` field statistics yet.
 4. **Read side: parser, planner and eval**:
-   - Parsing (DIALECT 2 and up). The lexer emits `COMPOUND_MODIFIER` for `@name` only when the
-     text goes on with `:(` and `name` is a COMPOUND field, so `@items:{red}` keeps the type error
+   - Parsing (DIALECT 2 and up). The lexer emits `NESTED_MODIFIER` for `@name` only when the
+     text goes on with `:(` and `name` is a NESTED field, so `@items:{red}` keeps the type error
      of any non-TAG field and `@title:(…)` on a TEXT field is unchanged. The coordinator parses
      queries that mention KNN without a spec; there a group is recognised because it names a
-     field inside its parentheses, which a text group never does. `compound_open ::=
-     COMPOUND_MODIFIER COLON LP` opens the sub-field scope on `QueryParseCtx` when it reduces,
-     before the first inner field name does; `expr ::= compound_open expr RP` closes it and
-     builds `QN_COMPOUND`. Inside the group a field name resolves only against the group's
+     field inside its parentheses, which a text group never does. `nested_open ::=
+     NESTED_MODIFIER COLON LP` opens the sub-field scope on `QueryParseCtx` when it reduces,
+     before the first inner field name does; `expr ::= nested_open expr RP` closes it and
+     builds `QN_NESTED`. Inside the group a field name resolves only against the group's
      sub-fields ("Unknown sub-field"), and the TAG and NUMERIC rules check the sub-field's type.
      A group inside a group is rejected, and so is any clause a group does not support (text,
      fuzzy, lexicographic ranges, `ISMISSING`, `~`, ...), naming the group rather than a field
      type.
-   - AST. `QN_COMPOUND { fieldIndex, filters }` has the inner expression as its only child. Its
-     `QN_TAG` and `QN_NUMERIC` leaves carry the COMPOUND field's index, so every C pass that
+   - AST. `QN_NESTED { fieldIndex, filters }` has the inner expression as its only child. Its
+     `QN_TAG` and `QN_NUMERIC` leaves carry the NESTED field's index, so every C pass that
      indexes `spec->fields` reads a valid field, plus a `subField`, its position in the order
-     listed, read only under `QN_COMPOUND`. `FT.EXPLAIN` prints `@items.color`. Query expansion
+     listed, read only under `QN_NESTED`. `FT.EXPLAIN` prints `@items.color`. Query expansion
      and the SORTBY optimizer do not enter a group.
-   - Planning (`compound_field_index::query`). The inner expression becomes an `Expr` over
+   - Planning (`nested_index::query`). The inner expression becomes an `Expr` over
      per-level `Clause`s, the level being the sub-field's position; NOTs are pushed down (a
      negated range becomes the two ranges outside it) and ANDs distributed over ORs, bounded at
      16 alternatives. Clauses on one level are merged, value lists first, then prefixes, then
@@ -613,17 +613,17 @@ There is no feature gate, so PRs 3 to 5 land together, with no release branch cu
      prefix, or a prefix and a negation on one level, has no constraint and is rejected. A
      property test checks that an element matches the expression exactly when it matches one of
      the planned branches.
-   - Eval (`query_eval/src/nodes/compound.rs`). Each branch walks the routing levels with
+   - Eval (`query_eval/src/nodes/nested.rs`). Each branch walks the routing levels with
      `collect_terminals`, sharing the request timeout across branches, with no cap on terminals
      or posting lists. The timeout is read every 100 nodes entered. The walk runs before any
      document is read, so past the timeout the query answers as for any timeout before the first
      read: an error under `FAIL`, otherwise no results with a timeout warning. The whole iterator
      tree is replaced by an empty one, since a tree built in part could answer a NOT with
      documents that do not match. A numeric terminal opens `NumericIteratorVariant::from_tree`
-     with a filter the `QN_COMPOUND` node owns, so it lives as long as the AST; a tag terminal
+     with a filter the `QN_NESTED` node owns, so it lives as long as the AST; a tag terminal
      opens `TagIndex::open_reader` per value, listing the terminal's values for `Any`, `TagNotIn`
      and prefixes. The group is their UNION, which `FT.PROFILE` shows as a `UNION` of query type
-     `COMPOUND`; its estimate is the union's.
+     `NESTED`; its estimate is the union's.
    - Terminals own their tree or tag index through the pointer `Box::into_raw` returned, and hand
      it out (`Terminal::numeric_ptr`, `Terminal::tag_ptr`), as the numeric `RangeSource` and the
      tag `TrieLookup` require. Iterators revalidate as on top-level fields: a tag reader
@@ -636,7 +636,7 @@ There is no feature gate, so PRs 3 to 5 land together, with no release branch cu
      150 random groups against a brute-force evaluator on 60 random documents; Rust tests of the
      planner (with a property test) and of the evaluator.
    - Deferred: benchmarks; `terminals_visited` and `levels_fixed` in `FT.PROFILE`.
-5. **GC**: the compound scanner, fork-GC deltas keyed by path, and removing each emptied
+5. **GC**: the nested scanner, fork-GC deltas keyed by path, and removing each emptied
    terminal by its path. Tests for update and delete churn followed by GC, checking that terminal
    and memory counts drop.
 6. **Matched value**: `$as` on a whole group with a NUMERIC terminal (§5).
@@ -647,9 +647,9 @@ There is no feature gate, so PRs 3 to 5 land together, with no release branch cu
 | Follow-up | Owner |
 |---|---|
 | An insert under a tag level does three trie lookups (find, insert, find). Add an entry-style API to `TrieMap`, or route an element with one trie walk per level | After the stack, where ingest cost is measured |
-| Float compression is fixed when a `CompoundFieldIndex` is created, from `TerminalKind`. A top-level NUMERIC field reads the global setting when its tree is first created. Decide whether COMPOUND follows the field rule (read the setting per new terminal) or the index rule (fix it at `FT.CREATE`) | Write side (3) |
+| Float compression is fixed when a `NestedIndex` is created, from `TerminalKind`. A top-level NUMERIC field reads the global setting when its tree is first created. Decide whether NESTED follows the field rule (read the setting per new terminal) or the index rule (fix it at `FT.CREATE`) | Write side (3) |
 | Reading tag terminals is the first production use of the Rust `TagIndex` reader and iterator, `open_reader` and `TrieLookup`. Covered by the read side's tag-terminal flow tests; unit tests of a suspended tag terminal reader still to add | GC (5), with revalidation |
 | A suspended query holds iterators on terminals, and GC can free a whole terminal while it is suspended, a use-after-free. Until GC (5) nothing frees a terminal before its field. GC must make revalidation detect it, for example with a revision counter on the compound index that GC bumps when it drops a terminal, checked before an iterator touches its terminal | GC (5) |
 | Whether to support a second numeric attribute (§2, "Numeric attributes: only the terminal"): an adaptive numeric routing level or a filter attribute | Driven by workloads with two numeric attributes |
 | Only postings are reported (in `inverted_sz_mb`); the routing layer's tries and the terminals' own overhead are not in `FT.INFO` or the index memory total yet | After the stack, with memory reporting |
-| `CompoundFieldIndex::num_records` must be decremented when GC removes postings | GC (5) |
+| `NestedIndex::num_records` must be decremented when GC removes postings | GC (5) |

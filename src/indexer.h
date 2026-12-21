@@ -48,8 +48,8 @@ typedef struct FieldIndexerData {
     // A sparse vector field's value, checked and normalized; owned
     struct PreparedSparseVector *sparseVec;
 
-    // A COMPOUND field's elements, taken from the document field; owned
-    struct CompoundRows *compoundRows;
+    // A NESTED field's elements, taken from the document field; owned
+    struct NestedRows *nestedRows;
   };
 
 } FieldIndexerData;

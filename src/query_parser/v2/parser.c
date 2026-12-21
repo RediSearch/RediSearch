@@ -138,11 +138,11 @@ static void reportSyntaxError(QueryError *status, QueryToken* tok, const char *m
   }
 }
 
-#define COMPOUND_UNSUPPORTED_CLAUSE \
-  "This condition is not supported on a sub-field of a COMPOUND group: only TAG values and " \
+#define NESTED_UNSUPPORTED_CLAUSE \
+  "This condition is not supported on a sub-field of a NESTED group: only TAG values and " \
   "prefixes, and NUMERIC ranges, are"
 
-/* Report that the field `f` names does not have the `expected` type. Inside a COMPOUND group, only
+/* Report that the field `f` names does not have the `expected` type. Inside a NESTED group, only
  * a TAG clause on a NUMERIC sub-field, or the reverse, is a type mismatch: any other clause is
  * one a group does not support, whatever the sub-field's type. */
 static void reportWrongFieldType(QueryParseCtx *ctx, FieldName *f, const char *expected,
@@ -152,7 +152,7 @@ static void reportWrongFieldType(QueryParseCtx *ctx, FieldName *f, const char *e
                         : f->sub->type == INDEXFLD_T_TAG ? SPEC_TAG_STR
                                                          : SPEC_NUMERIC_STR;
   if (subType && (!groupType || !strcmp(subType, expected))) {
-    reportSyntaxError(ctx->status, &f->tok, COMPOUND_UNSUPPORTED_CLAUSE);
+    reportSyntaxError(ctx->status, &f->tok, NESTED_UNSUPPORTED_CLAUSE);
   } else {
     reportSyntaxError(ctx->status, &f->tok, msg);
   }
@@ -161,9 +161,9 @@ static void reportWrongFieldType(QueryParseCtx *ctx, FieldName *f, const char *e
 #define REPORT_WRONG_FIELD_TYPE(F, type_literal) \
   reportWrongFieldType(ctx, &(F), type_literal, "Expected a " type_literal " field")
 
-/* Whether `n`, the inner expression of a COMPOUND group, is built only of what a group answers:
+/* Whether `n`, the inner expression of a NESTED group, is built only of what a group answers:
  * AND, OR and NOT over TAG and NUMERIC clauses on its sub-fields. */
-static bool compoundGroupIsSupported(const struct RSQueryNode *n) {
+static bool nestedGroupIsSupported(const struct RSQueryNode *n) {
   switch (n->type) {
     case QN_TAG:
       // A lexicographic range hangs off a tag node, and a group does not answer one.
@@ -179,7 +179,7 @@ static bool compoundGroupIsSupported(const struct RSQueryNode *n) {
     case QN_UNION:
     case QN_NOT:
       for (size_t i = 0; i < QueryNode_NumChildren(n); i++) {
-        if (!compoundGroupIsSupported(n->children[i])) return false;
+        if (!nestedGroupIsSupported(n->children[i])) return false;
       }
       return true;
     default:
@@ -187,11 +187,11 @@ static bool compoundGroupIsSupported(const struct RSQueryNode *n) {
   }
 }
 
-/* Whether the field `F` names has type `T`. Inside a COMPOUND group `F` names a sub-field, and the
+/* Whether the field `F` names has type `T`. Inside a NESTED group `F` names a sub-field, and the
  * sub-field's type is checked. */
 #define FIELD_NAME_IS(F, T) ((F).sub ? (F).sub->type == (T) : FIELD_IS((F).fs, T))
 
-/* A numeric node on the field `f` names, reading its sub-field inside a COMPOUND group. */
+/* A numeric node on the field `f` names, reading its sub-field inside a NESTED group. */
 static struct RSQueryNode *fieldNumericNode(QueryParseCtx *ctx, QueryParam *qp, FieldName *f) {
   // `f->fs` is only assigned by the `modifier` rule when `ctx->sctx->spec` is set;
   // otherwise it is uninitialised parser-stack garbage, not NULL.
@@ -270,7 +270,7 @@ static inline const char *toksep2(const char **s, const char *end, size_t *tokLe
 #define OR                              4
 #define ISMISSING                       5
 #define MODIFIER                        6
-#define COMPOUND_MODIFIER               7
+#define NESTED_MODIFIER                 7
 #define RP                              8
 #define RB                              9
 #define RSQB                           10
@@ -747,7 +747,7 @@ static const YYCODETYPE yyFallback[] = {
     0,  /*         OR => nothing */
    12,  /*  ISMISSING => TERM */
     0,  /*   MODIFIER => nothing */
-    0,  /* COMPOUND_MODIFIER => nothing */
+    0,  /* NESTED_MODIFIER => nothing */
     0,  /*         RP => nothing */
     0,  /*         RB => nothing */
     0,  /*       RSQB => nothing */
@@ -878,7 +878,7 @@ static const char *const yyTokenName[] = {
   /*    4 */ "OR",
   /*    5 */ "ISMISSING",
   /*    6 */ "MODIFIER",
-  /*    7 */ "COMPOUND_MODIFIER",
+  /*    7 */ "NESTED_MODIFIER",
   /*    8 */ "RP",
   /*    9 */ "RB",
   /*   10 */ "RSQB",
@@ -935,7 +935,7 @@ static const char *const yyTokenName[] = {
   /*   61 */ "vector_attribute",
   /*   62 */ "vector_attribute_list",
   /*   63 */ "modifier",
-  /*   64 */ "compound_open",
+  /*   64 */ "nested_open",
   /*   65 */ "modifierlist",
   /*   66 */ "num",
   /*   67 */ "numeric_range",
@@ -1002,8 +1002,8 @@ static const char *const yyRuleName[] = {
  /*  42 */ "text_expr ::= PERCENT PERCENT param_term PERCENT PERCENT",
  /*  43 */ "text_expr ::= PERCENT PERCENT PERCENT param_term PERCENT PERCENT PERCENT",
  /*  44 */ "modifier ::= MODIFIER",
- /*  45 */ "compound_open ::= COMPOUND_MODIFIER COLON LP",
- /*  46 */ "expr ::= compound_open expr RP",
+ /*  45 */ "nested_open ::= NESTED_MODIFIER COLON LP",
+ /*  46 */ "expr ::= nested_open expr RP",
  /*  47 */ "modifierlist ::= modifier OR term",
  /*  48 */ "modifierlist ::= modifierlist OR term",
  /*  49 */ "expr ::= ISMISSING LP modifier RP",
@@ -1203,7 +1203,7 @@ static void yy_destructor(
       /* Default NON-TERMINAL Destructor */
     case 61: /* vector_attribute */
     case 63: /* modifier */
-    case 64: /* compound_open */
+    case 64: /* nested_open */
     case 66: /* num */
     case 68: /* query */
     case 69: /* star */
@@ -1613,8 +1613,8 @@ static const YYCODETYPE yyRuleInfoLhs[] = {
     53,  /* (42) text_expr ::= PERCENT PERCENT param_term PERCENT PERCENT */
     53,  /* (43) text_expr ::= PERCENT PERCENT PERCENT param_term PERCENT PERCENT PERCENT */
     63,  /* (44) modifier ::= MODIFIER */
-    64,  /* (45) compound_open ::= COMPOUND_MODIFIER COLON LP */
-    43,  /* (46) expr ::= compound_open expr RP */
+    64,  /* (45) nested_open ::= NESTED_MODIFIER COLON LP */
+    43,  /* (46) expr ::= nested_open expr RP */
     65,  /* (47) modifierlist ::= modifier OR term */
     65,  /* (48) modifierlist ::= modifierlist OR term */
     43,  /* (49) expr ::= ISMISSING LP modifier RP */
@@ -1736,8 +1736,8 @@ static const signed char yyRuleInfoNRhs[] = {
    -5,  /* (42) text_expr ::= PERCENT PERCENT param_term PERCENT PERCENT */
    -7,  /* (43) text_expr ::= PERCENT PERCENT PERCENT param_term PERCENT PERCENT PERCENT */
    -1,  /* (44) modifier ::= MODIFIER */
-   -3,  /* (45) compound_open ::= COMPOUND_MODIFIER COLON LP */
-   -3,  /* (46) expr ::= compound_open expr RP */
+   -3,  /* (45) nested_open ::= NESTED_MODIFIER COLON LP */
+   -3,  /* (46) expr ::= nested_open expr RP */
    -3,  /* (47) modifierlist ::= modifier OR term */
    -3,  /* (48) modifierlist ::= modifierlist OR term */
    -4,  /* (49) expr ::= ISMISSING LP modifier RP */
@@ -2020,9 +2020,9 @@ static YYACTIONTYPE yy_reduce(
       case 28: /* text_expr ::= param_term */
 {
   // `sctx` may be NULL for a parse with no index at all.
-  if (ctx->inCompoundGroup && ctx->sctx && ctx->sctx->spec) {
+  if (ctx->inNestedGroup && ctx->sctx && ctx->sctx->spec) {
     // Rejected here rather than at evaluation, where a stopword would already be gone.
-    reportSyntaxError(ctx->status, &yymsp[0].minor.yy0, COMPOUND_UNSUPPORTED_CLAUSE);
+    reportSyntaxError(ctx->status, &yymsp[0].minor.yy0, NESTED_UNSUPPORTED_CLAUSE);
     yylhsminor.yy83 = NULL;
   } else if (yymsp[0].minor.yy0.type == QT_TERM && StopWordList_Contains(ctx->opts->stopwords, yymsp[0].minor.yy0.s, yymsp[0].minor.yy0.len)) {
     yylhsminor.yy83 = NULL;
@@ -2107,10 +2107,10 @@ static YYACTIONTYPE yy_reduce(
   unescapeFieldName(ctx, &yymsp[0].minor.yy0);
   yylhsminor.yy36.tok = yymsp[0].minor.yy0;
   yylhsminor.yy36.sub = NULL;
-  if (ctx->sctx->spec && ctx->compoundField) {
+  if (ctx->sctx->spec && ctx->nestedField) {
     // Inside a group, a name is one of the group's sub-fields, never a top-level field.
-    const CompoundDef *def = ctx->compoundField->compoundOpts.def;
-    yylhsminor.yy36.fs = ctx->compoundField;
+    const NestedDef *def = ctx->nestedField->nestedOpts.def;
+    yylhsminor.yy36.fs = ctx->nestedField;
     for (uint8_t i = 0; i < def->numSubFields; i++) {
       if (strlen(def->subFields[i].name) == yymsp[0].minor.yy0.len && !memcmp(def->subFields[i].name, yymsp[0].minor.yy0.s, yymsp[0].minor.yy0.len)) {
         yylhsminor.yy36.sub = &def->subFields[i];
@@ -2118,7 +2118,7 @@ static YYACTIONTYPE yy_reduce(
       }
     }
     if (!yylhsminor.yy36.sub) {
-      reportSyntaxError(ctx->status, &yylhsminor.yy36.tok, "Unknown sub-field of the COMPOUND group");
+      reportSyntaxError(ctx->status, &yylhsminor.yy36.tok, "Unknown sub-field of the NESTED group");
     }
   } else if (ctx->sctx->spec) {
     yylhsminor.yy36.fs = IndexSpec_GetFieldWithLength(ctx->sctx->spec, yymsp[0].minor.yy0.s, yymsp[0].minor.yy0.len);
@@ -2129,7 +2129,7 @@ static YYACTIONTYPE yy_reduce(
 }
   yymsp[0].minor.yy36 = yylhsminor.yy36;
         break;
-      case 45: /* compound_open ::= COMPOUND_MODIFIER COLON LP */
+      case 45: /* nested_open ::= NESTED_MODIFIER COLON LP */
 {
   unescapeFieldName(ctx, &yymsp[-2].minor.yy0);
   yylhsminor.yy36.tok = yymsp[-2].minor.yy0;
@@ -2138,26 +2138,26 @@ static YYACTIONTYPE yy_reduce(
   yylhsminor.yy36.fs = ctx->sctx && ctx->sctx->spec
              ? IndexSpec_GetFieldWithLength(ctx->sctx->spec, yymsp[-2].minor.yy0.s, yymsp[-2].minor.yy0.len)
              : NULL;
-  if (ctx->inCompoundGroup) {
-    reportSyntaxError(ctx->status, &yylhsminor.yy36.tok, "COMPOUND groups cannot be nested");
+  if (ctx->inNestedGroup) {
+    reportSyntaxError(ctx->status, &yylhsminor.yy36.tok, "NESTED groups cannot be nested");
   } else {
-    ctx->inCompoundGroup = true;
-    ctx->compoundField = yylhsminor.yy36.fs;
+    ctx->inNestedGroup = true;
+    ctx->nestedField = yylhsminor.yy36.fs;
   }
 }
   yymsp[-2].minor.yy36 = yylhsminor.yy36;
         break;
-      case 46: /* expr ::= compound_open expr RP */
+      case 46: /* expr ::= nested_open expr RP */
 {
-  ctx->inCompoundGroup = false;
-  ctx->compoundField = NULL;
-  if (yymsp[-1].minor.yy83 && ctx->sctx && ctx->sctx->spec && !compoundGroupIsSupported(yymsp[-1].minor.yy83)) {
+  ctx->inNestedGroup = false;
+  ctx->nestedField = NULL;
+  if (yymsp[-1].minor.yy83 && ctx->sctx && ctx->sctx->spec && !nestedGroupIsSupported(yymsp[-1].minor.yy83)) {
     // Text terms, prefixes, phrases and other clauses that are not on a sub-field.
-    reportSyntaxError(ctx->status, &yymsp[-2].minor.yy36.tok, COMPOUND_UNSUPPORTED_CLAUSE);
+    reportSyntaxError(ctx->status, &yymsp[-2].minor.yy36.tok, NESTED_UNSUPPORTED_CLAUSE);
     QueryNode_Free(yymsp[-1].minor.yy83);
     yylhsminor.yy83 = NULL;
   } else {
-    yylhsminor.yy83 = yymsp[-1].minor.yy83 ? NewCompoundNode(yymsp[-2].minor.yy36.fs, yymsp[-1].minor.yy83) : NULL;
+    yylhsminor.yy83 = yymsp[-1].minor.yy83 ? NewNestedNode(yymsp[-2].minor.yy36.fs, yymsp[-1].minor.yy83) : NULL;
   }
 }
   yymsp[-2].minor.yy83 = yylhsminor.yy83;
@@ -2220,7 +2220,7 @@ static YYACTIONTYPE yy_reduce(
       case 49: /* expr ::= ISMISSING LP modifier RP */
 {
   if (ctx->sctx->spec && yymsp[-1].minor.yy36.sub) {
-    reportSyntaxError(ctx->status, &yymsp[-1].minor.yy36.tok, COMPOUND_UNSUPPORTED_CLAUSE);
+    reportSyntaxError(ctx->status, &yymsp[-1].minor.yy36.tok, NESTED_UNSUPPORTED_CLAUSE);
     yymsp[-3].minor.yy83 = NULL;
   } else if (ctx->sctx->spec && !FieldSpec_IndexesMissing(yymsp[-1].minor.yy36.fs)) {
     reportSyntaxError(ctx->status, &yymsp[-1].minor.yy36.tok, "'ismissing' requires defining the field with '" SPEC_INDEXMISSING_STR "'");

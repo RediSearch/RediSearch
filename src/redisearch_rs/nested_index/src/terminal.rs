@@ -23,7 +23,7 @@ pub enum FloatCompression {
     On,
 }
 
-/// The kind of every [`Terminal`] of a [`CompoundFieldIndex`](crate::CompoundFieldIndex), set by the type of the
+/// The kind of every [`Terminal`] of a [`NestedIndex`](crate::NestedIndex), set by the type of the
 /// last attribute in `INDEX`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalKind {
@@ -74,7 +74,7 @@ impl Terminal {
                 let tree = NumericRangeTree::new(matches!(compression, FloatCompression::On));
                 Postings::Numeric(owned(tree))
             }
-            // No suffix trie: COMPOUND sub-fields reject WITHSUFFIXTRIE.
+            // No suffix trie: NESTED sub-fields reject WITHSUFFIXTRIE.
             TerminalKind::Tag => {
                 let tags = TagIndex::<InMemoryMode>::new(false);
                 Postings::Tag(owned(tags))

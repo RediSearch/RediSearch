@@ -147,11 +147,11 @@ void QueryNode_Free(QueryNode *n) {
         n->fn.docIds = NULL;
       }
       break;
-    case QN_COMPOUND:
-      for (uint32_t i = 0; i < array_len(n->compound.filters); i++) {
-        NumericFilter_Free(n->compound.filters[i]);
+    case QN_NESTED:
+      for (uint32_t i = 0; i < array_len(n->nested.filters); i++) {
+        NumericFilter_Free(n->nested.filters[i]);
       }
-      array_free(n->compound.filters);
+      array_free(n->nested.filters);
       break;
     case QN_SPARSE_VECTOR:  // the blob is borrowed from the request's PARAMS
     case QN_MISSING:
@@ -328,15 +328,15 @@ QueryNode *NewTagNode(const FieldSpec *field) {
   // The legacy (v1) grammar creates a placeholder node with `field == NULL` and
   // fills in `tag.fieldIndex` once it resolves the field itself.
   ret->tag.fieldIndex = field ? field->index : RS_INVALID_FIELD_INDEX;
-  ret->tag.subField = COMPOUND_NO_SUB_FIELD;
+  ret->tag.subField = NESTED_NO_SUB_FIELD;
   return ret;
 }
 
-/* The name of the field a leaf reads: `items.color` for the sub-field of a COMPOUND field. */
+/* The name of the field a leaf reads: `items.color` for the sub-field of a NESTED field. */
 static sds appendFieldName(sds s, const FieldSpec *fs, uint8_t subField) {
   s = sdscat(s, HiddenString_GetUnsafe(fs->fieldName, NULL));
-  if (FIELD_IS(fs, INDEXFLD_T_COMPOUND) && subField < fs->compoundOpts.def->numSubFields) {
-    s = sdscatprintf(s, ".%s", fs->compoundOpts.def->subFields[subField].name);
+  if (FIELD_IS(fs, INDEXFLD_T_NESTED) && subField < fs->nestedOpts.def->numSubFields) {
+    s = sdscatprintf(s, ".%s", fs->nestedOpts.def->subFields[subField].name);
   }
   return s;
 }
@@ -357,7 +357,7 @@ size_t QueryParse_UnescapeFieldName(char *s, size_t sz) {
 }
 
 /* Whether the group whose text starts at `p`, just after its `(`, names a field before its `)`,
- * outside quotes and escapes. A text group never does, so a group that does can only be a COMPOUND
+ * outside quotes and escapes. A text group never does, so a group that does can only be a NESTED
  * one. */
 static bool groupNamesAField(const char *p, const char *end) {
   int depth = 1;
@@ -381,7 +381,7 @@ static bool groupNamesAField(const char *p, const char *end) {
   return false;
 }
 
-bool QueryParseCtx_OpensCompoundGroup(const QueryParseCtx *q, const char *name, size_t len,
+bool QueryParseCtx_OpensNestedGroup(const QueryParseCtx *q, const char *name, size_t len,
                                       const char *after, const char *end) {
   // `:(`, as the lexer would read it: spaces between the tokens are skipped. Checked first, as it
   // rules out most field names without a lookup.
@@ -403,22 +403,22 @@ bool QueryParseCtx_OpensCompoundGroup(const QueryParseCtx *q, const char *name, 
   } else {
     fs = IndexSpec_GetFieldWithLength(q->sctx->spec, name, len);
   }
-  return fs && FIELD_IS(fs, INDEXFLD_T_COMPOUND);
+  return fs && FIELD_IS(fs, INDEXFLD_T_NESTED);
 }
 
-QueryNode *NewCompoundNode(const FieldSpec *fs, QueryNode *inner) {
-  QueryNode *ret = NewQueryNode(QN_COMPOUND);
-  ret->compound.fieldIndex = fs ? fs->index : RS_INVALID_FIELD_INDEX;
+QueryNode *NewNestedNode(const FieldSpec *fs, QueryNode *inner) {
+  QueryNode *ret = NewQueryNode(QN_NESTED);
+  ret->nested.fieldIndex = fs ? fs->index : RS_INVALID_FIELD_INDEX;
   QueryNode_AddChild(ret, inner);
   return ret;
 }
 
-void QueryCompoundNode_AddFilter(QueryNode *qn, struct NumericFilter *nf) {
-  RS_ASSERT(qn->type == QN_COMPOUND);
-  if (!qn->compound.filters) {
-    qn->compound.filters = array_new(struct NumericFilter *, 1);
+void QueryNestedNode_AddFilter(QueryNode *qn, struct NumericFilter *nf) {
+  RS_ASSERT(qn->type == QN_NESTED);
+  if (!qn->nested.filters) {
+    qn->nested.filters = array_new(struct NumericFilter *, 1);
   }
-  array_append(qn->compound.filters, nf);
+  array_append(qn->nested.filters, nf);
 }
 
 QueryNode *NewNumericNode(QueryParam *p, const FieldSpec *fs) {
@@ -426,7 +426,7 @@ QueryNode *NewNumericNode(QueryParam *p, const FieldSpec *fs) {
   ret->nn.nf = p->nf;
   ret->params = p->params;
   ret->nn.nf->fieldIndex = fs ? fs->index : RS_INVALID_FIELD_INDEX;
-  ret->nn.subField = COMPOUND_NO_SUB_FIELD;
+  ret->nn.subField = NESTED_NO_SUB_FIELD;
   p->nf = NULL;
   p->params = NULL;
   rm_free(p);
@@ -613,7 +613,7 @@ void QAST_SetGlobalFilters(QueryAST *ast, QAST_GlobalFilterOptions *options) {
   if (options->numeric) {
     QueryNode *n = NewQueryNode(QN_NUMERIC);
     n->nn.nf = options->numeric;
-    n->nn.subField = COMPOUND_NO_SUB_FIELD;
+    n->nn.subField = NESTED_NO_SUB_FIELD;
     SetFilterNode(ast, n);
   }
   if (options->geo) {
@@ -639,7 +639,7 @@ static void QueryNode_Expand(RSQueryTokenExpander expander, RSQueryExpanderCtx *
   if ((qn->opts.flags & QueryNode_Verbatim) ||    // Do not expand verbatim nodes
       (qn->type == QN_PHRASE && qn->pn.exact) ||  // Do not expand exact phrases
       (qn->type == QN_TAG) ||                     // Tag nodes are handles by their node evaluator
-      (qn->type == QN_COMPOUND)) {                // as are a group's tags and ranges
+      (qn->type == QN_NESTED)) {                // as are a group's tags and ranges
     return;
   }
 
@@ -840,7 +840,7 @@ int QueryNode_EvalParams(dict *params, QueryNode *n, unsigned int dialectVersion
       res = QueryNode_EvalParamsCommon(params, n, dialectVersion, status);
       break;
     case QN_UNION:
-    case QN_COMPOUND:
+    case QN_NESTED:
       // no immediately owned params to resolve
       RS_ASSERT(n->params == NULL);
       break;
@@ -949,8 +949,8 @@ static int QueryNode_CheckIsValid(QueryNode *n, IndexSpec *spec, RSSearchOptions
         if (FieldSpec_IndexesEmpty(fs)) {
           opts->flags |= QueryNode_IndexesEmpty;
         }
-        if (FIELD_IS(fs, INDEXFLD_T_COMPOUND)) {
-          // Inside a group the field is COMPOUND, whose sub-fields index empty values as any
+        if (FIELD_IS(fs, INDEXFLD_T_NESTED)) {
+          // Inside a group the field is NESTED, whose sub-fields index empty values as any
           // other. The exemption covers this tag's values only, so a tag later in the query is
           // still checked.
           const uint32_t saved = opts->flags;
@@ -1001,7 +1001,7 @@ static int QueryNode_CheckIsValid(QueryNode *n, IndexSpec *spec, RSSearchOptions
     case QN_IDS:
     case QN_WILDCARD:
     case QN_GEOMETRY:
-    case QN_COMPOUND:
+    case QN_NESTED:
       break;
     case QN_SPARSE_VECTOR:
       withChildren = false;
@@ -1320,9 +1320,9 @@ static sds QueryNode_DumpSds(sds s, const IndexSpec *spec, const QueryNode *qs, 
       const FieldSpec *missFs = spec->fields + qs->miss.fieldIndex;
       s = sdscatprintf(s, "ISMISSING{%s}", HiddenString_GetUnsafe(missFs->fieldName, NULL));
     } break;
-    case QN_COMPOUND: {
-      const FieldSpec *compoundFs = spec->fields + qs->compound.fieldIndex;
-      s = sdscatprintf(s, "COMPOUND:@%s {\n", HiddenString_GetUnsafe(compoundFs->fieldName, NULL));
+    case QN_NESTED: {
+      const FieldSpec *nestedFs = spec->fields + qs->nested.fieldIndex;
+      s = sdscatprintf(s, "NESTED:@%s {\n", HiddenString_GetUnsafe(nestedFs->fieldName, NULL));
       s = QueryNode_DumpChildren(s, spec, qs, depth + 1);
       s = doPad(s, depth);
       s = sdscat(s, "}");

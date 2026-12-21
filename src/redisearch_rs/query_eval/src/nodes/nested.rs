@@ -7,24 +7,22 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-//! Evaluation of `QN_COMPOUND` query nodes: a `@field:( … )` group on a COMPOUND field.
+//! Evaluation of `QN_NESTED` query nodes: a `@field:( … )` group on a NESTED field.
 //!
-//! The group's inner expression is translated into a [`compound_field_index::query::Expr`], planned into
+//! The group's inner expression is translated into a [`nested_index::query::Expr`], planned into
 //! branches, and each branch walks the field's routing levels. Every terminal reached opens the
 //! iterators that apply the branch's condition on the last attribute, and the group is the UNION
 //! of all of them. A document matches when one of its elements matches the whole expression; see
-//! `docs/design/compound-index.md`, §5.
+//! `docs/design/nested-compound-index.md`, §5.
 
 use std::ops::Bound;
 use std::ptr::{self, NonNull};
 
 use ::query::{QueryNode, WildcardMode};
-use compound_field_index::query::{
-    Branch, Clause, Expr, PlanError, Predicate, TerminalFilter, plan,
-};
-use compound_field_index::{CollectError, CompoundFieldIndex, Constraint, Terminal};
 use field::{FieldExpirationPredicate, FieldFilterContext, FieldMaskOrIndex};
 use inverted_index::NumericFilter;
+use nested_index::query::{Branch, Clause, Expr, PlanError, Predicate, TerminalFilter, plan};
+use nested_index::{CollectError, Constraint, NestedIndex, Terminal};
 use query_error::QueryErrorCode;
 use query_types::QueryNodeType;
 use rqe_core::FieldIndex;
@@ -40,14 +38,14 @@ enum GroupError {
     /// A clause the group does not answer, which the parser only lets through without a spec.
     #[error(
         "only TAG and NUMERIC conditions on the group's sub-fields, with AND, OR and NOT, are \
-         supported inside a COMPOUND group"
+         supported inside a NESTED group"
     )]
     Unsupported,
     /// The inner expression could not be planned.
-    #[error("COMPOUND group: {0}")]
+    #[error("NESTED group: {0}")]
     Plan(#[from] PlanError),
     /// An alternative's walk failed: the request timed out, or a range cuts a bucket.
-    #[error("COMPOUND group: {0}")]
+    #[error("NESTED group: {0}")]
     Walk(CollectError),
 }
 
@@ -64,7 +62,7 @@ impl GroupError {
     }
 }
 
-/// `QN_COMPOUND` — the UNION of the iterators of every terminal the group's alternatives reach.
+/// `QN_NESTED` — the UNION of the iterators of every terminal the group's alternatives reach.
 pub(crate) fn eval<'index>(
     ctx: &'index mut QueryEvalContext,
     mut node: QueryNodeMut<'_>,
@@ -84,19 +82,19 @@ pub(crate) fn eval<'index>(
     // query's spec read lock keeps alive and unmodified throughout evaluation.
     // Going through the raw pointer detaches the borrow from `ctx`.
     let field = unsafe { field_ptr.as_ref() };
-    // The parser only builds a group on a COMPOUND field.
+    // The parser only builds a group on a NESTED field.
     assert!(
-        field.types() & ffi::FieldType_INDEXFLD_T_COMPOUND != 0,
-        "a compound node must reference a COMPOUND field"
+        field.types() & ffi::FieldType_INDEXFLD_T_NESTED != 0,
+        "a nested node must reference a NESTED field"
     );
-    // SAFETY: the field is COMPOUND, so `compoundOpts` is the active union member.
-    let opts = unsafe { &field.__bindgen_anon_1.compoundOpts };
-    let def = NonNull::new(opts.def).expect("a COMPOUND field has its definition");
+    // SAFETY: the field is NESTED, so `nestedOpts` is the active union member.
+    let opts = unsafe { &field.__bindgen_anon_1.nestedOpts };
+    let def = NonNull::new(opts.def).expect("a NESTED field has its definition");
     // SAFETY: the definition is built with the field and freed with it, so it lives as long as
     // the spec the query holds.
     let def = unsafe { def.as_ref() };
     // A field whose index could not be built matches nothing.
-    let index = NonNull::new(opts.compoundIndex.cast::<CompoundFieldIndex>())?;
+    let index = NonNull::new(opts.nestedIndex.cast::<NestedIndex>())?;
     // SAFETY: the index belongs to the field; the query's spec read lock keeps it
     // alive and excludes writers during evaluation.
     let index = unsafe { index.as_ref() };
@@ -145,7 +143,7 @@ pub(crate) fn eval<'index>(
                 readers.out,
                 true,
                 config.min_union_iter_heap,
-                QueryNodeType::Compound,
+                QueryNodeType::Nested,
                 weight,
                 composition,
             );
@@ -165,8 +163,8 @@ const WALK_TIMEOUT_GRANULARITY: u32 = 100;
 /// The iterators of every terminal the group `node` reaches. `timeout` is shared by all the
 /// group's alternatives.
 fn open(
-    index: &CompoundFieldIndex,
-    def: &ffi::CompoundDef,
+    index: &NestedIndex,
+    def: &ffi::NestedDef,
     node: &mut QueryNodeMut<'_>,
     sctx: NonNull<ffi::RedisSearchCtx>,
     field_index: FieldIndex,
@@ -175,7 +173,7 @@ fn open(
 ) -> Result<Readers, GroupError> {
     debug_assert_eq!(node.num_children(), 1, "a group has one inner expression");
     let inner = translate(node.child_mut(0), def, config.min_term_prefix as usize)?;
-    let branches = plan(index, &inner.borrowed(), config.max_compound_branches)?;
+    let branches = plan(index, &inner.borrowed(), config.max_nested_branches)?;
 
     let node_ptr = node.as_non_null();
     let mut readers = Readers {
@@ -216,7 +214,7 @@ impl Readers {
     ///
     /// # Safety
     ///
-    /// 1. `node` is the live `QN_COMPOUND` node under evaluation, part of an AST that outlives
+    /// 1. `node` is the live `QN_NESTED` node under evaluation, part of an AST that outlives
     ///    every iterator opened here.
     unsafe fn open_branch(
         &mut self,
@@ -336,7 +334,7 @@ impl Readers {
     ///
     /// # Safety
     ///
-    /// 1. `node` is the live `QN_COMPOUND` node under evaluation.
+    /// 1. `node` is the live `QN_NESTED` node under evaluation.
     /// 2. The returned filter is not used once the AST holding `node` is freed.
     unsafe fn numeric_filter<'ast>(
         &self,
@@ -366,7 +364,7 @@ impl Readers {
             ..NumericFilter::default()
         })));
         // SAFETY: guaranteed by 1; the node takes ownership of the filter.
-        unsafe { ffi::QueryCompoundNode_AddFilter(node.as_ptr(), filter.as_ptr().cast()) };
+        unsafe { ffi::QueryNestedNode_AddFilter(node.as_ptr(), filter.as_ptr().cast()) };
         // SAFETY: the filter lives as long as the AST, which 2. bounds the reference by, and is
         // never written again.
         unsafe { filter.as_ref() }
@@ -422,7 +420,7 @@ impl Owned {
 
 /// The level sub-field `sub_field` is on: sub-fields route in the order listed, so its position,
 /// with the last sub-field the terminal.
-fn level_of(def: &ffi::CompoundDef, sub_field: u8) -> Result<usize, GroupError> {
+fn level_of(def: &ffi::NestedDef, sub_field: u8) -> Result<usize, GroupError> {
     if sub_field < def.numSubFields {
         Ok(usize::from(sub_field))
     } else {
@@ -455,7 +453,7 @@ fn end_of(nf: &NumericFilter) -> Bound<f64> {
 /// A prefix shorter than `min_term_prefix` matches nothing, as a top-level tag prefix does.
 fn translate(
     mut node: QueryNodeMut<'_>,
-    def: &ffi::CompoundDef,
+    def: &ffi::NestedDef,
     min_term_prefix: usize,
 ) -> Result<Owned, GroupError> {
     enum Kind {
