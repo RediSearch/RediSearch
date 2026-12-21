@@ -324,34 +324,16 @@ static RSConfigOptions clusterOptions_g = {
 SearchClusterConfig clusterConfig = {0};
 
 bool RS_UsesProxyCoordination(void) {
-  return clusterConfig.type == ClusterType_RedisLabs;
+  return clusterConfig.type == ClusterType_Proxy;
 }
 
-MRClusterType DetectClusterType() {
-#ifndef RS_CLUSTER_ENTERPRISE
-  // Flex reports rlec_version even when using native OSS clustering.
-  if (RedisModule_GetContextFlags(RSDummyContext) & REDISMODULE_CTX_FLAGS_CLUSTER) {
-    return ClusterType_RedisOSS;
+MRClusterType DetectClusterType(void) {
+#ifdef RS_PROXY_COORDINATOR
+  if (RS_IsEnterpriseServer()) {
+    return ClusterType_Proxy;
   }
 #endif
-  RedisModuleCallReply *r = RedisModule_Call(RSDummyContext, "INFO", "c", "SERVER");
-  MRClusterType ret = ClusterType_RedisOSS;
-
-  if (r && RedisModule_CallReplyType(r) == REDISMODULE_REPLY_STRING) {
-    size_t len;
-    // INFO SERVER should contain the term rlec_version in it if we are inside an RLEC shard
-
-    const char *str = RedisModule_CallReplyStringPtr(r, &len);
-    if (str) {
-
-      if (memmem(str, len, "rlec_version", strlen("rlec_version")) != NULL) {
-        ret = ClusterType_RedisLabs;
-      }
-    }
-    RedisModule_FreeCallReply(r);
-  }
-  // RedisModule_ThreadSafeContextUnlock(ctx);
-  return ret;
+  return ClusterType_Direct;
 }
 
 RSConfigOptions *GetClusterConfigOptions(void) {
