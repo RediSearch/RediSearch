@@ -29,7 +29,7 @@
 #include "search_disk_types.h"
 #include "util/arr/arr.h"
 #include "util/strconv.h"
-#include "compound_field_index_ffi.h"
+#include "nested_index_ffi.h"
 
 struct RedisModuleCtx;
 
@@ -1322,7 +1322,7 @@ done:
 
 /* Normalize a TAG sub-field value as a top-level JSON TAG field does: one tag, lower-cased unless
  * CASESENSITIVE. Returns an `rm_malloc`ed string and sets `*len`. */
-static char *JSON_NormalizeCompoundTag(const char *str, size_t *len, bool caseSensitive) {
+static char *JSON_NormalizeNestedTag(const char *str, size_t *len, bool caseSensitive) {
   char *tag = rm_strndup(str, *len);
   if (!caseSensitive) {
     char *longer = unicode_tolower(tag, len);
@@ -1336,18 +1336,18 @@ static char *JSON_NormalizeCompoundTag(const char *str, size_t *len, bool caseSe
 
 /* Normalize the TAG value `str` of sub-field `sub` and push it to `rows`, as a routing value or,
  * when `terminal` is set, as the terminal value. */
-static bool JSON_PushCompoundTag(const CompoundSubField *sub, const char *str, size_t len,
-                                 bool terminal, struct CompoundRows *rows, QueryError *status) {
+static bool JSON_PushNestedTag(const NestedSubField *sub, const char *str, size_t len,
+                                 bool terminal, struct NestedRows *rows, QueryError *status) {
   if (memchr(str, '\0', len)) {
-    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "COMPOUND TAG sub-field",
+    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "NESTED TAG sub-field",
                                   " `%s` must not contain a NUL byte", sub->name);
     return false;
   }
-  char *tag = JSON_NormalizeCompoundTag(str, &len, sub->caseSensitive);
+  char *tag = JSON_NormalizeNestedTag(str, &len, sub->caseSensitive);
   if (terminal) {
-    CompoundRows_FinishTag(rows, tag, len);
+    NestedRows_FinishTag(rows, tag, len);
   } else {
-    CompoundRows_PushTagKey(rows, tag, len);
+    NestedRows_PushTagKey(rows, tag, len);
   }
   rm_free(tag);
   return true;
@@ -1355,36 +1355,36 @@ static bool JSON_PushCompoundTag(const CompoundSubField *sub, const char *str, s
 
 /* The outcome of reading one sub-field of one element. */
 typedef enum {
-  CompoundValue_Ok,
+  NestedValue_Ok,
   // No value, or JSON null: the element is skipped, as an element missing an attribute.
-  CompoundValue_Missing,
-  CompoundValue_Error,
-} CompoundValueStatus;
+  NestedValue_Missing,
+  NestedValue_Error,
+} NestedValueStatus;
 
 /* Read sub-field `sub` of `element` from its path, and push it to `rows` as a routing value, or as
  * the terminal value when `terminal` is set. */
-static CompoundValueStatus JSON_ReadCompoundValue(RedisJSON element, const CompoundSubField *sub,
-                                                  bool terminal, struct CompoundRows *rows,
+static NestedValueStatus JSON_ReadNestedValue(RedisJSON element, const NestedSubField *sub,
+                                                  bool terminal, struct NestedRows *rows,
                                                   QueryError *status) {
   if (!sub->compiledPath) {
-    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "Invalid COMPOUND sub-field",
+    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "Invalid NESTED sub-field",
                                   " path for `%s`", sub->name);
-    return CompoundValue_Error;
+    return NestedValue_Error;
   }
   JSONResultsIterator iter = japi->getWithPath(element, sub->compiledPath);
   if (!iter) {
-    return CompoundValue_Missing;
+    return NestedValue_Missing;
   }
-  CompoundValueStatus rv = CompoundValue_Ok;
+  NestedValueStatus rv = NestedValue_Ok;
   size_t n = japi->len(iter);
   RedisJSON value = n == 1 ? japi->next(iter) : NULL;
   JSONType type = value ? japi->getType(value) : JSONType_Null;
   if (n > 1) {
-    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "COMPOUND sub-field",
+    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "NESTED sub-field",
                                   " `%s` has several values in one element", sub->name);
-    rv = CompoundValue_Error;
+    rv = NestedValue_Error;
   } else if (n == 0 || type == JSONType_Null) {
-    rv = CompoundValue_Missing;
+    rv = NestedValue_Missing;
   } else if (sub->type == INDEXFLD_T_TAG) {
     const char *str = NULL;
     size_t len = 0;
@@ -1398,11 +1398,11 @@ static CompoundValueStatus JSON_ReadCompoundValue(RedisJSON element, const Compo
     }
     if (!str) {
       QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_JSON_TYPE_BAD,
-                                    "COMPOUND TAG sub-field",
+                                    "NESTED TAG sub-field",
                                     " `%s` must hold a string or a boolean", sub->name);
-      rv = CompoundValue_Error;
-    } else if (!JSON_PushCompoundTag(sub, str, len, terminal, rows, status)) {
-      rv = CompoundValue_Error;
+      rv = NestedValue_Error;
+    } else if (!JSON_PushNestedTag(sub, str, len, terminal, rows, status)) {
+      rv = NestedValue_Error;
     }
   } else {
     double num;
@@ -1412,14 +1412,14 @@ static CompoundValueStatus JSON_ReadCompoundValue(RedisJSON element, const Compo
       num = (double)integer;
     } else {
       QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_JSON_TYPE_BAD,
-                                    "COMPOUND NUMERIC sub-field", " `%s` must hold a number",
+                                    "NESTED NUMERIC sub-field", " `%s` must hold a number",
                                     sub->name);
       japi->freeIter(iter);
-      return CompoundValue_Error;
+      return NestedValue_Error;
     }
     // A NUMERIC sub-field is always listed last, so a number is always the terminal value.
     RS_ASSERT(terminal);
-    CompoundRows_FinishNumeric(rows, num);
+    NestedRows_FinishNumeric(rows, num);
   }
   japi->freeIter(iter);
   return rv;
@@ -1427,27 +1427,27 @@ static CompoundValueStatus JSON_ReadCompoundValue(RedisJSON element, const Compo
 
 /* Read one element's sub-fields in the order listed, the terminal last. `key` is the member name
  * of an element of a keyed field, and NULL otherwise. */
-static int JSON_ReadCompoundSubFields(RedisJSON element, const char *key, size_t keyLen,
-                                      const FieldSpec *fs, struct CompoundRows *rows,
+static int JSON_ReadNestedSubFields(RedisJSON element, const char *key, size_t keyLen,
+                                      const FieldSpec *fs, struct NestedRows *rows,
                                       QueryError *status) {
-  const CompoundDef *def = fs->compoundOpts.def;
+  const NestedDef *def = fs->nestedOpts.def;
   for (uint8_t i = 0; i < def->numSubFields; i++) {
-    const CompoundSubField *sub = &def->subFields[i];
+    const NestedSubField *sub = &def->subFields[i];
     bool terminal = i + 1 == def->numSubFields;
-    if (sub->source == CompoundSource_Key) {
+    if (sub->source == NestedSource_Key) {
       RS_ASSERT(key);
-      if (!JSON_PushCompoundTag(sub, key, keyLen, terminal, rows, status)) {
+      if (!JSON_PushNestedTag(sub, key, keyLen, terminal, rows, status)) {
         return REDISMODULE_ERR;
       }
       continue;
     }
-    switch (JSON_ReadCompoundValue(element, sub, terminal, rows, status)) {
-      case CompoundValue_Ok:
+    switch (JSON_ReadNestedValue(element, sub, terminal, rows, status)) {
+      case NestedValue_Ok:
         break;
-      case CompoundValue_Missing:
-        CompoundRows_DiscardElement(rows);
+      case NestedValue_Missing:
+        NestedRows_DiscardElement(rows);
         return REDISMODULE_OK;
-      case CompoundValue_Error:
+      case NestedValue_Error:
         return REDISMODULE_ERR;
     }
   }
@@ -1456,21 +1456,21 @@ static int JSON_ReadCompoundSubFields(RedisJSON element, const char *key, size_t
 
 /* Read one element of a field without `KEY`: an object, or a null, which is skipped as a top-level
  * JSON field ignores a null value. */
-static int JSON_ReadCompoundElement(RedisJSON element, const FieldSpec *fs,
-                                    struct CompoundRows *rows, QueryError *status) {
+static int JSON_ReadNestedElement(RedisJSON element, const FieldSpec *fs,
+                                    struct NestedRows *rows, QueryError *status) {
   if (japi->getType(element) == JSONType_Null) {
     return REDISMODULE_OK;
   }
   if (japi->getType(element) != JSONType_Object) {
     QueryError_SetError(status, QUERY_ERROR_CODE_JSON_TYPE_BAD,
-                        "COMPOUND field elements must be objects");
+                        "NESTED field elements must be objects");
     return REDISMODULE_ERR;
   }
-  return JSON_ReadCompoundSubFields(element, NULL, 0, fs, rows, status);
+  return JSON_ReadNestedSubFields(element, NULL, 0, fs, rows, status);
 }
 
 /* Read the members of `obj`, each one an element of a field with a `KEY` sub-field. */
-static int JSON_ReadCompoundMembers(RedisJSON obj, const FieldSpec *fs, struct CompoundRows *rows,
+static int JSON_ReadNestedMembers(RedisJSON obj, const FieldSpec *fs, struct NestedRows *rows,
                                     QueryError *status) {
   int rv = REDISMODULE_OK;
   JSONKeyValuesIterator iter = japi->getKeyValues(obj);
@@ -1479,7 +1479,7 @@ static int JSON_ReadCompoundMembers(RedisJSON obj, const FieldSpec *fs, struct C
   while (rv == REDISMODULE_OK && japi->nextKeyValue(iter, &keyName, member) == REDISMODULE_OK) {
     size_t keyLen;
     const char *key = RedisModule_StringPtrLen(keyName, &keyLen);
-    rv = JSON_ReadCompoundSubFields(*member, key, keyLen, fs, rows, status);
+    rv = JSON_ReadNestedSubFields(*member, key, keyLen, fs, rows, status);
     RedisModule_FreeString(NULL, keyName);
   }
   japi->freeJson(member);
@@ -1487,13 +1487,13 @@ static int JSON_ReadCompoundMembers(RedisJSON obj, const FieldSpec *fs, struct C
   return rv;
 }
 
-/* Read every element a COMPOUND field's path selects into `df->compoundRows`. Without `KEY`, each
+/* Read every element a NESTED field's path selects into `df->nestedRows`. Without `KEY`, each
  * result is an element object, or an array of them; with `KEY`, each result is an object whose
  * members are the elements. Elements missing a sub-field are skipped. */
-static int JSON_StoreCompoundInDocField(JSONResultsIterator jsonIter, FieldSpec *fs,
+static int JSON_StoreNestedInDocField(JSONResultsIterator jsonIter, FieldSpec *fs,
                                         struct DocumentField *df, QueryError *status) {
-  const bool keyed = CompoundDef_IsKeyed(fs->compoundOpts.def);
-  struct CompoundRows *rows = CompoundRows_New(fs->compoundOpts.def->numSubFields);
+  const bool keyed = NestedDef_IsKeyed(fs->nestedOpts.def);
+  struct NestedRows *rows = NestedRows_New(fs->nestedOpts.def->numSubFields);
   int rv = REDISMODULE_OK;
   RedisJSON result;
   RedisJSONPtr item = japi->allocJson();
@@ -1501,10 +1501,10 @@ static int JSON_StoreCompoundInDocField(JSONResultsIterator jsonIter, FieldSpec 
     JSONType type = japi->getType(result);
     if (keyed) {
       if (type == JSONType_Object) {
-        rv = JSON_ReadCompoundMembers(result, fs, rows, status);
+        rv = JSON_ReadNestedMembers(result, fs, rows, status);
       } else if (type != JSONType_Null) {
         QueryError_SetError(status, QUERY_ERROR_CODE_JSON_TYPE_BAD,
-                            "COMPOUND field with a KEY sub-field must select objects");
+                            "NESTED field with a KEY sub-field must select objects");
         rv = REDISMODULE_ERR;
       }
     } else if (type == JSONType_Array) {
@@ -1512,23 +1512,23 @@ static int JSON_StoreCompoundInDocField(JSONResultsIterator jsonIter, FieldSpec 
       japi->getLen(result, &len);
       for (size_t i = 0; i < len && rv == REDISMODULE_OK; i++) {
         rv = japi->getAt(result, i, item) == REDISMODULE_OK
-                 ? JSON_ReadCompoundElement(*item, fs, rows, status)
+                 ? JSON_ReadNestedElement(*item, fs, rows, status)
                  : REDISMODULE_ERR;
       }
     } else {
-      rv = JSON_ReadCompoundElement(result, fs, rows, status);
+      rv = JSON_ReadNestedElement(result, fs, rows, status);
     }
   }
   japi->freeJson(item);
   if (rv != REDISMODULE_OK) {
     if (!QueryError_HasError(status)) {
-      QueryError_SetError(status, QUERY_ERROR_CODE_BAD_VAL, "Invalid COMPOUND field value");
+      QueryError_SetError(status, QUERY_ERROR_CODE_BAD_VAL, "Invalid NESTED field value");
     }
-    CompoundRows_Free(rows);
+    NestedRows_Free(rows);
     return REDISMODULE_ERR;
   }
-  df->compoundRows = rows;
-  df->unionType = FLD_VAR_T_COMPOUND_ROWS;
+  df->nestedRows = rows;
+  df->unionType = FLD_VAR_T_NESTED;
   return REDISMODULE_OK;
 }
 
@@ -1537,9 +1537,9 @@ int JSON_LoadDocumentField(JSONResultsIterator jsonIter, size_t len,
                               QueryError *status) {
   int rv = REDISMODULE_OK;
 
-  // COMPOUND fields reject disk mode at creation, so `rejectMultiValue` never applies to them.
-  if (fs->types == INDEXFLD_T_COMPOUND) {
-    return JSON_StoreCompoundInDocField(jsonIter, fs, df, status);
+  // NESTED fields reject disk mode at creation, so `rejectMultiValue` never applies to them.
+  if (fs->types == INDEXFLD_T_NESTED) {
+    return JSON_StoreNestedInDocField(jsonIter, fs, df, status);
   }
 
   if (rejectMultiValue && len > 1) {

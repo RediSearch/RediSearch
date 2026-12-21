@@ -54,14 +54,14 @@ pub struct IndexDelta {
     pub block_delta: i64,
 }
 
-/// The index of one COMPOUND field. See the [crate documentation](crate).
-pub struct CompoundFieldIndex {
+/// The index of one NESTED field. See the [crate documentation](crate).
+pub struct NestedIndex {
     routing: CompoundIndex<Terminal>,
     terminal_kind: TerminalKind,
     num_records: usize,
 }
 
-impl CompoundFieldIndex {
+impl NestedIndex {
     /// An empty index with the given routing levels and terminal kind.
     pub fn new(levels: Vec<TagLevel>, terminal_kind: TerminalKind) -> Result<Self, SchemaError> {
         Ok(Self {
@@ -89,7 +89,7 @@ impl CompoundFieldIndex {
     /// Checks every element of a document without writing anything: each element's value must
     /// have the terminal's type and not be NaN.
     ///
-    /// [`CompoundFieldIndex::index_document`] runs the same checks. They read neither the routing
+    /// [`NestedIndex::index_document`] runs the same checks. They read neither the routing
     /// levels nor the indexed paths, so the outcome holds whatever is indexed in between. A caller
     /// that must reject a document before writing its other fields calls this first.
     pub fn check_document(&self, elements: &[Element<'_>]) -> Result<(), IndexError> {
@@ -110,7 +110,7 @@ impl CompoundFieldIndex {
     ///
     /// `doc_id` must be greater than every doc id indexed before, as for any posting list; the
     /// doc table guarantees it. Everything else is checked first: the elements must pass
-    /// [`CompoundFieldIndex::check_document`]. Only then is anything written, so an error leaves
+    /// [`NestedIndex::check_document`]. Only then is anything written, so an error leaves
     /// the index unchanged.
     ///
     /// Several elements of one document may share a path; their values all land in the same
@@ -145,7 +145,7 @@ impl CompoundFieldIndex {
                         // when it creates its tree.
                         delta.size_delta += tree.inverted_indexes_size() as i64;
                     }
-                    // A COMPOUND element has no field expiration. Several elements of one document
+                    // A NESTED element has no field expiration. Several elements of one document
                     // may share a terminal, which makes the document multi-valued there; doc ids
                     // increase across documents, so accepting a repeated doc id
                     // admits nothing else.
