@@ -312,7 +312,7 @@ zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
 
 [workspace.dependencies.redis-module]
 git = "https://github.com/RedisLabsModules/redismodule-rs.git"
-rev = "a808377ffde496d2cb8bcf26ee76a52080da9d89"
+rev = "8d5874d7d9ed33aafcc0aeee67fdcf659bff1a1d"
 # `default-features = false` is load-bearing. Members declare a plain
 # `redis-module.workspace = true` and rely on it contributing no features, so that
 # c_entrypoint/redisearch_rs/Cargo.toml is the only hand-written place choosing

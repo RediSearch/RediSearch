@@ -593,7 +593,7 @@ void MR_uvReplyClusterInfo(RedisModuleCtx *ctx) {
 void MR_ReplyClusterInfo(RedisModuleCtx *ctx, MRClusterTopology *topo) {
   RedisModule_Reply _reply = RedisModule_NewReply(ctx), *reply = &_reply;
 
-  const char *cluster_type_str = clusterConfig.type == ClusterType_RedisOSS ? CLUSTER_TYPE_OSS : CLUSTER_TYPE_RLABS;
+  const char *cluster_type_str = clusterConfig.type == ClusterType_Direct ? CLUSTER_TYPE_OSS : CLUSTER_TYPE_RLABS;
   size_t partitions = topo ? topo->numShards : 0;
 
   RedisModule_Reply_Map(reply); // root
