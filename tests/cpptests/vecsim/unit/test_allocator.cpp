@@ -521,6 +521,36 @@ TYPED_TEST(IndexAllocatorTest, testBFUpdatedIdsMapAllocation) {
     }
 }
 
+TYPED_TEST(IndexAllocatorTest, testCopyLinksAllocation) {
+    const size_t dim = 2;
+    const labelType n_labels = 3;
+    const HNSWParams params = {
+        .type = TypeParam::get_index_type(), .dim = dim, .metric = VecSimMetric_L2, .M = 2};
+    auto *hnsw_index =
+        dynamic_cast<HNSWIndex<TEST_DATA_T, TEST_DIST_T> *>(HNSWFactory::NewIndex(&params));
+    for (labelType label = 0; label < n_labels; label++) {
+        GenerateAndAddVector<TEST_DATA_T>(hnsw_index, dim, label, label);
+    }
+    const idType node_id = 0;
+    const auto &level_data = hnsw_index->getElementLevelData(node_id, 0);
+    ASSERT_GT(level_data.getNumLinks(), 0);
+    const auto copy_allocator = VecSimAllocator::newVecsimAllocator();
+    const auto copy_baseline = copy_allocator->getAllocationSize();
+    const auto index_baseline = hnsw_index->getAllocator()->getAllocationSize();
+    {
+        const auto links = level_data.copyLinks(copy_allocator);
+        ASSERT_EQ(links.size(), level_data.getNumLinks());
+        for (size_t i = 0; i < links.size(); i++) {
+            ASSERT_EQ(links[i], level_data.getLinkAtPos(i));
+        }
+        ASSERT_EQ(copy_allocator->getAllocationSize() - copy_baseline,
+                  links.capacity() * sizeof(idType) + vecsimAllocationOverhead);
+        ASSERT_EQ(hnsw_index->getAllocator()->getAllocationSize(), index_baseline);
+    }
+    ASSERT_EQ(copy_allocator->getAllocationSize(), copy_baseline);
+    VecSimIndex_Free(hnsw_index);
+}
+
 TYPED_TEST(IndexAllocatorTest, test_hnsw_reclaim_memory) {
     size_t d = 128;
 
