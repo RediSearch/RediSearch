@@ -3288,11 +3288,15 @@ static int prepareCommand(MRCommand *cmd, const searchRequestCtx *req, RedisModu
     MRCommand_ReplaceArg(cmd, limitIndex + 2, buf, bufLen);
   } else if (!limitIndex && req->requestedResultsCount > req->limit) {
     // No LIMIT: shards would stop at the default page size, below K (see setKNNSpecialCase).
-    MRCommand_AppendLiteral(cmd, "LIMIT");
-    MRCommand_AppendLiteral(cmd, "0");
-    char buf[32];
-    int bufLen = snprintf(buf, sizeof(buf), "%lld", req->requestedResultsCount);
-    MRCommand_Append(cmd, buf, bufLen);
+    // Capped at MAXSEARCHRESULTS, above which the shards reject the LIMIT.
+    long long num = MIN(req->requestedResultsCount, (long long)RSGlobalConfig.maxSearchResults);
+    if (num > req->limit) {
+      MRCommand_AppendLiteral(cmd, "LIMIT");
+      MRCommand_AppendLiteral(cmd, "0");
+      char buf[32];
+      int bufLen = snprintf(buf, sizeof(buf), "%lld", num);
+      MRCommand_Append(cmd, buf, bufLen);
+    }
   }
 
   /* Replace our own FT command with _FT. command */

@@ -3064,6 +3064,36 @@ def test_knn_k_exceeds_max_results():
             'PARAMS', 2, 'BLOB', create_np_array_typed([0] * dim).tobytes(),
             'LIMIT', 0, 20)
 
+def test_knn_k_exceeds_max_results_no_limit():
+    env = Env(moduleArgs='DEFAULT_DIALECT 2')
+    conn = getConnectionByEnv(env)
+
+    dim = 2
+    vec_fieldname = 'VEC'
+    conn.execute_command(
+        'FT.CREATE', 'idx',
+        'SCHEMA', 'price', 'NUMERIC', vec_fieldname, 'VECTOR', 'FLAT', '6',
+            'TYPE', 'FLOAT32', 'DIM', dim, 'DISTANCE_METRIC', 'L2')
+    num_docs = 3
+    for i in range(num_docs):
+        conn.execute_command('HSET', f'doc{i}', 'price', i, vec_fieldname,
+                             create_np_array_typed([i] * dim).tobytes())
+    waitForIndex(env, 'idx')
+
+    # Without LIMIT, a K above MAXSEARCHRESULTS is not rejected, whether the maximum is below or
+    # above the default page size.
+    k = 30
+    for max_search_results in (3, 20):
+        verify_command_OK_on_all_shards(
+            env, config_cmd(), 'SET', 'MAXSEARCHRESULTS', max_search_results)
+        for sortby in ([], ['SORTBY', 'price', 'ASC']):
+            res = env.cmd(
+                'FT.SEARCH', 'idx', f'*=>[KNN {k} @{vec_fieldname} $BLOB]',
+                'PARAMS', 2, 'BLOB', create_np_array_typed([0] * dim).tobytes(),
+                'NOCONTENT', *sortby)
+            env.assertEqual(res, [num_docs] + [f'doc{i}' for i in range(num_docs)],
+                            message=f'MAXSEARCHRESULTS {max_search_results} {sortby}')
+
 def test_vector_index_ptr_valid(env):
     conn = getConnectionByEnv(env)
     # Scenerio1: Vecsim Index scheme with numeric (or non-vector type) and vector type with invalid parameter
