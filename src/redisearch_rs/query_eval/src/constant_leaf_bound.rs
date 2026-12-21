@@ -19,7 +19,9 @@ use crate::scorers::BuiltInScorer;
 /// A disk leaf that [`constant_leaf_bound`] can bound, by the results it yields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstantLeaf {
-    /// A tag value: `Virtual` results of frequency 0, which every text scorer scores 0.
+    /// A tag value read without `$as`: `Virtual` results of frequency 0, which every text
+    /// scorer scores 0. A `$as` clause's readers yield term results instead, which this
+    /// does not bound.
     Tag,
     /// A numeric range or geo radius: `Numeric` results of frequency 1 and weight 1, alone
     /// or under a union. A union of them carries weight 0, so the bound for a single one

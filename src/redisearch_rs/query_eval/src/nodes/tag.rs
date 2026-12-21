@@ -122,11 +122,17 @@ pub(crate) fn eval<'index>(
     // SAFETY: the tag index belongs to the field; the query's spec read lock keeps
     // it alive and excludes writers, so it is not restructured during evaluation.
     let index = unsafe { TagIndexRef::new(index, yield_request_idx) };
-    // SAFETY: `ctx.spec().diskSpec` is either null or a valid
-    // `RedisSearchDiskIndexSpec` that stays valid for `'index`
-    // (`QueryEvalContext` invariants 1/2).
-    let leaf_bound = unsafe { SearchDiskHandle::new(ctx.spec().diskSpec) }
-        .and_then(|disk| constant_bound_for(ctx, config, &disk, ConstantLeaf::Tag));
+    // A loading clause's disk readers yield term results of frequency 1, which the text
+    // scorers score above 0, so the `ConstantLeaf::Tag` bound does not cover them.
+    let leaf_bound = if yield_request_idx.is_some() {
+        None
+    } else {
+        // SAFETY: `ctx.spec().diskSpec` is either null or a valid
+        // `RedisSearchDiskIndexSpec` that stays valid for `'index`
+        // (`QueryEvalContext` invariants 1/2).
+        unsafe { SearchDiskHandle::new(ctx.spec().diskSpec) }
+            .and_then(|disk| constant_bound_for(ctx, config, &disk, ConstantLeaf::Tag))
+    };
     let index = index.with_leaf_bound(leaf_bound);
 
     let weight = node.opts().weight;
