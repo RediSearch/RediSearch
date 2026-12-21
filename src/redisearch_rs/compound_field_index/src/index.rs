@@ -56,7 +56,7 @@ pub struct IndexDelta {
 }
 
 /// The index of one NESTED field. See the [crate documentation](crate).
-pub struct NestedIndex {
+pub struct CompoundFieldIndex {
     routing: CompoundIndex<Terminal>,
     terminal_kind: TerminalKind,
     num_records: usize,
@@ -64,7 +64,7 @@ pub struct NestedIndex {
     last_doc_id: DocId,
 }
 
-impl NestedIndex {
+impl CompoundFieldIndex {
     /// An empty index with the given routing levels and terminal kind.
     pub fn new(levels: Vec<TagLevel>, terminal_kind: TerminalKind) -> Result<Self, SchemaError> {
         Ok(Self {
@@ -99,7 +99,7 @@ impl NestedIndex {
     /// Indexes every element of the document `doc_id`.
     ///
     /// Everything is checked first: `doc_id` must be greater than every doc id indexed before, as
-    /// for any posting list, and the elements must pass [`NestedIndex::check_document`]. Only then
+    /// for any posting list, and the elements must pass [`CompoundFieldIndex::check_document`]. Only then
     /// is anything written, so an error leaves the index unchanged.
     ///
     /// Several elements of one document may share a path; their values all land in the same

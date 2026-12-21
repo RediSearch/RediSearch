@@ -42,7 +42,7 @@ wildcard_cloudflare.workspace = true
 # resolve those symbols when building the test binary.
 byte_offsets_ffi = { path = "../c_entrypoint/byte_offsets_ffi" }
 cndict_loader_ffi = { path = "../c_entrypoint/cndict_loader_ffi" }
-nested_index_ffi = { path = "../c_entrypoint/nested_index_ffi" }
+compound_field_index_ffi = { path = "../c_entrypoint/compound_field_index_ffi" }
 fnv_ffi = { path = "../c_entrypoint/fnv_ffi" }
 index_gc_ffi = { path = "../c_entrypoint/index_gc_ffi" }
 geo_ffi = { path = "../c_entrypoint/geo_ffi" }

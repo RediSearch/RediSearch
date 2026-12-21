@@ -157,7 +157,7 @@ Ways to support a second numeric attribute later:
                                                 // source (a compiled path, or KEY), a type and
                                                 // CASESENSITIVE; listed order is routing order,
                                                 // the terminal last
-    struct NestedIndex *nestedIndex;   // Rust-owned, opaque to C
+    struct CompoundFieldIndex *compoundIndex;   // Rust-owned, opaque to C
   } nestedOpts;
   ```
   The definition lives behind a pointer so `FieldSpec` does not grow for other field types.
@@ -166,7 +166,7 @@ Ways to support a second numeric attribute later:
 - `src/spec.c`: `parseFieldSpec` gets an `AC_AdvanceIfMatch(ac, SPEC_NESTED_STR)` branch that
   reads the `<n>` sub-fields. Paths are compiled once with `japi->pathParse`. `NESTED` also
   ends the options of the field before it, as every other type keyword does.
-- The FFI crate `c_entrypoint/nested_index_ffi` builds the index from the number of
+- The FFI crate `c_entrypoint/compound_field_index_ffi` builds the index from the number of
   routing levels and the terminal kind, and takes a document's elements as `NestedRows`.
 - `FT.INFO` lists the field with `type: NESTED`, its `sub_fields` (`identifier`, `attribute`,
   `type`, `case_sensitive`) in routing order, and `terminals`, the number of distinct routing
@@ -278,7 +278,7 @@ fail.
    number``. There is no cap on elements per document or on distinct values per level, as for
    multi-value fields today.
 3. **Bulk add** (`IndexerBulkAdd`, new `case IXFLDPOS_NESTED`): under the spec write lock,
-   `NestedIndex_IndexDocument` repeats the check and, for each row, calls
+   `CompoundFieldIndex_IndexDocument` repeats the check and, for each row, calls
    `get_or_insert_with` on the routing values and inserts into the terminal. Its deltas feed
    `invertedSize`, `numRecords` and the block count, as a top-level field's do:
    - NUMERIC terminal: `NumericRangeTree::add(doc_id, value, is_multivalued = true, ...)`.
@@ -567,10 +567,10 @@ There is no feature gate, so PRs 3 to 5 land together, with no release branch cu
 1. **Design and routing layer**: this document and the `compound_index` crate: tag levels, path
    insert, and the constraint walk with its terminal bound and timeout check. Pure Rust, tested
    under `miri`, with property tests against brute-force filters.
-2. **Terminals**: the `nested_index` crate. `Terminal` is a `NumericRangeTree`, the tree
+2. **Terminals**: the `compound_field_index` crate. `Terminal` is a `NumericRangeTree`, the tree
    top-level NUMERIC fields use, or the Rust `TagIndex<InMemoryMode>`. Top-level TAG fields still
    use the C tag index, so reading tag terminals in the read side (4) is the first production use
-   of the Rust `TagIndex` reader and iterator. `NestedIndex` pairs the routing layer with its
+   of the Rust `TagIndex` reader and iterator. `CompoundFieldIndex` pairs the routing layer with its
    terminal kind, and `index_document` checks every element of a document (value type, NaN)
    before writing any of them. Rust tests linked against the C bundle. Opening iterators on
    terminals needs the search context and a revalidation design, so it moves to the read side
@@ -603,7 +603,7 @@ There is no feature gate, so PRs 3 to 5 land together, with no release branch cu
      indexes `spec->fields` reads a valid field, plus a `subField`, its position in the order
      listed, read only under `QN_NESTED`. `FT.EXPLAIN` prints `@items.color`. Query expansion
      and the SORTBY optimizer do not enter a group.
-   - Planning (`nested_index::query`). The inner expression becomes an `Expr` over
+   - Planning (`compound_field_index::query`). The inner expression becomes an `Expr` over
      per-level `Clause`s, the level being the sub-field's position; NOTs are pushed down (a
      negated range becomes the two ranges outside it) and ANDs distributed over ORs, bounded at
      16 alternatives. Clauses on one level are merged, value lists first, then prefixes, then
@@ -647,9 +647,9 @@ There is no feature gate, so PRs 3 to 5 land together, with no release branch cu
 | Follow-up | Owner |
 |---|---|
 | An insert under a tag level does three trie lookups (find, insert, find). Add an entry-style API to `TrieMap`, or route an element with one trie walk per level | After the stack, where ingest cost is measured |
-| Float compression is fixed when a `NestedIndex` is created, from `TerminalKind`. A top-level NUMERIC field reads the global setting when its tree is first created. Decide whether NESTED follows the field rule (read the setting per new terminal) or the index rule (fix it at `FT.CREATE`) | Write side (3) |
+| Float compression is fixed when a `CompoundFieldIndex` is created, from `TerminalKind`. A top-level NUMERIC field reads the global setting when its tree is first created. Decide whether NESTED follows the field rule (read the setting per new terminal) or the index rule (fix it at `FT.CREATE`) | Write side (3) |
 | Reading tag terminals is the first production use of the Rust `TagIndex` reader and iterator, `open_reader` and `TrieLookup`. Covered by the read side's tag-terminal flow tests; unit tests of a suspended tag terminal reader still to add | GC (5), with revalidation |
 | A suspended query holds iterators on terminals, and GC can free a whole terminal while it is suspended, a use-after-free. Until GC (5) nothing frees a terminal before its field. GC must make revalidation detect it, for example with a revision counter on the compound index that GC bumps when it drops a terminal, checked before an iterator touches its terminal | GC (5) |
 | Whether to support a second numeric attribute (§2, "Numeric attributes: only the terminal"): an adaptive numeric routing level or a filter attribute | Driven by workloads with two numeric attributes |
 | Only postings are reported (in `inverted_sz_mb`); the routing layer's tries and the terminals' own overhead are not in `FT.INFO` or the index memory total yet | After the stack, with memory reporting |
-| `NestedIndex::num_records` must be decremented when GC removes postings | GC (5) |
+| `CompoundFieldIndex::num_records` must be decremented when GC removes postings | GC (5) |

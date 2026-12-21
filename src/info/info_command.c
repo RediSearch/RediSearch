@@ -6,7 +6,7 @@
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
 */
-#include "nested_index_ffi.h"
+#include "compound_field_index_ffi.h"
 #include <math.h>
 #include <limits.h>
 #include <stdbool.h>
@@ -250,8 +250,8 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
         REPLY_MAP_END;
       }
       REPLY_ARRAY_END;
-      REPLY_KVINT("terminals", fs->nestedOpts.nestedIndex
-                                   ? NestedIndex_NumTerminals(fs->nestedOpts.nestedIndex)
+      REPLY_KVINT("terminals", fs->nestedOpts.compoundIndex
+                                   ? CompoundFieldIndex_NumTerminals(fs->nestedOpts.compoundIndex)
                                    : 0);
     }
 

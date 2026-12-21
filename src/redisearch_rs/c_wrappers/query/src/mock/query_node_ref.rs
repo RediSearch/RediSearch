@@ -456,7 +456,7 @@ impl MockQueryNode {
 
     /// Set the nested-node union variant's `fieldIndex`, mirroring `NewNestedNode`
     /// (`query.c`).
-    pub fn set_nested_index(&mut self, field_index: rqe_core::FieldIndex) {
+    pub fn set_compound_field_index(&mut self, field_index: rqe_core::FieldIndex) {
         self.debug_assert_type(QueryNodeType::Nested);
         // SAFETY: `self.node` is valid and exclusively owned; the node type is
         // Nested, per the assertion above, so the `nested` variant is active.
