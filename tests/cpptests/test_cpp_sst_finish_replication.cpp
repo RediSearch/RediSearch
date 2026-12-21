@@ -13,11 +13,13 @@
 extern "C" {
 #include "indexes.h"
 #include "disk_spec.h"
+#include "notifications.h"
 #include "search_disk.h"
 #include "search_disk_api.h"
 extern RedisSearchDiskAPI *disk;
 extern RedisSearchDisk *disk_db;
 extern bool isFlex;
+extern size_t in_event;
 }
 
 #include <cstdio>
@@ -172,5 +174,81 @@ TEST_P(SSTFinishReplicationTest, CreatesGcBeforeResumingCleanup) {
 
 INSTANTIATE_TEST_SUITE_P(IndexCounts, SSTFinishReplicationTest,
                          ::testing::Values(1, 4, 5, 8, 9, 10, 16, 17, 33));
+
+// Drives the loading event handler through the sequences Flex sends for an SST load.
+class SSTLoadEventsTest : public SSTFinishReplicationTestBase {
+ protected:
+  Restore<decltype(RedisModule_GetContextFlags)> ctxFlags{RedisModule_GetContextFlags};
+  static inline int flags = 0;
+  size_t eventsBefore = in_event;
+
+  void SetUp() override {
+    SSTFinishReplicationTestBase::SetUp();
+    api.basic.freeRdbState = [](RedisSearchDiskRdbState *) {};
+    disk = &api;
+    disk_db = reinterpret_cast<RedisSearchDisk *>(&api);
+    isFlex = true;
+    flags = REDISMODULE_CTX_FLAGS_SST_RDB;
+    RedisModule_GetContextFlags = [](RedisModuleCtx *) { return flags; };
+  }
+
+  void fire(uint64_t subevent) {
+    RDB_LoadingEvent(RSDummyContext, RedisModuleEvent{}, subevent, nullptr);
+  }
+
+  // Parsing with isFlex on validates a disk memory configuration the unit setup lacks.
+  IndexSpec *stageSpec(const std::string &name) {
+    isFlex = false;
+    IndexSpec *sp = SSTFinishReplicationTestBase::stageSpec(name);
+    isFlex = true;
+    return sp;
+  }
+};
+
+// The AOF tail replays between BASE_READY and LOADING_ENDED, so the indexes must
+// be open by then, and LOADING_ENDED must not open them again.
+TEST_F(SSTLoadEventsTest, BaseReadyOpensTheIndexesBeforeTheTailAndEndedKeepsThem) {
+  fire(REDISMODULE_SUBEVENT_LOADING_AOF_START);
+  IndexSpec *sp = stageSpec("sst_load_base_ready");
+
+  fire(REDISMODULE_SUBEVENT_LOADING_SST_RDB_BASE_READY);
+  EXPECT_EQ(opens[sp], 1);
+  EXPECT_EQ(sp->diskSpec, reinterpret_cast<RedisSearchDiskIndexSpec *>(sp));
+
+  flags = 0;
+  fire(REDISMODULE_SUBEVENT_LOADING_ENDED);
+  EXPECT_EQ(opens[sp], 1);
+  EXPECT_EQ(in_event, eventsBefore);
+}
+
+// A hot restart restores no backup, so Flex sends no BASE_READY; core may also
+// clear the SST flag before LOADING_ENDED.
+TEST_F(SSTLoadEventsTest, HotRestartOpensTheIndexesAtLoadingEnded) {
+  fire(REDISMODULE_SUBEVENT_LOADING_RDB_START);
+  IndexSpec *sp = stageSpec("sst_load_hot_restart");
+
+  flags = 0;
+  fire(REDISMODULE_SUBEVENT_LOADING_ENDED);
+  EXPECT_EQ(opens[sp], 1);
+  EXPECT_EQ(in_event, eventsBefore);
+}
+
+TEST_F(SSTLoadEventsTest, FailedLoadDropsItsSpecsAndTheRetryOpensOnlyItsOwn) {
+  fire(REDISMODULE_SUBEVENT_LOADING_REPL_START);
+  stageSpec("sst_load_failed");
+  fire(REDISMODULE_SUBEVENT_LOADING_FAILED);
+  EXPECT_EQ(dictSize(specDict_g), 0);
+  EXPECT_TRUE(opens.empty());
+  // The abort released the staged spec.
+  refs.clear();
+
+  fire(REDISMODULE_SUBEVENT_LOADING_REPL_START);
+  IndexSpec *sp = stageSpec("sst_load_retry");
+  fire(REDISMODULE_SUBEVENT_LOADING_SST_RDB_BASE_READY);
+  fire(REDISMODULE_SUBEVENT_LOADING_ENDED);
+  EXPECT_EQ(opens.size(), 1);
+  EXPECT_EQ(opens[sp], 1);
+  EXPECT_EQ(in_event, eventsBefore);
+}
 
 }  // namespace
