@@ -642,11 +642,12 @@ void ShutdownEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subevent,
 #define REDIS_LOGLEVEL "loglevel"
 
 bool getHideUserDataFromLogs() {
-  return getRedisConfigBool(RSDummyContext, HIDE_USER_DATA_FROM_LOGS, false);
+  return getRedisConfigBool(RSDummyContext, HIDE_USER_DATA_FROM_LOGS, true);
 }
 
 void onUpdatedHideUserDataFromLogs(RedisModuleCtx *ctx) {
-  RSGlobalConfig.hideUserDataFromLog = getHideUserDataFromLogs();
+  __atomic_store_n(&RSGlobalConfig.hideUserDataFromLog, getHideUserDataFromLogs(),
+                   __ATOMIC_RELAXED);
   DiskEvents_OnHideUserDataFromLogsChanged();
   if (RSGlobalConfig.hideUserDataFromLog) {
     RedisModule_Log(ctx, "notice", "Hide user data from search logs is now enabled, "
@@ -791,6 +792,9 @@ void Initialize_ServerEventNotifications(RedisModuleCtx *ctx) {
 
   RedisModule_Log(ctx, "notice", "Subscribe to config changes");
   RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Config, ConfigChangedCallback);
+  // Config events fire only on CONFIG SET, so read the startup value now.
+  __atomic_store_n(&RSGlobalConfig.hideUserDataFromLog, getHideUserDataFromLogs(),
+                   __ATOMIC_RELAXED);
 
   RedisModule_Log(ctx, "notice", "Subscribe to cluster slot migration events");
   RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_ClusterSlotMigration, ClusterSlotMigrationEvent);
@@ -875,6 +879,10 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     break;
   case REDISMODULE_SUBEVENT_LOADING_RDB_ENDED:
     RedisModule_Log(RSDummyContext, "notice", "LOAD rdb-stream end");
+    break;
+  case REDISMODULE_SUBEVENT_LOADING_SST_RDB_BASE_READY:
+    DiskEvents_SstRdbBaseReady(ctx);
+    RedisModule_Log(RSDummyContext, "notice", "LOAD sst-base-ready disk=reuse-from-SST");
     break;
   case REDISMODULE_SUBEVENT_LOADING_ENDED: {
     bool finishSst = false;

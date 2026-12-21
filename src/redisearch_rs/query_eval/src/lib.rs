@@ -38,6 +38,7 @@ pub use query_types::{expanders, scorers};
 use scorers::{BuiltInScorer, RequestedScorer};
 
 mod config;
+pub mod constant_leaf_bound;
 mod disk;
 mod expansion;
 mod index_load;
@@ -421,6 +422,15 @@ fn expansion_needs_offsets(
     offsets == OffsetRequirement::Required
         || slop_forces_offsets(opts.max_slop, opts.in_order)
         || effective_scorer(ctx, config).is_none_or(BuiltInScorer::needs_offsets)
+}
+
+/// How the query's composites combine their children's bounds: as the scorer ranking it,
+/// [`effective_scorer`], combines their scores.
+pub(crate) fn bound_composition(
+    ctx: &QueryEvalContext,
+    config: Config,
+) -> rqe_iterators::score_bound::BoundComposition {
+    rqe_iterators::score_bound::BoundComposition::for_scorer(effective_scorer(ctx, config))
 }
 
 /// The built-in scorer ranking the query's results, or [`None`] for a custom

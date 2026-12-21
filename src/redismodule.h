@@ -778,7 +778,8 @@ static const RedisModuleEvent
 #define REDISMODULE_SUBEVENT_LOADING_SST_START 5
 #define REDISMODULE_SUBEVENT_LOADING_RDB_ENDED 6
 #define REDISMODULE_SUBEVENT_LOADING_SST_ENDED 7
-#define _REDISMODULE_SUBEVENT_LOADING_NEXT 8
+#define REDISMODULE_SUBEVENT_LOADING_SST_RDB_BASE_READY 8
+#define _REDISMODULE_SUBEVENT_LOADING_NEXT 9
 
 #define REDISMODULE_SUBEVENT_CLIENT_CHANGE_CONNECTED 0
 #define REDISMODULE_SUBEVENT_CLIENT_CHANGE_DISCONNECTED 1
@@ -1820,6 +1821,7 @@ REDISMODULE_API ssize_t (*RedisModule_SetOpenFilesReservation)(RedisModuleCtx *c
 REDISMODULE_API ssize_t (*RedisModule_BigWriteBufferBudgetInit)(RedisModuleCtx *ctx, int percentage) REDISMODULE_ATTR;
 REDISMODULE_API void (*RedisModule_BigWriteBufferBudgetRelease)(RedisModuleCtx *ctx) REDISMODULE_ATTR;
 REDISMODULE_API char* (*RedisModule_BigGetDbPath)(RedisModuleCtx *ctx, const char *index_name) REDISMODULE_ATTR;
+REDISMODULE_API int (*RedisModule_BigRmDbPath)(RedisModuleCtx *ctx, const char *index_name) REDISMODULE_ATTR;
 REDISMODULE_API int (*RedisModule_BigRegisterDb)(RedisModuleCtx *ctx, void *db_handle, void **cf_handles, size_t num_cf_handles) REDISMODULE_ATTR;
 REDISMODULE_API int (*RedisModule_BigRegisterDbAddCf)(RedisModuleCtx *ctx, void *db_handle, void *cf_handle) REDISMODULE_ATTR;
 REDISMODULE_API int (*RedisModule_BigUnregisterDb)(RedisModuleCtx *ctx, void *db_handle) REDISMODULE_ATTR;
@@ -2281,6 +2283,7 @@ static int RedisModule_Init(RedisModuleCtx *ctx, const char *name, int ver, int 
     REDISMODULE_GET_API(BigWriteBufferBudgetInit);
     REDISMODULE_GET_API(BigWriteBufferBudgetRelease);
     REDISMODULE_GET_API(BigGetDbPath);
+    REDISMODULE_GET_API(BigRmDbPath);
     REDISMODULE_GET_API(BigRegisterDb);
     REDISMODULE_GET_API(BigRegisterDbAddCf);
     REDISMODULE_GET_API(BigUnregisterDb);

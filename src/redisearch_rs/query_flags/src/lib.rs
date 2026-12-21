@@ -91,7 +91,7 @@ pub enum QEFlag {
     /// The query should use a depleter in the pipeline (for
     /// FT.AGGREGATE).
     HasDepleter = 0x10000000,
-    /// The query has an explicit WITHCOUNT (for FT.AGGREGATE).
+    /// The query has an explicit WITHCOUNT (FT.SEARCH or FT.AGGREGATE).
     HasWithcount = 0x20000000,
     /// The query has an explicit GROUPBY (for FT.AGGREGATE).
     HasGroupby = 0x40000000,

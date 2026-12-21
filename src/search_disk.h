@@ -137,6 +137,20 @@ void SearchDisk_MarkIndexForDeletion(RedisSearchDiskIndexSpec *index);
 void SearchDisk_CloseIndexOnMainThread(RedisModuleCtx *ctx, IndexSpec *spec);
 
 /**
+ * @brief Close one spec's disk side on the main thread, and optionally mark it for deletion,
+ * before the spec is removed from the globals.
+ *
+ * The main-thread teardown must precede the close that IndexSpec_FreeUnlinkedData performs,
+ * which can run on a background thread when the last StrongRef drops. Idempotent, and a no-op
+ * for a spec with no disk side, so callers need no Flex check.
+ *
+ * @param ctx Redis module context
+ * @param spec IndexSpec to close (may have no diskSpec)
+ * @param markForDeletion If true, also mark the disk index for deletion after closing
+ */
+void SearchDisk_CloseSpec(RedisModuleCtx *ctx, IndexSpec *spec, bool markForDeletion);
+
+/**
  * @brief Close an index, **Important** must be called once and only once for every index
  *
  * Safe to call from any thread, including after the disk context was closed at shutdown: the last
@@ -266,6 +280,13 @@ bool SearchDisk_IndexTerm(RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchH
                           const char *term, size_t termLen, t_docId docId, t_fieldMask fieldMask,
                           uint32_t freq, SearchDiskDocStats docStats, const uint8_t *offsets,
                           size_t offsetsLen);
+
+/**
+ * @brief The index's maximum document score; see `IndexDiskAPI.maxDocScore`.
+ *
+ * @param index Pointer to the index
+ */
+double SearchDisk_GetMaxDocScore(RedisSearchDiskIndexSpec *index);
 
 /**
  * @brief Index multiple tag values for a document
@@ -721,6 +742,16 @@ bool SearchDisk_IsVectorWriteThrottling(void);
 // Vector API wrappers
 
 /**
+ * @brief Report whether the disk engine can create vector fields with this quantization.
+ *
+ * True when no engine is loaded, since validation-only mode creates no disk index.
+ *
+ * @param quantType Requested HNSW quantization
+ * @return true if a new disk vector field may use quantType
+ */
+bool SearchDisk_SupportsVectorQuantization(VecSimQuantType quantType);
+
+/**
  * @brief Create a disk-based vector index
  *
  * Creates an HNSW index that stores vectors on disk. The returned handle
@@ -1021,7 +1052,7 @@ void SearchDisk_CloseConsistencyWindow(IndexSpec *sp, bool reopenNumericGate);
 void SearchDisk_UpdateMemoryLimit(size_t memoryLimitBytes);
 
 /**
- * @brief Update the Search disk resource limits to the current search-disk-cache-limit-percentage.
+ * @brief Update the Search disk resource limits to the current search-disk-buffer-cache-percentage.
  *
  * Call only when SearchDisk_IsInitialized().
  *
@@ -1029,7 +1060,7 @@ void SearchDisk_UpdateMemoryLimit(size_t memoryLimitBytes);
  * @return false if the registered disk indexes do not fit the new maximum memory, or if the disk
  *         backend rejected the value. The limits are then unchanged.
  */
-bool SearchDisk_UpdateCacheLimitPercentage(const char **reason);
+bool SearchDisk_UpdateBufferCachePercentage(const char **reason);
 
 // VecSimDisk's global consistency lock. Declared here to avoid pulling in the full
 // vecsim header (which depends on C++ types); resolved at link time.

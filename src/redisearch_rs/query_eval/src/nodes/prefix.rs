@@ -157,6 +157,7 @@ pub(crate) fn eval<'index>(
             QueryNodeType::Prefix,
             q_str,
             weight,
+            crate::bound_composition(ctx, config),
         )
     };
     Some(Evaluated::RustCompound(iter))
