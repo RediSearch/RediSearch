@@ -2197,8 +2197,12 @@ static YYACTIONTYPE yy_reduce(
   yylhsminor.yy147 = NULL;
   const char *error = NULL;
   const CompoundDef *def = NULL;
+  _Static_assert(COMPOUND_MAX_SUBFIELDS - 1 == 3, "the error below names the routing level limit");
   if (ctx->inCompoundGroup) {
     error = "The bracket shorthand cannot be used inside a COMPOUND group";
+  } else if (QueryNode_NumChildren(yymsp[-2].minor.yy147) > COMPOUND_MAX_SUBFIELDS - 1) {
+    // Checked with or without a spec: a coordinator-side parse has none.
+    error = "The bracket shorthand takes at most 3 values, one per routing level";
   } else if (ctx->sctx->spec) {
     if (!FIELD_IS(yymsp[-3].minor.yy127.fs, INDEXFLD_T_COMPOUND)) {
       error = "The bracket shorthand needs a COMPOUND field";
@@ -2218,7 +2222,8 @@ static YYACTIONTYPE yy_reduce(
   } else {
     // Without a spec (a coordinator-side parse) the nodes stay unresolved, as other clauses' do.
     const FieldSpec *fs = ctx->sctx->spec ? yymsp[-3].minor.yy127.fs : NULL;
-    uint8_t numLevels = QueryNode_NumChildren(yymsp[-2].minor.yy147);
+    // At most COMPOUND_MAX_SUBFIELDS - 1, checked above, so every count fits a sub-field index.
+    uint8_t numLevels = (uint8_t)QueryNode_NumChildren(yymsp[-2].minor.yy147);
     QueryNode *inner = NewPhraseNode(0);
     for (uint8_t i = 0; i < numLevels; i++) {
       QueryNode *tag = NewTagNode(fs);
