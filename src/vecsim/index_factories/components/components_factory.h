@@ -47,7 +47,7 @@ template <typename DataType, typename DistType = float>
 }
 
 template <typename DataType, VecSimMetric Metric, bool WithMean, typename StorageType>
-    requires QuantPreprocessorInput<DataType, StorageType, WithMean>
+    requires QuantPreprocessorInput<DataType, StorageType>
 IndexComponents<DataType, typename StorageType::metadata_type>
 CreateQuantizedIndexComponents(const std::shared_ptr<VecSimAllocator> &allocator, size_t dim,
                                const typename StorageType::metadata_type *mean_ptr) {
@@ -76,7 +76,8 @@ CreateQuantizedIndexComponents(const std::shared_ptr<VecSimAllocator> &allocator
 
         pp = new (allocator) Preprocessor(allocator, dim, mean_vec);
         calc = new (allocator) DistanceCalculatorWithNorm<DataType, DistType, Metric, StorageType>(
-            allocator, asym_func, sym_func, MeanSumSquares(std::span<const MeanType>(mean_ptr, dim)));
+            allocator, asym_func, sym_func,
+            MeanSumSquares(std::span<const MeanType>(mean_ptr, dim)));
     } else {
         pp = new (allocator) Preprocessor(allocator, dim);
         calc = new (allocator) DistanceCalculatorCommon<DistType>(allocator, sym_func, asym_func);
@@ -92,15 +93,12 @@ CreateQuantizedIndexComponents(const std::shared_ptr<VecSimAllocator> &allocator
 
 // Run-time overload: selects WithMean from whether mean_ptr is set.
 template <typename DataType, VecSimMetric Metric, typename StorageType>
-    requires QuantPreprocessorInput<DataType, StorageType, false>
+    requires QuantPreprocessorInput<DataType, StorageType>
 auto CreateQuantizedIndexComponents(const std::shared_ptr<VecSimAllocator> &allocator, size_t dim,
                                     const typename StorageType::metadata_type *mean_ptr) {
-    constexpr bool supports_training = QuantPreprocessorInput<DataType, StorageType, true>;
-    if constexpr (supports_training) {
-        if (mean_ptr) {
-            return CreateQuantizedIndexComponents<DataType, Metric, true, StorageType>(
-                allocator, dim, mean_ptr);
-        }
+    if (mean_ptr) {
+        return CreateQuantizedIndexComponents<DataType, Metric, true, StorageType>(allocator, dim,
+                                                                                   mean_ptr);
     }
     return CreateQuantizedIndexComponents<DataType, Metric, false, StorageType>(allocator, dim,
                                                                                 mean_ptr);

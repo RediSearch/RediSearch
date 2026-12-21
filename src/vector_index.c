@@ -516,7 +516,6 @@ static int VecSimIndex_validate_Rdb_parameters(RedisModuleIO *rdb, VecSimParams 
   return rv;
 }
 
-// Disk HNSW also quantizes FLOAT64 with SQ8.
 static bool isSupportedHnswSq8DataType(VecSimType type) {
   return type == VecSimType_FLOAT32 || type == VecSimType_FLOAT16 ||
          (type == VecSimType_FLOAT64 && SearchDisk_IsEnabledForValidation());

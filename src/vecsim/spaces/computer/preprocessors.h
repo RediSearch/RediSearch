@@ -281,16 +281,15 @@ template <typename DataType, typename StorageType>
 concept QuantInputFP64 =
     std::same_as<DataType, double> && std::same_as<StorageType, vecsim_types::sq8_fp64>;
 
-// WithNorm stays in the signature so callers can name the centred and uncentred forms alike;
-// every input type supports both.
-template <typename DataType, typename StorageType, bool WithNorm>
-concept QuantPreprocessorInput = QuantInputFP16<DataType, StorageType> ||
-                                 QuantInputFP32<DataType, StorageType> ||
-                                 QuantInputFP64<DataType, StorageType>;
+// Every input type supports both the centred and the uncentred form.
+template <typename DataType, typename StorageType>
+concept QuantPreprocessorInput =
+    QuantInputFP16<DataType, StorageType> || QuantInputFP32<DataType, StorageType> ||
+    QuantInputFP64<DataType, StorageType>;
 
 template <typename DataType, VecSimMetric Metric, bool WithNorm = false,
           typename StorageType = vecsim_types::sq8>
-    requires QuantPreprocessorInput<DataType, StorageType, WithNorm>
+    requires QuantPreprocessorInput<DataType, StorageType>
 class QuantPreprocessor : public PreprocessorInterface {
     using MetadataType = typename StorageType::metadata_type;
 
@@ -467,6 +466,7 @@ public:
           query_bytes_count(dim * sizeof(QueryType) +
                             StorageType::template query_metadata_count<Metric, WithNorm>() *
                                 sizeof(MetadataType)) {
+        assert(dim > 0);
         assert(this->mean.size() == dim && "mean vector size must equal dim");
     }
 
@@ -540,14 +540,14 @@ public:
      * - For SQ8 L2: y_sum = Σy_i, y_sum_squares = Σy_i²
      * - For SQ4 L2: two zero-initialized reserved FP32 slots; no query reductions are needed.
      *
-     * Query blob layout:
+     * FP32/FP16 query blob layout:
      * - For IP/Cosine: | query_values[dim] | y_sum |
      * - For L2:        | query_values[dim] | y_sum | y_sum_squares |
      *   SQ4 L2 reserves and zero-initializes both trailing slots instead of computing sums.
+     * Centred IP then appends y_mean_ip, in every storage type.
      *
-     * Query blob size:
-     * - For IP/Cosine: dim * sizeof(QueryType) + 1 * sizeof(float)
-     * - For L2:        dim * sizeof(QueryType) + 2 * sizeof(float)
+     * The blob is dim QueryType values followed by StorageType::query_metadata_count slots of
+     * StorageType::metadata_type.
      */
     void preprocessQuery(const void *original_blob, void *&blob, size_t &query_blob_size,
                          unsigned char alignment) const override;
@@ -572,7 +572,7 @@ private:
 };
 
 template <typename DataType, VecSimMetric Metric, bool WithNorm, typename StorageType>
-    requires QuantPreprocessorInput<DataType, StorageType, WithNorm>
+    requires QuantPreprocessorInput<DataType, StorageType>
 auto QuantPreprocessor<DataType, Metric, WithNorm, StorageType>::convert_input(DataType value)
     -> MetadataType {
     if constexpr (std::is_same_v<DataType, double>) {
@@ -583,7 +583,7 @@ auto QuantPreprocessor<DataType, Metric, WithNorm, StorageType>::convert_input(D
 }
 
 template <typename DataType, VecSimMetric Metric, bool WithNorm, typename StorageType>
-    requires QuantPreprocessorInput<DataType, StorageType, WithNorm>
+    requires QuantPreprocessorInput<DataType, StorageType>
 auto QuantPreprocessor<DataType, Metric, WithNorm, StorageType>::transformed_value(
     const DataType *input, size_t i) const -> MetadataType {
     MetadataType value = convert_input(input[i]);
@@ -594,7 +594,7 @@ auto QuantPreprocessor<DataType, Metric, WithNorm, StorageType>::transformed_val
 }
 
 template <typename DataType, VecSimMetric Metric, bool WithNorm, typename StorageType>
-    requires QuantPreprocessorInput<DataType, StorageType, WithNorm>
+    requires QuantPreprocessorInput<DataType, StorageType>
 auto QuantPreprocessor<DataType, Metric, WithNorm, StorageType>::find_min_max(
     const DataType *input, MetadataType &x_mean_ip) const -> std::pair<MetadataType, MetadataType> {
     if constexpr (!WithNorm) {
@@ -623,7 +623,7 @@ auto QuantPreprocessor<DataType, Metric, WithNorm, StorageType>::find_min_max(
 }
 
 template <typename DataType, VecSimMetric Metric, bool WithNorm, typename StorageType>
-    requires QuantPreprocessorInput<DataType, StorageType, WithNorm>
+    requires QuantPreprocessorInput<DataType, StorageType>
 auto QuantPreprocessor<DataType, Metric, WithNorm, StorageType>::to_byte(MetadataType scaled)
     -> OUTPUT_TYPE {
     // Clamp before casting: out-of-range and NaN floating-point conversions are undefined.
@@ -639,7 +639,7 @@ auto QuantPreprocessor<DataType, Metric, WithNorm, StorageType>::to_byte(Metadat
 }
 
 template <typename DataType, VecSimMetric Metric, bool WithNorm, typename StorageType>
-    requires QuantPreprocessorInput<DataType, StorageType, WithNorm>
+    requires QuantPreprocessorInput<DataType, StorageType>
 void QuantPreprocessor<DataType, Metric, WithNorm, StorageType>::quantize(
     const DataType *input, OUTPUT_TYPE *quantized) const {
     assert(input && quantized);
@@ -654,7 +654,7 @@ void QuantPreprocessor<DataType, Metric, WithNorm, StorageType>::quantize(
 }
 
 template <typename DataType, VecSimMetric Metric, bool WithNorm, typename StorageType>
-    requires QuantPreprocessorInput<DataType, StorageType, WithNorm>
+    requires QuantPreprocessorInput<DataType, StorageType>
 void QuantPreprocessor<DataType, Metric, WithNorm, StorageType>::quantize_four(
     const DataType *input, OUTPUT_TYPE *quantized, size_t i, MetadataType minimum,
     MetadataType prepared, std::array<uint32_t, 4> &sums, std::array<uint64_t, 4> &squares) const {
@@ -685,7 +685,7 @@ void QuantPreprocessor<DataType, Metric, WithNorm, StorageType>::quantize_four(
 }
 
 template <typename DataType, VecSimMetric Metric, bool WithNorm, typename StorageType>
-    requires QuantPreprocessorInput<DataType, StorageType, WithNorm>
+    requires QuantPreprocessorInput<DataType, StorageType>
 auto QuantPreprocessor<DataType, Metric, WithNorm, StorageType>::quantize_codes(
     const DataType *input, OUTPUT_TYPE *quantized, MetadataType minimum,
     MetadataType prepared) const -> CodeSums {
@@ -720,7 +720,7 @@ auto QuantPreprocessor<DataType, Metric, WithNorm, StorageType>::quantize_codes(
 }
 
 template <typename DataType, VecSimMetric Metric, bool WithNorm, typename StorageType>
-    requires QuantPreprocessorInput<DataType, StorageType, WithNorm>
+    requires QuantPreprocessorInput<DataType, StorageType>
 void QuantPreprocessor<DataType, Metric, WithNorm, StorageType>::assign_storage_metadata(
     OUTPUT_TYPE *quantized, MetadataType minimum, MetadataType delta, CodeSums sums,
     MetadataType x_mean_ip) const {
@@ -752,7 +752,7 @@ void QuantPreprocessor<DataType, Metric, WithNorm, StorageType>::assign_storage_
 }
 
 template <typename DataType, VecSimMetric Metric, bool WithNorm, typename StorageType>
-    requires QuantPreprocessorInput<DataType, StorageType, WithNorm>
+    requires QuantPreprocessorInput<DataType, StorageType>
 void QuantPreprocessor<DataType, Metric, WithNorm, StorageType>::preprocessQuery(
     const void *original_blob, void *&blob, size_t &query_blob_size,
     unsigned char alignment) const {
@@ -787,7 +787,7 @@ void QuantPreprocessor<DataType, Metric, WithNorm, StorageType>::preprocessQuery
 }
 
 template <typename DataType, VecSimMetric Metric, bool WithNorm, typename StorageType>
-    requires QuantPreprocessorInput<DataType, StorageType, WithNorm>
+    requires QuantPreprocessorInput<DataType, StorageType>
 QuantPreprocessor<DataType, Metric, WithNorm, StorageType>::QuantPreprocessor(
     std::shared_ptr<VecSimAllocator> alloc, size_t dim)
     requires(!WithNorm)
