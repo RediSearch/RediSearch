@@ -8,7 +8,9 @@
  */
 #pragma once
 #include <array>
+#include <cassert>
 #include <cstdint>
+#include "vecsim/spaces/spaces.h"
 #include "vecsim/spaces/sq8_fp64_operands.h"
 
 // Stored-to-stored FP64 SQ8 distances from exact integer sums over the codes, in one pass.
@@ -24,6 +26,12 @@
 // the final combination rounds. Its error is relative to the combined terms rather than to the
 // result, which is far below the SQ8 reconstruction error.
 namespace spaces {
+
+// The smallest dim of each tier whose tail reloads its last full block, which needs one block.
+// The dispatchers gate the tiers on these.
+constexpr size_t SQ8FP64_INT_MIN_DIM_AVX2 = 32;
+constexpr size_t SQ8FP64_INT_MIN_DIM_NEON = 16;
+constexpr size_t SQ8FP64_INT_MIN_DIM_NEON_DOTPROD = 32;
 
 struct SQ8FP64CodeSums {
     int64_t a = 0;
@@ -81,6 +89,7 @@ struct SQ8FP64TailMask {
 template <typename Ops, SQ8FP64Kernel Kernel, unsigned char residual> // 0..block-1
 double SQ8FP64_IntegerDistance(const void *left, const void *right, size_t dim) {
     static_assert(residual < Ops::block);
+    assert(dim >= Ops::min_dim && dim <= UINT8_MAX_EXACT_SIMD_DIM);
     const SQ8FP64Operands op = SQ8FP64_GetOperands<Kernel>(left, right, dim);
     typename Ops::Acc acc;
     const size_t body = dim - residual;

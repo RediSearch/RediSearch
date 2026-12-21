@@ -51,7 +51,7 @@ dist_func_t<double> Choose_SQ8FP64_FP64_IP_implementation_NEON(size_t dim);
 dist_func_t<double> Choose_SQ8FP64_FP64_L2_implementation_NEON(size_t dim);
 
 // FP64 SQ8 storage against FP64 SQ8 storage, from exact integer code sums. Valid for dims
-// from 16 up to UINT8_MAX_EXACT_SIMD_DIM.
+// from SQ8FP64_INT_MIN_DIM_NEON up to UINT8_MAX_EXACT_SIMD_DIM.
 dist_func_t<double> Choose_SQ8FP64_INT_IP_implementation_NEON(size_t dim);
 dist_func_t<double> Choose_SQ8FP64_INT_L2_implementation_NEON(size_t dim);
 

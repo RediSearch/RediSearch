@@ -15,7 +15,8 @@ namespace spaces {
 
 struct SQ8FP64IntOps_NEON {
     static constexpr size_t block = 16;
-    static constexpr size_t min_dim = block;
+    static constexpr size_t min_dim = SQ8FP64_INT_MIN_DIM_NEON;
+    static_assert(min_dim >= block, "the tail reloads the last full block");
 
     struct Acc {
         // The low and high byte halves feed separate dot accumulators.

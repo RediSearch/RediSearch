@@ -9,6 +9,7 @@
 #include "vecsim/spaces/space_includes.h"
 #include "vecsim/spaces/L2_space.h"
 #include "vecsim/spaces/sq8_fp64.h"
+#include "vecsim/spaces/sq8_fp64_integer.h"
 #include "vecsim/spaces/L2/L2.h"
 #include "vecsim/types/bfloat16.h"
 #include "vecsim/types/float16.h"
@@ -424,14 +425,15 @@ dist_func_t<double> L2_SQ8FP64_GetDistFunc(size_t dim, unsigned char *alignment,
     }
 #endif
 #ifdef OPT_NEON_DOTPROD
-    if (dim >= 32 && exact_integer && features.asimddp) {
+    if (dim >= SQ8FP64_INT_MIN_DIM_NEON_DOTPROD && exact_integer && features.asimddp) {
         return Choose_SQ8FP64_INT_L2_implementation_NEON_DOTPROD(dim);
     }
 #endif
 #ifdef OPT_NEON
     if (features.asimd) {
-        return dim >= 16 && exact_integer ? Choose_SQ8FP64_INT_L2_implementation_NEON(dim)
-                                          : Choose_SQ8FP64_L2_implementation_NEON(dim);
+        return dim >= SQ8FP64_INT_MIN_DIM_NEON && exact_integer
+                   ? Choose_SQ8FP64_INT_L2_implementation_NEON(dim)
+                   : Choose_SQ8FP64_L2_implementation_NEON(dim);
     }
 #endif
 #endif
@@ -444,7 +446,7 @@ dist_func_t<double> L2_SQ8FP64_GetDistFunc(size_t dim, unsigned char *alignment,
     }
 #endif
 #ifdef OPT_AVX2
-    if (dim >= 32 && exact_integer && features.avx2) {
+    if (dim >= SQ8FP64_INT_MIN_DIM_AVX2 && exact_integer && features.avx2) {
         return Choose_SQ8FP64_INT_L2_implementation_AVX2(dim);
     }
 #endif

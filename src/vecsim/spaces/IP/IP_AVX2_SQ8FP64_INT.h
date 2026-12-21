@@ -15,7 +15,8 @@ namespace spaces {
 
 struct SQ8FP64IntOps_AVX2 {
     static constexpr size_t block = 32;
-    static constexpr size_t min_dim = block;
+    static constexpr size_t min_dim = SQ8FP64_INT_MIN_DIM_AVX2;
+    static_assert(min_dim >= block, "the tail reloads the last full block");
 
     struct Acc {
         // The low and high byte halves feed separate dot accumulators.

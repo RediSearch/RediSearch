@@ -15,7 +15,8 @@ namespace spaces {
 
 struct SQ8FP64IntOps_NEON_DOTPROD {
     static constexpr size_t block = 32;
-    static constexpr size_t min_dim = block;
+    static constexpr size_t min_dim = SQ8FP64_INT_MIN_DIM_NEON_DOTPROD;
+    static_assert(min_dim >= block, "the tail reloads the last full block");
 
     struct Acc {
         // The two 16-byte halves of a block feed separate dot accumulators.
@@ -55,8 +56,8 @@ struct SQ8FP64IntOps_NEON_DOTPROD {
         const uint8_t *mask = SQ8FP64TailMask<block>::bytes.data() + n;
         const uint8x16_t keep0 = vld1q_u8(mask);
         const uint8x16_t keep1 = vld1q_u8(mask + 16);
-        a += n - block;
-        b += n - block;
+        a -= block - n;
+        b -= block - n;
         half<Kernel>(acc, acc.ab0, vandq_u8(vld1q_u8(a), keep0), vandq_u8(vld1q_u8(b), keep0));
         half<Kernel>(acc, acc.ab1, vandq_u8(vld1q_u8(a + 16), keep1),
                      vandq_u8(vld1q_u8(b + 16), keep1));
