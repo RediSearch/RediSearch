@@ -328,7 +328,7 @@ bool RS_UsesProxyCoordination(void) {
 }
 
 MRClusterType DetectClusterType(void) {
-#ifdef RS_CLUSTER_ENTERPRISE
+#ifdef RS_PROXY_COORDINATOR
   if (RS_IsEnterpriseServer()) {
     return ClusterType_Proxy;
   }

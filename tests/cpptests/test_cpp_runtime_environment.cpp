@@ -101,7 +101,7 @@ TEST_F(RuntimeEnvironmentTest, EnterpriseCoordinationFollowsBuildWithOrWithoutCl
     DetectCoordination();
 
     EXPECT_TRUE(RS_IsEnterpriseServer());
-#ifdef RS_CLUSTER_ENTERPRISE
+#ifdef RS_PROXY_COORDINATOR
     EXPECT_TRUE(RS_UsesProxyCoordination());
     ExpectMetadataCommandNames("FT.");
 #else
