@@ -516,8 +516,10 @@ static int VecSimIndex_validate_Rdb_parameters(RedisModuleIO *rdb, VecSimParams 
   return rv;
 }
 
-static bool isSupportedHnswQuantDataType(VecSimType type) {
-  return type == VecSimType_FLOAT32 || type == VecSimType_FLOAT16;
+// Disk HNSW also quantizes FLOAT64 with SQ8.
+static bool isSupportedHnswSq8DataType(VecSimType type) {
+  return type == VecSimType_FLOAT32 || type == VecSimType_FLOAT16 ||
+         (type == VecSimType_FLOAT64 && SearchDisk_IsEnabledForValidation());
 }
 
 static bool isSupportedHnswQuantMetric(VecSimMetric metric) {
@@ -539,7 +541,7 @@ static bool VecSimHnswQuantParams_AreValid(const HNSWParams *params, size_t trai
   const bool supportedType = params->quantType == VecSimQuant_SQ4
                                  ? params->type == VecSimType_FLOAT32
                                  : params->quantType == VecSimQuant_SQ8 &&
-                                       isSupportedHnswQuantDataType(params->type);
+                                       isSupportedHnswSq8DataType(params->type);
   return supportedType && isSupportedHnswQuantMetric(params->metric);
 }
 

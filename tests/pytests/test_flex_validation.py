@@ -518,6 +518,42 @@ def test_flex_disk_hnsw_optional_compression_and_training(env):
 
 @skip(cluster=True)
 @with_simulate_in_flex(True)
+def test_flex_disk_hnsw_float64_sq8(env):
+    """Disk HNSW FLOAT64 accepts COMPRESSION SQ8, trained by default, behind the SQ8 gate."""
+    base = ['TYPE', 'FLOAT64', 'DIM', 64, 'M', 16, 'EF_CONSTRUCTION', 200,
+            'EF_RUNTIME', 10, 'RERANK', 'TRUE']
+    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'yes').ok()
+    for metric in ('L2', 'IP', 'COSINE'):
+        for extra, threshold in (
+            (['COMPRESSION', 'SQ8'], 10 * 1024),
+            (['COMPRESSION', 'SQ8', 'TRAINING_THRESHOLD', 0], 0),
+            (['COMPRESSION', 'SQ8', 'TRAINING_THRESHOLD', 4], 4),
+        ):
+            params = [*base, 'DISTANCE_METRIC', metric, *extra]
+            env.expect('CONFIG', 'SET', 'search-disk-sq8-enabled', 'no').ok()
+            env.expect('FT.CREATE', 'sq8', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+                       'v', 'VECTOR', 'HNSW', len(params), *params).error().contains(
+                           'enable search-disk-sq8-enabled only after all nodes have upgraded')
+            env.expect('CONFIG', 'SET', 'search-disk-sq8-enabled', 'yes').ok()
+            env.expect('FT.CREATE', 'sq8', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+                       'v', 'VECTOR', 'HNSW', len(params), *params).ok()
+            attribute = to_dict(index_info(env, 'sq8')['attributes'][0])
+            env.assertEqual(attribute['compression'], 'SQ8')
+            env.assertEqual(attribute['training_threshold'], threshold)
+            env.expect('FT.DROPINDEX', 'sq8').ok()
+
+    params = [*base, 'DISTANCE_METRIC', 'L2', 'COMPRESSION', 'SQ4']
+    env.expect('CONFIG', 'SET', 'search-disk-sq4-enabled', 'yes').ok()
+    env.expect('FT.CREATE', 'sq4', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+               'v', 'VECTOR', 'HNSW', len(params), *params).error().contains(
+                   'COMPRESSION is only supported for FLOAT32 and FLOAT16')
+    env.expect('CONFIG', 'SET', 'search-disk-sq4-enabled', 'no').ok()
+    env.expect('CONFIG', 'SET', 'search-disk-sq8-enabled', 'no').ok()
+    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'no').ok()
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True)
 def test_flex_disk_hnsw_rejects_turbo_quant(env):
     base = ['TYPE', 'FLOAT32', 'DIM', 64, 'DISTANCE_METRIC', 'IP',
             'M', 16, 'EF_CONSTRUCTION', 200, 'EF_RUNTIME', 10, 'RERANK', 'TRUE']
