@@ -180,20 +180,20 @@ def _search_knn_sortby_default_limit(protocol):
     env = Env(protocol=protocol, moduleArgs='DEFAULT_DIALECT 2')
     conn = getConnectionByEnv(env)
 
-    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'name', 'TEXT',
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'price', 'NUMERIC',
                'v', 'VECTOR', 'FLAT', '6', 'TYPE', 'FLOAT32', 'DIM', '2',
                'DISTANCE_METRIC', 'L2').ok()
-    # The 11 nearest share a shard; a farther document that sorts first sits on another.
+    # The 11 nearest share a shard; a cheaper, farther document sits on another.
     for i in range(11):
-        conn.execute_command('HSET', f'{{a}}:{i:02d}', 'name', f'n{i:02d}',
+        conn.execute_command('HSET', f'{{a}}:{i:02d}', 'price', 100 + i,
                              'v', np.array([float(i), 0.0], dtype=np.float32).tobytes())
-    conn.execute_command('HSET', '{b}:far', 'name', 'a',
+    conn.execute_command('HSET', '{b}:far', 'price', 1,
                          'v', np.array([100.0, 0.0], dtype=np.float32).tobytes())
 
     blob = np.array([0.0, 0.0], dtype=np.float32).tobytes()
     for limit in ([], ['LIMIT', '0', '10']):
         res = env.cmd('FT.SEARCH', 'idx', '*=>[KNN 11 @v $B AS dist]', 'PARAMS', '2', 'B', blob,
-                      'SORTBY', 'name', 'ASC', 'NOCONTENT', *limit)
+                      'SORTBY', 'price', 'ASC', 'NOCONTENT', *limit)
         ids = [row['id'] for row in res['results']] if protocol == 3 else res[1:]
         env.assertEqual(ids, [f'{{a}}:{i:02d}' for i in range(10)], message=f'{limit}')
 
