@@ -208,7 +208,9 @@ int Document_LoadSchemaFieldHash(Document *doc, RedisSearchCtx *sctx, RedisModul
     }
 
     size_t oix = doc->numFields++;
+    doc->fields[oix].schemaIndex = field->index;
     doc->fields[oix].docFieldName = HiddenString_Duplicate(field->fieldName);
+    doc->fields[oix].indexAs = field->types;
     // on crdt the return value might be the underline value, we must copy it!!!
     doc->fields[oix].text = RedisModule_CreateStringFromString(sctx->redisCtx, v);
     doc->fields[oix].unionType = FLD_VAR_T_RMS;
@@ -298,6 +300,7 @@ int Document_LoadSchemaFieldJson(Document *doc, RedisSearchCtx *sctx, RedisModul
     }
 
     size_t oix = doc->numFields++;
+    doc->fields[oix].schemaIndex = field->index;
     doc->fields[oix].docFieldName = HiddenString_Duplicate(field->fieldName);
     // Set before loading, not left to preprocessing: if the load fails after storing a
     // multi-value array, `ClearOwnedField` only frees it when `indexAs` is set.
