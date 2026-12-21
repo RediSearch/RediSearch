@@ -14,7 +14,7 @@ use rqe_core::DocId;
 use tag_index::DocIdEncoding;
 
 use crate::terminal::PostingsMut;
-use crate::{IndexError, Terminal, TerminalKind, TerminalValue};
+use crate::{IndexError, RestoreError, Terminal, TerminalId, TerminalKind, TerminalValue};
 
 /// One element of a document, as the index stores it.
 #[derive(Debug, Clone, Copy)]
@@ -62,6 +62,9 @@ pub struct CompoundFieldIndex {
     routing: CompoundIndex<Terminal>,
     terminal_kind: TerminalKind,
     num_records: usize,
+    /// The id the next terminal created gets. It only goes up, so no id is given out twice,
+    /// even after the terminal holding it is dropped.
+    next_terminal_id: u64,
     /// The id of the last document indexed, or 0 before the first; no document has id 0.
     last_doc_id: DocId,
     /// The terminals a collector reached and has not finished; see
@@ -88,6 +91,7 @@ impl CompoundFieldIndex {
             routing: CompoundIndex::new(levels)?,
             terminal_kind,
             num_records: 0,
+            next_terminal_id: 0,
             last_doc_id: 0,
             collected: BTreeSet::new(),
         })
@@ -183,6 +187,69 @@ impl CompoundFieldIndex {
         &self.routing
     }
 
+    /// The id the next terminal created will get: above the id of every terminal created so
+    /// far, dropped ones included. Save it with the terminals, for
+    /// [`CompoundFieldIndex::restore_next_terminal_id`].
+    pub const fn next_terminal_id(&self) -> TerminalId {
+        TerminalId::new(self.next_terminal_id)
+    }
+
+    /// Every terminal's path and id, in increasing order of id, the order
+    /// [`CompoundFieldIndex::restore_terminal`] takes them in.
+    pub fn terminals_by_id(&self) -> Vec<(TerminalId, Vec<Vec<u8>>)> {
+        let mut terminals = Vec::with_capacity(self.routing.num_terminals());
+        self.routing
+            .for_each_terminal(|path, terminal| terminals.push((terminal.id(), path.to_vec())));
+        terminals.sort_unstable_by_key(|(id, _)| *id);
+        terminals
+    }
+
+    /// Recreates a saved terminal, empty, at `path` with `id`, as
+    /// [`CompoundFieldIndex::terminals_by_id`] listed it. Terminals must come in increasing order
+    /// of id, each above every id in use, so no id is restored twice; then
+    /// [`CompoundFieldIndex::restore_next_terminal_id`] restores the counter.
+    ///
+    /// The saved state is checked, not trusted: an error leaves the index unchanged.
+    pub fn restore_terminal(&mut self, path: &[&[u8]], id: TerminalId) -> Result<(), RestoreError> {
+        let expected = self.routing.levels().len();
+        if path.len() != expected {
+            return Err(RestoreError::WrongDepth {
+                expected,
+                found: path.len(),
+            });
+        }
+        let Some(after) = id.get().checked_add(1) else {
+            return Err(RestoreError::IdOutOfRange { id: id.get() });
+        };
+        if id.get() < self.next_terminal_id {
+            return Err(RestoreError::IdNotIncreasing {
+                id: id.get(),
+                next_free: self.next_terminal_id,
+            });
+        }
+        if self.routing.get(path).is_some() {
+            return Err(RestoreError::DuplicatePath);
+        }
+        let kind = self.terminal_kind;
+        self.routing
+            .get_or_insert_with(path, || Terminal::new(kind, id));
+        self.next_terminal_id = after;
+        Ok(())
+    }
+
+    /// Restores the saved [`CompoundFieldIndex::next_terminal_id`], after the terminals. It can
+    /// be above every restored id, since ids of dropped terminals are not reused.
+    pub const fn restore_next_terminal_id(&mut self, next: TerminalId) -> Result<(), RestoreError> {
+        if next.get() < self.next_terminal_id {
+            return Err(RestoreError::NextIdBehind {
+                next: next.get(),
+                next_free: self.next_terminal_id,
+            });
+        }
+        self.next_terminal_id = next.get();
+        Ok(())
+    }
+
     /// The kind of every terminal.
     pub const fn terminal_kind(&self) -> TerminalKind {
         self.terminal_kind
@@ -231,9 +298,10 @@ impl CompoundFieldIndex {
         let mut delta = IndexDelta::default();
         for element in elements {
             let mut created = false;
+            let next_terminal_id = &mut self.next_terminal_id;
             let terminal = self.routing.get_or_insert_with(element.path, || {
                 created = true;
-                Terminal::new(kind)
+                Terminal::new(kind, take_id(next_terminal_id))
             });
             if created {
                 delta.new_terminals += 1;
@@ -272,4 +340,15 @@ impl CompoundFieldIndex {
         self.last_doc_id = doc_id;
         Ok(delta)
     }
+}
+
+/// Takes the next terminal id from `next`.
+///
+/// # Panics
+///
+/// If every id is taken. At one terminal per nanosecond that takes over 500 years.
+const fn take_id(next: &mut u64) -> TerminalId {
+    let id = TerminalId::new(*next);
+    *next = next.checked_add(1).expect("terminal ids are not exhausted");
+    id
 }

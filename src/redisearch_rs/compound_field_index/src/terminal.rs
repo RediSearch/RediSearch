@@ -84,6 +84,28 @@ impl TerminalKind {
 pub struct Terminal {
     postings: Postings,
     alive: AliveToken,
+    id: TerminalId,
+}
+
+/// A terminal's identity within its [`CompoundFieldIndex`](crate::CompoundFieldIndex), stable
+/// for the terminal's life and never given to another terminal of the same index, even after
+/// this one is dropped.
+///
+/// A disk index keys the postings of a numeric terminal by its id, so a terminal created after
+/// another was dropped never reads what is left of the dropped one's postings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TerminalId(u64);
+
+impl TerminalId {
+    /// The id with the given value, as saved by [`TerminalId::get`].
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// The id's value.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
 }
 
 enum Postings {
@@ -108,8 +130,8 @@ pub enum PostingsMut<'a> {
 }
 
 impl Terminal {
-    /// An empty terminal of the given kind.
-    pub fn new(kind: TerminalKind) -> Self {
+    /// An empty terminal of the given kind, with the given id.
+    pub(crate) fn new(kind: TerminalKind, id: TerminalId) -> Self {
         let postings = match kind {
             TerminalKind::Numeric(compression) => {
                 let tree = NumericRangeTree::new(matches!(compression, FloatCompression::On));
@@ -124,7 +146,13 @@ impl Terminal {
         Self {
             postings,
             alive: AliveToken::new(),
+            id,
         }
+    }
+
+    /// The terminal's id.
+    pub const fn id(&self) -> TerminalId {
+        self.id
     }
 
     /// The token the terminal revokes when it is dropped, for the iterators reading its

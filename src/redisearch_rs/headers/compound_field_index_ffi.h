@@ -57,6 +57,13 @@ typedef struct CompoundIndexOutcome {
   int64_t block_delta;
 } CompoundIndexOutcome;
 
+/**
+ * Called once per terminal by [`CompoundFieldIndex_ForEachTerminalById`] with the terminal's
+ * id and path: `num_keys` routing values, the `i`-th `key_lens[i]` bytes at `keys[i]`. The
+ * arrays are valid for the call only.
+ */
+typedef void (*CompoundTerminalVisitor)(void *ctx, uint64_t id, const char *const *keys, const size_t *key_lens, size_t num_keys);
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -106,6 +113,18 @@ bool CompoundFieldIndex_IndexDocument(struct CompoundFieldIndex *index, t_docId 
  * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
  */
 struct CompoundFieldIndex *CompoundFieldIndex_New(size_t num_levels, enum NestedTerminalKind terminal, bool compress_floats, char *err, size_t err_len);
+
+/**
+ * The id the next terminal created will get. Save it after the terminals, for
+ * [`CompoundFieldIndex_RestoreNextTerminalId`].
+ *
+ * # Safety
+ *
+ * 1. `index` is a [valid] pointer returned by [`CompoundFieldIndex_New`], not written concurrently.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+uint64_t CompoundFieldIndex_NextTerminalId(const struct CompoundFieldIndex *index);
 
 /**
  * The number of terminals, one per distinct path indexed.

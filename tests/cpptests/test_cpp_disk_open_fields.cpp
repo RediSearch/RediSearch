@@ -25,6 +25,8 @@ extern "C" {
 #include "search_disk.h"
 #include "search_disk_api.h"
 #include "tag_index.h"
+#include "compound_field_index_ffi.h"
+#include "json.h"
 #include "triemap_ffi.h"
 int RegisterDebugCommands(RedisModuleCommand *debugCommand);
 int TagValsCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
@@ -1332,11 +1334,189 @@ TEST_F(DiskTagPersistenceTest, InvalidSecondDictionaryDiscardsLoadedCountValues)
   QueryError_ClearError(&err);
 }
 
+// A disk index is not rebuilt from the keyspace on load, so a NESTED field keeps its terminals'
+// paths and ids, and the next id, in the SST RDB.
+class DiskCompoundPersistenceTest : public DiskTagPersistenceTest {
+ protected:
+  using Terminals = std::vector<std::pair<uint64_t, std::vector<std::string>>>;
+
+  RedisJSONAPI json = {};
+  RedisJSONAPI *savedJson = nullptr;
+  int savedJsonVersion = 0;
+
+  void SetUp() override {
+    DiskTagPersistenceTest::SetUp();
+    savedJson = japi;
+    savedJsonVersion = japi_ver;
+    // Only paths are parsed: nothing here reads a document.
+    json.pathParse = [](const char *path, RedisModuleCtx *, RedisModuleString **) -> JSONPath {
+      return new std::string(path);
+    };
+    json.pathParseNoErrorMsg = [](const char *path) -> JSONPath { return new std::string(path); };
+    json.pathFree = [](JSONPath path) { delete static_cast<const std::string *>(path); };
+    json.pathIsSingle = [](JSONPath) { return 0; };
+    json.pathHasDefinedOrder = [](JSONPath) { return 1; };
+    japi = &json;
+    japi_ver = 10;
+  }
+
+  void TearDown() override {
+    DiskTagPersistenceTest::TearDown();
+    japi = savedJson;
+    japi_ver = savedJsonVersion;
+  }
+
+  // A disk index with a NESTED field routing on color, then size, to a price. Flex accepts
+  // NESTED fields only with unstable features enabled for now.
+  IndexSpec *createItems() {
+    Restore unstable{RSGlobalConfig.enableUnstableFeatures};
+    RSGlobalConfig.enableUnstableFeatures = true;
+    QueryError err = QueryError_Default();
+    IndexSpec *sp =
+        create("compound_sst",
+               {"$.items[*]", "AS", "items", "NESTED", "3", "$.color", "AS", "color", "TAG",
+                "$.size", "AS", "size", "TAG", "$.price", "AS", "price", "NUMERIC"},
+               &err, {"ON", "JSON"});
+    EXPECT_NE(sp, nullptr) << QueryError_GetUserError(&err);
+    QueryError_ClearError(&err);
+    if (sp) EXPECT_NE(sp->diskSpec, nullptr);
+    return sp;
+  }
+
+  static CompoundFieldIndex *compound(IndexSpec *sp) {
+    return sp->fields[0].nestedOpts.compoundIndex;
+  }
+
+  // Index one document whose elements are (color, size, price).
+  static void index(IndexSpec *sp, t_docId docId,
+                    std::vector<std::tuple<std::string, std::string, double>> elements) {
+    NestedRows *rows = NestedRows_New(2);
+    for (const auto &[color, size, price] : elements) {
+      NestedRows_PushTagKey(rows, color.data(), color.size());
+      NestedRows_PushTagKey(rows, size.data(), size.size());
+      NestedRows_FinishNumeric(rows, price);
+    }
+    CompoundIndexOutcome outcome{};
+    char err[256] = {0};
+    EXPECT_TRUE(CompoundFieldIndex_IndexDocument(compound(sp), docId, rows, 0, false, &outcome, err,
+                                                 sizeof(err)))
+        << err;
+    NestedRows_Free(rows);
+  }
+
+  static Terminals terminals(IndexSpec *sp) {
+    Terminals out;
+    CompoundFieldIndex_ForEachTerminalById(
+        compound(sp),
+        [](void *ctx, uint64_t id, const char *const *keys, const size_t *lens, size_t n) {
+          std::vector<std::string> path;
+          for (size_t i = 0; i < n; i++) path.emplace_back(keys[i], lens[i]);
+          static_cast<Terminals *>(ctx)->emplace_back(id, std::move(path));
+        },
+        &out);
+    return out;
+  }
+
+  // Save `sp` with its next terminal id set to `next`, then rewrite that saved id to `saved`, as
+  // a corrupt or crafted payload would. `next` must be found exactly once in the saved bytes.
+  void saveWithNextId(IndexSpec *sp, uint64_t next, uint64_t saved) {
+    char err[256] = {0};
+    ASSERT_TRUE(CompoundFieldIndex_RestoreNextTerminalId(compound(sp), next, err, sizeof(err)))
+        << err;
+    IndexSpec_RdbSave(io, sp, REDISMODULE_CTX_FLAGS_SST_RDB);
+    std::string_view bytes(reinterpret_cast<const char *>(io->buffer.data()), io->buffer.size());
+    std::string_view needle(reinterpret_cast<const char *>(&next), sizeof(next));
+    size_t at = bytes.find(needle);
+    ASSERT_NE(at, std::string_view::npos);
+    ASSERT_EQ(bytes.find(needle, at + 1), std::string_view::npos);
+    memcpy(io->buffer.data() + at, &saved, sizeof(saved));
+  }
+};
+
+TEST_F(DiskCompoundPersistenceTest, FlexRejectsCompoundFieldsWithoutUnstableFeatures) {
+  Restore unstable{RSGlobalConfig.enableUnstableFeatures};
+  RSGlobalConfig.enableUnstableFeatures = false;
+  QueryError err = QueryError_Default();
+  EXPECT_EQ(create("compound_stable",
+                   {"$.items[*]", "AS", "items", "NESTED", "2", "$.color", "AS", "color", "TAG",
+                    "$.price", "AS", "price", "NUMERIC"},
+                   &err, {"ON", "JSON"}),
+            nullptr);
+  EXPECT_EQ(QueryError_GetCode(&err), QUERY_ERROR_CODE_FLEX_UNSUPPORTED_FIELD);
+  QueryError_ClearError(&err);
+}
+
+TEST_F(DiskCompoundPersistenceTest, TerminalsAndTheNextIdSurviveAnSstRdb) {
+  IndexSpec *source = createItems();
+  ASSERT_NE(source, nullptr);
+  index(source, 1, {{"red", "m", 1}, {"blue", "s", 2}});
+  // A path seen before keeps its terminal; a value with a NUL is kept whole.
+  index(source, 2, {{"red", "m", 3}, {std::string("gr\0en", 5), "l", 4}});
+  const Terminals expected = {
+      {0, {"red", "m"}}, {1, {"blue", "s"}}, {2, {std::string("gr\0en", 5), "l"}}};
+  ASSERT_EQ(terminals(source), expected);
+  IndexSpec_RdbSave(io, source, REDISMODULE_CTX_FLAGS_SST_RDB);
+  discardSource();
+
+  load(INDEX_CURRENT_VERSION);
+  ASSERT_NE(loaded, nullptr);
+  EXPECT_EQ(terminals(loaded), expected);
+  EXPECT_EQ(CompoundFieldIndex_NextTerminalId(compound(loaded)), 3u);
+  // The next terminal created after the load gets the next id.
+  index(loaded, 3, {{"blue", "l", 5}});
+  EXPECT_EQ(terminals(loaded).back(), (Terminals::value_type{3, {"blue", "l"}}));
+}
+
+TEST_F(DiskCompoundPersistenceTest, AnSstRdbKeepsTheNextIdAboveDroppedTerminals) {
+  IndexSpec *source = createItems();
+  ASSERT_NE(source, nullptr);
+  index(source, 1, {{"red", "m", 1}});
+  // As if terminals 1 to 6 had been created and dropped before the save.
+  const uint64_t next = 0x0706050403020107;
+  saveWithNextId(source, next, next);
+  discardSource();
+
+  load(INDEX_CURRENT_VERSION);
+  ASSERT_NE(loaded, nullptr);
+  EXPECT_EQ(CompoundFieldIndex_NextTerminalId(compound(loaded)), next);
+}
+
+TEST_F(DiskCompoundPersistenceTest, ASavedNextIdBelowAnIdInUseFailsTheLoad) {
+  IndexSpec *source = createItems();
+  ASSERT_NE(source, nullptr);
+  index(source, 1, {{"red", "m", 1}, {"blue", "s", 2}});
+  // Terminal 1 is in use, so a saved next id of 1 would give it out twice.
+  saveWithNextId(source, 0x0706050403020107, 1);
+  discardSource();
+
+  QueryError err = QueryError_Default();
+  loaded = IndexSpec_RdbLoad(io, INDEX_CURRENT_VERSION, true, &err);
+  EXPECT_EQ(loaded, nullptr);
+  QueryError_ClearError(&err);
+}
+
+TEST_F(DiskCompoundPersistenceTest, APlainRdbSavesNoTerminals) {
+  IndexSpec *source = createItems();
+  ASSERT_NE(source, nullptr);
+  index(source, 1, {{"red", "m", 1}});
+  IndexSpec_RdbSave(io, source, 0);
+  discardSource();
+
+  QueryError err = QueryError_Default();
+  loaded = IndexSpec_RdbLoad(io, INDEX_CURRENT_VERSION, false, &err);
+  ASSERT_NE(loaded, nullptr) << QueryError_GetUserError(&err);
+  EXPECT_EQ(io->read_pos, io->buffer.size());
+  // An in-memory load rebuilds the terminals from the keyspace.
+  EXPECT_EQ(CompoundFieldIndex_NumTerminals(compound(loaded)), 0u);
+  EXPECT_EQ(CompoundFieldIndex_NextTerminalId(compound(loaded)), 0u);
+}
+
 TEST(DiskMultiValueSupport, OnlySupportedFieldTypes) {
   EXPECT_TRUE(SearchDisk_SupportsMultiValue(INDEXFLD_T_FULLTEXT));
   EXPECT_TRUE(SearchDisk_SupportsMultiValue(INDEXFLD_T_TAG));
   EXPECT_TRUE(SearchDisk_SupportsMultiValue(INDEXFLD_T_NUMERIC));
   EXPECT_TRUE(SearchDisk_SupportsMultiValue(INDEXFLD_T_GEO));
   EXPECT_TRUE(SearchDisk_SupportsMultiValue(INDEXFLD_T_VECTOR));
+  EXPECT_TRUE(SearchDisk_SupportsMultiValue(INDEXFLD_T_NESTED));
   EXPECT_FALSE(SearchDisk_SupportsMultiValue(INDEXFLD_T_GEOMETRY));
 }

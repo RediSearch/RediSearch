@@ -724,6 +724,8 @@ bool SearchDisk_IsEnabledForValidation();
  * For VECTOR, an array at a single path is one vector; a dynamic path supplies
  * multiple vectors.
  *
+ * A NESTED field's path always selects its elements, so it is multi-value by design.
+ *
  * @param types The field's type
  * @return true if multi-value is supported for the type, false otherwise
  */
