@@ -14,10 +14,10 @@ use std::ffi::{CStr, c_char};
 use inverted_index::opaque::InvertedIndex;
 
 use nested_index_ffi::{
-    NestedIndex_CheckDocument, NestedIndex_Free, NestedIndex_IndexDocument, NestedIndex_New,
-    NestedIndex_NumTerminals, NestedIndexOutcome, NestedRows_DiscardElement,
-    NestedRows_FinishNumeric, NestedRows_FinishTag, NestedRows_Free, NestedRows_New,
-    NestedRows_PushTagKey, NestedTerminalKind,
+    NestedIndex_Free, NestedIndex_IndexDocument, NestedIndex_New, NestedIndex_NumTerminals,
+    NestedIndexOutcome, NestedRows_Check, NestedRows_DiscardElement, NestedRows_FinishNumeric,
+    NestedRows_FinishTag, NestedRows_Free, NestedRows_New, NestedRows_PushTagKey,
+    NestedTerminalKind,
 };
 
 extern crate redisearch_rs;
@@ -87,14 +87,20 @@ fn index_document_with(
     }
 }
 
-/// Check `rows` against `index`, returning the error text on rejection.
-fn check_document(
-    index: *const nested_index::NestedIndex,
-    rows: *const nested_index_ffi::NestedRows,
-) -> Result<(), String> {
+/// Check `rows` for a numeric field with one routing level, as [`new_index`] builds, returning
+/// the error text on rejection.
+fn check_document(rows: *const nested_index_ffi::NestedRows) -> Result<(), String> {
     let mut err = [0 as c_char; 128];
     // SAFETY: every pointer is live and valid for its length.
-    let ok = unsafe { NestedIndex_CheckDocument(index, rows, err.as_mut_ptr(), err.len()) };
+    let ok = unsafe {
+        NestedRows_Check(
+            rows,
+            1,
+            NestedTerminalKind::Numeric,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
     if ok { Ok(()) } else { Err(error_text(&err)) }
 }
 
@@ -308,8 +314,8 @@ fn check_document_agrees_with_index_document_and_writes_nothing() {
     // SAFETY: `bad` is live.
     unsafe { NestedRows_FinishNumeric(bad, f64::NAN) };
 
-    check_document(index, good).unwrap();
-    let err = check_document(index, bad).unwrap_err();
+    check_document(good).unwrap();
+    let err = check_document(bad).unwrap_err();
     assert_eq!(err, index_document(index, 1, bad, 128).unwrap_err());
     // SAFETY: `index` is live.
     assert_eq!(unsafe { NestedIndex_NumTerminals(index) }, 0);
