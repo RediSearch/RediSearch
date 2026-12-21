@@ -26,29 +26,20 @@
 namespace {
 using vecsim_types::sq8_fp64;
 
-static_assert(QuantPreprocessorInput<float, vecsim_types::sq8, false>);
-static_assert(QuantPreprocessorInput<float, vecsim_types::sq8, true>);
-static_assert(QuantPreprocessorInput<vecsim_types::float16, vecsim_types::sq8, false>);
-static_assert(QuantPreprocessorInput<vecsim_types::float16, vecsim_types::sq8, true>);
-static_assert(QuantPreprocessorInput<float, vecsim_types::sq4, false>);
-static_assert(QuantPreprocessorInput<float, vecsim_types::sq4, true>);
-static_assert(QuantPreprocessorInput<vecsim_types::float16, vecsim_types::sq4, false>);
-static_assert(QuantPreprocessorInput<vecsim_types::float16, vecsim_types::sq4, true>);
-static_assert(QuantPreprocessorInput<double, sq8_fp64, false>);
-static_assert(QuantPreprocessorInput<double, sq8_fp64, true>);
+static_assert(QuantPreprocessorInput<float, vecsim_types::sq8>);
+static_assert(QuantPreprocessorInput<vecsim_types::float16, vecsim_types::sq8>);
+static_assert(QuantPreprocessorInput<float, vecsim_types::sq4>);
+static_assert(QuantPreprocessorInput<vecsim_types::float16, vecsim_types::sq4>);
+static_assert(QuantPreprocessorInput<double, sq8_fp64>);
 
-static_assert(!QuantPreprocessorInput<double, vecsim_types::sq8, false>);
-static_assert(!QuantPreprocessorInput<double, vecsim_types::sq8, true>);
-static_assert(!QuantPreprocessorInput<double, vecsim_types::sq4, false>);
-static_assert(!QuantPreprocessorInput<double, vecsim_types::sq4, true>);
-static_assert(!QuantPreprocessorInput<float, sq8_fp64, false>);
-static_assert(!QuantPreprocessorInput<float, sq8_fp64, true>);
-static_assert(!QuantPreprocessorInput<vecsim_types::float16, sq8_fp64, false>);
-static_assert(!QuantPreprocessorInput<vecsim_types::float16, sq8_fp64, true>);
+static_assert(!QuantPreprocessorInput<double, vecsim_types::sq8>);
+static_assert(!QuantPreprocessorInput<double, vecsim_types::sq4>);
+static_assert(!QuantPreprocessorInput<float, sq8_fp64>);
+static_assert(!QuantPreprocessorInput<vecsim_types::float16, sq8_fp64>);
 
-static_assert(!QuantPreprocessorInput<int, vecsim_types::sq8, false>);
-static_assert(!QuantPreprocessorInput<int, vecsim_types::sq4, false>);
-static_assert(!QuantPreprocessorInput<int, sq8_fp64, false>);
+static_assert(!QuantPreprocessorInput<int, vecsim_types::sq8>);
+static_assert(!QuantPreprocessorInput<int, vecsim_types::sq4>);
+static_assert(!QuantPreprocessorInput<int, sq8_fp64>);
 
 double readMetadata(const void *blob, size_t offset, size_t index) {
     double result;
@@ -410,9 +401,9 @@ void checkCentredLayout(size_t dim) {
         const double tolerance = 1e-12 * (1.0 + std::abs(x_mean_ip));
         EXPECT_NEAR(readMetadata(storage, dim, sq8_fp64::mean_ip_index<Metric>()), x_mean_ip,
                     tolerance);
-        EXPECT_NEAR(readMetadata(query, dim * sizeof(double),
-                                 sq8_fp64::query_mean_ip_index<Metric>()),
-                    x_mean_ip, tolerance);
+        EXPECT_NEAR(
+            readMetadata(query, dim * sizeof(double), sq8_fp64::query_mean_ip_index<Metric>()),
+            x_mean_ip, tolerance);
     }
     allocator->free_allocation(storage);
     allocator->free_allocation(query);
@@ -446,9 +437,9 @@ DistanceErrors meanAbsoluteErrors(const IndexComponents<double, double> &compone
             errors.stored += std::abs(
                 calculator->calcDistance(left.getStorageBlob(), right.getStorageBlob(), dim) -
                 exact);
-            errors.query += std::abs(calculator->calcDistanceForQuery(
-                                         left.getStorageBlob(), right.getQueryBlob(), dim) -
-                                     exact);
+            errors.query += std::abs(
+                calculator->calcDistanceForQuery(left.getStorageBlob(), right.getQueryBlob(), dim) -
+                exact);
             ++pairs;
         }
     }
@@ -567,15 +558,15 @@ void checkTrainedIPMatchesScalar(size_t dim, bool normalized) {
     EXPECT_NEAR(readMetadata(query.get(), query_meta, sq8_fp64::SUM_QUERY), y_sum,
                 1e-14 * (dim + 1) * scale);
 
-    const double y_mean_ip = readMetadata(query.get(), query_meta,
-                                          sq8_fp64::query_mean_ip_index<VecSimMetric_IP>());
+    const double y_mean_ip =
+        readMetadata(query.get(), query_meta, sq8_fp64::query_mean_ip_index<VecSimMetric_IP>());
     const double expected_query = spaces::IP_SQ8FP64_FP64(left.get(), query.get(), dim) - y_mean_ip;
     const double tolerance = 1e-12 * (dim + 1) * scale;
     EXPECT_NEAR(calculator->calcDistanceForQuery(left.get(), query.get(), dim), expected_query,
                 tolerance);
-    EXPECT_NEAR(calculator->getDistanceDispatch(DistanceMode::StoredToQuery)(left.get(),
-                                                                             query.get(), dim),
-                expected_query, tolerance);
+    EXPECT_NEAR(
+        calculator->getDistanceDispatch(DistanceMode::StoredToQuery)(left.get(), query.get(), dim),
+        expected_query, tolerance);
 
     const double x_mean_ip_left =
         readMetadata(left.get(), stored_meta, sq8_fp64::mean_ip_index<VecSimMetric_IP>());
@@ -583,8 +574,41 @@ void checkTrainedIPMatchesScalar(size_t dim, bool normalized) {
         readMetadata(right.get(), stored_meta, sq8_fp64::mean_ip_index<VecSimMetric_IP>());
     const double expected_stored = spaces::IP_SQ8FP64(left.get(), right.get(), dim) -
                                    x_mean_ip_left - x_mean_ip_right + mean_sum_squares;
+    EXPECT_NEAR(calculator->calcDistance(left.get(), right.get(), dim), expected_stored, tolerance);
+}
+
+// Trained L2 has no mean correction: the dispatched kernels must match the scalar ones on the
+// centred stored blobs and the centred query.
+void checkTrainedL2MatchesScalar(size_t dim) {
+    const auto allocator = VecSimAllocator::newVecsimAllocator();
+    const auto vectors = offsetVectors(3, dim, 41 + unsigned(dim));
+    const Vec mean = meanOf(vectors);
+    const auto components =
+        CreateSQ8FP64IndexComponents<VecSimMetric_L2, true>(allocator, dim, mean.data());
+    const std::unique_ptr<IndexCalculatorInterface<double>> calculator(components.indexCalculator);
+    const std::unique_ptr<PreprocessorsContainerAbstract> preprocessors(components.preprocessors);
+    const size_t input_size = dim * sizeof(double);
+    const auto left = preprocessors->preprocessForStorage(vectors[0].data(), input_size);
+    const auto right = preprocessors->preprocessForStorage(vectors[1].data(), input_size);
+    const auto query = preprocessors->preprocessQuery(vectors[2].data(), input_size);
+
+    const double expected_query = spaces::L2_SQ8FP64_FP64(left.get(), query.get(), dim);
+    const double expected_stored = spaces::L2_SQ8FP64(left.get(), right.get(), dim);
+    const double tolerance = 1e-12 * (dim + 1);
+    EXPECT_NEAR(calculator->calcDistanceForQuery(left.get(), query.get(), dim), expected_query,
+                tolerance * (1.0 + expected_query));
+    EXPECT_NEAR(
+        calculator->getDistanceDispatch(DistanceMode::StoredToQuery)(left.get(), query.get(), dim),
+        expected_query, tolerance * (1.0 + expected_query));
     EXPECT_NEAR(calculator->calcDistance(left.get(), right.get(), dim), expected_stored,
-                tolerance);
+                tolerance * (1.0 + expected_stored));
+}
+
+TEST(SQ8FP64TrainedComponents, TrainedL2MatchesScalar) {
+    for (size_t dim : {1, 3, 4, 5, 8, 16, 17, 31, 64, 67, 128}) {
+        SCOPED_TRACE(dim);
+        checkTrainedL2MatchesScalar(dim);
+    }
 }
 
 TEST(SQ8FP64TrainedComponents, TrainedIPAndCosineMatchScalarWithQuerySum) {
@@ -602,11 +626,13 @@ TEST(SQ8FP64TrainedComponents, SharedFactorySelectsCentringFromMean) {
         allocator, 3, mean.data());
     const std::unique_ptr<IndexCalculatorInterface<double>> calculator(components.indexCalculator);
     const std::unique_ptr<PreprocessorsContainerAbstract> preprocessors(components.preprocessors);
-    const std::array<double, 3> input = {10.5, 20.0, 29.5};
+    // Centred, every value is a range end, so the stored codes reconstruct it without error.
+    const std::array<double, 3> input = {10.5, 20.5, 29.5};
     const auto blobs = preprocessors->preprocess(input.data(), input.size() * sizeof(double));
     // The query is centred only when the factory picked the WithMean preprocessor.
     const auto *query = static_cast<const double *>(blobs.getQueryBlob());
     EXPECT_EQ(query[0], 0.5);
+    EXPECT_EQ(query[1], 0.5);
     EXPECT_EQ(query[2], -0.5);
     EXPECT_NEAR(calculator->calcDistanceForQuery(blobs.getStorageBlob(), blobs.getQueryBlob(), 3),
                 0.0, 1e-12);

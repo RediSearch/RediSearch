@@ -18,7 +18,7 @@
 // must be the centered components for StorageType. The frontend handles cosine normalization.
 // The mean and the calculator's distances both use StorageType::metadata_type.
 template <typename DataType, VecSimMetric Metric, typename StorageType>
-    requires QuantPreprocessorInput<DataType, StorageType, true>
+    requires QuantPreprocessorInput<DataType, StorageType>
 void applyQuantizationMean(
     PreprocessorsContainerAbstract &preprocessors,
     IndexCalculatorInterface<typename StorageType::metadata_type> &index_calculator,
