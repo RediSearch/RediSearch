@@ -11,7 +11,7 @@
 #include "gc/disk_gc.h"
 #include "geometry/geometry_api.h"
 #include "slot_cleanup.h"
-#include "slot_ranges.h"
+#include "slots_tracker_ffi.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
@@ -33,6 +33,7 @@ extern "C" {
 #include "forward_index.h"
 #include "indexer.h"
 #include "search_disk.h"
+#include "search_disk_api.h"
 #include "vector_index.h"
 #include "geometry_index.h"
 #include "info/global_stats.h"
@@ -1857,8 +1858,8 @@ TEST_F(DiskSlotTrimTest, BackendClearedReplacementIdUsesFreshDocumentAccountingA
   RedisModule_CloseKey(key);
   ASSERT_EQ(DocIdMeta_Set(RSDummyContext, doc.docKey, spec->specId, 42, DOCID_META_DOCLEN_UNKNOWN),
             REDISMODULE_OK);
-  QueryError error = QueryError_Default();
-  auto *ctx = NewAddDocumentCtx(spec, &doc, &error);
+  doc.fields[0].schemaIndex = spec->fields[0].index;
+  auto *ctx = NewAddDocumentCtx(spec, &doc);
   ASSERT_NE(ctx, nullptr);
   ctx->stateFlags |= ACTX_F_NOFREEDOC;
   ctx->fdatas[0].vector = reinterpret_cast<const char *>(vector);

@@ -16,10 +16,6 @@
 extern "C" {
 #endif
 
-// Whether the per-index disk consistency hooks are currently open. An index created while
-// they are must open its own window, or the close at POST_FORK finds it unpaired.
-bool DiskConsistencyWindow_IsIndexWindowOpen(void);
-
 /**
  * Whether hash events are, or will be, served over the subkey channel — i.e. whether this
  * server can tell us which fields a hash command touched.

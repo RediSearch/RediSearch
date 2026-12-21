@@ -90,7 +90,14 @@ pub unsafe extern "C" fn NewUnionIterator(
     unsafe { free_iterators_array(its) };
 
     let union = if q_str.is_null() {
-        build_union(children, quick_exit, min_union_iter_heap, type_, weight)
+        build_union(
+            children,
+            quick_exit,
+            min_union_iter_heap,
+            type_,
+            weight,
+            rqe_iterators::score_bound::BoundComposition::Conservative,
+        )
     } else {
         // SAFETY: by contract (5), a non-null `q_str` is a valid, NUL-terminated
         // C string that outlives the returned iterator.
@@ -104,6 +111,7 @@ pub unsafe extern "C" fn NewUnionIterator(
                 type_,
                 q_str,
                 weight,
+                rqe_iterators::score_bound::BoundComposition::Conservative,
             )
         }
     };

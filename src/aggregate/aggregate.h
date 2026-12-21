@@ -25,7 +25,7 @@
 #include "reply.h"
 #include "vector_index.h"
 #include "hybrid/vector_query_utils.h"
-#include "slot_ranges.h"
+#include "slots_tracker_ffi.h"
 #include "profile/profile.h"
 #include "rs_wall_clock.h"
 #include "info/global_stats.h" // QueryTimeoutStage (execution-phase marker + timeout breakdown)
@@ -132,6 +132,8 @@ typedef enum {
    * was capped to the limit. Surfaced as a RESP3 warning by the reply
    * emitters. */
   QEXEC_S_MAX_TIMEOUT_CAPPED = 0x10,
+  /* A shard's FT.HYBRID subquery whose memory stop is already in the OOM warning counter. */
+  QEXEC_S_OOM_WARNING_COUNTED = 0x20,
 } QEStateFlags;
 
 

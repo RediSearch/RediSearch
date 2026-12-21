@@ -17,7 +17,7 @@
 #include "redis_index.h"
 #include "vector_index.h"
 #include "obfuscation/hidden.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 
 #ifdef __cplusplus
 extern "C" {

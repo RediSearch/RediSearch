@@ -27,6 +27,7 @@
 #include "profile/profile.h"
 #include "config.h"
 #include "query_optimizer.h"
+#include "index_loading.h"
 #include "obfuscation/hidden.h"
 #include "hybrid/vector_query_utils.h"
 #include "vector_index.h"
@@ -70,9 +71,9 @@
 #include "rqe_core.h"
 #include "rules.h"
 #include "search_ctx.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "search_options.h"
-#include "slot_ranges.h"
+#include "slots_tracker_ffi.h"
 #include "spec.h"
 #include "stopwords.h"
 #include "util/arr/arr.h"
@@ -423,7 +424,7 @@ static int handleCommonArgs(ParseAggPlanContext *papCtx, ArgsCursor *ac, QueryEr
       QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Need an argument for BM25STD_TANH_FACTOR");
       return ARG_ERROR;
     }
-    if (AC_GetUnsignedLongLong(ac, (unsigned long long *)&papCtx->reqConfig->BM25STD_TanhFactor, AC_F_GE1) != AC_OK) {
+    if (AC_GetUnsigned(ac, &papCtx->reqConfig->BM25STD_TanhFactor, AC_F_GE1) != AC_OK) {
       QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS, "BM25STD_TANH_FACTOR must be between %d and %d inclusive",
       BM25STD_TANH_FACTOR_MIN, BM25STD_TANH_FACTOR_MAX);
       return ARG_ERROR;
@@ -708,15 +709,12 @@ static int parseQueryArgs(ArgsCursor *ac, AREQ *req, RSSearchOptions *searchOpts
       }
     } else if (AC_AdvanceIfMatch(ac, "WITHCOUNT")) {
       AREQ_RemoveRequestFlags(req, QEXEC_OPTIMIZE);
-      if (IsAggregate(req)) {
-        AREQ_AddRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
-      }
+      // Set for FT.SEARCH too: score skipping must not drop a match WITHCOUNT asks to count.
+      AREQ_AddRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
       optimization_specified = true;
     } else if (AC_AdvanceIfMatch(ac, "WITHOUTCOUNT")) {
       AREQ_AddRequestFlags(req, QEXEC_OPTIMIZE);
-      if (IsAggregate(req)) {
-        AREQ_RemoveRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
-      }
+      AREQ_RemoveRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
       optimization_specified = true;
     } else {
       ParseAggPlanContext papCtx = makeParseAggPlanContext(req);
@@ -1777,6 +1775,13 @@ int AREQ_ApplyContext(AREQ *req, RedisSearchCtx *sctx, QueryError *status) {
   if (QAST_EvalParams(ast, opts, dialectVersion, status) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
+
+  // The TAG loader reads its value off the filter's term records, which skipping rich results
+  // drops from a KNN top-k.
+  if (ast->root && IndexLoading_TreeLoadsTag(ast->root)) {
+    opts->flags &= ~Search_CanSkipRichResults;
+  }
+
   if (applyGlobalFilters(opts, ast, sctx, dialectVersion, status) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
