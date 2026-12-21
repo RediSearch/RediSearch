@@ -9,7 +9,6 @@
 
 #include "gtest/gtest.h"
 
-#include <cstring>
 #include <string>
 
 extern "C" size_t GetDefaultWorkerThreads(void);
@@ -30,8 +29,6 @@ class RuntimeEnvironmentTest : public ::testing::Test {
  protected:
   void SetServer(ServerType server) {
     isEnterprise = server == ServerType::Enterprise;
-    serverInfo = isEnterprise ? "# Server\r\nredis_version:8.2.0\r\nrlec_version:8.0.0-1\r\n"
-                              : "# Server\r\nredis_version:8.2.0\r\n";
   }
 
   void SetClusterEnabled(bool enabled) {
@@ -44,8 +41,7 @@ class RuntimeEnvironmentTest : public ::testing::Test {
   }
 
   void SetCoordination(Coordination mode) {
-    clusterConfig.type =
-        mode == Coordination::WithProxy ? ClusterType_RedisLabs : ClusterType_RedisOSS;
+    clusterConfig.type = mode == Coordination::WithProxy ? ClusterType_Proxy : ClusterType_Direct;
   }
 
   void DetectCoordination() {
@@ -78,13 +74,6 @@ class RuntimeEnvironmentTest : public ::testing::Test {
     SetDiskMode(DiskMode::Disabled);
 
     RedisModule_GetContextFlags = [](RedisModuleCtx*) { return contextFlags; };
-    RedisModule_Call = ReplyWithServerInfo;
-    RedisModule_CallReplyType = [](RedisModuleCallReply*) { return REDISMODULE_REPLY_STRING; };
-    RedisModule_CallReplyStringPtr = [](RedisModuleCallReply*, size_t* length) {
-      *length = std::strlen(serverInfo);
-      return serverInfo;
-    };
-    RedisModule_FreeCallReply = [](RedisModuleCallReply*) {};
   }
 
   void TearDown() override {
@@ -92,58 +81,34 @@ class RuntimeEnvironmentTest : public ::testing::Test {
     isFlex = savedFlex;
     RSGlobalConfig.simulateInFlex = savedSimulation;
     clusterConfig.type = savedCoordinator;
-    RedisModule_Call = savedCall;
-    RedisModule_CallReplyType = savedReplyType;
-    RedisModule_CallReplyStringPtr = savedReplyString;
-    RedisModule_FreeCallReply = savedFreeReply;
     RedisModule_GetContextFlags = savedContextFlags;
   }
 
  private:
-  static RedisModuleCallReply* ReplyWithServerInfo(RedisModuleCtx*, const char*, const char*, ...) {
-    return reinterpret_cast<RedisModuleCallReply*>(const_cast<char*>(serverInfo));
-  }
-
   static inline int contextFlags = 0;
-  static inline const char* serverInfo = "";
   const bool savedEnterprise = isEnterprise;
   const bool savedFlex = isFlex;
   const bool savedSimulation = RSGlobalConfig.simulateInFlex;
   const MRClusterType savedCoordinator = clusterConfig.type;
-  decltype(RedisModule_Call) savedCall = RedisModule_Call;
-  decltype(RedisModule_CallReplyType) savedReplyType = RedisModule_CallReplyType;
-  decltype(RedisModule_CallReplyStringPtr) savedReplyString = RedisModule_CallReplyStringPtr;
-  decltype(RedisModule_FreeCallReply) savedFreeReply = RedisModule_FreeCallReply;
   decltype(RedisModule_GetContextFlags) savedContextFlags = RedisModule_GetContextFlags;
 };
 
+TEST_F(RuntimeEnvironmentTest, EnterpriseCoordinationFollowsBuildWithOrWithoutCluster) {
+  SetServer(ServerType::Enterprise);
+  for (bool clusterEnabled : {false, true}) {
+    SCOPED_TRACE(clusterEnabled);
+    SetClusterEnabled(clusterEnabled);
+    DetectCoordination();
+
+    EXPECT_TRUE(RS_IsEnterpriseServer());
 #ifdef RS_CLUSTER_ENTERPRISE
-TEST_F(RuntimeEnvironmentTest, ProxyBuildKeepsProxyCoordinationOnEnterpriseCluster) {
-  SetServer(ServerType::Enterprise);
-  SetClusterEnabled(true);
-
-  DetectCoordination();
-
-  EXPECT_TRUE(RS_UsesProxyCoordination());
-}
+    EXPECT_TRUE(RS_UsesProxyCoordination());
+    ExpectMetadataCommandNames("FT.");
 #else
-TEST_F(RuntimeEnvironmentTest, OSSBuildUsesNoProxyCoordinationOnEnterpriseCluster) {
-  SetServer(ServerType::Enterprise);
-  SetClusterEnabled(true);
-
-  DetectCoordination();
-
-  EXPECT_FALSE(RS_UsesProxyCoordination());
-}
+    EXPECT_FALSE(RS_UsesProxyCoordination());
+    ExpectMetadataCommandNames("_FT.");
 #endif
-
-TEST_F(RuntimeEnvironmentTest, EnterpriseWithoutClusterKeepsProxyCoordination) {
-  SetServer(ServerType::Enterprise);
-  SetClusterEnabled(false);
-
-  DetectCoordination();
-
-  EXPECT_TRUE(RS_UsesProxyCoordination());
+  }
 }
 
 TEST_F(RuntimeEnvironmentTest, OSSServerUsesNoProxyCoordination) {

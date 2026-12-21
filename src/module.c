@@ -3805,13 +3805,12 @@ RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     RSDummyContext = RedisModule_GetDetachedThreadSafeContext(ctx);
   }
 
+  GetRedisVersion(ctx);
+
   // Chain the config into RediSearch's global config and set the default values
   clusterConfig = DEFAULT_CLUSTER_CONFIG;
   RSConfigOptions_AddConfigs(&RSGlobalConfigOptions, GetClusterConfigOptions());
   ClusterConfig_RegisterTriggers();
-
-  // Register the module configuration parameters
-  GetRedisVersion(ctx);
 
   // Disk-based indexes cannot be enabled after server startup
   if (SearchDisk_IsEnabled() &&
