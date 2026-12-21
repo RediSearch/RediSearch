@@ -626,6 +626,29 @@ static int parseVectorField_GetQuantBits(ArgsCursor *ac, VecSimSvsQuantBits *qua
 #define ACTUAL_MEMORY_LIMIT ((memoryLimit == 0) ? SIZE_MAX : memoryLimit)
 #define BLOCK_MEMORY_LIMIT ((RSGlobalConfig.vssMaxResize) ? RSGlobalConfig.vssMaxResize : ACTUAL_MEMORY_LIMIT / 10)
 
+// The disk index keeps an SQ8 copy (1 byte per dim) in RAM plus per-vector bookkeeping (metadata,
+// lock, label map); the graph lives on disk. The overheads are rounded approximations, and multi
+// assumes one vector per document.
+#define DISK_HNSW_SINGLE_OVERHEAD 64
+#define DISK_HNSW_MULTI_OVERHEAD 128
+
+static void logDiskHnswBlockRam(const HNSWParams *hnswParams) {
+  const VecSimParams flatParams = {.algo = VecSimAlgo_BF,
+                                   .algoParams.bfParams = {.type = hnswParams->type,
+                                                           .dim = hnswParams->dim,
+                                                           .metric = hnswParams->metric,
+                                                           .multi = hnswParams->multi}};
+  const size_t indexPerVector =
+      hnswParams->dim + (hnswParams->multi ? DISK_HNSW_MULTI_OVERHEAD : DISK_HNSW_SINGLE_OVERHEAD);
+  const size_t flatPerVector = VecSimIndex_EstimateElementSize(&flatParams);
+  RedisModule_Log(RSDummyContext, REDISMODULE_LOGLEVEL_NOTICE,
+                  "Creating vector index of type HNSW on disk. Block of %zu vectors: "
+                  "~%zuB RAM in the index (compressed vectors), "
+                  "~%zuB in the flat buffer (full vectors)",
+                  hnswParams->blockSize, indexPerVector * hnswParams->blockSize,
+                  flatPerVector * hnswParams->blockSize);
+}
+
 static int parseVectorField_validate_hnsw(VecSimParams *params, QueryError *status) {
   VecSimParams *primaryParams = params->algo == VecSimAlgo_TIERED
                                     ? params->algoParams.tieredParams.primaryIndexParams
@@ -650,6 +673,12 @@ static int parseVectorField_validate_hnsw(VecSimParams *params, QueryError *stat
                                   elementSize, BLOCK_MEMORY_LIMIT);
     return 0;
   }
+
+  if (SearchDisk_IsEnabledForValidation()) {
+    logDiskHnswBlockRam(hnswParams);
+    return 1;
+  }
+
   size_t index_size_estimation = VecSimIndex_EstimateInitialSize(estimateParams);
   index_size_estimation += elementSize * hnswParams->blockSize;
 
