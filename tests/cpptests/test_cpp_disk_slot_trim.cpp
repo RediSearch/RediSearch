@@ -1326,8 +1326,7 @@ TEST_F(DiskSlotTrimTest, RejectedResidentMetadataAbortsReplacement) {
   RedisModule_FreeString(nullptr, value);
   RedisModule_CloseKey(key);
   ASSERT_EQ(DocIdMeta_Set(RSDummyContext, doc.docKey, spec->specId, 42, 7), REDISMODULE_OK);
-  QueryError error = QueryError_Default();
-  auto *ctx = NewAddDocumentCtx(spec, &doc, &error);
+  auto *ctx = NewAddDocumentCtx(spec, &doc);
   ASSERT_NE(ctx, nullptr);
   ctx->stateFlags |= ACTX_F_NOFREEDOC;
   RedisSearchCtx search{};
