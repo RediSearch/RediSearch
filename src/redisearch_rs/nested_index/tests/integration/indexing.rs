@@ -368,3 +368,46 @@ fn a_rejected_documents_id_stays_free() {
             .is_ok()
     );
 }
+
+#[test]
+fn a_document_id_that_does_not_increase_is_rejected_before_any_write() {
+    let red_m = [tag("red"), tag("M")];
+    let blue_l = [tag("blue"), tag("L")];
+    let red = [tag("red")];
+    let blue = [tag("blue")];
+    let numeric = |path| {
+        vec![Element {
+            path,
+            value: TerminalValue::Numeric(1.0),
+        }]
+    };
+    let material = |path| {
+        vec![Element {
+            path,
+            value: tag_value("steel"),
+        }]
+    };
+    let cases: Vec<(&str, NestedIndex, Vec<Element<'_>>, Vec<Element<'_>>)> = vec![
+        ("numeric", priced(), numeric(&red_m), numeric(&blue_l)),
+        ("tag", materials(), material(&red), material(&blue)),
+    ];
+    for (name, mut index, first, late) in cases {
+        let indexed = index.index_document(5, &first, PARAMS).unwrap();
+        for doc_id in [5, 4] {
+            assert_eq!(
+                index.index_document(doc_id, &late, PARAMS).err(),
+                Some(IndexError::DocIdNotIncreasing { doc_id, last: 5 }),
+                "{name}, doc {doc_id}"
+            );
+            // The rejected document created no terminal and added no record.
+            assert_eq!(index.routing().num_terminals(), 1, "{name}, doc {doc_id}");
+            assert_eq!(
+                index.num_records() as i64,
+                indexed.records,
+                "{name}, doc {doc_id}"
+            );
+        }
+        assert!(index.index_document(6, &late, PARAMS).is_ok(), "{name}");
+        assert_eq!(index.routing().num_terminals(), 2, "{name}");
+    }
+}

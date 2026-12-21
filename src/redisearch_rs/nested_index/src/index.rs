@@ -59,6 +59,8 @@ pub struct NestedIndex {
     routing: CompoundIndex<Terminal>,
     terminal_kind: TerminalKind,
     num_records: usize,
+    /// The id of the last document indexed, or 0 before the first; no document has id 0.
+    last_doc_id: DocId,
 }
 
 impl NestedIndex {
@@ -68,6 +70,7 @@ impl NestedIndex {
             routing: CompoundIndex::new(levels)?,
             terminal_kind,
             num_records: 0,
+            last_doc_id: 0,
         })
     }
 
@@ -88,10 +91,9 @@ impl NestedIndex {
 
     /// Indexes every element of the document `doc_id`.
     ///
-    /// `doc_id` must be greater than every doc id indexed before, as for any posting list; the
-    /// doc table guarantees it. Everything else is checked first: each element's value must have
-    /// the terminal's type and not be NaN. Only then is anything written, so an error leaves the
-    /// index unchanged.
+    /// Everything is checked first: `doc_id` must be greater than every doc id indexed before, as
+    /// for any posting list, and each element's value must have the terminal's type and not be
+    /// NaN. Only then is anything written, so an error leaves the index unchanged.
     ///
     /// Several elements of one document may share a path; their values all land in the same
     /// terminal.
@@ -105,6 +107,14 @@ impl NestedIndex {
         elements: &[Element<'_>],
         params: IndexParams,
     ) -> Result<IndexDelta, IndexError> {
+        // The doc table hands out increasing ids, but a posting list written out of order would
+        // corrupt its deltas, so the order is checked rather than assumed.
+        if doc_id <= self.last_doc_id {
+            return Err(IndexError::DocIdNotIncreasing {
+                doc_id,
+                last: self.last_doc_id,
+            });
+        }
         for (position, element) in elements.iter().enumerate() {
             if !self.terminal_kind.accepts(&element.value) {
                 return Err(IndexError::ValueMismatch { element: position });
@@ -157,6 +167,7 @@ impl NestedIndex {
             .num_records
             .checked_add_signed(delta.records as isize)
             .expect("the record count stays non-negative");
+        self.last_doc_id = doc_id;
         Ok(delta)
     }
 }
