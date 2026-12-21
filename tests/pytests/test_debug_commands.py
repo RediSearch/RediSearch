@@ -423,6 +423,7 @@ def testDumpHNSW(env):
         .contains("The given key does not exist in index")
 
     # Test valid scenarios - with and without specifying a specific document (dump for all if doc is not provided).
+    drain_workers(env)
     env.expect(debug_cmd(), 'DUMP_HNSW', 'temp-idx', 'v_HNSW', '_doc1').\
         equal(['Doc id', 1, ['Neighbors in level 0', 2]])
 
