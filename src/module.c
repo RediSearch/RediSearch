@@ -3287,8 +3287,7 @@ static int prepareCommand(MRCommand *cmd, const searchRequestCtx *req, RedisModu
     int bufLen = snprintf(buf, sizeof(buf), "%lld", req->requestedResultsCount);
     MRCommand_ReplaceArg(cmd, limitIndex + 2, buf, bufLen);
   } else if (!limitIndex && req->requestedResultsCount > req->limit) {
-    // Without a LIMIT the shards would cut their reply at the default page size, below what the
-    // merge needs (see setKNNSpecialCase).
+    // No LIMIT: shards would stop at the default page size, below K (see setKNNSpecialCase).
     MRCommand_AppendLiteral(cmd, "LIMIT");
     MRCommand_AppendLiteral(cmd, "0");
     char buf[32];
