@@ -7,7 +7,7 @@ New Flex indexes SHALL default to `RAM_SLIM` on a compatible backend and `DISK` 
 #### Scenario: Compatible Flex backend
 
 - **WHEN** a caller creates an index without `DOCTABLE` or specifies `DOCTABLE RAM_SLIM`
-- **THEN** Search stores non-key metadata in RAM and Redis keys in SpeedB
+- **THEN** Search keeps non-key metadata in RAM and resolves keys through the disk backend
 
 #### Scenario: Explicit disk storage
 

@@ -26,7 +26,7 @@
 #include "rlookup_ffi.h"
 #include "rmalloc.h"
 #include "search_ctx.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "util/arr/arr.h"
 #include "util/strconv.h"
 

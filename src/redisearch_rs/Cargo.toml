@@ -67,6 +67,8 @@ members = [
     "timeout",
     "tokenize",
     "tokenize_bencher",
+    "tokenize_cn",
+    "tokenize_cn_bencher",
     "toksep",
     "toksep_bencher",
     "tools/license_header_linter",
@@ -211,6 +213,7 @@ term_suffix_index = { path = "./term_suffix_index" }
 thin_vec = { path = "./thin_vec" }
 timeout = { path = "timeout" }
 tokenize = { path = "./tokenize" }
+tokenize_cn = { path = "./tokenize_cn" }
 toksep = { path = "./toksep" }
 top_k = { path = "./top_k" }
 tracing_assert = { path = "./tracing_assert" }

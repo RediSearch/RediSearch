@@ -539,6 +539,10 @@ void FP16Test::test_override(params_t params) {
         float tolerance = std::max(1.0f, std::abs(exp_score) * 0.002f);
         ASSERT_NEAR(score, exp_score, tolerance) << "id: " << id << " score: " << score;
     };
+    // The tiered fixture still holds its vectors in the flat buffer.
+    if (!index->basicInfo().isTiered && index->basicInfo().algo == VecSimAlgo_HNSWLIB) {
+        ASSERT_NO_FATAL_FAILURE(assertReachableLabels(index));
+    }
     runTopKSearchTest(index, query, 300, verify_res);
 }
 

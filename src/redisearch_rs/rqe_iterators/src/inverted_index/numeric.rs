@@ -902,6 +902,7 @@ pub unsafe fn build_numeric_filter_iterator(
         min_union_iter_heap,
         QueryNodeType::Numeric,
         1.0,
+        crate::score_bound::BoundComposition::Conservative,
     ))
 }
 

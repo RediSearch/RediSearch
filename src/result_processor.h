@@ -24,7 +24,7 @@
 #include "vector_normalization.h"
 #include "result_processor_ffi.h"
 #include "search_result.h"
-#include "slot_ranges.h"
+#include "slots_tracker_ffi.h"
 #include "rmutil/rm_assert.h"
 
 typedef struct RLookupKey RLookupKey;
@@ -231,7 +231,13 @@ ResultProcessor *RPScorer_New(const ExtScoringFunctionCtx *funcs,
                               const ScoringFunctionArgs *fnargs,
                               const RLookupKey *rlk);
 
-ResultProcessor *RPYieldedValuesLoader_New();
+/* Write each hit's yielded values into its row. With `numYielded` > 0, `keys` and `numTagReaders`
+ * hold, by yield request index, the key of every yield request and the number of tag readers of
+ * each TAG clause (`YieldRequest.numTagReaders`), and the string of each query term in the hit
+ * tree with a yield target (see `RSQueryTerm::yield_target`) is also written under the key at its
+ * request; pass 0 when no TAG clause loads its value. */
+ResultProcessor *RPYieldedValuesLoader_New(const RLookupKey **keys, const uint32_t *numTagReaders,
+                                           size_t numYielded);
 
 /** Functions abstracting the sortmap. Hides the bitwise logic */
 #define SORTASCMAP_INIT 0xFFFFFFFFFFFFFFFF
@@ -249,11 +255,19 @@ ResultProcessor *RPYieldedValuesLoader_New();
 ResultProcessor *RPSorter_NewByFields(size_t maxresults, const RLookupKey **keys, size_t nkeys, uint64_t ascendingMap);
 
 /**
+ * Let a field sorter built with the single descending key `scoreKey` publish its heap minimum as
+ * the pipeline's `minCompetitiveScore`, as a score sorter does. The caller guarantees that no
+ * earlier plan step writes `scoreKey`. The sorter still publishes only once the chain to the index
+ * keeps the threshold valid and holds the scorer writing `scoreKey` as the row's score.
+ */
+void RPSorter_PublishScoreFieldThreshold(ResultProcessor *rp, const RLookupKey *scoreKey);
+
+/**
  * Creates a sorter result processor that sorts by score.
  * @param scoreTieBreakKey if non-NULL, score ties break by this key's value, not the doc id.
  * @param scoreSkipping whether a full heap may publish its minimum as the pipeline's
- * `minCompetitiveScore`: the request's `diskScoreSkippingQuery`, taken when the request was
- * created.
+ * `minCompetitiveScore`. Documents skipped under it are never counted, so it must be false when
+ * the reply counts every match (WITHCOUNT), whatever the request's `diskScoreSkippingQuery`.
  */
 ResultProcessor *RPSorter_NewByScore(size_t maxresults, const RLookupKey *scoreTieBreakKey,
                                      bool scoreSkipping);

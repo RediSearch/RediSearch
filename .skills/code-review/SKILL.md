@@ -5,6 +5,8 @@ description: Review C code changes for correctness, safety, and style. Use this 
 
 # C Code Review
 
+For HNSW or SVS tests, apply [vector-tests](../vector-tests/SKILL.md) when writing or reviewing assertions.
+
 Review C code changes for memory safety, thread safety, Redis Module API correctness, and project conventions.
 
 ## Arguments

@@ -1,10 +1,8 @@
 ## Storage and identity
 
-A `RAM_SLIM` index holds its live non-key metadata by doc ID in RAM. SpeedB stores the Redis key. Indexing prepares fallible allocations before committing the batch and publishes its metadata only after commit. The shared SpeedB block cache remains available for keys.
+A Flex index owns one document-table layout for its lifetime. In `RAM_SLIM`, visibility and scoring metadata remain in RAM while the backend resolves binary keys by document ID. `DISK` keeps the existing layout. The backend advertises supported resident modes through its document-table API.
 
-SST save and restart pair a versioned metadata section with the existing disk capture. Plain RDB restore reindexes from the keyspace and assigns matching document IDs and keys. Reject unsupported storage modes on create and load.
-
-A derived RAM cache backed by full SpeedB rows supports eviction. An authoritative table avoids stale fills and removes duplicate fields from the durable SpeedB rows. The first stack requires full residency and retains the existing key-aware path for routing and early key use.
+The index encoding records the mode independently of score skipping. Encodings predating the mode load as `DISK`. Plain RDB load rebuilds from the keyspace and checkpoint restore checks that the saved backend state matches the requested mode. Incompatible resident modes fail before opening the index.
 
 ## Creation and replay
 
