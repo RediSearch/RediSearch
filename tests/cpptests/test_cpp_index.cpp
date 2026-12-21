@@ -57,6 +57,7 @@ extern RedisSearchDiskAPI *disk;
 #include <chrono>
 #include <iostream>
 #include <string>
+#include <cstdarg>
 
 class IndexTest : public ::testing::Test {};
 
@@ -1359,6 +1360,39 @@ struct SimulateInFlexGuard {
   }
 };
 
+// Keeps the last RedisModule_Log message and restores the logger on scope exit.
+struct CaptureLogGuard {
+  using LogFn = void (*)(RedisModuleCtx *, const char *, const char *, ...);
+  static std::string last;
+  LogFn prev = RedisModule_Log;
+  CaptureLogGuard();
+  CaptureLogGuard(const CaptureLogGuard &) = delete;
+  CaptureLogGuard &operator=(const CaptureLogGuard &) = delete;
+  ~CaptureLogGuard();
+  static void capture(RedisModuleCtx *, const char *, const char *fmt, ...)
+      __attribute__((format(printf, 3, 4)));
+};
+
+std::string CaptureLogGuard::last;
+
+CaptureLogGuard::CaptureLogGuard() {
+  last.clear();
+  RedisModule_Log = capture;
+}
+
+CaptureLogGuard::~CaptureLogGuard() {
+  RedisModule_Log = prev;
+}
+
+void CaptureLogGuard::capture(RedisModuleCtx *, const char *, const char *fmt, ...) {
+  std::array<char, BUFSIZ> buffer;
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(buffer.data(), buffer.size(), fmt, args);
+  va_end(args);
+  last = buffer.data();
+}
+
 // Consumes the parsed spec's StrongRef on scope exit (via
 // Indexes_RemoveSpecFromGlobals), so the spec/prefix globals are cleaned up even
 // if an ASSERT_* aborts the test body. The StrongRef_Get check skips removal
@@ -1678,6 +1712,101 @@ TEST_F(IndexTest, testDiskHnswAcceptsFloat64) {
   ASSERT_EQ(prim->algo, VecSimAlgo_HNSWLIB);
   ASSERT_EQ(prim->algoParams.hnswParams.type, VecSimType_FLOAT64);
   ASSERT_EQ(f->vectorOpts.expBlobSize, dim * 8);
+}
+
+// Parses a one-field FLOAT32 L2 HNSW schema; RERANK is disk-only.
+static StrongRef parseHnswSchema(size_t dim, bool onDisk, QueryError *err) {
+  const std::string dimStr = std::to_string(dim);
+  std::vector<const char *> args = {"ON",   "HASH", "SKIPINITIALSCAN", "SCHEMA", "v", "VECTOR",
+                                    "HNSW", nullptr};
+  const size_t countIdx = args.size() - 1;
+  args.insert(args.end(), {"TYPE", "FLOAT32", "DIM", dimStr.c_str(), "DISTANCE_METRIC", "L2", "M",
+                           "16", "EF_CONSTRUCTION", "200", "EF_RUNTIME", "10"});
+  if (onDisk) {
+    args.insert(args.end(), {"RERANK", "TRUE"});
+  }
+  const std::string count = std::to_string(args.size() - countIdx - 1);
+  args[countIdx] = count.c_str();
+  return IndexSpec_ParseC(nullptr, "idx_hnsw_log", args.data(), args.size(), err);
+}
+
+static const VecSimParams *primaryParams(const VecSimParams &params) {
+  return params.algo == VecSimAlgo_TIERED ? params.algoParams.tieredParams.primaryIndexParams
+                                          : &params;
+}
+
+static std::string expectedDiskHnswLog(const HNSWParams &hnsw, size_t overhead) {
+  VecSimParams flat = {};
+  flat.algo = VecSimAlgo_BF;
+  flat.algoParams.bfParams.type = hnsw.type;
+  flat.algoParams.bfParams.dim = hnsw.dim;
+  flat.algoParams.bfParams.metric = hnsw.metric;
+  flat.algoParams.bfParams.multi = hnsw.multi;
+
+  return "Creating vector index of type HNSW on disk. Block of " + std::to_string(hnsw.blockSize) +
+         " vectors: ~" + std::to_string((hnsw.dim + overhead) * hnsw.blockSize) +
+         "B RAM in the index (compressed vectors), ~" +
+         std::to_string(VecSimIndex_EstimateElementSize(&flat) * hnsw.blockSize) +
+         "B in the flat buffer (full vectors)";
+}
+
+TEST_F(IndexTest, testDiskHnswLogShowsIndexAndBufferRam) {
+  constexpr size_t kDiskSingleOverhead = 64;
+  constexpr size_t kDiskMultiOverhead = 128;
+  CaptureLogGuard logGuard;
+  const size_t dim = 768;
+
+  {
+    SimulateInFlexGuard flexGuard;
+    QueryError err = QueryError_Default();
+    const StrongRef ref = parseHnswSchema(dim, true, &err);
+    SpecCleanupGuard cleanup(ref);
+    ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+    const auto *spec = static_cast<IndexSpec *>(StrongRef_Get(ref));
+    const VecSimParams *primary = primaryParams(spec->fields[0].vectorOpts.vecSimParams);
+    const HNSWParams &hnsw = primary->algoParams.hnswParams;
+    ASSERT_FALSE(hnsw.multi);
+
+    EXPECT_EQ(CaptureLogGuard::last, expectedDiskHnswLog(hnsw, kDiskSingleOverhead));
+  }
+  {
+    SimulateInFlexGuard flexGuard;
+    VecSimParams primary = {};
+    primary.algo = VecSimAlgo_HNSWLIB;
+    primary.algoParams.hnswParams.type = VecSimType_FLOAT32;
+    primary.algoParams.hnswParams.dim = dim;
+    primary.algoParams.hnswParams.metric = VecSimMetric_L2;
+    primary.algoParams.hnswParams.multi = true;
+    primary.algoParams.hnswParams.initialCapacity = SIZE_MAX;
+    primary.algoParams.hnswParams.M = 16;
+    primary.algoParams.hnswParams.efConstruction = 200;
+    primary.algoParams.hnswParams.efRuntime = 10;
+    VecSimParams tiered = {};
+    tiered.algo = VecSimAlgo_TIERED;
+    tiered.algoParams.tieredParams.primaryIndexParams = &primary;
+    tiered.algoParams.tieredParams.flatBufferLimit = RSGlobalConfig.tieredVecSimIndexBufferLimit;
+    QueryError err = QueryError_Default();
+    ASSERT_EQ(VecSimIndex_validate_params(RSDummyContext, &tiered, &err), REDISMODULE_OK)
+        << QueryError_GetUserError(&err);
+
+    EXPECT_EQ(CaptureLogGuard::last,
+              expectedDiskHnswLog(primary.algoParams.hnswParams, kDiskMultiOverhead));
+  }
+  {
+    QueryError err = QueryError_Default();
+    const StrongRef ref = parseHnswSchema(dim, false, &err);
+    SpecCleanupGuard cleanup(ref);
+    ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+    const auto *spec = static_cast<IndexSpec *>(StrongRef_Get(ref));
+    const VecSimParams *primary = primaryParams(spec->fields[0].vectorOpts.vecSimParams);
+    const size_t blockSize = primary->algoParams.hnswParams.blockSize;
+    const size_t blockBytes = VecSimIndex_EstimateInitialSize(primary) +
+                              VecSimIndex_EstimateElementSize(primary) * blockSize;
+
+    EXPECT_EQ(CaptureLogGuard::last,
+              "Creating vector index of type HNSW. Required memory for a block of " +
+                  std::to_string(blockSize) + " vectors: " + std::to_string(blockBytes) + "B");
+  }
 }
 
 TEST_F(IndexTest, testDiskHnswForwardsOptionalSq8TrainingWithoutChangingSchema) {
