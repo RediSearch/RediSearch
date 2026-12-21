@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// reading the index again.
 ///
 /// An iterator's own revalidation reads its index to find out whether the index changed, which
-/// needs the index to still exist. When an owner frees whole indexes, as a COMPOUND field drops
+/// needs the index to still exist. When an owner frees whole indexes, as a NESTED field drops
 /// its emptied terminals, the iterators of each index hold a clone of that index's token, and
 /// abort once it is revoked, without reading the index. Each clone keeps the flag alive, so it
 /// can be read after the index is gone.

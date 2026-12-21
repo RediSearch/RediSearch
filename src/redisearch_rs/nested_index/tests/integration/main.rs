@@ -7,7 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-//! Integration tests for the `compound_field_index` crate, through its public API.
+//! Integration tests for the `nested_index` crate, through its public API.
 
 // Link both Rust-provided and C-provided symbols
 extern crate redisearch_rs;

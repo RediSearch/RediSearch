@@ -51,7 +51,7 @@ fn eval_config(iterators: &IteratorsConfig) -> Config {
         min_term_prefix: iterators.min_term_prefix,
         max_prefix_expansions: iterators.max_prefix_expansions as usize,
         min_union_iter_heap: iterators.min_union_iter_heap as usize,
-        max_compound_branches: Config::default().max_compound_branches,
+        max_nested_branches: Config::default().max_nested_branches,
     }
 }
 

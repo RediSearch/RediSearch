@@ -6,7 +6,7 @@
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
 */
-#include "compound_field_index_ffi.h"
+#include "nested_index_ffi.h"
 #include <math.h>
 #include <limits.h>
 #include <stdbool.h>
@@ -132,10 +132,10 @@ static void renderIndexDefinitions(RedisModule_Reply *reply, const IndexSpec *sp
   RedisModule_Reply_MapEnd(reply); // index_definition
 }
 
-/* A COMPOUND sub-field's name or path for FT.INFO, escaped for a simple string as top-level names
+/* A NESTED sub-field's name or path for FT.INFO, escaped for a simple string as top-level names
  * are. Obfuscated when asked as `<prefix>@<field>.<position>`, so it never reads as a top-level
  * field's `<prefix>@<field>`. Free with `rm_free`. */
-static char *CompoundSubField_Format(const char *value, const FieldSpec *fs, uint8_t position,
+static char *NestedSubField_Format(const char *value, const FieldSpec *fs, uint8_t position,
                                      const char *prefix, bool obfuscate) {
   char obfuscated[64];
   if (obfuscate) {
@@ -227,20 +227,20 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
                   fs->sparseVecOpts.metric == SparseMetric_Cosine ? "COSINE" : "IP");
     }
 
-    if (FIELD_IS(fs, INDEXFLD_T_COMPOUND)) {
+    if (FIELD_IS(fs, INDEXFLD_T_NESTED)) {
       // In routing order, which is the order listed; the last sub-field is the terminal.
       REPLY_KVARRAY("sub_fields");
-      for (uint8_t s = 0; s < fs->compoundOpts.def->numSubFields; s++) {
-        const CompoundSubField *sub = &fs->compoundOpts.def->subFields[s];
+      for (uint8_t s = 0; s < fs->nestedOpts.def->numSubFields; s++) {
+        const NestedSubField *sub = &fs->nestedOpts.def->subFields[s];
         RedisModule_Reply_Map(reply);
-        if (sub->source == CompoundSource_Key) {
-          REPLY_KVSTR("identifier", SPEC_COMPOUND_KEY_STR);
+        if (sub->source == NestedSource_Key) {
+          REPLY_KVSTR("identifier", SPEC_NESTED_KEY_STR);
         } else {
-          char *path = CompoundSubField_Format(sub->path, fs, s, "FieldPath", obfuscate);
+          char *path = NestedSubField_Format(sub->path, fs, s, "FieldPath", obfuscate);
           REPLY_KVSTR("identifier", path);
           rm_free(path);
         }
-        char *subName = CompoundSubField_Format(sub->name, fs, s, "Field", obfuscate);
+        char *subName = NestedSubField_Format(sub->name, fs, s, "Field", obfuscate);
         REPLY_KVSTR("attribute", subName);
         rm_free(subName);
         REPLY_KVSTR("type", sub->type == INDEXFLD_T_TAG ? SPEC_TAG_STR : SPEC_NUMERIC_STR);
@@ -250,8 +250,8 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
         REPLY_MAP_END;
       }
       REPLY_ARRAY_END;
-      REPLY_KVINT("terminals", fs->compoundOpts.compoundIndex
-                                   ? CompoundFieldIndex_NumTerminals(fs->compoundOpts.compoundIndex)
+      REPLY_KVINT("terminals", fs->nestedOpts.nestedIndex
+                                   ? NestedIndex_NumTerminals(fs->nestedOpts.nestedIndex)
                                    : 0);
     }
 

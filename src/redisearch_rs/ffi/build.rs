@@ -332,9 +332,9 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "src/query_node.h",
-        fns: &["QueryCompoundNode_AddFilter"],
+        fns: &["QueryNestedNode_AddFilter"],
         types: &[
-            "QueryCompoundNode",
+            "QueryNestedNode",
             "QueryFuzzyNode",
             "QueryGeofilterNode",
             "QueryGeometryNode",

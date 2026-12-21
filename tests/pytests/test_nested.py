@@ -5,7 +5,7 @@
 # (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
 # GNU Affero General Public License v3 (AGPLv3).
 
-"""Flow tests for COMPOUND fields: schema, indexing, persistence and `@field:( … )` queries."""
+"""Flow tests for NESTED fields: schema, indexing, persistence and `@field:( … )` queries."""
 
 import json
 
@@ -14,21 +14,21 @@ from index_loading_utils import with_unstable_features
 
 TIMEOUT_WARNING = 'Timeout limit was reached'
 
-# `$.items[*] AS items COMPOUND 3 ...`: routes on color, then size, to a price terminal.
-ITEMS = ['$.items[*]', 'AS', 'items', 'COMPOUND', 3,
+# `$.items[*] AS items NESTED 3 ...`: routes on color, then size, to a price terminal.
+ITEMS = ['$.items[*]', 'AS', 'items', 'NESTED', 3,
          '$.color', 'AS', 'color', 'TAG',
          '$.size', 'AS', 'size', 'TAG',
          '$.price', 'AS', 'price', 'NUMERIC']
 
-# `$.metrics AS metrics COMPOUND 2 KEY AS label TAG $ AS value NUMERIC`: one element per member.
-METRICS = ['$.metrics', 'AS', 'metrics', 'COMPOUND', 2,
+# `$.metrics AS metrics NESTED 2 KEY AS label TAG $ AS value NUMERIC`: one element per member.
+METRICS = ['$.metrics', 'AS', 'metrics', 'NESTED', 2,
            'KEY', 'AS', 'label', 'TAG',
            '$', 'AS', 'value', 'NUMERIC']
 
 
-def create(env, *compound):
+def create(env, *nested):
     return env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'PREFIX', 1, 'doc:', 'SCHEMA',
-                      *(compound or ITEMS))
+                      *(nested or ITEMS))
 
 
 def put(conn, key, items):
@@ -39,14 +39,14 @@ def put_metrics(conn, key, metrics):
     conn.execute_command('JSON.SET', key, '$', json.dumps({'metrics': metrics}))
 
 
-def compound_attribute(env):
+def nested_attribute(env):
     attribute = [to_dict(a) for a in index_info(env)['attributes']
-                 if to_dict(a)['type'] == 'COMPOUND']
+                 if to_dict(a)['type'] == 'NESTED']
     return attribute[0]
 
 
 def sub_fields(env):
-    return [to_dict(s) for s in compound_attribute(env)['sub_fields']]
+    return [to_dict(s) for s in nested_attribute(env)['sub_fields']]
 
 
 def errors(env):
@@ -66,31 +66,31 @@ def testWorksWithoutUnstableFeatures(env):
 
 
 @skip(cluster=True)
-def testAFieldNamedCompoundIsAnOrdinaryField(env):
-    # `compound` followed by a type is a field name, and `NOSTEM` stays an option of `title`.
-    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'title', 'TEXT', 'NOSTEM', 'compound', 'TEXT').ok()
+def testAFieldNamedNestedIsAnOrdinaryField(env):
+    # `nested` followed by a type is a field name, and `NOSTEM` stays an option of `title`.
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'title', 'TEXT', 'NOSTEM', 'nested', 'TEXT').ok()
     # A NOSTEM attribute ends in a bare flag, so read the name by position, not with to_dict.
     names = [a[a.index('attribute') + 1] for a in index_info(env)['attributes']]
-    env.assertEqual(names, ['title', 'compound'])
+    env.assertEqual(names, ['title', 'nested'])
 
 
 @skip(no_json=True, cluster=True)
-def testCompoundEndsTheOptionsOfThePreviousField(env):
+def testNestedEndsTheOptionsOfThePreviousField(env):
     env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'SCHEMA', '$.t', 'AS', 't', 'TEXT', 'NOSTEM',
-               '$.items[*]', 'COMPOUND', 2, '$.c', 'AS', 'c', 'TAG', '$.p', 'AS', 'p', 'NUMERIC',
+               '$.items[*]', 'NESTED', 2, '$.c', 'AS', 'c', 'TAG', '$.p', 'AS', 'p', 'NUMERIC',
                '$.u', 'AS', 'u', 'TAG').ok()
     types = [a[a.index('type') + 1] for a in index_info(env)['attributes']]
-    env.assertEqual(types, ['TEXT', 'COMPOUND', 'TAG'])
+    env.assertEqual(types, ['TEXT', 'NESTED', 'TAG'])
 
 
 @skip(no_json=True, cluster=True)
 def testInfoShowsTheDefinition(env):
-    create(env, '$.items[*]', 'AS', 'items', 'COMPOUND', 3,
+    create(env, '$.items[*]', 'AS', 'items', 'NESTED', 3,
            '$.color', 'AS', 'color', 'TAG', 'CASESENSITIVE',
            '$.size', 'AS', 'size', 'TAG',
            '$.price', 'AS', 'price', 'NUMERIC').ok()
 
-    attribute = compound_attribute(env)
+    attribute = nested_attribute(env)
     env.assertEqual(attribute['identifier'], '$.items[*]')
     env.assertEqual(attribute['attribute'], 'items')
     env.assertEqual(attribute['terminals'], 0)
@@ -131,15 +131,15 @@ def testInfoShowsAKeySubField(env):
 def testEverySupportedShapeIsAccepted(env):
     shapes = [
         # One routing level, a TAG terminal.
-        ['COMPOUND', 2, '$.c', 'AS', 'c', 'TAG', '$.m', 'AS', 'm', 'TAG'],
+        ['NESTED', 2, '$.c', 'AS', 'c', 'TAG', '$.m', 'AS', 'm', 'TAG'],
         # Three routing levels, the most, and a NUMERIC terminal.
-        ['COMPOUND', 4, '$.a', 'AS', 'a', 'TAG', '$.b', 'AS', 'b', 'TAG', '$.c', 'AS', 'c', 'TAG',
+        ['NESTED', 4, '$.a', 'AS', 'a', 'TAG', '$.b', 'AS', 'b', 'TAG', '$.c', 'AS', 'c', 'TAG',
          '$.p', 'AS', 'p', 'NUMERIC'],
         # KEY on a routing level other than the first, and lower-case keywords.
-        ['compound', 3, '$.a', 'as', 'a', 'tag', 'key', 'as', 'k', 'tag', '$.p', 'as', 'p',
+        ['nested', 3, '$.a', 'as', 'a', 'tag', 'key', 'as', 'k', 'tag', '$.p', 'as', 'p',
          'numeric'],
         # KEY as the terminal.
-        ['COMPOUND', 2, '$.c', 'AS', 'c', 'TAG', 'KEY', 'AS', 'k', 'TAG', 'CASESENSITIVE'],
+        ['NESTED', 2, '$.c', 'AS', 'c', 'TAG', 'KEY', 'AS', 'k', 'TAG', 'CASESENSITIVE'],
     ]
     for shape in shapes:
         create(env, '$.items', 'AS', 'items', *shape).ok()
@@ -157,41 +157,41 @@ def testInvalidDefinitionsAreRejected(env):
     cases = [
         ('only JSON indexes', None, 'supported only on JSON indexes'),
         # Both fail before the first sub-field has a name, which once freed a garbage pointer.
-        ('a first sub-field without AS', ['COMPOUND', 2, '$.a'], 'expected `<path> AS <name>`'),
-        ('a sub-field count with nothing after it', ['COMPOUND', 2],
+        ('a first sub-field without AS', ['NESTED', 2, '$.a'], 'expected `<path> AS <name>`'),
+        ('a sub-field count with nothing after it', ['NESTED', 2],
          'expected `<path> AS <name>`'),
-        ('an empty sub-field name', ['COMPOUND', 2, *sub('$.c', '', 'TAG'), *num],
+        ('an empty sub-field name', ['NESTED', 2, *sub('$.c', '', 'TAG'), *num],
          'expected `<path> AS <name>`'),
-        ('no sub-field count', ['COMPOUND', 'x'], 'number of sub-fields, between 2 and 4'),
-        ('a single sub-field', ['COMPOUND', 1, *num], 'number of sub-fields, between 2 and 4'),
-        ('too many sub-fields', ['COMPOUND', 5], 'number of sub-fields, between 2 and 4'),
-        ('a path not relative to the element', ['COMPOUND', 2, *sub('color', 'c', 'TAG'), *num],
+        ('no sub-field count', ['NESTED', 'x'], 'number of sub-fields, between 2 and 4'),
+        ('a single sub-field', ['NESTED', 1, *num], 'number of sub-fields, between 2 and 4'),
+        ('too many sub-fields', ['NESTED', 5], 'number of sub-fields, between 2 and 4'),
+        ('a path not relative to the element', ['NESTED', 2, *sub('color', 'c', 'TAG'), *num],
          'the path of sub-field `c` must start with `$`'),
-        ('an unsupported sub-field type', ['COMPOUND', 2, *sub('$.c', 'c', 'TEXT'), *num],
+        ('an unsupported sub-field type', ['NESTED', 2, *sub('$.c', 'c', 'TEXT'), *num],
          'sub-field `c` must be TAG or NUMERIC'),
-        ('a duplicate sub-field', ['COMPOUND', 2, *tag, *sub('$.d', 'c', 'NUMERIC')],
+        ('a duplicate sub-field', ['NESTED', 2, *tag, *sub('$.d', 'c', 'NUMERIC')],
          'duplicate sub-field `c`'),
-        ('a NUMERIC routing level', ['COMPOUND', 2, *sub('$.y', 'y', 'NUMERIC'), *tag],
+        ('a NUMERIC routing level', ['NESTED', 2, *sub('$.y', 'y', 'NUMERIC'), *tag],
          'NUMERIC sub-field `y` must be listed last'),
-        ('two NUMERIC sub-fields', ['COMPOUND', 3, *tag, *sub('$.y', 'y', 'NUMERIC'), *num],
+        ('two NUMERIC sub-fields', ['NESTED', 3, *tag, *sub('$.y', 'y', 'NUMERIC'), *num],
          'NUMERIC sub-field `y` must be listed last'),
-        ('CASESENSITIVE on NUMERIC', ['COMPOUND', 2, *tag, *num, 'CASESENSITIVE'],
+        ('CASESENSITIVE on NUMERIC', ['NESTED', 2, *tag, *num, 'CASESENSITIVE'],
          'CASESENSITIVE applies to TAG sub-fields, not `p`'),
         ('two KEY sub-fields',
-         ['COMPOUND', 3, *sub('KEY', 'a', 'TAG'), *sub('KEY', 'b', 'TAG'), *num],
+         ['NESTED', 3, *sub('KEY', 'a', 'TAG'), *sub('KEY', 'b', 'TAG'), *num],
          'at most one sub-field can be KEY'),
-        ('a NUMERIC KEY', ['COMPOUND', 2, *tag, *sub('KEY', 'k', 'NUMERIC')],
+        ('a NUMERIC KEY', ['NESTED', 2, *tag, *sub('KEY', 'k', 'NUMERIC')],
          'the KEY sub-field `k` must be TAG'),
         ('an option of TAG fields on a sub-field',
-         ['COMPOUND', 2, *tag, 'SEPARATOR', ',', *num], 'sub-field `c` does not take `SEPARATOR`'),
-        ('CASESENSITIVE twice', ['COMPOUND', 2, *tag, 'CASESENSITIVE', 'CASESENSITIVE', *num],
+         ['NESTED', 2, *tag, 'SEPARATOR', ',', *num], 'sub-field `c` does not take `SEPARATOR`'),
+        ('CASESENSITIVE twice', ['NESTED', 2, *tag, 'CASESENSITIVE', 'CASESENSITIVE', *num],
          'sub-field `c` does not take `CASESENSITIVE`'),
-        ('SORTABLE after the last sub-field', ['COMPOUND', 2, *tag, *num, 'SORTABLE'],
+        ('SORTABLE after the last sub-field', ['NESTED', 2, *tag, *num, 'SORTABLE'],
          'sub-field `p` does not take `SORTABLE`'),
-        ('NOINDEX after the last sub-field', ['COMPOUND', 2, *tag, *num, 'NOINDEX'],
+        ('NOINDEX after the last sub-field', ['NESTED', 2, *tag, *num, 'NOINDEX'],
          'sub-field `p` does not take `NOINDEX`'),
         # Not an option: it reads as the next sub-field's path, which has no `AS`.
-        ('MAXCARD', ['COMPOUND', 2, *tag, 'MAXCARD', 2, *num], 'expected `<path> AS <name>`'),
+        ('MAXCARD', ['NESTED', 2, *tag, 'MAXCARD', 2, *num], 'expected `<path> AS <name>`'),
     ]
     for name, definition, error in cases:
         if definition is None:
@@ -210,8 +210,8 @@ def testInvalidDefinitionsAreRejected(env):
 @skip(no_json=True, cluster=True)
 def testAlterRejectsAnInvalidDefinition(env):
     env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'SCHEMA', '$.t', 'AS', 't', 'TEXT').ok()
-    env.expect('FT.ALTER', 'idx', 'SCHEMA', 'ADD', '$.items[*]', 'AS', 'items', 'COMPOUND', 1,
-               '$.p', 'AS', 'p', 'NUMERIC').error().contains('Bad COMPOUND definition')
+    env.expect('FT.ALTER', 'idx', 'SCHEMA', 'ADD', '$.items[*]', 'AS', 'items', 'NESTED', 1,
+               '$.p', 'AS', 'p', 'NUMERIC').error().contains('Bad NESTED definition')
     env.assertEqual(len(index_info(env)['attributes']), 1)
 
 
@@ -225,7 +225,7 @@ def testElementsAreIndexedByPath(env):
     put(conn, 'doc:2', [{'color': 'red', 'size': 'M', 'price': 35}])
     info = index_info(env)
     # (red, M) and (blue, L): two terminals, three elements.
-    env.assertEqual(compound_attribute(env)['terminals'], 2)
+    env.assertEqual(nested_attribute(env)['terminals'], 2)
     env.assertEqual(int(info['num_records']), 3)
     env.assertEqual(int(info['num_docs']), 2)
     env.assertEqual(int(errors(env)['indexing failures']), 0)
@@ -235,26 +235,26 @@ def testElementsAreIndexedByPath(env):
 def testSubFieldsRouteInTheOrderListed(env):
     conn = getConnectionByEnv(env)
     # The same sub-fields as ITEMS, listed size first.
-    create(env, '$.items[*]', 'AS', 'items', 'COMPOUND', 3,
+    create(env, '$.items[*]', 'AS', 'items', 'NESTED', 3,
            '$.size', 'AS', 'size', 'TAG',
            '$.color', 'AS', 'color', 'TAG',
            '$.price', 'AS', 'price', 'NUMERIC').ok()
     put(conn, 'doc:1', [{'color': 'red', 'size': 'M', 'price': 1},
                         {'color': 'blue', 'size': 'M', 'price': 2}])
     env.assertEqual([s['attribute'] for s in sub_fields(env)], ['size', 'color', 'price'])
-    env.assertEqual(compound_attribute(env)['terminals'], 2)
+    env.assertEqual(nested_attribute(env)['terminals'], 2)
 
 
 @skip(no_json=True, cluster=True)
 def testATagTerminalIndexesEachValue(env):
     conn = getConnectionByEnv(env)
-    create(env, '$.items[*]', 'AS', 'items', 'COMPOUND', 2,
+    create(env, '$.items[*]', 'AS', 'items', 'NESTED', 2,
            '$.color', 'AS', 'color', 'TAG',
            '$.material', 'AS', 'material', 'TAG').ok()
     put(conn, 'doc:1', [{'color': 'red', 'material': 'steel'},
                         {'color': 'red', 'material': 'wood'},
                         {'color': 'blue', 'material': 'steel'}])
-    env.assertEqual(compound_attribute(env)['terminals'], 2)
+    env.assertEqual(nested_attribute(env)['terminals'], 2)
     env.assertEqual(int(index_info(env)['num_records']), 3)
 
 
@@ -264,11 +264,11 @@ def testAnArrayPathOrASingleObjectIndexesItsElements(env):
     create(env, '$.items', 'AS', 'items', *ITEMS[3:]).ok()
     put(conn, 'doc:1', [{'color': 'red', 'size': 'M', 'price': 1},
                         {'color': 'red', 'size': 'L', 'price': 2}])
-    env.assertEqual(compound_attribute(env)['terminals'], 2)
+    env.assertEqual(nested_attribute(env)['terminals'], 2)
     # A single object, not in an array, is one element.
     conn.execute_command('JSON.SET', 'doc:2', '$',
                          json.dumps({'items': {'color': 'blue', 'size': 'S', 'price': 3}}))
-    env.assertEqual(compound_attribute(env)['terminals'], 3)
+    env.assertEqual(nested_attribute(env)['terminals'], 3)
     env.assertEqual(int(errors(env)['indexing failures']), 0)
 
 
@@ -281,7 +281,7 @@ def testElementsMissingAnAttributeAreSkipped(env):
                         {'color': None, 'size': 'M', 'price': 3},
                         None,
                         {'color': 'red', 'size': 'M', 'price': 4}])
-    env.assertEqual(compound_attribute(env)['terminals'], 1)
+    env.assertEqual(nested_attribute(env)['terminals'], 1)
     env.assertEqual(int(index_info(env)['num_records']), 1)
     env.assertEqual(int(index_info(env)['num_docs']), 1)
     env.assertEqual(int(errors(env)['indexing failures']), 0)
@@ -290,26 +290,26 @@ def testElementsMissingAnAttributeAreSkipped(env):
 @skip(no_json=True, cluster=True)
 def testTagValuesAreCaseFoldedUnlessCaseSensitive(env):
     conn = getConnectionByEnv(env)
-    create(env, '$.items[*]', 'AS', 'items', 'COMPOUND', 2,
+    create(env, '$.items[*]', 'AS', 'items', 'NESTED', 2,
            '$.color', 'AS', 'color', 'TAG',
            '$.material', 'AS', 'material', 'TAG', 'CASESENSITIVE').ok()
     put(conn, 'doc:1', [{'color': 'Red', 'material': 'Steel'},
                         {'color': 'RED', 'material': 'steel'}])
     # One color after folding, so one terminal; its two materials stay distinct.
-    env.assertEqual(compound_attribute(env)['terminals'], 1)
+    env.assertEqual(nested_attribute(env)['terminals'], 1)
     env.assertEqual(int(index_info(env)['num_records']), 2)
 
 
 @skip(no_json=True, cluster=True)
 def testBooleanAndEmptyTagValuesAreIndexed(env):
     conn = getConnectionByEnv(env)
-    create(env, '$.items[*]', 'AS', 'items', 'COMPOUND', 2,
+    create(env, '$.items[*]', 'AS', 'items', 'NESTED', 2,
            '$.in_stock', 'AS', 'in_stock', 'TAG',
            '$.price', 'AS', 'price', 'NUMERIC').ok()
     put(conn, 'doc:1', [{'in_stock': True, 'price': 1}, {'in_stock': False, 'price': 2},
                         {'in_stock': 'true', 'price': 3}, {'in_stock': '', 'price': 4}])
     # true and "true" are one value; "" is a value of its own: three terminals.
-    env.assertEqual(compound_attribute(env)['terminals'], 3)
+    env.assertEqual(nested_attribute(env)['terminals'], 3)
     env.assertEqual(int(errors(env)['indexing failures']), 0)
 
 
@@ -326,39 +326,39 @@ def testIndexingAddsToTheInvertedSize(env):
 @skip(no_json=True, cluster=True)
 def testInvalidValuesRejectTheWholeDocument(env):
     conn = getConnectionByEnv(env)
-    create(env, '$.items[*]', 'AS', 'items', 'COMPOUND', 2,
+    create(env, '$.items[*]', 'AS', 'items', 'NESTED', 2,
            '$.color', 'AS', 'color', 'TAG',
            '$.price', 'AS', 'price', 'NUMERIC').ok()
     cases = [
-        ('an element that is not an object', [1], 'COMPOUND field elements must be objects'),
+        ('an element that is not an object', [1], 'NESTED field elements must be objects'),
         ('a TAG sub-field holding a number', [{'color': 5, 'price': 1}],
-         'COMPOUND TAG sub-field `color` must hold a string or a boolean'),
+         'NESTED TAG sub-field `color` must hold a string or a boolean'),
         ('a NUMERIC sub-field holding a string', [{'color': 'red', 'price': 'x'}],
-         'COMPOUND NUMERIC sub-field `price` must hold a number'),
+         'NESTED NUMERIC sub-field `price` must hold a number'),
         ('a NUMERIC sub-field holding an array', [{'color': 'red', 'price': [1, 2]}],
-         'COMPOUND NUMERIC sub-field `price` must hold a number'),
+         'NESTED NUMERIC sub-field `price` must hold a number'),
         ('a NUL byte in a routing tag', [{'color': 'r\u0000d', 'price': 1}],
-         'COMPOUND TAG sub-field `color` must not contain a NUL byte'),
+         'NESTED TAG sub-field `color` must not contain a NUL byte'),
     ]
     for n, (name, items, error) in enumerate(cases, start=1):
         # A valid element first: the whole document is rejected, not just the bad element.
         put(conn, f'doc:{n}', [{'color': 'ok', 'price': 1}, *items])
         env.assertEqual(int(errors(env)['indexing failures']), n, message=name)
         env.assertContains(error, errors(env)['last indexing error'], message=name)
-    env.assertEqual(compound_attribute(env)['terminals'], 0)
+    env.assertEqual(nested_attribute(env)['terminals'], 0)
     env.assertEqual(int(index_info(env)['num_docs']), 0)
 
 
 @skip(no_json=True, cluster=True)
 def testASubFieldWithSeveralValuesRejectsTheDocument(env):
     conn = getConnectionByEnv(env)
-    create(env, '$.items[*]', 'AS', 'items', 'COMPOUND', 2,
+    create(env, '$.items[*]', 'AS', 'items', 'NESTED', 2,
            '$.tags[*]', 'AS', 'tag', 'TAG',
            '$.price', 'AS', 'price', 'NUMERIC').ok()
     put(conn, 'doc:1', [{'tags': ['a', 'b'], 'price': 1}])
-    env.assertContains('COMPOUND sub-field `tag` has several values in one element',
+    env.assertContains('NESTED sub-field `tag` has several values in one element',
                        errors(env)['last indexing error'])
-    env.assertEqual(compound_attribute(env)['terminals'], 0)
+    env.assertEqual(nested_attribute(env)['terminals'], 0)
 
 
 @skip(no_json=True, cluster=True)
@@ -370,7 +370,7 @@ def testARejectedDocumentHasNoneOfItsFieldsIndexed(env):
         {'t': 'hello', 'items': [{'color': 'red', 'size': 'M', 'price': 1},
                                  {'color': 'red', 'size': 'M', 'price': 'x'}]}))
     env.assertContains('must hold a number', errors(env)['last indexing error'])
-    env.assertEqual(compound_attribute(env)['terminals'], 0)
+    env.assertEqual(nested_attribute(env)['terminals'], 0)
     # Rejected whole: its TEXT field is not indexed either.
     env.assertEqual(int(index_info(env)['num_docs']), 0)
     env.expect('FT.SEARCH', 'idx', 'hello', 'NOCONTENT').equal([0])
@@ -383,7 +383,7 @@ def testKeyIndexesEachMemberOfAnObject(env):
     put_metrics(conn, 'doc:1', {'revenue_fy2024': 1200000000, 'headcount_2026_06': 340})
     put_metrics(conn, 'doc:2', {'revenue_fy2024': 5, 'Revenue_FY2024': 6})
     # Member names fold like any TAG value: two distinct labels in all.
-    env.assertEqual(compound_attribute(env)['terminals'], 2)
+    env.assertEqual(nested_attribute(env)['terminals'], 2)
     env.assertEqual(int(index_info(env)['num_records']), 4)
     env.assertEqual(int(errors(env)['indexing failures']), 0)
 
@@ -391,13 +391,13 @@ def testKeyIndexesEachMemberOfAnObject(env):
 @skip(no_json=True, cluster=True)
 def testKeyMembersMissingASubFieldAreSkipped(env):
     conn = getConnectionByEnv(env)
-    create(env, '$.metrics', 'AS', 'metrics', 'COMPOUND', 2,
+    create(env, '$.metrics', 'AS', 'metrics', 'NESTED', 2,
            'KEY', 'AS', 'label', 'TAG',
            '$.value', 'AS', 'value', 'NUMERIC').ok()
     put_metrics(conn, 'doc:1', {'a': {'value': 1}, 'b': {'other': 2}, 'c': None, 'd': {'value': 3},
                                 '': {'value': 4}})
     # `b` and `c` have no value; the empty member name is a value like any other.
-    env.assertEqual(compound_attribute(env)['terminals'], 3)
+    env.assertEqual(nested_attribute(env)['terminals'], 3)
     env.assertEqual(int(errors(env)['indexing failures']), 0)
 
 
@@ -408,7 +408,7 @@ def testKeyRejectsAPathThatIsNotAnObject(env):
     for n, metrics in enumerate([[{'a': 1}], 5, 'x'], start=1):
         put_metrics(conn, f'doc:{n}', metrics)
         env.assertEqual(int(errors(env)['indexing failures']), n)
-        env.assertContains('COMPOUND field with a KEY sub-field must select objects',
+        env.assertContains('NESTED field with a KEY sub-field must select objects',
                            errors(env)['last indexing error'])
     # A null path, like a missing one, leaves the document without elements.
     put_metrics(conn, 'doc:9', None)
@@ -419,14 +419,14 @@ def testKeyRejectsAPathThatIsNotAnObject(env):
 @skip(no_json=True, cluster=True)
 def testKeyCanBeTheTerminal(env):
     conn = getConnectionByEnv(env)
-    create(env, '$.regions[*]', 'AS', 'regions', 'COMPOUND', 2,
+    create(env, '$.regions[*]', 'AS', 'regions', 'NESTED', 2,
            '$.country', 'AS', 'country', 'TAG',
            'KEY', 'AS', 'city', 'TAG').ok()
     # Each region is an object whose members are its cities.
     conn.execute_command('JSON.SET', 'doc:1', '$', json.dumps({'regions': [
         {'paris': {'country': 'fr'}, 'lyon': {'country': 'fr'}},
         {'rome': {'country': 'it'}}]}))
-    env.assertEqual(compound_attribute(env)['terminals'], 2)
+    env.assertEqual(nested_attribute(env)['terminals'], 2)
     env.assertEqual(int(index_info(env)['num_records']), 3)
 
 
@@ -434,7 +434,7 @@ def testKeyCanBeTheTerminal(env):
 @skip(no_json=True, cluster=True)
 def testReloadKeepsTheDefinitionAndReindexes(env):
     conn = getConnectionByEnv(env)
-    create(env, '$.items[*]', 'AS', 'items', 'COMPOUND', 3,
+    create(env, '$.items[*]', 'AS', 'items', 'NESTED', 3,
            '$.color', 'AS', 'color', 'TAG', 'CASESENSITIVE',
            '$.size', 'AS', 'size', 'TAG',
            '$.price', 'AS', 'price', 'NUMERIC').ok()
@@ -442,29 +442,29 @@ def testReloadKeepsTheDefinitionAndReindexes(env):
     for n in range(10):
         put(conn, f'doc:{n}', [{'color': f'c{n % 3}', 'size': f's{n % 4}', 'price': n}])
         put_metrics(conn, f'm:{n}', {f'k{n % 5}': n})
-    before = compound_attribute(env)
+    before = nested_attribute(env)
     keyed_before = to_dict(index_info(env, 'keyed')['attributes'][0])
 
     for _ in env.reloadingIterator():
         waitForIndex(env)
         waitForIndex(env, 'keyed')
-        env.assertEqual(compound_attribute(env), before)
+        env.assertEqual(nested_attribute(env), before)
         env.assertEqual(to_dict(index_info(env, 'keyed')['attributes'][0]), keyed_before)
 
 
 @skip(no_json=True, cluster=True)
-def testAlterAddsACompoundFieldAndIndexesExistingDocuments(env):
+def testAlterAddsANestedFieldAndIndexesExistingDocuments(env):
     conn = getConnectionByEnv(env)
     env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'PREFIX', 1, 'doc:', 'SCHEMA',
                '$.t', 'AS', 't', 'TEXT').ok()
     put(conn, 'doc:1', [{'color': 'red', 'size': 'M', 'price': 1}])
     env.expect('FT.ALTER', 'idx', 'SCHEMA', 'ADD', *ITEMS).ok()
     waitForIndex(env)
-    env.assertEqual(compound_attribute(env)['terminals'], 1)
+    env.assertEqual(nested_attribute(env)['terminals'], 1)
 
 
 @skip(no_json=True, cluster=True)
-def testQueriesOnACompoundFieldDoNotReadItAsAnotherType(env):
+def testQueriesOnANestedFieldDoNotReadItAsAnotherType(env):
     conn = getConnectionByEnv(env)
     create(env).ok()
     put(conn, 'doc:1', [{'color': 'red', 'size': 'M', 'price': 1}])
@@ -477,13 +477,13 @@ def testQueriesOnACompoundFieldDoNotReadItAsAnotherType(env):
 
 @skip(no_json=True, cluster=True)
 def testObfuscatedInfoHidesSubFieldNames(env):
-    create(env, '$.items[*]', 'AS', 'items', 'COMPOUND', 3,
+    create(env, '$.items[*]', 'AS', 'items', 'NESTED', 3,
            '$.color', 'AS', 'color', 'TAG',
            'KEY', 'AS', 'size', 'TAG',
            '$.price', 'AS', 'price', 'NUMERIC').ok()
     info = to_dict(env.cmd(debug_cmd(), 'INFO', OBFUSCATED_IDX)[0])
-    compound = [to_dict(a) for a in info['attributes'] if to_dict(a)['type'] == 'COMPOUND'][0]
-    subs = [to_dict(s) for s in compound['sub_fields']]
+    nested = [to_dict(a) for a in info['attributes'] if to_dict(a)['type'] == 'NESTED'][0]
+    subs = [to_dict(s) for s in nested['sub_fields']]
     # Named by the field's position and the sub-field's, never like a top-level `Field@<n>`.
     env.assertEqual([s['attribute'] for s in subs], ['Field@0.0', 'Field@0.1', 'Field@0.2'])
     # `KEY` is a keyword, not user data.
@@ -492,7 +492,7 @@ def testObfuscatedInfoHidesSubFieldNames(env):
 
 @skip(no_json=True, cluster=True)
 def testSubFieldNamesAreEscapedInInfo(env):
-    create(env, '$.items[*]', 'AS', 'items', 'COMPOUND', 2,
+    create(env, '$.items[*]', 'AS', 'items', 'NESTED', 2,
            '$.c', 'AS', 'a\r\nb', 'TAG', '$.p', 'AS', 'p', 'NUMERIC').ok()
     # The reply still parses, and the name does not inject a line of its own.
     names = [s['attribute'] for s in sub_fields(env)]
@@ -507,7 +507,7 @@ def schema_fingerprint(env, idx='idx'):
 
 
 @skip(no_json=True, cluster=True)
-def testSchemaFingerprintCoversTheCompoundDefinition(env):
+def testSchemaFingerprintCoversTheNestedDefinition(env):
     color, size, price = ITEMS[5:9], ITEMS[9:13], ITEMS[13:17]
     variants = [
         ITEMS,
@@ -533,7 +533,7 @@ def testLoadRejectsAnInvalidDefinition(env):
     # `_FT._RESTOREIFNX SCHEMA` runs the RDB loader on a payload, for internal clients only.
     env.cmd('DEBUG', 'MARK-INTERNAL-CLIENT')
     # Two-letter names keep every string short and its bytes easy to find in the dump.
-    create(env, '$.items[*]', 'AS', 'items', 'COMPOUND', 2,
+    create(env, '$.items[*]', 'AS', 'items', 'NESTED', 2,
            '$.qa', 'AS', 'qa', 'TAG', '$.qb', 'AS', 'qb', 'NUMERIC').ok()
     dump, encode = env.cmd(debug_cmd(), 'DUMP_SCHEMA', 'idx', NEVER_DECODE=True)
     env.expect('FT.DROPINDEX', 'idx').ok()
@@ -662,7 +662,7 @@ def testAGroupComposesWithTopLevelFields(env):
 def testTagValuesInAGroupAreCaseFoldedLikeTheSubField(env):
     """A query value is folded unless its sub-field is CASESENSITIVE, as at indexing."""
     conn = getConnectionByEnv(env)
-    create(env, '$.items[*]', 'AS', 'items', 'COMPOUND', 3,
+    create(env, '$.items[*]', 'AS', 'items', 'NESTED', 3,
            '$.color', 'AS', 'color', 'TAG', '$.size', 'AS', 'size', 'TAG', 'CASESENSITIVE',
            '$.price', 'AS', 'price', 'NUMERIC').ok()
     put(conn, 'doc:1', [{'color': 'Red', 'size': 'Xl', 'price': 1}])
@@ -674,7 +674,7 @@ def testTagValuesInAGroupAreCaseFoldedLikeTheSubField(env):
 def testATagTerminal(env):
     """With a TAG sub-field last, values, negations and prefixes apply to the terminal."""
     conn = getConnectionByEnv(env)
-    create(env, '$.items[*]', 'AS', 'items', 'COMPOUND', 2,
+    create(env, '$.items[*]', 'AS', 'items', 'NESTED', 2,
            '$.color', 'AS', 'color', 'TAG', '$.material', 'AS', 'material', 'TAG').ok()
     put(conn, 'doc:1', [{'color': 'red', 'material': 'steel'}, {'color': 'blue', 'material': 'wood'}])
     put(conn, 'doc:2', [{'color': 'red', 'material': 'wood'}, {'color': 'red', 'material': 'stone'}])
@@ -700,25 +700,25 @@ def testInvalidGroupsAreRejected(env):
         ('@items:( @colour:{red} )', 'Unknown sub-field'),
         ('@items:( @price:{red} )', 'Expected a TAG field'),
         ('@items:( @color:[0 1] )', 'Expected a NUMERIC field'),
-        ('@items:( @color:hello )', 'not supported on a sub-field of a COMPOUND group'),
-        ('@items:( hello )', 'not supported on a sub-field of a COMPOUND group'),
-        ('@items:( @color:{*ed} )', 'supported inside a COMPOUND group'),
+        ('@items:( @color:hello )', 'not supported on a sub-field of a NESTED group'),
+        ('@items:( hello )', 'not supported on a sub-field of a NESTED group'),
+        ('@items:( @color:{*ed} )', 'supported inside a NESTED group'),
         ('@items:( -@color:{re*} )', 'prefix cannot be negated'),
         ('@items:( @items:( @color:{red} ) )', 'cannot be nested'),
         # Five ORs of two: 32 alternatives.
         ('@items:( ' + ' '.join('(@color:{%s} | @size:{%s})' % (v, v) for v in 'abcde') + ' )',
-         'COMPOUND group: the group expands to more than 16 alternatives'),
+         'NESTED group: the group expands to more than 16 alternatives'),
     ]
     for query, error in cases:
         env.expect('FT.SEARCH', 'idx', query, 'DIALECT', 2).error().contains(error)
-    # A COMPOUND field outside a group keeps the type error of any non-TAG field.
+    # A NESTED field outside a group keeps the type error of any non-TAG field.
     env.expect('FT.SEARCH', 'idx', '@items:{red}', 'DIALECT', 2).error() \
         .contains('Expected a TAG field')
     # A text group on a TEXT field is unchanged.
     env.expect('FT.SEARCH', 'idx', '@t:(hello world)', 'DIALECT', 2).equal([0])
 
 
-EXPLAINED_GROUP = """COMPOUND:@items {
+EXPLAINED_GROUP = """NESTED:@items {
   INTERSECT {
     TAG:@items.color {
       red
@@ -740,7 +740,7 @@ def testExplainShowsTheGroup(env):
 # A cluster reply holds one profile per shard, each over that shard's documents.
 @skip(no_json=True, cluster=True)
 def testProfileShowsTheGroup(env):
-    """FT.PROFILE shows the group as a UNION of query type COMPOUND over the terminals."""
+    """FT.PROFILE shows the group as a UNION of query type NESTED over the terminals."""
     conn = getConnectionByEnv(env)
     create(env).ok()
     for key, items in PAIRED.items():
@@ -750,7 +750,7 @@ def testProfileShowsTheGroup(env):
                   'DIALECT', 2)
     # [1] profile -> [1] shards -> [0] the only shard -> the iterators profile, key and value.
     profile = to_dict(res[1][1][0][3])
-    env.assertEqual((profile['Type'], profile['Query type']), ('UNION', 'COMPOUND'))
+    env.assertEqual((profile['Type'], profile['Query type']), ('UNION', 'NESTED'))
     # Size M sits under both colors: one terminal each, read by one numeric range each.
     children = [to_dict(child) for child in profile['Child iterators']]
     env.assertEqual([c['Type'] for c in children], ['NUMERIC', 'NUMERIC'])
@@ -876,7 +876,7 @@ def testACursorSurvivesWritesBetweenReads(env):
     # A numeric terminal (the default definition) and a tag terminal, each over 'M' elements.
     create(env).ok()
     env.expect('FT.CREATE', 'tags', 'ON', 'JSON', 'PREFIX', 1, 'doc:', 'SCHEMA',
-               '$.items[*]', 'AS', 'items', 'COMPOUND', 2,
+               '$.items[*]', 'AS', 'items', 'NESTED', 2,
                '$.size', 'AS', 'size', 'TAG', '$.color', 'AS', 'color', 'TAG').ok()
     for n in range(50):
         put(conn, 'doc:%d' % n, [{'color': 'c%d' % (n % 5), 'size': 'M', 'price': n}])
@@ -909,7 +909,7 @@ def testACursorSurvivesWritesBetweenReads(env):
 def testGroupNamesMayBeEscapedOrSpaced(env):
     """An escaped field name opens a group, and spaces may surround its colon."""
     conn = getConnectionByEnv(env)
-    create(env, '$.items[*]', 'AS', 'my-items', 'COMPOUND', 2,
+    create(env, '$.items[*]', 'AS', 'my-items', 'NESTED', 2,
            '$.color', 'AS', 'color', 'TAG', '$.price', 'AS', 'price', 'NUMERIC').ok()
     conn.execute_command('JSON.SET', 'doc:1', '$', json.dumps(
         {'items': [{'color': 'red', 'price': 1}]}))
@@ -927,7 +927,7 @@ def testUnsupportedClausesInAGroupSayWhy(env):
                   '@items:( @color:{red} the )', '@items:( @price:[1 2 3 km] )',
                   '@items:( @price:[VECTOR_RANGE 1 $b] )']:
         env.expect('FT.SEARCH', 'idx', query, 'DIALECT', 2).error() \
-            .contains('not supported on a sub-field of a COMPOUND group')
+            .contains('not supported on a sub-field of a NESTED group')
     env.expect('FT.SEARCH', 'idx', '@items:( @price:[5 1] )', 'DIALECT', 2).error() \
         .contains('@items.price')
     # A lexicographic range on a TAG is parsed only with unstable features on.
@@ -935,7 +935,7 @@ def testUnsupportedClausesInAGroupSayWhy(env):
     env.expect('CONFIG', 'SET', 'search-enable-unstable-features', 'yes').ok()
     try:
         env.expect('FT.SEARCH', 'idx', '@items:( @color:>{m} )', 'DIALECT', 2).error() \
-            .contains('not supported on a sub-field of a COMPOUND group')
+            .contains('not supported on a sub-field of a NESTED group')
     finally:
         env.cmd('CONFIG', 'SET', 'search-enable-unstable-features', before)
 
@@ -966,7 +966,7 @@ def testAGroupLeavesOtherTagsCheckedForEmptyValues(env):
 def testAPrefixInAGroupFollowsThePrefixSettings(env):
     """MINPREFIX and MAXPREFIXEXPANSIONS bound a prefix on a tag terminal as on a TAG field."""
     conn = getConnectionByEnv(env)
-    create(env, '$.items[*]', 'AS', 'items', 'COMPOUND', 2,
+    create(env, '$.items[*]', 'AS', 'items', 'NESTED', 2,
            '$.color', 'AS', 'color', 'TAG', '$.material', 'AS', 'material', 'TAG').ok()
     for n, material in enumerate(['steel', 'stone', 'straw']):
         put(conn, 'doc:%d' % n, [{'color': 'red', 'material': material}])
@@ -992,7 +992,7 @@ def testTextClausesInAGroupSayWhy(env):
     for query in ['@items:( @color:red* )', '@items:( @color:"red" )', '@items:( @color:%red% )',
                   '@items:( red* )', '@items:( "red" )', '@items:( @color:{red} ~@size:{M} )']:
         env.expect('FT.SEARCH', 'idx', query, 'DIALECT', 2).error() \
-            .contains('not supported on a sub-field of a COMPOUND group')
+            .contains('not supported on a sub-field of a NESTED group')
 
 
 @skip(no_json=True)
@@ -1081,7 +1081,7 @@ def testAValueListOnOneSubFieldCountsAsOneAlternative(env):
     env.assertEqual(ids(env, '@items:( %s )' % sixteen), [])
     seventeen = ' | '.join(f'@color:{{c{n}}} @size:{{M}}' for n in range(17))
     env.expect('FT.SEARCH', 'idx', '@items:( %s )' % seventeen, 'DIALECT', 2).error() \
-        .contains('COMPOUND group: the group expands to more than 16 alternatives')
+        .contains('NESTED group: the group expands to more than 16 alternatives')
 
 
 @skip(no_json=True)
@@ -1100,8 +1100,8 @@ def testAGroupOnAKeySubField(env):
 # GC: a deleted document's postings leave its terminals, and a terminal left without postings
 # is dropped, under either GC policy.
 
-# A second COMPOUND field over the same elements, ending on a tag terminal.
-PARTS = ['$.items[*]', 'AS', 'parts', 'COMPOUND', 2,
+# A second NESTED field over the same elements, ending on a tag terminal.
+PARTS = ['$.items[*]', 'AS', 'parts', 'NESTED', 2,
          '$.color', 'AS', 'pcolor', 'TAG', '$.size', 'AS', 'psize', 'TAG']
 
 
@@ -1201,25 +1201,25 @@ def gc_collects_updated_elements(policy):
 
 
 @skip(no_json=True, cluster=True)
-def testForkGCCollectsCompoundTerminals():
+def testForkGCCollectsNestedTerminals():
     """Fork GC: see `gc_collects_deleted_elements`."""
     gc_collects_deleted_elements('FORK')
 
 
 @skip(no_json=True, cluster=True)
-def testThreadGCCollectsCompoundTerminals():
+def testThreadGCCollectsNestedTerminals():
     """Thread GC: see `gc_collects_deleted_elements`."""
     gc_collects_deleted_elements('THREAD')
 
 
 @skip(no_json=True, cluster=True)
-def testForkGCCollectsUpdatedCompoundElements():
+def testForkGCCollectsUpdatedNestedElements():
     """Fork GC: see `gc_collects_updated_elements`."""
     gc_collects_updated_elements('FORK')
 
 
 @skip(no_json=True, cluster=True)
-def testThreadGCCollectsUpdatedCompoundElements():
+def testThreadGCCollectsUpdatedNestedElements():
     """Thread GC: see `gc_collects_updated_elements`."""
     gc_collects_updated_elements('THREAD')
 
@@ -1339,12 +1339,12 @@ def testAsIsRejectedWhereAGroupHasNoValueToYield(env):
     group = '@items:( @color:{red} @price:[0 20] )'
     for query, message in [
             ('-' + group + ' => {$as: amount}', 'negation'),
-            ('@items:( @color:{red} @price:[0 20] => {$as: amount} )', 'whole COMPOUND group'),
-            ('@items:( @color:{red} => {$as: c} @price:[0 20] )', 'whole COMPOUND group')]:
+            ('@items:( @color:{red} @price:[0 20] => {$as: amount} )', 'whole NESTED group'),
+            ('@items:( @color:{red} => {$as: c} @price:[0 20] )', 'whole NESTED group')]:
         env.expect('FT.AGGREGATE', 'idx', query, 'DIALECT', 2).error().contains(message)
 
     env.expect('FT.CREATE', 'tags', 'ON', 'JSON', 'PREFIX', 1, 'tag:', 'SCHEMA',
-               '$.items[*]', 'AS', 'items', 'COMPOUND', 2,
+               '$.items[*]', 'AS', 'items', 'NESTED', 2,
                '$.color', 'AS', 'color', 'TAG', '$.size', 'AS', 'size', 'TAG').ok()
     env.expect('FT.AGGREGATE', 'tags', '@items:( @color:{red} ) => {$as: value}',
                'DIALECT', 2).error().contains('NUMERIC last sub-field')
@@ -1395,14 +1395,14 @@ def testExplainShowsTheShorthandAsItsGroup(env):
 def testBadBracketShorthandsAreRejected(env):
     create(env, *ITEMS, '$.name', 'AS', 'name', 'TAG').ok()
     env.expect('FT.CREATE', 'tags', 'ON', 'JSON', 'PREFIX', 1, 'tag:', 'SCHEMA',
-               '$.items[*]', 'AS', 'items', 'COMPOUND', 2,
+               '$.items[*]', 'AS', 'items', 'NESTED', 2,
                '$.color', 'AS', 'color', 'TAG', '$.size', 'AS', 'size', 'TAG').ok()
     for index, query, message in [
             ('idx', '@items[red]:[0 30]', 'one value per routing level'),
             ('idx', '@items[red][M][S]:[0 30]', 'one value per routing level'),
-            ('idx', '@name[red]:[0 30]', 'needs a COMPOUND field'),
+            ('idx', '@name[red]:[0 30]', 'needs a NESTED field'),
             ('tags', '@items[red]:[0 30]', 'last sub-field is NUMERIC'),
-            ('idx', '@items:( @color[red]:[0 30] )', 'inside a COMPOUND group'),
+            ('idx', '@items:( @color[red]:[0 30] )', 'inside a NESTED group'),
             ('idx', '@items[red blue][M]:[0 30]', 'Syntax error'),
             ('idx', '@items[][M]:[0 30]', 'Syntax error')]:
         env.expect('FT.SEARCH', index, query, 'DIALECT', 2).error().contains(message)

@@ -57,17 +57,17 @@ pub struct IndexDelta {
     pub block_delta: i64,
 }
 
-/// The index of one COMPOUND field. See the [crate documentation](crate).
-pub struct CompoundFieldIndex {
+/// The index of one NESTED field. See the [crate documentation](crate).
+pub struct NestedIndex {
     routing: CompoundIndex<Terminal>,
     terminal_kind: TerminalKind,
     num_records: usize,
     /// The terminals a collector reached and has not finished; see
-    /// [`CompoundFieldIndex::finish_collection`].
+    /// [`NestedIndex::finish_collection`].
     collected: BTreeSet<Vec<Vec<u8>>>,
 }
 
-/// What [`CompoundFieldIndex::finish_collection`] freed.
+/// What [`NestedIndex::finish_collection`] freed.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PrunedTerminals {
     /// The terminals dropped.
@@ -79,7 +79,7 @@ pub struct PrunedTerminals {
     pub blocks: usize,
 }
 
-impl CompoundFieldIndex {
+impl NestedIndex {
     /// An empty index with the given routing levels and terminal kind.
     pub fn new(levels: Vec<TagLevel>, terminal_kind: TerminalKind) -> Result<Self, SchemaError> {
         Ok(Self {
@@ -92,9 +92,9 @@ impl CompoundFieldIndex {
 
     /// Lets a garbage collector remove postings from the terminal at `path`, as
     /// [`CompoundIndex::for_each_terminal`] reported it: `collect` returns its result and the
-    /// records it removed, which leave [`CompoundFieldIndex::num_records`]. The terminal is kept even
+    /// records it removed, which leave [`NestedIndex::num_records`]. The terminal is kept even
     /// if emptied, so a collector working through it in several passes still finds it;
-    /// [`CompoundFieldIndex::finish_collection`] drops it. `None` when no terminal is at `path`.
+    /// [`NestedIndex::finish_collection`] drops it. `None` when no terminal is at `path`.
     pub fn collect_terminal<R>(
         &mut self,
         path: &[Vec<u8>],
@@ -107,18 +107,18 @@ impl CompoundFieldIndex {
         Some(result)
     }
 
-    /// Whether terminals collected through [`CompoundFieldIndex::collect_terminal`] wait for
-    /// [`CompoundFieldIndex::finish_collection`].
+    /// Whether terminals collected through [`NestedIndex::collect_terminal`] wait for
+    /// [`NestedIndex::finish_collection`].
     pub fn has_collected(&self) -> bool {
         !self.collected.is_empty()
     }
 
-    /// Ends the collection of up to `max` of the terminals [`CompoundFieldIndex::collect_terminal`]
+    /// Ends the collection of up to `max` of the terminals [`NestedIndex::collect_terminal`]
     /// reached: `finish` sees each, for instance to compact it, then the ones left without
     /// records are dropped, with the routing nodes left without terminals. Each dropped terminal
     /// revokes its [`Terminal::alive`] token, so iterators reading it stop. Bounding the work
     /// lets a collector spread it over several lock holds, calling this again while
-    /// [`CompoundFieldIndex::has_collected`].
+    /// [`NestedIndex::has_collected`].
     ///
     /// The terminals reached stay listed until finished, so a collection interrupted before its
     /// finish is finished by the next one.
@@ -155,7 +155,7 @@ impl CompoundFieldIndex {
         self.routing.terminal_at_mut(path)
     }
 
-    /// Takes `records` off [`CompoundFieldIndex::num_records`], once a garbage collector removed them.
+    /// Takes `records` off [`NestedIndex::num_records`], once a garbage collector removed them.
     ///
     /// A collector removes only records that were written, so taking off more is an accounting
     /// bug. It fails a debug build; a release build, where it runs inside the server, logs it and
@@ -169,7 +169,7 @@ impl CompoundFieldIndex {
             tracing::warn!(
                 removed = records,
                 counted = self.num_records,
-                "a COMPOUND field's GC removed more records than it counted"
+                "a NESTED field's GC removed more records than it counted"
             );
             0
         });
@@ -193,7 +193,7 @@ impl CompoundFieldIndex {
     /// Checks every element of a document without writing anything: each element's value must
     /// have the terminal's type and not be NaN.
     ///
-    /// [`CompoundFieldIndex::index_document`] runs the same checks. They read neither the routing
+    /// [`NestedIndex::index_document`] runs the same checks. They read neither the routing
     /// levels nor the indexed paths, so the outcome holds whatever is indexed in between. A caller
     /// that must reject a document before writing its other fields calls this first.
     pub fn check_document(&self, elements: &[Element<'_>]) -> Result<(), IndexError> {
@@ -214,7 +214,7 @@ impl CompoundFieldIndex {
     ///
     /// `doc_id` must be greater than every doc id indexed before, as for any posting list; the
     /// doc table guarantees it. Everything else is checked first: the elements must pass
-    /// [`CompoundFieldIndex::check_document`]. Only then is anything written, so an error leaves
+    /// [`NestedIndex::check_document`]. Only then is anything written, so an error leaves
     /// the index unchanged.
     ///
     /// Several elements of one document may share a path; their values all land in the same
@@ -249,7 +249,7 @@ impl CompoundFieldIndex {
                         // when it creates its tree.
                         delta.size_delta += tree.inverted_indexes_size() as i64;
                     }
-                    // A COMPOUND element has no field expiration. Several elements of one document
+                    // A NESTED element has no field expiration. Several elements of one document
                     // may share a terminal, which makes the document multi-valued there; doc ids
                     // increase across documents, so accepting a repeated doc id
                     // admits nothing else.

@@ -62,9 +62,9 @@ struct IndexesScanner;
   "SPARSEVECTOR is unavailable when `ENABLE_UNSTABLE_FEATURES` is off. Enable it " \
   "with `CONFIG SET search-enable-unstable-features yes`"
 
-#define SPEC_COMPOUND_STR "COMPOUND"
-// A COMPOUND sub-field that takes the name of an object member.
-#define SPEC_COMPOUND_KEY_STR "KEY"
+#define SPEC_NESTED_STR "NESTED"
+// A NESTED sub-field that takes the name of an object member.
+#define SPEC_NESTED_KEY_STR "KEY"
 
 #define SPEC_NOOFFSETS_STR "NOOFFSETS"
 #define SPEC_NOFIELDS_STR "NOFIELDS"
@@ -207,11 +207,11 @@ extern bool isFlex;
   Index_StoreFreqs | Index_StoreTermOffsets | Index_StoreFieldFlags | Index_StoreByteOffsets
 
 #define INDEX_CURRENT_VERSION 34
-// The first version with COMPOUND fields. Only a COMPOUND field writes its block, so other indexes
+// The first version with NESTED fields. Only a NESTED field writes its block, so other indexes
 // are unaffected.
-#define INDEX_COMPOUND_VERSION 34
-// The layout of a COMPOUND field's RDB definition, saved first so it can change on its own.
-#define COMPOUND_RDB_FORMAT 1
+#define INDEX_NESTED_VERSION 34
+// The layout of a NESTED field's RDB definition, saved first so it can change on its own.
+#define NESTED_RDB_FORMAT 1
 #define INDEX_VECTOR_ALPHA_VERSION 33
 #define INDEX_SPARSE_VECTOR_VERSION 32
 #define INDEX_SST_TAG_VALUES_VERSION 31
