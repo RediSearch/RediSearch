@@ -626,6 +626,29 @@ static int parseVectorField_GetQuantBits(ArgsCursor *ac, VecSimSvsQuantBits *qua
 #define ACTUAL_MEMORY_LIMIT ((memoryLimit == 0) ? SIZE_MAX : memoryLimit)
 #define BLOCK_MEMORY_LIMIT ((RSGlobalConfig.vssMaxResize) ? RSGlobalConfig.vssMaxResize : ACTUAL_MEMORY_LIMIT / 10)
 
+// The disk index keeps an SQ8 copy (1 byte per dim) in RAM plus per-vector bookkeeping (metadata,
+// lock, label map); the graph lives on disk. The overheads are rounded approximations, and multi
+// assumes one vector per document.
+#define DISK_HNSW_SINGLE_OVERHEAD 64
+#define DISK_HNSW_MULTI_OVERHEAD 128
+
+static void logDiskHnswBlockRam(const HNSWParams *hnswParams) {
+  const VecSimParams flatParams = {.algo = VecSimAlgo_BF,
+                                   .algoParams.bfParams = {.type = hnswParams->type,
+                                                           .dim = hnswParams->dim,
+                                                           .metric = hnswParams->metric,
+                                                           .multi = hnswParams->multi}};
+  const size_t indexPerVector =
+      hnswParams->dim + (hnswParams->multi ? DISK_HNSW_MULTI_OVERHEAD : DISK_HNSW_SINGLE_OVERHEAD);
+  const size_t flatPerVector = VecSimIndex_EstimateElementSize(&flatParams);
+  RedisModule_Log(RSDummyContext, REDISMODULE_LOGLEVEL_NOTICE,
+                  "Creating vector index of type HNSW on disk. Block of %zu vectors: "
+                  "~%zuB RAM in the index (compressed vectors), "
+                  "~%zuB in the flat buffer (full vectors)",
+                  hnswParams->blockSize, indexPerVector * hnswParams->blockSize,
+                  flatPerVector * hnswParams->blockSize);
+}
+
 static int parseVectorField_validate_hnsw(VecSimParams *params, QueryError *status) {
   VecSimParams *primaryParams = params->algo == VecSimAlgo_TIERED
                                     ? params->algoParams.tieredParams.primaryIndexParams
@@ -650,6 +673,12 @@ static int parseVectorField_validate_hnsw(VecSimParams *params, QueryError *stat
                                   elementSize, BLOCK_MEMORY_LIMIT);
     return 0;
   }
+
+  if (SearchDisk_IsEnabledForValidation()) {
+    logDiskHnswBlockRam(hnswParams);
+    return 1;
+  }
+
   size_t index_size_estimation = VecSimIndex_EstimateInitialSize(estimateParams);
   index_size_estimation += elementSize * hnswParams->blockSize;
 
@@ -2971,7 +3000,7 @@ int bit(t_fieldMask id) {
 static int FieldSpec_RdbLoadCompat8(RedisModuleIO *rdb, FieldSpec *f, int encver) {
   char* name = NULL;
   size_t len = 0;
-  LoadStringBufferAlloc_IOErrors(rdb, name, &len, true, goto fail);
+  LoadStringBufferAlloc_IOErrors(rdb, name, &len, goto fail);
   f->fieldName = NewHiddenString(name, len, false);
   // These encodings predate field paths; a field without one uses its name, as elsewhere.
   f->fieldPath = f->fieldName;
@@ -3079,7 +3108,7 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
   char* name = NULL;
   size_t len = 0;
   uint64_t types = 0;
-  LoadStringBufferAlloc_IOErrors(rdb, name, &len, true, goto fail);
+  LoadStringBufferAlloc_IOErrors(rdb, name, &len, goto fail);
   if (memchr(name, '\0', len)) {
     rm_free(name);
     goto fail;
@@ -3088,7 +3117,7 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
   f->fieldPath = f->fieldName;
   if (encver >= INDEX_JSON_VERSION) {
     if (LoadUnsigned_IOError(rdb, goto fail) == 1) {
-      LoadStringBufferAlloc_IOErrors(rdb, name, &len, true, goto fail);
+      LoadStringBufferAlloc_IOErrors(rdb, name, &len, goto fail);
       if (memchr(name, '\0', len)) {
         rm_free(name);
         goto fail;
@@ -4332,11 +4361,12 @@ static void AddDocumentCtx_MarkForRelabel(RSAddDocumentCtx *aCtx, const IndexSpe
 static int indexSpecUpdateDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleString *key,
                               DocumentType type, RedisModuleKey *openKey,
                               RedisModuleString **changedFields, size_t numChangedFields,
-                              t_fieldIndex alterAddedFieldsStart) {
+                              t_fieldIndex alterAddedFieldsStart, RedisModuleKey *readKey) {
   RedisSearchCtx sctx = SEARCH_CTX_STATIC(ctx, spec);
 
   if (!spec->rule) {
     RedisModule_Log(ctx, "warning", "Index spec '%s': no rule found", IndexSpec_FormatName(spec, RSGlobalConfig.hideUserDataFromLog));
+    if (readKey) RedisModule_CloseKey(readKey);
     return REDISMODULE_ERR;
   }
 
@@ -4346,6 +4376,7 @@ static int indexSpecUpdateDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleS
     QueryError_SetWithoutUserDataFmt(&status, QUERY_ERROR_CODE_INDEX_BG_OOM_FAIL, "Index background scan did not complete due to OOM. New documents will not be indexed.");
     IndexError_AddQueryError(&spec->stats.indexError, &status, key);
     QueryError_ClearError(&status);
+    if (readKey) RedisModule_CloseKey(readKey);
     return REDISMODULE_ERR;
   }
 
@@ -4359,7 +4390,7 @@ static int indexSpecUpdateDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleS
   int rv = REDISMODULE_ERR;
   switch (type) {
   case DocumentType_Hash:
-    rv = Document_LoadSchemaFieldHash(&doc, &sctx, openKey, &status);
+    rv = Document_LoadSchemaFieldHash(&doc, &sctx, readKey ? readKey : openKey, &status);
     break;
   case DocumentType_Json:
     rv = Document_LoadSchemaFieldJson(&doc, &sctx, openKey, &status);
@@ -4369,6 +4400,7 @@ static int indexSpecUpdateDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleS
     break;
   }
 
+  if (readKey) RedisModule_CloseKey(readKey);
   if (rv != REDISMODULE_OK) {
     // we already unlocked the spec but we can increase this value atomically
     IndexError_AddQueryError(&spec->stats.indexError, &status, doc.docKey);
@@ -4415,13 +4447,21 @@ int IndexSpec_UpdateDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleString 
                         DocumentType type, RedisModuleKey *openKey,
                         RedisModuleString **changedFields, size_t numChangedFields) {
   return indexSpecUpdateDoc(spec, ctx, key, type, openKey, changedFields, numChangedFields,
-                            RS_INVALID_FIELD_INDEX);
+                            RS_INVALID_FIELD_INDEX, NULL);
+}
+
+int IndexSpec_UpdateDocFromNotification(IndexSpec *spec, RedisModuleCtx *ctx,
+                                        RedisModuleString *key, DocumentType type,
+                                        RedisModuleKey *readKey, RedisModuleString **changedFields,
+                                        size_t numChangedFields) {
+  return indexSpecUpdateDoc(spec, ctx, key, type, NULL, changedFields, numChangedFields,
+                            RS_INVALID_FIELD_INDEX, readKey);
 }
 
 int IndexSpec_UpdateDocForAlter(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleString *key,
                                 DocumentType type, t_fieldIndex addedFieldsStart) {
   RS_LOG_ASSERT(addedFieldsStart < spec->numFields, "an ALTER adds at least one field");
-  return indexSpecUpdateDoc(spec, ctx, key, type, NULL, NULL, 0, addedFieldsStart);
+  return indexSpecUpdateDoc(spec, ctx, key, type, NULL, NULL, 0, addedFieldsStart, NULL);
 }
 
 // Shared helper: update stats and clean up auxiliary indexes after a document deletion.

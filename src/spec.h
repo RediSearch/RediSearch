@@ -715,6 +715,12 @@ int IndexSpec_UpdateDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleString 
                         DocumentType type, RedisModuleKey *openKey,
                         RedisModuleString **changedFields, size_t numChangedFields);
 
+// Takes ownership of the optional read handle and closes it after loading, before metadata writes.
+int IndexSpec_UpdateDocFromNotification(IndexSpec *spec, RedisModuleCtx *ctx,
+                                        RedisModuleString *key, DocumentType type,
+                                        RedisModuleKey *readKey, RedisModuleString **changedFields,
+                                        size_t numChangedFields);
+
 // IndexSpec_UpdateDoc for a document an FT.ALTER backfill replaces while its scan is selective.
 // Schema fields at or past `addedFieldsStart` were added by that ALTER, so their VECTOR or
 // GEOSHAPE values are inserted without a comparison; every other field is handled as by
