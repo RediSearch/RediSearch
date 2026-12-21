@@ -2087,16 +2087,21 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
       return REDISMODULE_ERR;
     }
     options->hasDocTable = true;
+    const char *usage = RSGlobalConfig.enableUnstableFeatures
+                            ? "DOCTABLE requires DISK, RAM_SLIM or RAM_FULL"
+                            : "DOCTABLE requires DISK or RAM_SLIM";
     const char *mode;
     size_t modeLen;
     if (AC_GetString(ac, &mode, &modeLen, 0) != AC_OK) {
-      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "DOCTABLE requires DISK or RAM_SLIM");
+      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, usage);
       return REDISMODULE_ERR;
     }
     if (modeLen == sizeof("RAM_SLIM") - 1 && !strncasecmp(mode, "RAM_SLIM", modeLen)) {
       options->flags |= Index_DiskDocTableRamSlim;
+    } else if (modeLen == sizeof("RAM_FULL") - 1 && !strncasecmp(mode, "RAM_FULL", modeLen)) {
+      options->flags |= Index_DiskDocTableRamFull;
     } else if (modeLen != sizeof("DISK") - 1 || strncasecmp(mode, "DISK", modeLen)) {
-      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "DOCTABLE requires DISK or RAM_SLIM");
+      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, usage);
       return REDISMODULE_ERR;
     }
   }
@@ -2164,6 +2169,21 @@ static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, IndexSpec *sp
     QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
                         "DOCTABLE RAM_SLIM requires a compatible Flex backend");
     goto failure;
+  }
+  if (spec->flags & Index_DiskDocTableRamFull) {
+    // A replica or AOF can replay an accepted create after the runtime flag changes.
+    if (!RSGlobalConfig.enableUnstableFeatures && !(ctx && IsReplayedCommand(ctx))) {
+      QueryError_SetError(
+          status, QUERY_ERROR_CODE_PARSE_ARGS,
+          "DOCTABLE RAM_FULL is unavailable when `ENABLE_UNSTABLE_FEATURES` is off. "
+          "Enable it with `CONFIG SET search-enable-unstable-features yes`");
+      goto failure;
+    }
+    if (!SearchDisk_SupportsDocTableMode(Index_DiskDocTableRamFull)) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
+                          "DOCTABLE RAM_FULL requires a compatible Flex backend");
+      goto failure;
+    }
   }
   if (spec->flags & Index_Temporary) {
     RS_ASSERT(!SearchDisk_IsEnabled());
@@ -3748,6 +3768,12 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
                         "Cannot restore DOCTABLE RAM_SLIM without a compatible Flex backend");
     goto cleanup_name;
   }
+  if ((flags & Index_DiskDocTableRamFull) &&
+      ((flags & Index_DiskDocTableRamSlim) || !SearchDisk_SupportsDocTableMode(Index_DiskDocTableRamFull))) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_DISK_CREATION,
+                        "Cannot restore DOCTABLE RAM_FULL without a compatible Flex backend and valid mode");
+    goto cleanup_name;
+  }
   if (flags & Index_StoreNumeric) {
     QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Invalid index storage flags");
     goto cleanup_name;
@@ -3992,7 +4018,7 @@ void *IndexSpec_LegacyRdbLoad(RedisModuleIO *rdb, int encver) {
   sp->specName = NewHiddenString(legacyName, strlen(legacyName), true);
   sp->obfuscatedName = IndexSpec_FormatObfuscatedName(sp->specName);
   RedisModule_Free(legacyName);
-  sp->flags = (IndexFlags)RedisModule_LoadUnsigned(rdb) & ~Index_DiskDocTableRamSlim;
+  sp->flags = (IndexFlags)RedisModule_LoadUnsigned(rdb) & ~INDEX_RESIDENT_DOC_TABLE;
   if (sp->flags & Index_StoreNumeric) {
     RedisModule_LogIOError(rdb, "warning", "RDB Load: Invalid index storage flags");
     StrongRef_Release(spec_ref);

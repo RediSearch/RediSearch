@@ -23,3 +23,22 @@ New Flex indexes SHALL default to `RAM_SLIM` on a compatible backend and `DISK` 
 
 - **WHEN** Search replays a create command
 - **THEN** an omitted mode preserves legacy `DISK` storage and a new defaulted index replays with explicit `DOCTABLE RAM_SLIM`
+
+### Requirement: Experimental full residency
+
+New `DOCTABLE RAM_FULL` requests SHALL require both the unstable-features flag and a compatible backend. Changing the flag SHALL leave existing indexes and the default placement unchanged.
+
+#### Scenario: Disabled by default
+
+- **WHEN** a client requests `RAM_FULL` while unstable features are disabled
+- **THEN** Search rejects the request and names `CONFIG SET search-enable-unstable-features yes`
+
+#### Scenario: Enabled on a compatible backend
+
+- **WHEN** a client requests `RAM_FULL` while unstable features are enabled
+- **THEN** Search stores the metadata and keys in RAM
+
+#### Scenario: Flag disabled after creation
+
+- **WHEN** Search restores or replays a previously accepted `RAM_FULL` index
+- **THEN** Search preserves the saved mode on a compatible backend and rejects an incompatible backend
