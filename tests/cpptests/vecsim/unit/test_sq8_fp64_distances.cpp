@@ -13,9 +13,17 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <random>
 #include <vector>
 #include "gtest/gtest.h"
 #include "vecsim/index_factories/components/components_factory.h"
+#include "vecsim/spaces/IP_space.h"
+#include "vecsim/spaces/L2_space.h"
+#include "vecsim/spaces/sq8_fp64.h"
+#include "vecsim/spaces/functions/AVX512F.h"
+#include "vecsim/spaces/functions/AVX2_FMA.h"
+#include "vecsim/spaces/functions/NEON.h"
+#include "vecsim/spaces/functions/SVE.h"
 
 namespace {
 using vecsim_types::sq8_fp64;
@@ -188,5 +196,232 @@ TEST(SQ8FP64Distances, DispatchAlignmentUnalignedBlobsAndInvalidMetric) {
     EXPECT_THROW((spaces::GetDistFunc<sq8_fp64, double, double>(VecSimMetric(99), 3, nullptr)),
                  std::invalid_argument);
     allocator->free_allocation(storage);
+}
+using Chooser = spaces::dist_func_t<double> (*)(size_t);
+using DispatchFunc = spaces::dist_func_t<double> (*)(size_t, unsigned char *, const void *);
+
+struct KernelUnderTest {
+    const char *name;
+    // `right` is an FP64 query rather than SQ8 storage.
+    bool query;
+    bool l2;
+    spaces::dist_func_t<double> scalar;
+    DispatchFunc dispatch;
+    Chooser avx512f = nullptr;
+    Chooser avx2_fma = nullptr;
+    Chooser sve = nullptr;
+    Chooser neon = nullptr;
+};
+
+std::vector<KernelUnderTest> kernelsUnderTest() {
+    std::vector<KernelUnderTest> kernels = {
+        {"IP", false, false, spaces::IP_SQ8FP64, spaces::IP_SQ8FP64_GetDistFunc},
+        {"IPQuery", true, false, spaces::IP_SQ8FP64_FP64, spaces::IP_SQ8FP64_FP64_GetDistFunc},
+        {"L2", false, true, spaces::L2_SQ8FP64, spaces::L2_SQ8FP64_GetDistFunc},
+        {"L2Query", true, true, spaces::L2_SQ8FP64_FP64, spaces::L2_SQ8FP64_FP64_GetDistFunc},
+    };
+#ifdef OPT_AVX512F
+    kernels[0].avx512f = spaces::Choose_SQ8FP64_IP_implementation_AVX512F;
+    kernels[1].avx512f = spaces::Choose_SQ8FP64_FP64_IP_implementation_AVX512F;
+    kernels[2].avx512f = spaces::Choose_SQ8FP64_L2_implementation_AVX512F;
+    kernels[3].avx512f = spaces::Choose_SQ8FP64_FP64_L2_implementation_AVX512F;
+#endif
+#ifdef OPT_AVX2_FMA
+    kernels[0].avx2_fma = spaces::Choose_SQ8FP64_IP_implementation_AVX2_FMA;
+    kernels[1].avx2_fma = spaces::Choose_SQ8FP64_FP64_IP_implementation_AVX2_FMA;
+    kernels[2].avx2_fma = spaces::Choose_SQ8FP64_L2_implementation_AVX2_FMA;
+    kernels[3].avx2_fma = spaces::Choose_SQ8FP64_FP64_L2_implementation_AVX2_FMA;
+#endif
+#ifdef OPT_SVE
+    kernels[0].sve = spaces::Choose_SQ8FP64_IP_implementation_SVE;
+    kernels[1].sve = spaces::Choose_SQ8FP64_FP64_IP_implementation_SVE;
+    kernels[2].sve = spaces::Choose_SQ8FP64_L2_implementation_SVE;
+    kernels[3].sve = spaces::Choose_SQ8FP64_FP64_L2_implementation_SVE;
+#endif
+#ifdef OPT_NEON
+    kernels[0].neon = spaces::Choose_SQ8FP64_IP_implementation_NEON;
+    kernels[1].neon = spaces::Choose_SQ8FP64_FP64_IP_implementation_NEON;
+    kernels[2].neon = spaces::Choose_SQ8FP64_L2_implementation_NEON;
+    kernels[3].neon = spaces::Choose_SQ8FP64_FP64_L2_implementation_NEON;
+#endif
+    return kernels;
+}
+
+// The payload starts one byte into the buffer, so no kernel can rely on aligned input.
+struct UnalignedBlob {
+    std::vector<uint8_t> bytes;
+    const void *data() const { return bytes.data() + 1; }
+};
+
+UnalignedBlob storedBlob(const std::vector<uint8_t> &codes, double minimum, double delta) {
+    const size_t dim = codes.size();
+    UnalignedBlob blob{
+        std::vector<uint8_t>(1 + sq8_fp64::storage_bytes_count<VecSimMetric_L2>(dim))};
+    uint8_t *payload = blob.bytes.data() + 1;
+    std::memcpy(payload, codes.data(), dim);
+    std::memcpy(payload + dim + sq8_fp64::MIN_VAL * sizeof(double), &minimum, sizeof(double));
+    std::memcpy(payload + dim + sq8_fp64::DELTA * sizeof(double), &delta, sizeof(double));
+    return blob;
+}
+
+UnalignedBlob queryBlob(const std::vector<double> &values) {
+    UnalignedBlob blob{std::vector<uint8_t>(1 + values.size() * sizeof(double))};
+    std::memcpy(blob.bytes.data() + 1, values.data(), values.size() * sizeof(double));
+    return blob;
+}
+
+struct RandomInputs {
+    std::vector<uint8_t> codes_a;
+    std::vector<uint8_t> codes_b;
+    double min_a;
+    double delta_a;
+    double min_b;
+    double delta_b;
+    std::vector<double> query;
+};
+
+RandomInputs randomInputs(size_t dim) {
+    std::mt19937_64 rng(dim);
+    std::uniform_int_distribution<int> code(0, 255);
+    std::uniform_real_distribution<double> offset(-2.0, 2.0);
+    std::uniform_real_distribution<double> step(1e-3, 2e-2);
+    RandomInputs inputs{std::vector<uint8_t>(dim),
+                        std::vector<uint8_t>(dim),
+                        offset(rng),
+                        step(rng),
+                        offset(rng),
+                        step(rng),
+                        std::vector<double>(dim)};
+    for (size_t i = 0; i < dim; ++i) {
+        inputs.codes_a[i] = code(rng);
+        inputs.codes_b[i] = code(rng);
+        inputs.query[i] = offset(rng);
+    }
+    return inputs;
+}
+
+// Bound on |SIMD - scalar|. A SIMD kernel sums the same dim terms in another order and may fuse
+// the multiply-adds that build each term, so each term and each partial sum can round
+// differently by a few ulps of the largest magnitude it involves.
+double simdTolerance(const KernelUnderTest &kernel, const RandomInputs &in) {
+    const size_t dim = in.codes_a.size();
+    double magnitude = 1.0; // the IP kernels return 1 - sum
+    for (size_t i = 0; i < dim; ++i) {
+        const double x = in.codes_a[i];
+        double lhs;
+        double rhs;
+        if (kernel.l2) {
+            // Covers both operand orders of the stored-stored residual.
+            lhs = kernel.query
+                      ? std::abs(in.delta_a) * x + std::abs(in.min_a) + std::abs(in.query[i])
+                      : std::abs(in.min_a) + std::abs(in.min_b) +
+                            2 * (std::abs(in.delta_a) + std::abs(in.delta_b)) * 255;
+            rhs = lhs;
+        } else {
+            lhs = std::abs(in.min_a) + std::abs(in.delta_a) * x;
+            rhs = kernel.query ? std::abs(in.query[i])
+                               : std::abs(in.min_b) + std::abs(in.delta_b) * in.codes_b[i];
+        }
+        magnitude += lhs * rhs;
+    }
+    return 4 * (dim + 2) * std::numeric_limits<double>::epsilon() * magnitude;
+}
+
+// Checks that every SIMD tier this CPU supports is chosen in order of preference and agrees with
+// the scalar kernel within `tolerance`, then that the scalar kernel remains as the fallback.
+void expectEveryTierMatchesScalar(const KernelUnderTest &kernel, size_t dim, const void *left,
+                                  const void *right, double tolerance) {
+    auto features = spaces::getCpuOptimizationFeatures();
+    const double expected = kernel.scalar(left, right, dim);
+    const auto expectTier = [&](const char *tier, spaces::dist_func_t<double> chosen) {
+        unsigned char alignment = 99;
+        const auto func = kernel.dispatch(dim, &alignment, &features);
+        ASSERT_EQ(func, chosen) << kernel.name << " " << tier << " dim " << dim;
+        EXPECT_EQ(alignment, 0) << kernel.name << " " << tier << " dim " << dim;
+        EXPECT_NEAR(func(left, right, dim), expected, tolerance)
+            << kernel.name << " " << tier << " dim " << dim;
+    };
+#ifdef OPT_SVE
+    if (features.sve) {
+        expectTier("SVE", kernel.sve(dim));
+        features.sve = 0;
+    }
+#endif
+#ifdef OPT_NEON
+    if (features.asimd) {
+        expectTier("NEON", kernel.neon(dim));
+        features.asimd = 0;
+    }
+#endif
+#ifdef OPT_AVX512F
+    if (features.avx512f) {
+        expectTier("AVX512F", kernel.avx512f(dim));
+        features.avx512f = 0;
+    }
+#endif
+#ifdef OPT_AVX2_FMA
+    if (features.avx2 && features.fma3) {
+        expectTier("AVX2_FMA", kernel.avx2_fma(dim));
+        features.fma3 = 0;
+    }
+#endif
+    expectTier("scalar", kernel.scalar);
+}
+
+class SQ8FP64SIMDDistances : public testing::TestWithParam<size_t> {};
+
+TEST_P(SQ8FP64SIMDDistances, MatchScalarOnUnalignedBlobs) {
+    const size_t dim = GetParam();
+    const RandomInputs in = randomInputs(dim);
+    const UnalignedBlob a = storedBlob(in.codes_a, in.min_a, in.delta_a);
+    const UnalignedBlob b = storedBlob(in.codes_b, in.min_b, in.delta_b);
+    const UnalignedBlob query = queryBlob(in.query);
+    for (const auto &kernel : kernelsUnderTest()) {
+        const double tolerance = simdTolerance(kernel, in);
+        if (kernel.query) {
+            expectEveryTierMatchesScalar(kernel, dim, a.data(), query.data(), tolerance);
+        } else {
+            // Both orders, so the stored-stored L2 runs with either operand holding the larger
+            // delta.
+            expectEveryTierMatchesScalar(kernel, dim, a.data(), b.data(), tolerance);
+            expectEveryTierMatchesScalar(kernel, dim, b.data(), a.data(), tolerance);
+        }
+    }
+}
+
+TEST_P(SQ8FP64SIMDDistances, L2KeepsSmallResidualsUnderLargeOffset) {
+    const size_t dim = GetParam();
+    // Constant vectors quantize to zero codes and a zero delta, so the L2 residuals are just the
+    // offset differences, which every kernel must compute exactly.
+    const UnalignedBlob stored = storedBlob(std::vector<uint8_t>(dim, 0), 1e8 + 2, 0.0);
+    const UnalignedBlob other = storedBlob(std::vector<uint8_t>(dim, 0), 1e8 + 5, 0.0);
+    const UnalignedBlob query = queryBlob(std::vector<double>(dim, 1e8 + 3));
+    for (const auto &kernel : kernelsUnderTest()) {
+        if (!kernel.l2) {
+            continue;
+        }
+        const void *right = kernel.query ? query.data() : other.data();
+        const double expected = kernel.query ? double(dim) : 9.0 * dim;
+        EXPECT_DOUBLE_EQ(kernel.scalar(stored.data(), right, dim), expected) << kernel.name;
+        expectEveryTierMatchesScalar(kernel, dim, stored.data(), right, 0.0);
+    }
+}
+
+// Every residual class of the 16-element AVX-512 and 8-element NEON / AVX2 blocks, then sizes
+// that run the main loops many times and leave SVE partial chunks at any vector length.
+INSTANTIATE_TEST_SUITE_P(Residuals, SQ8FP64SIMDDistances, testing::Range(size_t{8}, size_t{41}));
+INSTANTIATE_TEST_SUITE_P(HighDim, SQ8FP64SIMDDistances,
+                         testing::Values(size_t{64}, size_t{127}, size_t{128}, size_t{255},
+                                         size_t{768}, size_t{1024}, size_t{1031}));
+
+TEST(SQ8FP64Dispatch, ShortVectorsUseScalarKernels) {
+    for (size_t dim = 1; dim < 8; ++dim) {
+        for (const auto &kernel : kernelsUnderTest()) {
+            unsigned char alignment = 99;
+            EXPECT_EQ(kernel.dispatch(dim, &alignment, nullptr), kernel.scalar)
+                << kernel.name << " dim " << dim;
+            EXPECT_EQ(alignment, 0) << kernel.name << " dim " << dim;
+        }
+    }
 }
 } // namespace

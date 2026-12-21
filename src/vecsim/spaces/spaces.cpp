@@ -10,7 +10,6 @@
 #include "vecsim/types/float16.h"
 #include "vecsim/types/sq8.h"
 #include "vecsim/types/sq8_fp64.h"
-#include "vecsim/spaces/sq8_fp64.h"
 #include "vecsim/types/sq4.h"
 #include "vecsim/spaces/IP/IP.h"
 #include "vecsim/spaces/L2/L2.h"
@@ -109,15 +108,12 @@ dist_func_t<float> GetDistFunc<uint8_t, float>(VecSimMetric metric, size_t dim,
 template <>
 dist_func_t<double> GetDistFunc<vecsim_types::sq8_fp64, double>(VecSimMetric metric, size_t dim,
                                                                 unsigned char *alignment) {
-    if (alignment) {
-        *alignment = 0;
-    }
     switch (metric) {
     case VecSimMetric_Cosine:
     case VecSimMetric_IP:
-        return IP_SQ8FP64;
+        return IP_SQ8FP64_GetDistFunc(dim, alignment);
     case VecSimMetric_L2:
-        return L2_SQ8FP64;
+        return L2_SQ8FP64_GetDistFunc(dim, alignment);
     }
     throw std::invalid_argument("Invalid metric");
 }
@@ -126,15 +122,12 @@ template <>
 dist_func_t<double> GetDistFunc<vecsim_types::sq8_fp64, double, double>(VecSimMetric metric,
                                                                         size_t dim,
                                                                         unsigned char *alignment) {
-    if (alignment) {
-        *alignment = 0;
-    }
     switch (metric) {
     case VecSimMetric_Cosine:
     case VecSimMetric_IP:
-        return IP_SQ8FP64_FP64;
+        return IP_SQ8FP64_FP64_GetDistFunc(dim, alignment);
     case VecSimMetric_L2:
-        return L2_SQ8FP64_FP64;
+        return L2_SQ8FP64_FP64_GetDistFunc(dim, alignment);
     }
     throw std::invalid_argument("Invalid metric");
 }

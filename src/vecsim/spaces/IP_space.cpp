@@ -9,6 +9,7 @@
 #include "vecsim/quantization/turboquant_kernels.h"
 #include "vecsim/spaces/space_includes.h"
 #include "vecsim/spaces/IP_space.h"
+#include "vecsim/spaces/sq8_fp64.h"
 #include "vecsim/spaces/IP/IP.h"
 #include "vecsim/types/bfloat16.h"
 #include "vecsim/types/float16.h"
@@ -681,6 +682,86 @@ dist_func_t<double> IP_FP64_GetDistFunc(size_t dim, unsigned char *alignment,
     }
 #endif
 #endif // __x86_64__ */
+    return ret_dist_func;
+}
+
+dist_func_t<double> IP_SQ8FP64_GetDistFunc(size_t dim, unsigned char *alignment,
+                                           const void *arch_opt) {
+    if (alignment) {
+        *alignment = 0;
+    }
+    dist_func_t<double> ret_dist_func = IP_SQ8FP64;
+    // The NEON and AVX-512 kernels read their residual as a full 8-element block from the
+    // start. Below that the scalar kernel is at least as fast anyway.
+    if (dim < 8) {
+        return ret_dist_func;
+    }
+    [[maybe_unused]] auto features = getCpuOptimizationFeatures(arch_opt);
+#ifdef CPU_FEATURES_ARCH_AARCH64
+#ifdef OPT_SVE
+    if (features.sve) {
+        return Choose_SQ8FP64_IP_implementation_SVE(dim);
+    }
+#endif
+#ifdef OPT_NEON
+    if (features.asimd) {
+        return Choose_SQ8FP64_IP_implementation_NEON(dim);
+    }
+#endif
+#endif
+
+#ifdef CPU_FEATURES_ARCH_X86_64
+#ifdef OPT_AVX512F
+    if (features.avx512f) {
+        return Choose_SQ8FP64_IP_implementation_AVX512F(dim);
+    }
+#endif
+#ifdef OPT_AVX2_FMA
+    if (features.avx2 && features.fma3) {
+        return Choose_SQ8FP64_IP_implementation_AVX2_FMA(dim);
+    }
+#endif
+#endif // __x86_64__
+    return ret_dist_func;
+}
+
+dist_func_t<double> IP_SQ8FP64_FP64_GetDistFunc(size_t dim, unsigned char *alignment,
+                                                const void *arch_opt) {
+    if (alignment) {
+        *alignment = 0;
+    }
+    dist_func_t<double> ret_dist_func = IP_SQ8FP64_FP64;
+    // The NEON and AVX-512 kernels read their residual as a full 8-element block from the
+    // start. Below that the scalar kernel is at least as fast anyway.
+    if (dim < 8) {
+        return ret_dist_func;
+    }
+    [[maybe_unused]] auto features = getCpuOptimizationFeatures(arch_opt);
+#ifdef CPU_FEATURES_ARCH_AARCH64
+#ifdef OPT_SVE
+    if (features.sve) {
+        return Choose_SQ8FP64_FP64_IP_implementation_SVE(dim);
+    }
+#endif
+#ifdef OPT_NEON
+    if (features.asimd) {
+        return Choose_SQ8FP64_FP64_IP_implementation_NEON(dim);
+    }
+#endif
+#endif
+
+#ifdef CPU_FEATURES_ARCH_X86_64
+#ifdef OPT_AVX512F
+    if (features.avx512f) {
+        return Choose_SQ8FP64_FP64_IP_implementation_AVX512F(dim);
+    }
+#endif
+#ifdef OPT_AVX2_FMA
+    if (features.avx2 && features.fma3) {
+        return Choose_SQ8FP64_FP64_IP_implementation_AVX2_FMA(dim);
+    }
+#endif
+#endif // __x86_64__
     return ret_dist_func;
 }
 
