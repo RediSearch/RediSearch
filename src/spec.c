@@ -2971,7 +2971,7 @@ int bit(t_fieldMask id) {
 static int FieldSpec_RdbLoadCompat8(RedisModuleIO *rdb, FieldSpec *f, int encver) {
   char* name = NULL;
   size_t len = 0;
-  LoadStringBufferAlloc_IOErrors(rdb, name, &len, true, goto fail);
+  LoadStringBufferAlloc_IOErrors(rdb, name, &len, goto fail);
   f->fieldName = NewHiddenString(name, len, false);
   // These encodings predate field paths; a field without one uses its name, as elsewhere.
   f->fieldPath = f->fieldName;
@@ -3079,7 +3079,7 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
   char* name = NULL;
   size_t len = 0;
   uint64_t types = 0;
-  LoadStringBufferAlloc_IOErrors(rdb, name, &len, true, goto fail);
+  LoadStringBufferAlloc_IOErrors(rdb, name, &len, goto fail);
   if (memchr(name, '\0', len)) {
     rm_free(name);
     goto fail;
@@ -3088,7 +3088,7 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
   f->fieldPath = f->fieldName;
   if (encver >= INDEX_JSON_VERSION) {
     if (LoadUnsigned_IOError(rdb, goto fail) == 1) {
-      LoadStringBufferAlloc_IOErrors(rdb, name, &len, true, goto fail);
+      LoadStringBufferAlloc_IOErrors(rdb, name, &len, goto fail);
       if (memchr(name, '\0', len)) {
         rm_free(name);
         goto fail;
@@ -4302,12 +4302,11 @@ static void AddDocumentCtx_MarkForRelabel(RSAddDocumentCtx *aCtx, const IndexSpe
 
   const Document *doc = aCtx->doc;
   for (size_t ii = 0; ii < doc->numFields; ++ii) {
-    const FieldSpec *fs = aCtx->fspecs + ii;
+    const FieldSpec *fs = &aCtx->spec->fields[doc->fields[ii].schemaIndex];
     const FieldType as = doc->fields[ii].indexAs;
     const bool alterGeometry =
         (as & INDEXFLD_T_GEOMETRY) && alterAddedFieldsStart != RS_INVALID_FIELD_INDEX;
-    if (!fs->fieldName || !FieldSpec_IsIndexable(fs) ||
-        !((as & INDEXFLD_T_VECTOR) || alterGeometry)) {
+    if (!FieldSpec_IsIndexable(fs) || !((as & INDEXFLD_T_VECTOR) || alterGeometry)) {
       continue;
     }
     ChangedFieldInd mark = ChangedFieldInd_Unverified;
@@ -4333,11 +4332,12 @@ static void AddDocumentCtx_MarkForRelabel(RSAddDocumentCtx *aCtx, const IndexSpe
 static int indexSpecUpdateDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleString *key,
                               DocumentType type, RedisModuleKey *openKey,
                               RedisModuleString **changedFields, size_t numChangedFields,
-                              t_fieldIndex alterAddedFieldsStart) {
+                              t_fieldIndex alterAddedFieldsStart, RedisModuleKey *readKey) {
   RedisSearchCtx sctx = SEARCH_CTX_STATIC(ctx, spec);
 
   if (!spec->rule) {
     RedisModule_Log(ctx, "warning", "Index spec '%s': no rule found", IndexSpec_FormatName(spec, RSGlobalConfig.hideUserDataFromLog));
+    if (readKey) RedisModule_CloseKey(readKey);
     return REDISMODULE_ERR;
   }
 
@@ -4347,6 +4347,7 @@ static int indexSpecUpdateDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleS
     QueryError_SetWithoutUserDataFmt(&status, QUERY_ERROR_CODE_INDEX_BG_OOM_FAIL, "Index background scan did not complete due to OOM. New documents will not be indexed.");
     IndexError_AddQueryError(&spec->stats.indexError, &status, key);
     QueryError_ClearError(&status);
+    if (readKey) RedisModule_CloseKey(readKey);
     return REDISMODULE_ERR;
   }
 
@@ -4360,7 +4361,7 @@ static int indexSpecUpdateDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleS
   int rv = REDISMODULE_ERR;
   switch (type) {
   case DocumentType_Hash:
-    rv = Document_LoadSchemaFieldHash(&doc, &sctx, openKey, &status);
+    rv = Document_LoadSchemaFieldHash(&doc, &sctx, readKey ? readKey : openKey, &status);
     break;
   case DocumentType_Json:
     rv = Document_LoadSchemaFieldJson(&doc, &sctx, openKey, &status);
@@ -4370,6 +4371,7 @@ static int indexSpecUpdateDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleS
     break;
   }
 
+  if (readKey) RedisModule_CloseKey(readKey);
   if (rv != REDISMODULE_OK) {
     // we already unlocked the spec but we can increase this value atomically
     IndexError_AddQueryError(&spec->stats.indexError, &status, doc.docKey);
@@ -4392,11 +4394,7 @@ static int indexSpecUpdateDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleS
   // vector) run before taking the write lock, so they do not block index readers. They touch
   // the document, the schema, the synonym map and global pools, which are guarded by the GIL
   // rather than the spec lock; this caller holds the GIL until the document is submitted.
-  RSAddDocumentCtx *aCtx = NewAddDocumentCtx(spec, &doc, &status);
-  // NewAddDocumentCtx rejects a field given twice or typed outside the schema. The loaders above
-  // build `doc` from the schema, one entry per schema field and with the schema's types, so
-  // neither can happen here.
-  RS_LOG_ASSERT(aCtx, "a document loaded from the schema must fit the schema");
+  RSAddDocumentCtx *aCtx = NewAddDocumentCtx(spec, &doc);
   aCtx->stateFlags |= ACTX_F_NOFREEDOC;
   // Reuse the caller's open key handle for the DocIdMeta update, if provided.
   aCtx->disk.openKey = openKey;
@@ -4420,13 +4418,21 @@ int IndexSpec_UpdateDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleString 
                         DocumentType type, RedisModuleKey *openKey,
                         RedisModuleString **changedFields, size_t numChangedFields) {
   return indexSpecUpdateDoc(spec, ctx, key, type, openKey, changedFields, numChangedFields,
-                            RS_INVALID_FIELD_INDEX);
+                            RS_INVALID_FIELD_INDEX, NULL);
+}
+
+int IndexSpec_UpdateDocFromNotification(IndexSpec *spec, RedisModuleCtx *ctx,
+                                        RedisModuleString *key, DocumentType type,
+                                        RedisModuleKey *readKey, RedisModuleString **changedFields,
+                                        size_t numChangedFields) {
+  return indexSpecUpdateDoc(spec, ctx, key, type, NULL, changedFields, numChangedFields,
+                            RS_INVALID_FIELD_INDEX, readKey);
 }
 
 int IndexSpec_UpdateDocForAlter(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleString *key,
                                 DocumentType type, t_fieldIndex addedFieldsStart) {
   RS_LOG_ASSERT(addedFieldsStart < spec->numFields, "an ALTER adds at least one field");
-  return indexSpecUpdateDoc(spec, ctx, key, type, NULL, NULL, 0, addedFieldsStart);
+  return indexSpecUpdateDoc(spec, ctx, key, type, NULL, NULL, 0, addedFieldsStart, NULL);
 }
 
 // Shared helper: update stats and clean up auxiliary indexes after a document deletion.
