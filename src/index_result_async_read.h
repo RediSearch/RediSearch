@@ -11,7 +11,7 @@
 #define RS_INDEX_RESULT_ASYNC_READ_H_
 
 #include "redisearch.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "util/dllist.h"
 #include "util/arr.h"
 

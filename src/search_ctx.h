@@ -13,7 +13,7 @@
 
 #include "redismodule.h"
 #include "rmutil/rm_assert.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "spec.h"
 #include <time.h>
 

@@ -43,6 +43,9 @@ void Obfuscate_KeyWithTime(struct timespec spec, char *buffer);
 
 const char *Obfuscate_Prefix(const char *prefix);
 
+// For a document key whose caller holds no document id to obfuscate with.
+const char *Obfuscate_Key(const char *key);
+
 // Set of functions to obfuscate types of data we index
 // Currently done in a very simplified way
 // the returned pointer needs to be freed using rm_free
