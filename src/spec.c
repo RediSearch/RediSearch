@@ -1722,7 +1722,7 @@ static int parseNestedField(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, QueryE
   if (!FieldSpec_CompileNestedPaths(fs)) {
     NESTED_ERR("a sub-field path is not a valid JSONPath");
   }
-  if (!FieldSpec_BuildNestedIndex(fs, err, sizeof(err))) {
+  if (!FieldSpec_BuildCompoundIndex(fs, err, sizeof(err))) {
     NESTED_ERR("%s", err);
   }
   return 1;
@@ -3306,7 +3306,7 @@ static int loadNestedField(RedisModuleIO *rdb, FieldSpec *f) {
     RedisModule_LogIOError(rdb, "warning", "Invalid NESTED field: %s", err);
     return REDISMODULE_ERR;
   }
-  if (!FieldSpec_BuildNestedIndex(f, err, sizeof(err))) {
+  if (!FieldSpec_BuildCompoundIndex(f, err, sizeof(err))) {
     RedisModule_LogIOError(rdb, "warning", "Invalid NESTED field: %s", err);
     return REDISMODULE_ERR;
   }

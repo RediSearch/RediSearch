@@ -6,7 +6,7 @@
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
 */
-#include "nested_index_ffi.h"
+#include "compound_field_index_ffi.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>

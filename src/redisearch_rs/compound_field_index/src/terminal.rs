@@ -26,7 +26,7 @@ pub enum FloatCompression {
     On,
 }
 
-/// The kind of every [`Terminal`] of a [`NestedIndex`](crate::NestedIndex), set by the type of the
+/// The kind of every [`Terminal`] of a [`CompoundFieldIndex`](crate::CompoundFieldIndex), set by the type of the
 /// last attribute in `INDEX`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalKind {
@@ -48,7 +48,7 @@ impl TerminalKind {
     /// Checks every element of a document without writing anything: each element's value must
     /// have this kind's type and not be NaN.
     ///
-    /// [`NestedIndex::index_document`](crate::NestedIndex::index_document) runs the same checks.
+    /// [`CompoundFieldIndex::index_document`](crate::CompoundFieldIndex::index_document) runs the same checks.
     /// They need only the terminal kind, never the index itself, so a caller can run them before
     /// it holds the index, and the outcome holds whatever is indexed in between. A caller that
     /// must reject a document before writing its other fields calls this first.
@@ -249,8 +249,8 @@ impl Terminal {
     }
 
     /// The postings, for writing. Outside this crate a terminal is only borrowed mutably within
-    /// [`NestedIndex::collect_terminal`](crate::NestedIndex::collect_terminal) and
-    /// [`NestedIndex::finish_collection`](crate::NestedIndex::finish_collection), which keep the
+    /// [`CompoundFieldIndex::collect_terminal`](crate::CompoundFieldIndex::collect_terminal) and
+    /// [`CompoundFieldIndex::finish_collection`](crate::CompoundFieldIndex::finish_collection), which keep the
     /// index's records counted.
     pub const fn postings_mut(&mut self) -> PostingsMut<'_> {
         match self.postings {

@@ -62,8 +62,8 @@ use crate::{
     },
     scanners::nested::{
         NestedTerminalDelta, NestedTerminalSnapshot, TerminalCursor, TreeListing,
-        apply_nested_terminal_with, finish_nested_field, nested_field_has_collected,
-        nested_fields_with_collected, nested_indexes, nested_ranges_added_since,
+        apply_nested_terminal_with, compound_field_indexes, finish_nested_field,
+        nested_field_has_collected, nested_fields_with_collected, nested_ranges_added_since,
         next_nested_terminal, snapshot_nested_chunk,
     },
     scanners::numeric::{
@@ -516,7 +516,7 @@ impl<S: SpecLockAccess, G: GcStatsSink> Driver<'_, '_, S, G> {
     /// decode, and of a terminal whose last block was denied.
     fn nested(&mut self, clean_numeric_empty_nodes: bool) -> Result<(), GcError> {
         // A field's terminals are found one at a time, under the hold that walks them.
-        let fields = self.read(nested_indexes)?;
+        let fields = self.read(compound_field_indexes)?;
         let live = self.deleted;
         let mut buffers = Buffers::new();
         for &field_index in &fields {
