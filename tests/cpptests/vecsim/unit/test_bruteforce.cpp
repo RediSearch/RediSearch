@@ -2032,3 +2032,88 @@ TYPED_TEST(BruteForceTest, updateVectorsRejectsSeveralVectorsInSingle) {
 
     VecSimIndex_Free(index);
 }
+
+TEST(FlatNumericTest, slotsFollowMovesAndRespectVisibility) {
+    VecSimParams params{};
+    params.algo = VecSimAlgo_BF;
+    params.algoParams.bfParams = {
+        .type = VecSimType_FLOAT32, .dim = 4, .metric = VecSimMetric_L2, .blockSize = 2};
+    auto *index = VecSimIndex_New(&params);
+    ASSERT_NE(index, nullptr);
+    static size_t charged;
+    charged = 0;
+    auto reserve = [](size_t bytes) {
+        charged += bytes;
+        return true;
+    };
+    auto release = [](size_t bytes) { charged -= bytes; };
+    float v[4] = {};
+    constexpr size_t large = 90000000;
+    auto add = [&](size_t label, double value) {
+        EXPECT_TRUE(VecSimIndex_VectorNeedsNumericRow(index, label));
+        VecSimIndex_AddVector(index, v, label);
+        EXPECT_FALSE(VecSimIndex_VectorNeedsNumericRow(index, label));
+        VecSimIndex_SetSlotNumeric(index, label, 1, value, reserve, release);
+    };
+    add(large, NAN);
+    add(large + 5, 5);
+    for (size_t i = 2; i < VectorNumericColumns::BLOCK_SIZE; ++i) {
+        add(large + 100 + i, NAN);
+    }
+    EXPECT_EQ(charged, VectorNumericColumns::BLOCK_BYTES);
+    // The next match moves into slot zero when the first vector is removed.
+    add(large + 2, 5);
+    EXPECT_EQ(charged, 2 * VectorNumericColumns::BLOCK_BYTES);
+    VecSimFlatFilter filter{};
+    filter.first = {1, 4, 5, false, true};
+    auto *reply = VecSimIndex_FlatFilteredKnn(index, v, 1, &filter, SIZE_MAX, nullptr);
+    ASSERT_NE(reply, nullptr);
+    ASSERT_EQ(reply->results.size(), 1);
+    EXPECT_EQ(reply->results[0].id, large + 2);
+    VecSimQueryReply_Free(reply);
+
+    // A callback can only see a complete set of bound columns.
+    auto plan = filter;
+    size_t fields[] = {1, 99};
+    const double target = 5;
+    plan.context = &target;
+    plan.fields = fields;
+    plan.fieldCount = 2;
+    plan.test = [](const void *ctx, const void *const *columns, size_t slot,
+                   VecSimNumericRead read) {
+        return read(columns[0], slot) == *static_cast<const double *>(ctx);
+    };
+    EXPECT_EQ(VecSimIndex_FlatFilteredKnn(index, v, 2, &plan, SIZE_MAX, nullptr), nullptr);
+    plan.fieldCount = 1;
+    reply = VecSimIndex_FlatFilteredKnn(index, v, 2, &plan, SIZE_MAX, nullptr);
+    ASSERT_NE(reply, nullptr);
+    ASSERT_EQ(reply->results.size(), 2);
+    EXPECT_EQ(reply->results[0].id, large + 2);
+    EXPECT_EQ(reply->results[1].id, large + 5);
+    VecSimQueryReply_Free(reply);
+
+    VecSimIndex_DeleteVector(index, large);
+    EXPECT_EQ(charged, VectorNumericColumns::BLOCK_BYTES);
+    reply = VecSimIndex_FlatFilteredKnn(index, v, 2, &filter, large + 3, nullptr);
+    ASSERT_NE(reply, nullptr);
+    ASSERT_EQ(reply->results.size(), 1);
+    EXPECT_EQ(reply->results[0].id, large + 2);
+    VecSimQueryReply_Free(reply);
+
+    VecSim_SetStopCallbackFunction([](void *) { return 1; });
+    reply = VecSimIndex_FlatFilteredKnn(index, v, 2, &filter, SIZE_MAX, nullptr);
+    VecSim_SetStopCallbackFunction([](void *) { return 0; });
+    ASSERT_NE(reply, nullptr);
+    EXPECT_EQ(reply->code, VecSim_QueryReply_Stopped);
+    EXPECT_TRUE(reply->results.empty());
+    VecSimQueryReply_Free(reply);
+
+    // Neither a missing row nor a failed reservation may produce partial results.
+    VecSimIndex_AddVector(index, v, large + 10);
+    EXPECT_EQ(VecSimIndex_FlatFilteredKnn(index, v, 2, &filter, SIZE_MAX, nullptr), nullptr);
+    VecSimIndex_SetSlotNumeric(index, large + 10, 1, 5, [](size_t) { return false; }, release);
+    EXPECT_EQ(charged, 0);
+    EXPECT_EQ(VecSimIndex_FlatFilteredKnn(index, v, 2, &filter, SIZE_MAX, nullptr), nullptr);
+    VecSimIndex_Free(index);
+    EXPECT_EQ(charged, 0);
+}

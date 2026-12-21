@@ -14,3 +14,10 @@ A predicate SHALL preserve grouping and range endpoints and reject unsupported l
 #### Scenario: Missing field under NOT
 - **WHEN** a numeric value is missing
 - **THEN** its range fails and the negated range matches
+
+### Requirement: Slot ownership
+Each vector index SHALL use its own slot order and release the reservation for a freed block.
+
+#### Scenario: Migration or compaction changes a slot
+- **WHEN** a vector moves to a different physical slot
+- **THEN** the destination carries the label's numeric values or declines direct evaluation

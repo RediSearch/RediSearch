@@ -76,6 +76,20 @@ pub unsafe extern "C" fn _NumericRangeTree_Add(
     )
 }
 
+/// Get the numeric value visible to the postings reader.
+///
+/// # Safety
+/// 1. `tree` must refer to a live numeric tree under the index lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn NumericRangeTree_DenseStoredValue(
+    tree: *const NumericRangeTree,
+    value: f64,
+) -> f64 {
+    debug_assert!(!tree.is_null());
+    // SAFETY: guaranteed by 1.
+    unsafe { &*tree }.dense_stored_value(value)
+}
+
 /// Free a [`NumericRangeTree`] and all its contents.
 ///
 /// # Safety

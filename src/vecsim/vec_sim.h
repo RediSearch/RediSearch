@@ -19,6 +19,58 @@ extern "C" {
 
 typedef struct VecSimIndexInterface VecSimIndex;
 
+typedef struct {
+    size_t field;
+    double min, max;
+    bool includeMin, includeMax;
+} VecSimNumericRange;
+
+// Columns are borrowed for one callback under the owning tier's read guard.
+// The predicate may read a bound column at the supplied slot only. It must
+// neither retain those pointers nor call back into the index.
+typedef double (*VecSimNumericRead)(const void *column, size_t slot);
+typedef bool (*VecSimNumericTest)(const void *context, const void *const *columns, size_t slot,
+                                  VecSimNumericRead read);
+
+typedef struct VecSimFlatFilter {
+    VecSimNumericRange first, second;
+    bool hasSecond, isUnion;
+    // A null test selects the inline one/two-range path. For a general
+    // predicate, context and fields must outlive the query and its batches.
+    const void *context;
+    const size_t *fields;
+    size_t fieldCount;
+    VecSimNumericTest test;
+} VecSimFlatFilter;
+
+// Enable before the first batch under a stable label-domain bound. A false
+// return retains the standard iterator. The count is the previous unfiltered
+// batch length if the predicate ran, or zero if a caller must test membership.
+bool VecSimBatchIterator_EnableNumeric(VecSimBatchIterator *iterator,
+                                       const VecSimFlatFilter *filter, size_t maxLabel);
+size_t VecSimBatchIterator_NumericProbes(const VecSimBatchIterator *iterator);
+VecSimQueryReply *VecSimIndex_HNSWFilteredKnn(VecSimIndex *index, const void *query, size_t k,
+                                              const VecSimFlatFilter *filter, size_t maxLabel,
+                                              void *stopCtx);
+
+// Probe up to 64 labels in slot order internally. A false return means
+// coverage or synchronization was unavailable. Ignore the entire output mask.
+bool VecSimIndex_HNSWNumericMask(VecSimIndex *index, const VecSimFlatFilter *filter,
+                                 const size_t *labels, size_t count, uint64_t *mask);
+
+// Vector-only hash updates can overwrite an existing slot, but a new row needs its numeric fields.
+bool VecSimIndex_VectorNeedsNumericRow(VecSimIndex *index, size_t label);
+
+// Called once per opted-in field after the row's vector and numeric postings are committed.
+// The allocator callbacks charge data blocks to the caller's common dense-column budget.
+void VecSimIndex_SetSlotNumeric(VecSimIndex *index, size_t label, size_t field, double value,
+                                bool (*reserve)(size_t), void (*release)(size_t));
+
+// Returns NULL to decline the fast path. The caller retains the original filter iterator.
+VecSimQueryReply *VecSimIndex_FlatFilteredKnn(VecSimIndex *index, const void *query, size_t k,
+                                              const VecSimFlatFilter *filter, size_t maxLabel,
+                                              void *stopCtx);
+
 /**
  * @brief Create a new VecSim index based on the given params.
  * @param params index configurations (initial size, data type, dimension, metric, algorithm and the

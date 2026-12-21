@@ -67,6 +67,14 @@ void NumericRangeTree_DebugDumpTree(struct RedisModuleCtx *ctx, const struct Num
 void NumericRangeTree_DebugSummary(struct RedisModuleCtx *ctx, const struct NumericRangeTree *t);
 
 /**
+ * Get the numeric value visible to the postings reader.
+ *
+ * # Safety
+ * 1. `tree` must refer to a live numeric tree under the index lock.
+ */
+double NumericRangeTree_DenseStoredValue(const struct NumericRangeTree *tree, double value);
+
+/**
  * Free a [`NumericRangeTree`] and all its contents.
  *
  * # Safety

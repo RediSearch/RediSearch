@@ -8151,3 +8151,124 @@ TYPED_TEST(HNSWTieredIndexTestSQ8, CosineDeleteAndReinsertAfterTransition) {
     VecSimQueryReply_IteratorFree(it);
     VecSimQueryReply_Free(results);
 }
+
+using HNSWNumericSlotTest = HNSWTieredIndexTest<IndexType<VecSimType_FLOAT32, float>>;
+
+TEST_F(HNSWNumericSlotTest, NumericSlotsFollowBufferedAndCompactedLabels) {
+    HNSWParams params = {.type = VecSimType_FLOAT32, .dim = 4, .metric = VecSimMetric_L2};
+    auto cfg = CreateParams(params);
+    auto pool = tieredIndexMock();
+    VecSim_SetWriteMode(VecSim_WriteAsync);
+    auto *index = this->CreateTieredHNSWIndex(cfg, pool);
+    static size_t bytes;
+    bytes = 0;
+    auto reserve = [](size_t n) {
+        bytes += n;
+        return true;
+    };
+    auto release = [](size_t n) { bytes -= n; };
+    const size_t labels[] = {90000000, 37, 80000001, 4000000000U};
+    VecSimFlatFilter filter{};
+    filter.first = {7, 1, 3, true, false};
+    uint64_t mask = 0;
+    for (int i = 0; i < 4; ++i) {
+        float v[] = {1, float(i), 0, 1};
+        VecSimIndex_AddVector(index, v, labels[i]);
+        VecSimIndex_SetSlotNumeric(index, labels[i], 7, i, reserve, release);
+    }
+    float query[] = {1, 0, 0, 1};
+    auto scan = [&](size_t limit, std::initializer_list<size_t> expected) {
+        auto *reply = VecSimIndex_HNSWFilteredKnn(index, query, 4, &filter, limit, nullptr);
+        ASSERT_NE(reply, nullptr);
+        EXPECT_EQ(VecSimQueryReply_GetCode(reply), VecSim_QueryReply_OK);
+        EXPECT_EQ(VecSimQueryReply_Len(reply), expected.size());
+        auto it = VecSimQueryReply_GetIterator(reply);
+        for (auto label : expected) {
+            auto *result = VecSimQueryReply_IteratorNext(it);
+            ASSERT_NE(result, nullptr);
+            EXPECT_EQ(VecSimQueryResult_GetId(result), label);
+        }
+        VecSimQueryReply_IteratorFree(it);
+        VecSimQueryReply_Free(reply);
+    };
+    auto check = [&] {
+        ASSERT_TRUE(VecSimIndex_HNSWNumericMask(index, &filter, labels, 4, &mask));
+        EXPECT_EQ(mask, 0b0110);
+        scan(SIZE_MAX, {labels[1], labels[2]});
+        scan(labels[1], {labels[1]});
+        auto *batch = VecSimBatchIterator_New(index, query, nullptr);
+        ASSERT_NE(batch, nullptr);
+        EXPECT_FALSE(VecSimBatchIterator_EnableNumeric(batch, &filter, SIZE_MAX));
+        ASSERT_TRUE(VecSimBatchIterator_EnableNumeric(batch, &filter, labels[3]));
+        // Neither the first nor the last candidate matches. Both advance by one.
+        for (size_t i = 0; i < 4; ++i) {
+            ASSERT_TRUE(VecSimBatchIterator_HasNext(batch));
+            auto *reply = VecSimBatchIterator_Next(batch, 1, BY_ID);
+            ASSERT_NE(reply, nullptr);
+            EXPECT_EQ(VecSimBatchIterator_NumericProbes(batch), 1);
+            EXPECT_EQ(VecSimQueryReply_Len(reply), i == 1 || i == 2 ? 1 : 0);
+            if (VecSimQueryReply_Len(reply)) {
+                auto it = VecSimQueryReply_GetIterator(reply);
+                EXPECT_EQ(VecSimQueryResult_GetId(VecSimQueryReply_IteratorNext(it)), labels[i]);
+                VecSimQueryReply_IteratorFree(it);
+            }
+            VecSimQueryReply_Free(reply);
+        }
+        VecSimBatchIterator_Free(batch);
+    };
+    check();
+    while (!pool.jobQ.empty()) {
+        pool.thread_iteration();
+        check();
+    }
+    // The two ranges share a column.
+    filter.hasSecond = true;
+    filter.second = {7, 1, 2, false, true};
+    scan(SIZE_MAX, {labels[2]});
+    scan(labels[1], {});
+    filter.isUnion = true;
+    filter.second = {7, 3, 3, true, true};
+    scan(SIZE_MAX, {labels[1], labels[2], labels[3]});
+    filter.isUnion = false;
+    filter.second = {7, 1, 2, false, true};
+    VecSim_SetStopCallbackFunction([](void *) { return 1; });
+    auto *stopped = VecSimIndex_HNSWFilteredKnn(index, query, 4, &filter, SIZE_MAX, nullptr);
+    VecSim_SetStopCallbackFunction([](void *) { return 0; });
+    ASSERT_NE(stopped, nullptr);
+    EXPECT_EQ(VecSimQueryReply_GetCode(stopped), VecSim_QueryReply_Stopped);
+    EXPECT_EQ(VecSimQueryReply_Len(stopped), 0);
+    VecSimQueryReply_Free(stopped);
+    EXPECT_EQ(bytes, VectorNumericColumns::BLOCK_BYTES);
+    VecSim_SetWriteMode(VecSim_WriteInPlace);
+    VecSimIndex_DeleteVector(index, labels[1]);
+    EXPECT_FALSE(VecSimIndex_HNSWNumericMask(index, &filter, labels, 4, &mask));
+    const size_t remaining[] = {labels[3], labels[2], labels[0]};
+    ASSERT_TRUE(VecSimIndex_HNSWNumericMask(index, &filter, remaining, 3, &mask));
+    EXPECT_EQ(mask, 0b010);
+    scan(SIZE_MAX, {labels[2]});
+    filter.hasSecond = false;
+    scan(SIZE_MAX, {labels[2]});
+    for (size_t label : remaining) {
+        VecSimIndex_DeleteVector(index, label);
+    }
+    EXPECT_EQ(bytes, 0);
+
+    // Both halves of the inline intersection must survive a block boundary.
+    constexpr size_t width = VectorNumericColumns::BLOCK_SIZE;
+    for (size_t i = 0; i <= width; ++i) {
+        VecSimIndex_AddVector(index, query, i);
+        VecSimIndex_SetSlotNumeric(index, i, 7, i, reserve, release);
+    }
+    EXPECT_EQ(bytes, 2 * VectorNumericColumns::BLOCK_BYTES);
+    filter.first = {7, double(width - 1), double(width + 1), true, false};
+    filter.second = {7, 0, double(width), true, true};
+    filter.hasSecond = true;
+    scan(SIZE_MAX, {width - 1, width});
+    VecSimIndex_DeleteVector(index, width);
+    EXPECT_EQ(bytes, VectorNumericColumns::BLOCK_BYTES);
+    scan(SIZE_MAX, {width - 1});
+    for (size_t i = 0; i < width; ++i) {
+        VecSimIndex_DeleteVector(index, i);
+    }
+    EXPECT_EQ(bytes, 0);
+}

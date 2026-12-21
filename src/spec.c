@@ -1769,6 +1769,21 @@ static void IndexSpec_EnsureSuffixForField(IndexSpec *sp, const FieldSpec *fs) {
 // Record schema-wide properties once per field, after its
 // options are final and the field is guaranteed to stay in the schema.
 static void IndexSpec_TrackFieldOptions(IndexSpec *sp, const FieldSpec *fs) {
+  if (FIELD_IS(fs, INDEXFLD_T_VECTOR)) {
+    const VecSimParams *params = &fs->vectorOpts.vecSimParams;
+    if (params->algo == VecSimAlgo_BF && !params->algoParams.bfParams.multi &&
+        params->algoParams.bfParams.type == VecSimType_FLOAT32) {
+      sp->hasVectorNumericSlots = true;
+    } else if (params->algo == VecSimAlgo_TIERED) {
+      const VecSimParams *primary = params->algoParams.tieredParams.primaryIndexParams;
+      if (primary && primary->algo == VecSimAlgo_HNSWLIB) {
+        const HNSWParams *h = &primary->algoParams.hnswParams;
+        if (h->type == VecSimType_FLOAT32 && !h->multi && h->quantType == VecSimQuant_NONE) {
+          sp->hasVectorNumericSlots = true;
+        }
+      }
+    }
+  }
   if (FieldSpec_IsDense(fs)) {
     sp->hasDenseNumeric = true;
   }

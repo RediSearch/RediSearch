@@ -171,6 +171,13 @@ pub struct NumericRangeTree {
 }
 
 impl NumericRangeTree {
+    /// Reproduce the numeric posting's value, including this tree's compression mode.
+    pub fn dense_stored_value(&self, value: f64) -> f64 {
+        crate::NumericIndex::prepare_for(self.compress_floats, value)
+            .stored_value()
+            .get()
+    }
+
     /// Minimum cardinality before considering splitting (at depth 0).
     ///
     /// At depth 0, we require at least this many distinct values before splitting.

@@ -7,7 +7,10 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 #include "vecsim/vec_sim.h"
+#include <cmath>
+#include "vecsim/algorithms/brute_force/brute_force_single.h"
 #include "vecsim/query_results.h"
+#include "vecsim/algorithms/hnsw/hnsw_tiered.h"
 #include "vecsim/query_result_definitions.h"
 #include "vecsim/utils/vec_utils.h"
 #include "vecsim/spaces/spaces.h"
@@ -289,6 +292,117 @@ static VecSimResolveCode _ResolveParams_HybridPolicy(VecSimRawParam rparam,
                              VECSIM_POLICY_ADHOC_BF);
     }
     return VecSimParamResolver_OK;
+}
+
+using FlatFloatIndex = BruteForceIndex_Single<float, float>;
+
+using TieredFloatIndex = TieredHNSWIndex<float, float>;
+
+extern "C" bool VecSimBatchIterator_EnableNumeric(VecSimBatchIterator *iterator,
+                                                  const VecSimFlatFilter *filter, size_t maxLabel) {
+    return iterator && filter && iterator->enableNumeric(*filter, maxLabel);
+}
+
+extern "C" size_t VecSimBatchIterator_NumericProbes(const VecSimBatchIterator *iterator) {
+    return iterator->numericProbes();
+}
+
+extern "C" VecSimQueryReply *VecSimIndex_HNSWFilteredKnn(VecSimIndex *index, const void *query,
+                                                         size_t k, const VecSimFlatFilter *filter,
+                                                         size_t maxLabel, void *stopCtx) {
+    auto *tiered = dynamic_cast<TieredFloatIndex *>(index);
+    return tiered && query && filter ? tiered->numericScan(query, k, *filter, maxLabel, stopCtx)
+                                     : nullptr;
+}
+
+extern "C" bool VecSimIndex_HNSWNumericMask(VecSimIndex *index, const VecSimFlatFilter *filter,
+                                            const size_t *labels, size_t count, uint64_t *mask) {
+    auto *tiered = dynamic_cast<TieredFloatIndex *>(index);
+    return tiered && filter && mask && (!count || labels) &&
+           tiered->numericMask(*filter, labels, count, *mask);
+}
+
+extern "C" bool VecSimIndex_VectorNeedsNumericRow(VecSimIndex *index, size_t label) {
+    auto *flat = dynamic_cast<FlatFloatIndex *>(index);
+    // Vector-only updates can move between tiers. Re-index all fields to
+    // refresh their values at the new physical slot.
+    auto *tiered = dynamic_cast<TieredFloatIndex *>(index);
+    return (tiered && tiered->supportsNumericSlots()) ||
+           (flat && !static_cast<BruteForceIndex<float, float> *>(flat)->isLabelExists(label));
+}
+
+extern "C" void VecSimIndex_SetSlotNumeric(VecSimIndex *index, size_t label, size_t field,
+                                           double value, bool (*reserve)(size_t),
+                                           void (*release)(size_t)) {
+    auto *flat = dynamic_cast<FlatFloatIndex *>(index);
+    if (auto *tiered = dynamic_cast<TieredFloatIndex *>(index)) {
+        tiered->setNumeric(label, field, value, reserve, release);
+        return;
+    }
+    if (!flat || !static_cast<BruteForceIndex<float, float> *>(flat)->isLabelExists(label)) {
+        return;
+    }
+    if (!flat->numericColumns) {
+        auto alloc = flat->getAllocator();
+        flat->numericColumns.reset(new (alloc) VectorNumericColumns(alloc));
+    }
+    flat->numericColumns->write(field, value, flat->getIdOfLabel(label), flat->indexSize(), reserve,
+                                release);
+}
+
+extern "C" VecSimQueryReply *VecSimIndex_FlatFilteredKnn(VecSimIndex *index, const void *query,
+                                                         size_t k, const VecSimFlatFilter *filter,
+                                                         size_t maxLabel, void *stopCtx) {
+    auto *flat = dynamic_cast<FlatFloatIndex *>(index);
+    if (!flat || !flat->numericColumns || !filter || !k) {
+        return nullptr;
+    }
+    const size_t count = flat->indexSize();
+    if (!flat->numericColumns->covers(*filter, count)) {
+        return nullptr;
+    }
+    const auto reader = flat->numericColumns->reader(*filter);
+    auto *reply = new VecSimQueryReply(flat->getAllocator());
+    auto &heap = reply->results;
+    heap.reserve(std::min(k, count));
+    // Deterministic tie breaking is independent of swap-delete order.
+    auto better = [](const VecSimQueryResult &a, const VecSimQueryResult &b) {
+        return a.score < b.score || (a.score == b.score && a.id < b.id);
+    };
+    auto processed = flat->preprocessQuery(query);
+    for (idType slot = 0; slot < count; ++slot) {
+        if (VECSIM_STOP(stopCtx)) {
+            heap.clear();
+            reply->code = VecSim_QueryReply_Stopped;
+            return reply;
+        }
+        if (!reader.matches(slot)) {
+            continue;
+        }
+        const auto label = flat->getVectorLabel(slot);
+        if (label > maxLabel) {
+            continue;
+        }
+        const double score =
+            flat->calcDistanceForQuery(flat->getDataByInternalId(slot), processed.get());
+        // Match ADHOC_BF. NaN has no ordering and could pin an invalid heap root.
+        if (std::isnan(score)) {
+            continue;
+        }
+        VecSimQueryResult candidate{label, score};
+        if (heap.size() == k) {
+            if (!better(candidate, heap.front())) {
+                continue;
+            }
+            std::pop_heap(heap.begin(), heap.end(), better);
+            heap.pop_back();
+        }
+        heap.push_back(candidate);
+        std::push_heap(heap.begin(), heap.end(), better);
+    }
+    std::sort_heap(heap.begin(), heap.end(), better);
+    index->setLastSearchMode(FLAT_DENSE_NUMERIC);
+    return reply;
 }
 
 extern "C" VecSimIndex *VecSimIndex_New(const VecSimParams *params) {
