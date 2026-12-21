@@ -188,6 +188,16 @@ static int set_uint_numeric_config(const char *name, long long val,
   return REDISMODULE_OK;
 }
 
+// search-_query-oom-headroom-pct
+static int set_query_oom_headroom_pct(const char *name, long long val, void *privdata,
+                                      RedisModuleString **err) {
+  REDISMODULE_NOT_USED(name);
+  REDISMODULE_NOT_USED(err);
+  // Atomic: query threads read it concurrently (QueryMemory_RatioIsOom).
+  __atomic_store_n((uint32_t *)privdata, (uint32_t)val, __ATOMIC_RELAXED);
+  return REDISMODULE_OK;
+}
+
 // Preserve the accepted range of settings whose storage narrowed from long long.
 static uint32_t clampUint32Config(const char *name, long long val) {
   if (val > UINT32_MAX) {
@@ -2628,7 +2638,7 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
     RedisModule_RegisterNumericConfig(
       ctx, "search-_query-oom-headroom-pct", DEFAULT_QUERY_OOM_HEADROOM_PCT,
       REDISMODULE_CONFIG_DEFAULT | REDISMODULE_CONFIG_UNPREFIXED, 0,
-      MAX_QUERY_OOM_HEADROOM_PCT, get_uint_numeric_config, set_uint_numeric_config, NULL,
+      MAX_QUERY_OOM_HEADROOM_PCT, get_uint_numeric_config, set_query_oom_headroom_pct, NULL,
       (void *)&(RSGlobalConfig.queryOomHeadroomPct)
     )
   )

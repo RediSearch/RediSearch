@@ -71,7 +71,10 @@ static bool isPressureAtThisCall(void) {
 }
 
 bool QueryMemory_RatioIsOom(float ratio) {
-  return ratio >= REDIS_MEMORY_OOM_RATIO + (float)RSGlobalConfig.queryOomHeadroomPct / 100.0f;
+  // Atomic because this runs on any thread while CONFIG SET writes the headroom on the main thread.
+  const uint32_t headroomPct =
+      __atomic_load_n(&RSGlobalConfig.queryOomHeadroomPct, __ATOMIC_RELAXED);
+  return ratio >= REDIS_MEMORY_OOM_RATIO + (float)headroomPct / 100.0f;
 }
 
 static float readRatio(void) {
