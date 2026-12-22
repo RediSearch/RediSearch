@@ -219,6 +219,52 @@ fn intersection_children_get_the_residual_threshold() {
     assert_eq!(weak_log.borrow().last_threshold, None);
 }
 
+/// An intersection keeps its children's residual thresholds between calls under the same
+/// threshold, and works them out again when the threshold changes or a rewind lets it fall.
+#[test]
+fn intersection_residuals_follow_the_threshold() {
+    let children = || {
+        let strong =
+            Blocked::new(vec![Block::tight(&[(1, 1.0), (2, 3.0), (3, 2.0)])]).with_list_bound(0.0);
+        let weak =
+            Blocked::new(vec![Block::tight(&[(1, 1.0), (2, 1.0), (3, 1.0)])]).with_list_bound(0.0);
+        (strong, weak)
+    };
+    let (strong, weak) = children();
+    let strong_log = strong.log();
+    let mut and = Intersection::new(vec![strong, weak], 1.0, false);
+
+    // 2 less the weak child's list bound of 1.
+    let doc = and
+        .read_with_threshold(min_score(2.0))
+        .expect("read failed")
+        .map(|r| r.doc_id);
+    assert_eq!(doc, Some(1));
+    assert_eq!(strong_log.borrow().last_threshold, Some(min_score(1.0)));
+
+    // A raised threshold raises the residual: 3.5 less 1.
+    let doc = and
+        .read_with_threshold(min_score(3.5))
+        .expect("read failed")
+        .map(|r| r.doc_id);
+    assert_eq!(doc, Some(2));
+    assert_eq!(strong_log.borrow().last_threshold, Some(min_score(2.5)));
+
+    // After a rewind a lower threshold must not reuse the higher residual, which would drop the
+    // third document: its sum of 3 reaches 3 but its strong score of 2 not 2.5.
+    and.rewind();
+    let rewound = drain_above(&mut and, min_score(3.0));
+    assert_eq!(strong_log.borrow().last_threshold, Some(min_score(2.0)));
+
+    let (strong, weak) = children();
+    let mut fresh = Intersection::new(vec![strong, weak], 1.0, false);
+    assert_eq!(rewound, drain_above(&mut fresh, min_score(3.0)));
+    assert!(
+        rewound.contains(&3),
+        "{rewound:?} misses the third document"
+    );
+}
+
 /// A union child that can reach the threshold on its own is read as usual.
 #[test]
 fn union_children_that_reach_the_threshold_alone_get_plain_reads() {
