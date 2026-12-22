@@ -22,4 +22,4 @@ New Flex indexes SHALL default to `RAM_SLIM` on a compatible backend and `DISK` 
 #### Scenario: Replication or AOF replay
 
 - **WHEN** Search replays a create command
-- **THEN** an omitted mode preserves legacy `DISK` storage and a new defaulted index replays with explicit `DOCTABLE-MODE RAM_SLIM`
+- **THEN** an omitted mode uses the normal create default and a new defaulted index replays with explicit `DOCTABLE-MODE RAM_SLIM`

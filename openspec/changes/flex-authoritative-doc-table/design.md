@@ -6,6 +6,6 @@ The index encoding records the mode independently of score skipping. Encodings p
 
 ## Creation and replay
 
-The shard applies the default only to a new client request on a compatible Flex backend. A simulated Flex environment validates options without enabling resident storage. RDB, SST, and slot migration restore saved mode flags.
+On a compatible Flex backend an omitted mode selects the same default during creation and command replay. A simulated Flex environment validates options without enabling resident storage. RDB, SST, and slot migration restore saved mode flags.
 
-On a new implicit `RAM_SLIM` create, the primary records `DOCTABLE-MODE RAM_SLIM` in the replicated command and AOF. This keeps older commands with no mode on `DISK`. Explicit modes pass through unchanged. Upgrade all receiving shards to support resident metadata before creating resident indexes.
+On a new implicit `RAM_SLIM` create, the primary records `DOCTABLE-MODE RAM_SLIM` in the replicated command and AOF. Explicit modes pass through unchanged. This assumes a single compatible release across the deployment. Upgrading a previous disk deployment or replaying its untagged creates is outside the supported scope.
