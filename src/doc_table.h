@@ -77,6 +77,7 @@ typedef struct {
   size_t sortablesSize;     // total memory size occupied by the sortables
 
   DMDChain *buckets;
+  struct DenseRows *dense;  // Optional compact numeric columns owned by this table.
   // Allocated on first INKEYS use; disk indexes never activate it.
   DocKeyMap *keyMap;
   DocKeyMapState keyMapState;
@@ -93,6 +94,17 @@ typedef struct {
   // track deletions (the THREAD GC policy). See `deleted_docs_ffi.h`.
   struct DeletedDocs *deletedDocs;
 } DocTable;
+
+// Enable only on an empty table. The spec write lock covers row moves and indexing.
+void DocTable_EnableDense(DocTable *t);
+size_t DocTable_DenseMemoryUsage(const DocTable *t);
+void DocTable_SetDense(DocTable *t, t_docId id, size_t field, double value);
+
+// Borrow complete columns and resolve visible IDs under the same spec read lock.
+// Missing documents return SIZE_MAX. Discard all bindings before yielding.
+const void *DocTable_DenseColumn(const DocTable *t, size_t field);
+size_t DocTable_DenseRow(const DocTable *t, t_docId id);
+double DocTable_DenseValue(const void *column, size_t row);
 
 #define DOCTABLE_FOREACH(dt, code)                                           \
   for (size_t i = 0; i < dt->cap; ++i) {                                     \

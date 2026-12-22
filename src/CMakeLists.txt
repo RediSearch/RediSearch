@@ -47,6 +47,8 @@ if(HAS_WNO_ERROR_INCOMPATIBLE_POINTER_TYPES_DISCARDS_QUALIFIERS)
     target_compile_options(uv_a PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wno-error=incompatible-pointer-types-discards-qualifiers>)
 endif()
 
+add_subdirectory(dense_numeric)
+
 option(VECSIM_BUILD_TESTS "Build vecsim tests" OFF)
 # The coverage report excludes VectorSimilarity, and instrumenting it slows SVS index builds enough
 # to time out vector tests on the coverage lane.
@@ -152,6 +154,7 @@ target_link_libraries(redisearch_c
     redisearch-vector-compare
     redisearch-hash
     VectorSimilarity
+    rs_dense_numeric
     redisearch-coord
     uv_a
     ${HIREDIS_LIBS})

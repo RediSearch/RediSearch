@@ -18,6 +18,8 @@
 #include "redismodule.h"
 #include "sorting_vector_ffi.h"
 #include "rmalloc.h"
+#include "dense_numeric.h"
+#include "dense_numeric/columns.h"
 #include "spec.h"
 #include "config.h"
 #include "rules.h"
@@ -91,6 +93,137 @@ static RSDocumentMetadata *DocTable_GetVisible(const DocTable *t, t_docId docId)
     return NULL;
   }
   return dmd;
+}
+
+// The table owns its metadata until unlink. This reverse directory lets deletion
+// move the last row into a hole and fix the moved document in constant time.
+struct DenseRows {
+  DenseNumericColumns *columns;
+  RSDocumentMetadata **owners;
+  size_t count;
+  size_t capacity;
+};
+
+// Keep the optional payload slot and the size of ordinary documents unchanged.
+// The row number is a trailer on opted-in allocations only. Payload slot
+// presence is fixed for the allocation's lifetime, even if payload data changes.
+static size_t metadataSize(RSDocumentFlags flags) {
+  return sizeof(RSDocumentMetadata) - ((flags & Document_HasPayloadSlot) ? 0 : sizeof(RSPayload *));
+}
+
+static void setDenseRow(RSDocumentMetadata *md, size_t row) {
+  memcpy((char *)md + metadataSize(md->flags), &row, sizeof(row));
+}
+
+static size_t getDenseRow(const RSDocumentMetadata *md) {
+  size_t row;
+  memcpy(&row, (const char *)md + metadataSize(md->flags), sizeof(row));
+  return row;
+}
+
+static void *denseAlloc(void *ctx, size_t bytes) {
+  return rm_malloc(bytes);
+}
+
+static void denseFree(void *ctx, void *p) {
+  rm_free(p);
+}
+
+void DocTable_EnableDense(DocTable *t) {
+  RS_ASSERT(!t->dense && DocTable_IsEmpty(t));
+  t->dense = rm_calloc(1, sizeof(*t->dense));
+  t->dense->columns = DenseNumericColumns_New((DenseNumericAllocator){
+      .allocate = denseAlloc, .deallocate = denseFree,
+      .reserve = DenseNumeric_Reserve, .release = DenseNumeric_Release});
+}
+
+// Keep the disabled table marker so a later write cannot silently re-enable a
+// column with only a suffix of the documents.
+static void dropDenseColumns(DocTable *t) {
+  struct DenseRows *d = t->dense;
+  DenseNumericColumns_Free(d->columns);
+  rm_free(d->owners);
+  *d = (struct DenseRows){0};
+}
+
+static void appendDenseRow(DocTable *t, RSDocumentMetadata *md) {
+  struct DenseRows *d = t->dense;
+  if (!DenseNumericColumns_AppendMissing(d->columns, d->count)) {
+    dropDenseColumns(t);
+    return;
+  }
+  if (d->count == d->capacity) {
+    size_t next = d->capacity ? d->capacity * 2 : DENSE_NUMERIC_BLOCK_SIZE;
+    if (next <= d->capacity || next > SIZE_MAX / sizeof(*d->owners)) {
+      dropDenseColumns(t);
+      return;
+    }
+    RSDocumentMetadata **owners = rm_realloc(d->owners, next * sizeof(*owners));
+    if (!owners) {
+      dropDenseColumns(t);
+      return;
+    }
+    d->owners = owners;
+    d->capacity = next;
+  }
+  setDenseRow(md, d->count);
+  d->owners[d->count++] = md;
+}
+
+static void eraseDenseRow(DocTable *t, RSDocumentMetadata *md) {
+  struct DenseRows *d = t->dense;
+  const size_t row = getDenseRow(md);
+  if (row >= d->count || d->owners[row] != md ||
+      !DenseNumericColumns_Erase(d->columns, row, d->count - 1)) {
+    dropDenseColumns(t);
+    return;
+  }
+  --d->count;
+  if (row != d->count) {
+    d->owners[row] = d->owners[d->count];
+    setDenseRow(d->owners[row], row);
+  }
+  d->owners[d->count] = NULL;
+}
+
+void DocTable_SetDense(DocTable *t, t_docId id, size_t field, double value) {
+  struct DenseRows *d = t->dense;
+  if (!d->columns) {
+    return;
+  }
+  RSDocumentMetadata *md = DocTable_GetOwn(t, id);
+  if (!md) {
+    dropDenseColumns(t);
+    return;
+  }
+  // New fields on a populated table stay on postings. A failed append disables
+  // the store, so no subsequent query can observe a partially written column.
+  DenseNumericColumns_Write(d->columns, field, getDenseRow(md), d->count, value);
+}
+
+const void *DocTable_DenseColumn(const DocTable *t, size_t field) {
+  const struct DenseRows *d = t->dense;
+  if (!d || !d->columns || d->count != t->size - 1) {
+    return NULL;
+  }
+  const DenseNumericColumn *col = DenseNumericColumns_Find(d->columns, field);
+  return col && col->size == d->count ? col : NULL;
+}
+
+size_t DocTable_DenseRow(const DocTable *t, t_docId id) {
+  const RSDocumentMetadata *md = DocTable_GetVisible(t, id);
+  return md ? getDenseRow(md) : SIZE_MAX;
+}
+
+double DocTable_DenseValue(const void *column, size_t row) {
+  return *DenseNumericColumn_At(column, row);
+}
+
+size_t DocTable_DenseMemoryUsage(const DocTable *t) {
+  const struct DenseRows *d = t->dense;
+  return d ? sizeof(*d) + d->capacity * sizeof(*d->owners) +
+                 DenseNumericColumns_MemoryUsage(d->columns)
+           : 0;
 }
 
 bool DocTable_IsVisible(const DocTable *t, t_docId docId) {
@@ -383,15 +516,9 @@ RSDocumentMetadata *DocTable_Put(DocTable *t, const char *s, size_t n, double sc
   if (payload && payloadSize) {
     flags |= Document_HasPayload | Document_HasPayloadSlot;
   }
-  RSDocumentMetadata *dmd;
-  if (flags & Document_HasPayloadSlot) {
-    dmd = rm_calloc(1, sizeof(*dmd));
-    t->memsize += sizeof(RSDocumentMetadata);
-  } else {
-    size_t leanSize = sizeof(*dmd) - sizeof(RSPayload *);
-    dmd = rm_calloc(1, leanSize);
-    t->memsize += leanSize;
-  }
+  size_t bytes = metadataSize(flags) + (t->dense ? sizeof(size_t) : 0);
+  RSDocumentMetadata *dmd = rm_calloc(1, bytes);
+  t->memsize += bytes;
 
   sds keyPtr = sdsnewlen(s, n);
   dmd->keyPtr = keyPtr;
@@ -415,6 +542,9 @@ RSDocumentMetadata *DocTable_Put(DocTable *t, const char *s, size_t n, double sc
   }
 
   DocTable_Set(t, docId, dmd);
+  if (t->dense && t->dense->columns) {
+    appendDenseRow(t, dmd);
+  }
   ++t->size;
   t->memsize += sdsAllocSize(keyPtr);
   DMD_Incref(dmd); // Reference for the caller
@@ -469,6 +599,11 @@ void DocTable_StopTrackingDeleted(DocTable *t) {
 }
 
 void DocTable_Free(DocTable *t) {
+  if (t->dense) {
+    dropDenseColumns(t);
+    rm_free(t->dense);
+    t->dense = NULL;
+  }
   DeletedDocs_Free(t->deletedDocs);
   for (int i = 0; i < t->cap; ++i) {
     DMDChain *chain = &t->buckets[i];
@@ -501,6 +636,9 @@ RSDocumentMetadata *DocTable_DeleteById(DocTable *t, t_docId docId) {
   if (!md) {
     return NULL;
   }
+  if (t->dense && t->dense->columns) {
+    eraseDenseRow(t, md);
+  }
   if (t->deletedDocs) {
     DeletedDocs_Record(t->deletedDocs, docId);
   }
@@ -525,9 +663,7 @@ RSDocumentMetadata *DocTable_DeleteById(DocTable *t, t_docId docId) {
   md->flags |= Document_Deleted;
 
   t->memsize -= sdsAllocSize(md->keyPtr);
-  t->memsize -= (md->flags & Document_HasPayloadSlot)
-                    ? sizeof(RSDocumentMetadata)
-                    : sizeof(RSDocumentMetadata) - sizeof(RSPayload *);
+  t->memsize -= metadataSize(md->flags) + (t->dense ? sizeof(size_t) : 0);
   if (hasPayload(md->flags)) {
     t->memsize -= md->payload->len + sizeof(RSPayload);
   }

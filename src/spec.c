@@ -418,7 +418,7 @@ static size_t indexSpecTotalMemUsage(IndexSpec *sp, size_t tags_overhead, size_t
     res += info ? disk_memory : SearchDisk_CollectIndexMetrics(sp->diskSpec);
   }
 
-  res += sp->docs.memsize;
+  res += sp->docs.memsize + DocTable_DenseMemoryUsage(&sp->docs);
   res += DocTable_DeletedDocsMemoryUsage(&sp->docs);
   res += DocTable_KeyMapMemoryUsage(&sp->docs);
   res += sp->docs.sortablesSize;
@@ -3515,7 +3515,7 @@ void IndexSpec_AddToInfo(RedisModuleInfoCtx *ctx, IndexSpec *sp, bool obfuscate,
     sp->docs.memsize;
   if (!isDisk && !skip_unsafe_ops) {
     // A crash can interrupt a change to the deleted set; inspecting it would reenter Rust.
-    doc_table_size += DocTable_DeletedDocsMemoryUsage(&sp->docs);
+    doc_table_size += DocTable_DeletedDocsMemoryUsage(&sp->docs) + DocTable_DenseMemoryUsage(&sp->docs);
   }
 
   RedisModule_InfoBeginDictField(ctx, "index_properties");
