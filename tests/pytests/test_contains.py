@@ -296,6 +296,33 @@ def testContainsGC(env):
                   sorted(['d', 'ld', 'orld', 'rld', 'world']))
 
 @skip(cluster=True)
+def testPrefixAndContainsAfterGCRemovesBranchingTerm(env):
+  """GC deleting a term whose trie node has 2+ children leaves the node in place,
+  flagged as deleted. Prefix and contains queries that land on it must still
+  return the terms below it, in both the terms trie and the suffix trie."""
+  set_thread_gc_config(env, clean_threshold=0)
+  conn = getConnectionByEnv(env)
+
+  for idx, tails in enumerate([['free'], ['free', 'vip'], ['a1', 'b1', 'c1']]):
+    name = f'idx{idx}'
+    prefix = f'{name}:'
+    env.expect('FT.CREATE', name, 'PREFIX', '1', prefix,
+               'SCHEMA', 't', 'TEXT', 'NOSTEM', 'WITHSUFFIXTRIE').ok()
+    conn.execute_command('HSET', f'{prefix}removed', 't', 'johndoe')
+    expected = []
+    for tail in tails:
+      conn.execute_command('HSET', f'{prefix}{tail}', 't', 'johndoe' + tail)
+      expected.append(f'{prefix}{tail}')
+
+    conn.execute_command('HSET', f'{prefix}removed', 't', 'janesmith')
+    forceInvokeGC(env, name)
+
+    for query in ['johndoe*', 'johnd*', '*ohndoe*', '*hnd*']:
+      res = env.cmd('FT.SEARCH', name, query, 'NOCONTENT')
+      env.assertEqual([res[0]] + sorted(res[1:]), [len(expected)] + expected,
+                      message=(name, query, res))
+
+@skip(cluster=True)
 def testContainsGCDeepSuffixTrie(env):
   max_prefix_expansions = env.cmd(config_cmd(), 'GET', 'MAXPREFIXEXPANSIONS')[0][1]
   try:

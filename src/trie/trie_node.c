@@ -574,7 +574,9 @@ TrieNode *TrieNode_Get(TrieNode *n, const rune *str, t_len len, bool exact, int 
         if (offsetOut) {
           *offsetOut = offset - localOffset;
         }
-        return __trieNode_isDeleted(n) ? NULL : n;
+        // A deleted node is kept while it has 2+ children, so in prefix mode it still
+        // roots live terms; only an exact lookup must treat it as absent.
+        return (exact && __trieNode_isDeleted(n)) ? NULL : n;
       }
 
     } else if (localOffset == n->len) {
