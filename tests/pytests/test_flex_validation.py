@@ -1348,20 +1348,9 @@ def test_resident_doc_table_requires_backend_capability(env):
 
 
 @with_simulate_in_flex(True)
-def test_full_ram_requires_unstable_features(env):
-    """Every shard checks the runtime flag before admitting a new full RAM table."""
-    create = ('FT.CREATE', 'full', 'DOCTABLE-MODE', 'ram_full', 'SCHEMA', 'value', 'TEXT')
-    disable = ('CONFIG', 'SET', 'search-enable-unstable-features', 'no')
-    gate_error = ('DOCTABLE-MODE RAM_FULL is unavailable when `ENABLE_UNSTABLE_FEATURES` is off. '
-                  'Enable it with `CONFIG SET search-enable-unstable-features yes`')
-    run_command_on_all_shards(env, *disable)
-    env.expect(*create).error().contains(gate_error)
-    try:
-        enable_unstable_features(env)
-        env.expect(*create).error().contains('compatible Flex backend')
-    finally:
-        run_command_on_all_shards(env, *disable)
-    env.expect(*create).error().contains(gate_error)
+def test_full_ram_requires_backend_capability(env):
+    env.expect('FT.CREATE', 'full', 'DOCTABLE-MODE', 'ram_full', 'SCHEMA', 'value', 'TEXT') \
+        .error().contains('DOCTABLE-MODE RAM_FULL requires a compatible Flex backend')
 
 
 @skip(cluster=True)

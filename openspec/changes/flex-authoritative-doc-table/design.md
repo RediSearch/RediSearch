@@ -10,8 +10,6 @@ The shard applies the default only to a new client request on a compatible Flex 
 
 On a new implicit `RAM_SLIM` create, the primary records `DOCTABLE-MODE RAM_SLIM` in the replicated command and AOF. This keeps older commands with no mode on `DISK`. Explicit modes pass through unchanged. Upgrade all receiving shards to support resident metadata before creating resident indexes.
 
-## Experimental full residency
+## Full residency
 
-`RAM_FULL` also keeps Redis keys in RAM, trading additional memory for fewer key reads. It requires a backend that supports full residency and the shared `search-enable-unstable-features` setting on every shard accepting client requests. Enabling that setting leaves the default at `RAM_SLIM`.
-
-Gate new requests in the shared shard parser. Replication, AOF replay, and restore must honor an already accepted mode after the setting changes. The backend capability check still applies. This placement has a versioned storage contract and requires persistence review independently of the runtime gate.
+`DOCTABLE-MODE RAM_FULL` keeps the binary Redis keys alongside the metadata in RAM. It avoids the key read at the cost of additional memory proportional to key count and length. Only an explicit request selects FULL. A compatible backend checks and preserves the chosen layout on create, replication, AOF replay and restore. No module setting selects or enables this mode.
