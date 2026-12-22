@@ -181,8 +181,18 @@ readCandidate(QueryIterator *it, bool withThreshold, const QueryProcessingCtx *q
     return it->Read(it);
   }
   const IteratorStatus rc = it->ReadWithThreshold(it, minCompetitiveScore);
-  RS_ASSERT(rc != ITERATOR_OK ||
-            it->CurrentMaxScore(it) >= minCompetitiveScore * (1 - SCORE_BOUND_ROUNDING));
+#ifdef ENABLE_ASSERT
+  if (rc == ITERATOR_OK) {
+    const double bound = it->CurrentMaxScore(it);
+    if (!(bound >= minCompetitiveScore)) {
+      RedisModule_Log(RSDummyContext, "warning",
+                      "Doc %llu read under threshold %.17g (%a) has bound %.17g (%a)",
+                      (unsigned long long)it->lastDocId, minCompetitiveScore, minCompetitiveScore,
+                      bound, bound);
+    }
+    RS_ASSERT(bound >= minCompetitiveScore * (1 - SCORE_BOUND_ROUNDING));
+  }
+#endif
   // TODO(MOD-21193): once the metadata of a candidate is read, compare its exact score with the
   // threshold to count reads caused by bound quantization.
   return rc;
