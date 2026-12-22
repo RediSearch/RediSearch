@@ -911,7 +911,8 @@ typedef struct DocTableDiskAPI {
    * Returns whether resident metadata answers admission for docId. When it does,
    * visible specifies whether the row exists. Pass a zero-initialized dmd for
    * scalar admission. Pin its key for resolveDocumentKeys only when a consumer
-   * will need it. A visibility-only caller passes NULL dmd and pinKey=false.
+   * will need it. Pinning requires a worker outside Redis and spec locks.
+   * A visibility-only caller passes NULL dmd and pinKey=false and may run inline.
    * The callback writes scalars only, and leaves dmd untouched unless it returns a visible row.
    */
   bool (*getResidentMetadata)(RedisSearchDiskIndexSpec* index, RedisSearchDiskQueryView* view,

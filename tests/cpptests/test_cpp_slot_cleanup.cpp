@@ -583,6 +583,18 @@ class BufferedDiskQuery {
     RLookup_Cleanup(&tailLookup);
   }
 
+  int stopAfterFirstSortedRow() {
+    auto *sorter = processor->upstream;
+    static decltype(sorter->Next) next;
+    next = sorter->Next;
+    sorter->Next = [](ResultProcessor *rp, SearchResult *row) {
+      const int rc = next(rp, row);
+      rp->Next = [](ResultProcessor *, SearchResult *) -> int { return RS_RESULT_STOPPED; };
+      return rc;
+    };
+    return processor->Next(processor, &result);
+  }
+
   t_docId first() {
     EXPECT_EQ(processor->Next(processor, &result), RS_RESULT_OK);
     const auto id = SearchResult_GetDocId(&result);
@@ -868,15 +880,45 @@ TEST_F(DiskSlotAsyncVisibilityTest, StreamingRepliesCannotDeferKeys) {
   }
 }
 
+TEST_F(DiskSlotAsyncVisibilityTest, FatalStopDoesNotResolveABufferedKey) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  api.docTable.getResidentMetadata =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
+         const t_expirationTimePoint *, bool, RSDocumentMetadata *row, bool *visible) {
+        row->id = id;
+        *visible = true;
+        return true;
+      };
+  api.docTable.resolveDocumentKeys =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *,
+         RSDocumentMetadata *const *, size_t, AllocateKeyCallback) {
+        ADD_FAILURE() << "A failing request must not fetch buffered keys";
+        return false;
+      };
+  BufferedDiskQuery query(ctx, spec, view());
+  ASSERT_EQ(query.sortAndResolveKeys(2), RP_DOCUMENT_KEY_RESOLVER);
+  EXPECT_EQ(query.stopAfterFirstSortedRow(), RS_RESULT_STOPPED);
+}
+
 TEST_F(DiskSlotAsyncVisibilityTest, CompletedTrimInvalidatesResidentAdmission) {
-  const auto before = IndexSpec_TrimState();
-  EXPECT_EQ(before & 1, 0u);
-  IndexSpec_SetTrimming(true);
-  EXPECT_EQ(IndexSpec_TrimState() & 1, 1u);
-  IndexSpec_SetTrimming(false);
-  const auto after = IndexSpec_TrimState();
-  EXPECT_EQ(after & 1, 0u);
-  EXPECT_NE(before, after);
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  api.docTable.getResidentMetadata =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId,
+         const t_expirationTimePoint *, bool, RSDocumentMetadata *, bool *visible) {
+        IndexSpec_SetTrimming(true);
+        IndexSpec_SetTrimming(false);
+        *visible = false;
+        return true;
+      };
+  {
+    BufferedDiskQuery count(ctx, spec, view(), false, true);
+    EXPECT_EQ(count.remaining().size(), 6u);
+    EXPECT_EQ(pool.adds, 6);
+  }
+  BufferedDiskQuery rows(ctx, spec, view());
+  ASSERT_EQ(rows.sortAndResolveKeys(2), RP_DOCUMENT_KEY_RESOLVER);
+  EXPECT_EQ(rows.remaining().size(), 2u);
+  EXPECT_EQ(pool.adds, 12);
 }
 
 TEST_F(DiskSlotAsyncVisibilityTest, ResidentKeyResolverProfilesWithoutEnteringTimeoutDrain) {
