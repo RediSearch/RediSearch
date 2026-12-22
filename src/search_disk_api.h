@@ -466,8 +466,8 @@ typedef struct IndexDiskAPI {
    *
    * @param index Pointer to the index
    * @param tok Pointer to the token (contains tag string and length)
-   * @param yieldRequestIdx Index of the yield request of a `$as` clause, or -1 when it loads
-   *                        nothing.
+   * @param yieldRequestIdx Index of the yield request of a `$yield_value_as` clause, or -1 when it
+   *                        loads nothing.
    * @param yieldTagTermValueIdx The reader's position among the readers that clause tries to open,
    *                             when `yieldRequestIdx` is set. Then every hit must be a term
    *                             record carrying a query term built from `tok` with this yield

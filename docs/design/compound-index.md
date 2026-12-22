@@ -523,14 +523,14 @@ the levels it leaves open, so `@items:( @size:{XL} )` visits every color. A cond
 attribute alone needs no element matching; if it is frequent, the user also declares a plain
 field on that path, such as `$.items[*].size AS size TAG`.
 
-### Matched value, `$as`
+### Matched value, `$yield_value_as`
 
 A whole group, or a shorthand, with a NUMERIC terminal can load the matched element's number as
-a field, as `$as` already does on NUMERIC clauses:
+a field, as `$yield_value_as` already does on NUMERIC clauses:
 
 ```
 FT.AGGREGATE idx:companies
-  "@metrics[headcount_2026_06]:[100 +inf]=>{$as: headcount}"
+  "@metrics[headcount_2026_06]:[100 +inf]=>{$yield_value_as: headcount}"
   SORTBY 2 @headcount DESC
   DIALECT 2
 ```
@@ -538,12 +538,13 @@ FT.AGGREGATE idx:companies
 The group reserves its alias before it opens the terminals' numeric readers, and wraps their
 UNION with the existing index-loading iterator, so the value comes from the posting that
 matched. When several elements match, the value is one of theirs, unspecified; the document is
-returned once. `~group=>{$as: x}` is optional: with no match, `x` is absent and sorts last.
-`$as` is rejected on a TAG terminal, on one condition inside the group
-(`@items:( @price:[0 9]=>{$as: p} )`) and under negation. It is the only way to read a
+returned once. `~group=>{$yield_value_as: x}` is optional: with no match, `x` is absent and sorts
+last.
+`$yield_value_as` is rejected on a TAG terminal, on one condition inside the group
+(`@items:( @price:[0 9]=>{$yield_value_as: p} )`) and under negation. It is the only way to read a
 sub-field's value: `RETURN`, `SORTBY` and `GROUPBY` cannot name sub-fields directly.
-`$as` itself is behind `ENABLE_UNSTABLE_FEATURES`, on groups as on NUMERIC and TAG clauses, until
-index loading graduates; NESTED groups without it need no flag.
+`$yield_value_as` itself is behind `ENABLE_UNSTABLE_FEATURES`, on groups as on NUMERIC and TAG
+clauses, until index loading graduates; NESTED groups without it need no flag.
 
 ### Step 3: estimates and guardrails
 
@@ -595,7 +596,7 @@ Two options, both deferred until measurements show a need:
 - More than one NUMERIC attribute per element (§2, "Numeric attributes: only the terminal").
 - Returning only the elements that matched: `RETURN` or `LOAD` of `$.items` gives the whole
   array.
-- A defined choice (min, max, first) of which matching element `$as` returns.
+- A defined choice (min, max, first) of which matching element `$yield_value_as` returns.
 - Flex (§4).
 
 ---
@@ -688,7 +689,7 @@ There is no feature gate, so PRs 3 to 5 land together, with no release branch cu
    that drops some or all of its terminals; Rust tests of the tag index GC, pruning, the path
    API, the wire messages, stale deltas and a reshape between scan and apply, and, under Miri,
    that an iterator never reads a terminal freed after its token is revoked.
-6. **Matched value**: `$as` on a whole group with a NUMERIC terminal (§5).
+6. **Matched value**: `$yield_value_as` on a whole group with a NUMERIC terminal (§5).
    Tests: flow tests that the value comes from an element matching the whole group (with
    distractor elements matching part of it), through `FT.AGGREGATE`, `FT.SEARCH RETURN` and
    `SORTBY`, on a group that matches nothing, after updates and deletes, in `FT.EXPLAIN`, and the
@@ -697,7 +698,7 @@ There is no feature gate, so PRs 3 to 5 land together, with no release branch cu
    `QN_NESTED` node a group builds.
    Tests: flow tests that each shorthand answers what its group answers (ranges, case, numbers as
    tag values, negation, unions, `$params`), on a `KEY` sub-field, that `FT.EXPLAIN` prints the
-   same plan, `$as` on a shorthand, and the rejections listed in §5.
+   same plan, `$yield_value_as` on a shorthand, and the rejections listed in §5.
 
 ### Follow-ups tracked from review
 

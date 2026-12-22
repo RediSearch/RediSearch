@@ -1940,7 +1940,7 @@ fn eval_tag_reader_filters_an_expired_field() {
 }
 
 // ---------------------------------------------------------------------------
-// Index loading (`$as`)
+// Index loading (`$yield_value_as`)
 // ---------------------------------------------------------------------------
 
 /// The tag and yield target of the query term of every term record under `result`.

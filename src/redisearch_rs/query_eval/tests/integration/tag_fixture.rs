@@ -246,7 +246,7 @@ struct TagOptions {
     /// node's real one, fails the same way whatever that real index turns
     /// out to be.
     field_expiration_docs: &'static [DocId],
-    /// The `$as` alias the node loads its matched tag under, if any.
+    /// The `$yield_value_as` alias the node loads its matched tag under, if any.
     alias: Option<&'static CStr>,
 }
 

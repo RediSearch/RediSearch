@@ -46,7 +46,7 @@ struct NumericFixture {
     // `QueryEvalCtx`/node hold raw pointers into them.
     _config: Box<IteratorsConfig>,
     _filter: Box<NumericFilter>,
-    /// The `$as` alias the node borrows, if any.
+    /// The `$yield_value_as` alias the node borrows, if any.
     _alias: Option<CString>,
 }
 
@@ -57,7 +57,7 @@ impl NumericFixture {
         Self::with_alias(min, max, None)
     }
 
-    /// Like [`new`](Self::new), with the node carrying the `$as` alias `alias`.
+    /// Like [`new`](Self::new), with the node carrying the `$yield_value_as` alias `alias`.
     fn with_alias(min: f64, max: f64, alias: Option<&CStr>) -> Self {
         let _guard = GlobalGuard::default();
 
@@ -198,7 +198,7 @@ fn eval_numeric_with_alias_under_not_is_rejected() {
     assert!(fixture.ctx.yield_requests().is_empty());
 }
 
-/// `$as` wraps the clause in the index-loading decorator, which reports the
+/// `$yield_value_as` wraps the clause in the index-loading decorator, which reports the
 /// clause's own type, and binds the reserved yield request to it.
 #[test]
 fn eval_numeric_with_alias_decorates_and_binds() {
