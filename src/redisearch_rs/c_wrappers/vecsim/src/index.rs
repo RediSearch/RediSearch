@@ -159,6 +159,51 @@ impl<'index> IndexRef<'index> {
         unsafe { VecSimIndex_IndexSize(self.inner.as_ptr()) }
     }
 
+    /// A tiered index reports its backend algorithm here, even while new
+    /// vectors still reside in its write buffer.
+    pub fn is_ram_hnsw(&self) -> bool {
+        // SAFETY: the IndexRef invariant keeps the index live for this call.
+        let info = unsafe { VecSimIndex_BasicInfo(self.inner.as_ptr()) };
+        !info.isDisk && info.algo == ffi::VecSimAlgo_VecSimAlgo_HNSWLIB
+    }
+
+    /// Compare labels against their current physical slots. [`None`] leaves
+    /// the caller free to retry through the regular filter. An empty slice
+    /// checks coverage without consuming any candidates.
+    ///
+    /// # Safety
+    /// 1. The descriptor borrows an initialized list of fieldCount fields
+    ///    and a matching immutable context, or is entirely inline.
+    /// 2. The callback may only access the supplied slot while its tier is locked.
+    pub unsafe fn hnsw_numeric_mask(
+        &self,
+        filter: &ffi::VecSimFlatFilter,
+        ids: &[usize],
+    ) -> Option<u64> {
+        let mut mask = 0;
+        // SAFETY: The index handle is live. Both inputs and the output stay
+        // valid for this synchronous call. Conditions 1 and 2 cover all bound columns.
+        unsafe {
+            ffi::VecSimIndex_HNSWNumericMask(
+                self.inner.as_ptr(),
+                filter,
+                ids.as_ptr(),
+                ids.len(),
+                &mut mask,
+            )
+        }
+        .then_some(mask)
+    }
+
+    /// Whether the index accepts the in-memory FLOAT32 FLAT scan.
+    pub fn is_ram_flat_float(&self) -> bool {
+        // SAFETY: The lifetime of IndexRef pins the index metadata.
+        let info = unsafe { VecSimIndex_BasicInfo(self.inner.as_ptr()) };
+        !info.isDisk
+            && info.algo == VecSimAlgo_VecSimAlgo_BF
+            && info.type_ == VecSimType_VecSimType_FLOAT32
+    }
+
     /// Whether VecSim stores this index's vectors on disk.
     pub fn is_disk(&self) -> bool {
         // SAFETY: `self.inner` upholds its invariant.
@@ -238,6 +283,55 @@ impl<'index> IndexRef<'index> {
         };
         // SAFETY: `raw` is the freshly returned reply pointer from VecSim.
         unsafe { QueryReply::from_raw_checked(raw, order) }
+    }
+
+    /// Scan covered numeric slots in the selected FLAT or tiered HNSW index.
+    /// Missing coverage declines the scan without consuming the child iterator.
+    ///
+    /// # Safety
+    /// 1. The caller holds the index read lock through the call.
+    /// 2. The query was built for this index with its dimension and scalar layout.
+    /// 3. The stop context remains valid with serialized clock access and a
+    ///    stable timeout source for this synchronous call.
+    /// 4. A non-inline filter owns a live callback context and fieldCount
+    ///    initialized fields. The callback only reads the supplied locked slot.
+    pub unsafe fn filtered_knn(
+        &self,
+        query_vector: &QueryVector<'index>,
+        k: usize,
+        filter: &ffi::VecSimFlatFilter,
+        max_doc_id: DocId,
+        stop_ctx: *mut c_void,
+    ) -> Result<Option<QueryReply>, QueryError> {
+        // SAFETY: The IndexRef invariant pins this metadata.
+        let info = unsafe { VecSimIndex_BasicInfo(self.inner.as_ptr()) };
+        if info.isDisk
+            || info.type_ != VecSimType_VecSimType_FLOAT32
+            || query_vector.as_bytes().len() != expected_blob_len(info)
+        {
+            return Ok(None);
+        }
+        let scan = if info.algo == VecSimAlgo_VecSimAlgo_BF {
+            ffi::VecSimIndex_FlatFilteredKnn
+        } else if info.algo == VecSimAlgo_VecSimAlgo_HNSWLIB {
+            ffi::VecSimIndex_HNSWFilteredKnn
+        } else {
+            return Ok(None);
+        };
+        // SAFETY: 1 and 2 pin the locked index and compatible query. The stop
+        // state and all predicate borrows remain valid by 3 and 4.
+        let reply = unsafe {
+            scan(
+                self.inner.as_ptr(),
+                query_vector.as_bytes().as_ptr().cast(),
+                k,
+                filter,
+                max_doc_id as usize,
+                stop_ctx,
+            )
+        };
+        // SAFETY: the reply is freshly owned, sorted by distance, or null.
+        unsafe { QueryReply::from_raw_checked(reply, ReplyOrder::ByScore) }
     }
 
     /// Run a range query for every vector within `radius` of `query_vector`.

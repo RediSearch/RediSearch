@@ -86,6 +86,29 @@ pub trait ScoreSource {
     /// [`TopKIterator`]: crate::TopKIterator
     fn next_batch(&mut self) -> Result<Option<Self::Batch>, RQEIteratorError>;
 
+    /// Allow direct candidate filtering only when a complete, metric-free
+    /// predicate is active. Each source must reset this permission on rewind.
+    fn begin_filtered_batches(&mut self) {}
+
+    /// Nonzero if the last batch has already been filtered by the source.
+    /// This is the original size, even when the returned batch has no hits.
+    fn filtered_batch_probes(&self) -> usize {
+        0
+    }
+
+    /// Optionally replace an ad hoc child scan, including a switch from batches.
+    /// Returning None leaves the original child available for this scan.
+    fn try_filtered_adhoc(&mut self) -> Option<Result<Option<Self::Batch>, RQEIteratorError>> {
+        None
+    }
+
+    /// Optionally answer the entire filter and scoring operation in one scan.
+    /// The outer `None` preserves normal child iteration. An accepted scan may
+    /// return an empty batch, including when no candidates matched.
+    fn try_filtered_top_k(&mut self) -> Option<Result<Option<Self::Batch>, RQEIteratorError>> {
+        None
+    }
+
     /// Single-shot query returning all results directly, without a heap.
     ///
     /// Called exactly once by [`TopKIterator`] in [`Unfiltered`](crate::TopKMode::Unfiltered)

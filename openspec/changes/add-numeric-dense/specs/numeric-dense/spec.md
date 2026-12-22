@@ -21,3 +21,10 @@ Each vector index SHALL use its own slot order and release the reservation for a
 #### Scenario: Migration or compaction changes a slot
 - **WHEN** a vector moves to a different physical slot
 - **THEN** the destination carries the label's numeric values or declines direct evaluation
+
+### Requirement: Preserve the original filter
+An unsupported or uncovered child SHALL use the regular query path.
+
+#### Scenario: A numeric subtree refers to an uncovered field
+- **WHEN** one range in a disjunction lacks a complete column
+- **THEN** the child iterator evaluates the full disjunction
