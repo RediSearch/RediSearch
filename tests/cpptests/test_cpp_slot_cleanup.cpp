@@ -545,7 +545,9 @@ class BufferedDiskQuery {
   }
 
   ResultProcessorType sortAndResolveKeys(size_t limit, bool allowDeferredKeys = true,
-                                         RSTimeoutPolicy timeoutPolicy = TimeoutPolicy_Return) {
+                                         RSTimeoutPolicy timeoutPolicy = TimeoutPolicy_Fail,
+                                         RSOomPolicy oomPolicy = OomPolicy_Return) {
+    processing.oomPolicy = oomPolicy;
     processing.resultLimit = limit;
     processing.timeoutPolicy = timeoutPolicy;
     QITR_PushRP(&processing, RPSorter_NewByScore(limit, nullptr, true));
@@ -855,6 +857,15 @@ TEST_F(DiskSlotAsyncVisibilityTest, ResidentKeyResolverKeepsKeysEagerUnderStrict
   EXPECT_EQ(query.sortAndResolveKeys(2, true, TimeoutPolicy_ReturnStrict), RP_SORTER);
   EXPECT_EQ(query.remaining().size(), 2);
   EXPECT_EQ(pool.adds, 6);
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, StreamingRepliesCannotDeferKeys) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  for (auto oom : {OomPolicy_Return, OomPolicy_Ignore, OomPolicy_Fail}) {
+    BufferedDiskQuery query(ctx, spec, view());
+    EXPECT_EQ(query.sortAndResolveKeys(2, true, TimeoutPolicy_Return, oom),
+              oom == OomPolicy_Fail ? RP_DOCUMENT_KEY_RESOLVER : RP_SORTER);
+  }
 }
 
 TEST_F(DiskSlotAsyncVisibilityTest, CompletedTrimInvalidatesResidentAdmission) {

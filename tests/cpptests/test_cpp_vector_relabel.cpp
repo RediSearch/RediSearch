@@ -1032,6 +1032,29 @@ TEST_F(VectorRelabelTest, alterErrorBeforeVectorFieldLeavesNoStrandedEntry) {
   EXPECT_TRUE(labelAbsent(old));
 }
 
+// The reverse order: the vector is moved to the new doc-id before the GEOSHAPE field fails, so
+// only de-indexing the failed document removes the moved entry.
+TEST_F(VectorRelabelTest, alterErrorAfterVectorRelabelLeavesNoEntry) {
+  createSchema("title", "TEXT", "vec", "VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "4",
+               "DISTANCE_METRIC", "L2", "geom", "GEOSHAPE", "FLAT", "extra", "TAG");
+  t_docId old = indexFields(
+      "doc:1",
+      {{"title", "hello"}, {"vec", kVecA}, {"geom", "POLYGON((1 1, 1 100, 100 100, 100 1, 1 1))"}});
+  ASSERT_NE(old, 0);
+  ASSERT_TRUE(labelHolds(old, kVecA));
+
+  RMCK::hset(ctx, "doc:1", "geom", "POLYGON((1 1, 1 100, 1 1))");
+  const size_t relabeledBefore = RSGlobalStats.fieldsStats.vectorTotalDocsRelabeled;
+  backfillExtra();
+  const t_docId neu = spec->docs.maxDocId;
+
+  EXPECT_GT(neu, old);
+  EXPECT_EQ(RSGlobalStats.fieldsStats.vectorTotalDocsRelabeled - relabeledBefore, 1u);
+  EXPECT_TRUE(labelAbsent(old));
+  EXPECT_TRUE(labelAbsent(neu));
+  EXPECT_EQ(VecSimIndex_IndexSize(vecsim()), 0u);
+}
+
 // The relabel-unsupported case: a backend that cannot relabel (e.g. SVS built without
 // replace_external_id) refuses the move, and the caller must fall back to delete + insert
 // without leaving a second entry behind.

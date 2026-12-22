@@ -178,11 +178,6 @@ static void bulkStageFields(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
 static bool commitDocument(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx) {
   if (aCtx->stateFlags & ACTX_F_ERRORED) {
     SearchDisk_AbortWriteBatch(aCtx->disk.batch);
-    if (!aCtx->doc->docId && aCtx->oldDocId) {
-      // Redis already changed. Keeping the old mapping lets the next partial
-      // update relabel a vector that no longer matches the hash.
-      IndexSpec_DeleteDoc_Unsafe(ctx->spec, ctx->redisCtx, aCtx->doc->docKey, aCtx->disk.openKey);
-    }
     // `bulkStageFields` records the originating field error in stats and then
     // clears `aCtx->status`, so by the time we get here `aCtx->status` may be
     // empty. Ensure the reply path sees an error.
