@@ -23,7 +23,7 @@
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use phonetic_manager::{expand_both, expand_primary};
-use std::{hint::black_box, ptr};
+use std::hint::black_box;
 
 extern crate redisearch_rs;
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
@@ -48,32 +48,6 @@ fn phonetics(c: &mut Criterion) {
     ] {
         for (mode_name, mode) in [("primary", Mode::Primary), ("both", Mode::Both)] {
             let mut group = c.benchmark_group(format!("{name}/{mode_name}"));
-            group.bench_function("c", |b| {
-                b.iter(|| {
-                    let input = black_box(input.as_slice());
-                    let (mut primary, mut secondary) = (ptr::null_mut(), ptr::null_mut());
-                    // SAFETY: input spans its length; the initialized output slots are disjoint,
-                    // and the optional secondary slot and ignored context may be NULL.
-                    unsafe {
-                        ffi::PhoneticManager_ExpandPhonetics(
-                            ptr::null_mut(),
-                            input.as_ptr().cast(),
-                            input.len(),
-                            &raw mut primary,
-                            match mode {
-                                Mode::Primary => ptr::null_mut(),
-                                Mode::Both => &raw mut secondary,
-                            },
-                        );
-                    }
-                    black_box((primary, secondary));
-                    for code in [primary, secondary] {
-                        // SAFETY: each code is NULL or uniquely owned, and the C manager uses
-                        // the same configured allocator as the Double Metaphone backend.
-                        unsafe { ffi::DoubleMetaphone_Free(code) };
-                    }
-                })
-            });
             group.bench_function("rust", |b| match mode {
                 Mode::Primary => b.iter(|| drop(black_box(expand_primary(black_box(&input))))),
                 Mode::Both => b.iter(|| drop(black_box(expand_both(black_box(&input))))),

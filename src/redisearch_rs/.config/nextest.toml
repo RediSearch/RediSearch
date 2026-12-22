@@ -30,3 +30,9 @@ slow-timeout = { period = "10s", terminate-after = 12 }
 filter = 'package(trie_rs) & test(=trie_map::iter::pattern::long_wildcard_patterns_can_stop_before_their_first_match)'
 # Both backends must visit enough nonmatching nodes to poll during traversal.
 slow-timeout = { period = "10s", terminate-after = 12 }
+
+[[profile.default.overrides]]
+filter = 'package(rqe_iterators) & test(=score_bound_topk::thresholded_top_k_matches_plain_top_k)'
+# A property test over thousands of deep query trees: well under a second when
+# optimised, but past the default hang detector under the address sanitizer.
+slow-timeout = { period = "10s", terminate-after = 12 }

@@ -20,8 +20,7 @@ use index_result::{RSIndexResult, RSResultKind, RawIndexResult};
 use ref_mode::{Active, Ref, Suspended};
 
 use crate::{
-    RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator, RQEValidateStatus,
-    ResumeOutcome, SkipToOutcome,
+    RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome, SkipToOutcome,
     boxed::suspend_child_slot_in_place,
     maybe_empty::MaybeEmpty,
     profile_print::{ProfilePrint, ProfilePrintCtx},
@@ -52,10 +51,10 @@ use rqe_core::{DocId, RS_FIELDMASK_ALL};
 ///    `virt: RawIndexResult<Rf>`, which is layout-compatible across `Rf`
 ///    (proven in `index_result`). Given that the wildcard base `W`/`W::Suspended`
 ///    and the child `I`/`I::Suspended` are layout-compatible (the
-///    [`RQEIteratorBoxed`] contract — the latter through the `#[repr(C)]`
+///    [`RQEIterator`] contract — the latter through the `#[repr(C)]`
 ///    [`MaybeEmpty`] slot), the `Active` and `Suspended` instantiations are
 ///    layout-identical. This is what lets
-///    [`suspend`](RQEIteratorBoxed::suspend) reinterpret the owning `Box` in
+///    [`suspend`](RQEIterator::suspend) reinterpret the owning `Box` in
 ///    place.
 #[repr(C)]
 pub struct RawOptionalOptimized<'query, Rf: Ref, W, I> {
@@ -63,7 +62,7 @@ pub struct RawOptionalOptimized<'query, Rf: Ref, W, I> {
     wcii: W,
     /// Query child — provides real hits at positions where it has a match.
     /// Wrapped in [`MaybeEmpty`] so it can be replaced with an empty iterator
-    /// when it is aborted during [`RQEIterator::revalidate`].
+    /// when it is aborted during [`RQESuspendedIterator::resume`].
     child: MaybeEmpty<I>,
     /// Virtual result returned when `wcii` has a doc but `child` does not.
     virt: RawIndexResult<'query, Rf>,
@@ -106,7 +105,7 @@ const _: () = {
     use crate::Wildcard;
     use std::mem::{align_of, offset_of, size_of};
     type AChild = Wildcard<'static>;
-    type SChild = <Wildcard<'static> as RQEIteratorBoxed<'static>>::Suspended;
+    type SChild = <Wildcard<'static> as RQEIterator<'static>>::Suspended;
     type A = RawOptionalOptimized<'static, Active<'static>, AChild, AChild>;
     type S = RawOptionalOptimized<'static, Suspended, SChild, SChild>;
     assert!(offset_of!(A, wcii) == offset_of!(S, wcii));
@@ -207,9 +206,8 @@ where
     /// [`Self::weight`] applied when it has one at `doc_id`, otherwise the
     /// virtual sentinel.
     ///
-    /// Shared by `read`, `skip_to`, `revalidate` and the resume path so this
-    /// bookkeeping — in particular applying the optional weight — exists once
-    /// rather than in four copies that can drift apart.
+    /// Shared by `read`, `skip_to` and the resume path, so applying the optional
+    /// weight lives in one place.
     ///
     /// `doc_id` must already be within `max_doc_id`; every caller bound-checks
     /// before settling.
@@ -263,11 +261,50 @@ where
 
 impl<'index, W, I> RQEIterator<'index> for OptionalOptimized<'index, W, I>
 where
-    // Only generic `RQEIterator` methods are called on the wildcard base here;
-    // the `WildcardIterator` marker is enforced at construction (see `new`).
     W: RQEIterator<'index>,
     I: RQEIterator<'index>,
 {
+    type Suspended = RawOptionalOptimized<'index, Suspended, W::Suspended, I::Suspended>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let raw = Box::into_raw(self);
+        // Dispatch each sub-iterator's own `suspend` in place. A whole-box cast
+        // alone is *not* enough: for a type-erased `wcii`/`child` the active and
+        // suspended forms carry different `dyn` vtables, so the transition must be
+        // dispatched through the child's own `suspend` (a no-op cast for concrete
+        // children, a vtable swap for erased ones). `child` is a `MaybeEmpty<I>`,
+        // itself an `RQEIterator` that walks its own `Some(I)` arm.
+
+        // SAFETY: `raw` came from `Box::into_raw` (non-null, aligned, initialised,
+        // exclusively owned); `&raw mut` forms a field pointer to `wcii`.
+        let wcii = unsafe { &raw mut (*raw).wcii };
+        // SAFETY: `wcii` is a field pointer derived from the non-null `raw`, so it is non-null too.
+        let wcii = unsafe { NonNull::new_unchecked(wcii) };
+        // SAFETY: `wcii` points at a valid, owned `W`; the helper dispatches its
+        // `suspend` and reinitialises the slot as a valid `W::Suspended`.
+        unsafe { suspend_child_slot_in_place(wcii) };
+        // SAFETY: `&raw mut` forms a field pointer to `child`.
+        let child = unsafe { &raw mut (*raw).child };
+        // SAFETY: `child` is a field pointer derived from the non-null `raw`, so it is non-null too.
+        let child = unsafe { NonNull::new_unchecked(child) };
+        // SAFETY: `child` points at a valid, owned `MaybeEmpty<I>`; the helper
+        // dispatches its `suspend` and reinitialises the slot as a valid
+        // `MaybeEmpty<I::Suspended>`.
+        unsafe { suspend_child_slot_in_place(child) };
+        // SAFETY: both sub-iterators now hold their `Suspended` forms; `virt` is
+        // `Rf`-dependent but layout-compatible across `Rf`, and the remaining
+        // fields are `Rf`-free. So the allocation is a valid
+        // `RawOptionalOptimized<Suspended, W::Suspended, I::Suspended>` —
+        // layout-identical to the active form by invariant 1 (const proof above),
+        // with the child slots' size/alignment matches enforced by
+        // `suspend_child_slot_in_place`. `Box::from_raw` reuses the allocation.
+        unsafe {
+            Box::from_raw(
+                raw as *mut RawOptionalOptimized<'index, Suspended, W::Suspended, I::Suspended>,
+            )
+        }
+    }
+
     #[inline(always)]
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         if self.past_end {
@@ -352,86 +389,6 @@ where
         }))
     }
 
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        // Simple enum to avoid holding a borrow through the match.
-        enum ValidateOutcome {
-            Ok,
-            Moved,
-        }
-
-        // Step 1: Revalidate wcii. If it aborts or is at EOF, we can return immediately.
-        let wcii_outcome = match self.wcii.revalidate(spec)? {
-            RQEValidateStatus::Ok => ValidateOutcome::Ok,
-            RQEValidateStatus::Moved { current: Some(_) } => ValidateOutcome::Moved,
-            RQEValidateStatus::Moved { current: None } => {
-                self.past_end = true;
-                return Ok(RQEValidateStatus::Moved { current: None });
-            }
-            RQEValidateStatus::Aborted => return Ok(RQEValidateStatus::Aborted),
-        };
-        // A wildcard that has run past its end means we have too. Monotonic on
-        // purpose: an iterator that already returned `None` must not be revived by
-        // a wildcard that still has documents beyond `max_doc_id` — `rewind` is
-        // the way to restart one.
-        self.past_end |= self.wcii.at_eof();
-
-        // `last_doc_id` is `None` in the initial/rewound state, which is always
-        // virtual.
-        let current_was_virtual =
-            self.last_doc_id == 0 || self.child.last_doc_id() != self.last_doc_id;
-
-        // Step 2: Revalidate child. If it aborts, replace with an empty iterator.
-        // Abort is treated as Moved: child's state changed, so we must re-evaluate.
-        let child_outcome = match self.child.revalidate(spec)? {
-            RQEValidateStatus::Ok => ValidateOutcome::Ok,
-            RQEValidateStatus::Moved { .. } => ValidateOutcome::Moved,
-            RQEValidateStatus::Aborted => {
-                let _ = self.child.take_iterator(); // replace with Empty
-                ValidateOutcome::Moved
-            }
-        };
-
-        // Step 3: Determine the outcome based on wcii's and child's status.
-        match wcii_outcome {
-            ValidateOutcome::Ok => {
-                if matches!(child_outcome, ValidateOutcome::Ok) || current_was_virtual {
-                    // Child is still valid, or the current result was virtual — no change.
-                    return Ok(RQEValidateStatus::Ok);
-                }
-                // Child moved or aborted while current was a real result.
-                // Advance to the next valid state.
-                let current = self.read()?;
-                Ok(RQEValidateStatus::Moved { current })
-            }
-            ValidateOutcome::Moved => {
-                // A wildcard that moved onto a live document does not revive an
-                // iterator that has already run past its own end — `rewind` is the
-                // way to restart one. Report that, so the status agrees with what
-                // `current()` and `at_eof()` say.
-                if self.past_end {
-                    return Ok(RQEValidateStatus::Moved { current: None });
-                }
-
-                // wcii moved to a new valid position; update child accordingly.
-                let wcii_doc_id = self.wcii.last_doc_id();
-
-                // wcii may have moved past max_doc_id.
-                if wcii_doc_id > self.max_doc_id {
-                    self.past_end = true;
-                    return Ok(RQEValidateStatus::Moved { current: None });
-                }
-
-                let is_real = self.settle_at(wcii_doc_id)?;
-                Ok(RQEValidateStatus::Moved {
-                    current: Some(self.settled_result(is_real)),
-                })
-            }
-        }
-    }
-
     #[inline(always)]
     fn rewind(&mut self) {
         self.last_doc_id = 0;
@@ -462,58 +419,6 @@ where
 
     fn intersection_sort_weight(&self, _prioritize_union_children: bool) -> f64 {
         1.0
-    }
-}
-
-impl<'index, W, I> RQEIteratorBoxed<'index> for OptionalOptimized<'index, W, I>
-where
-    // Marker enforced at construction (`new`), not on the suspend/resume path —
-    // the suspend/resume impls only move the wildcard child through the box
-    // cast, so `W: RQEIteratorBoxed` suffices. This drops the recursive
-    // `for<'a> …: WildcardIterator + RQEIteratorBoxed<Suspended = …>` HRTB,
-    // which is otherwise unsatisfiable once `'query` narrows on resume.
-    W: RQEIteratorBoxed<'index>,
-    I: RQEIteratorBoxed<'index>,
-{
-    type Suspended = RawOptionalOptimized<'index, Suspended, W::Suspended, I::Suspended>;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let raw = Box::into_raw(self);
-        // Dispatch each sub-iterator's own `suspend` in place. A whole-box cast
-        // alone is *not* enough: for a type-erased `wcii`/`child` the active and
-        // suspended forms carry different `dyn` vtables, so the transition must be
-        // dispatched through the child's own `suspend` (a no-op cast for concrete
-        // children, a vtable swap for erased ones). `child` is a `MaybeEmpty<I>`,
-        // itself an `RQEIteratorBoxed` that walks its own `Some(I)` arm.
-
-        // SAFETY: `raw` came from `Box::into_raw` (non-null, aligned, initialised,
-        // exclusively owned); `&raw mut` forms a field pointer to `wcii`.
-        let wcii = unsafe { &raw mut (*raw).wcii };
-        // SAFETY: `wcii` is a field pointer derived from the non-null `raw`, so it is non-null too.
-        let wcii = unsafe { NonNull::new_unchecked(wcii) };
-        // SAFETY: `wcii` points at a valid, owned `W`; the helper dispatches its
-        // `suspend` and reinitialises the slot as a valid `W::Suspended`.
-        unsafe { suspend_child_slot_in_place(wcii) };
-        // SAFETY: `&raw mut` forms a field pointer to `child`.
-        let child = unsafe { &raw mut (*raw).child };
-        // SAFETY: `child` is a field pointer derived from the non-null `raw`, so it is non-null too.
-        let child = unsafe { NonNull::new_unchecked(child) };
-        // SAFETY: `child` points at a valid, owned `MaybeEmpty<I>`; the helper
-        // dispatches its `suspend` and reinitialises the slot as a valid
-        // `MaybeEmpty<I::Suspended>`.
-        unsafe { suspend_child_slot_in_place(child) };
-        // SAFETY: both sub-iterators now hold their `Suspended` forms; `virt` is
-        // `Rf`-dependent but layout-compatible across `Rf`, and the remaining
-        // fields are `Rf`-free. So the allocation is a valid
-        // `RawOptionalOptimized<Suspended, W::Suspended, I::Suspended>` —
-        // layout-identical to the active form by invariant 1 (const proof above),
-        // with the child slots' size/alignment matches enforced by
-        // `suspend_child_slot_in_place`. `Box::from_raw` reuses the allocation.
-        unsafe {
-            Box::from_raw(
-                raw as *mut RawOptionalOptimized<'index, Suspended, W::Suspended, I::Suspended>,
-            )
-        }
     }
 }
 
@@ -676,7 +581,7 @@ where
         // `current()`/`read()`/`skip_to`, and on resume its `Suspended → Active`
         // reinterpretation would assert index borrows we cannot re-validate. Only
         // `data` is `Rf`-parametrized, so `kind() == Virtual` is the whole
-        // condition (`dmd`/`metrics` are not touched by the reinterpretation).
+        // condition (`dmd`/`yielded_values` are not touched by the reinterpretation).
         // Checked safely via `&self`, before `Box::into_raw`, so a violation just
         // drops `self`; we abort the resume rather than risk UB.
         if self.virt.kind() != RSResultKind::Virtual {
@@ -684,9 +589,8 @@ where
         }
 
         // Capture the child's pre-resume position: `current_was_virtual` below
-        // has to be judged against where the child was *before* it resumed, the
-        // way `revalidate` snapshots it before revalidating the child. The read
-        // happens before `self` is consumed by `Box::into_raw`.
+        // has to be judged against where the child was *before* it resumed. The
+        // read happens before `self` is consumed by `Box::into_raw`.
         //
         // No such snapshot is needed for `wcii`: its resumed `current()` answers
         // "did the move land anywhere" directly.
@@ -703,8 +607,8 @@ where
             ResumeOutcome::Moved(w) => (w, true),
         };
 
-        // An aborted query child is replaced by `Empty` (mirroring `revalidate`'s
-        // `take_iterator`) and treated as "moved".
+        // An aborted query child is replaced by `Empty` and treated as "moved":
+        // its documents are gone, so every later position is virtual.
         let child_out = Box::new(child).resume(guard);
         let (child, child_moved_or_aborted) = match child_out? {
             ResumeOutcome::Aborted => (Box::new(MaybeEmpty::new_empty()), true),
@@ -732,7 +636,7 @@ where
         // A wildcard that has run past its end means we have too. OR-ed, not assigned:
         // `past_end` rode along in the whole-box cast, and an iterator that had already
         // run past its own end must not be revived by a wildcard that still has
-        // documents — `rewind` is the way to restart one. This mirrors `revalidate`.
+        // documents — `rewind` is the way to restart one.
         active.past_end |= active.wcii.at_eof();
 
         let current_was_virtual =
@@ -752,9 +656,8 @@ where
 
         // A wildcard that moved onto a live document does not revive an iterator
         // that has already run past its own end — `rewind` is the way to restart
-        // one. Report the move without settling, exactly as `revalidate` does:
-        // settling would drag `last_doc_id` and the child forward on a finished
-        // iterator that `revalidate` leaves untouched.
+        // one. Report the move without settling, which would drag `last_doc_id`
+        // and the child forward on a finished iterator.
         if active.past_end {
             return Ok(ResumeOutcome::Moved(active));
         }
@@ -785,7 +688,7 @@ where
 impl<'index, W> crate::interop::ProfileChildren<'index>
     for OptionalOptimized<'index, W, crate::c2rust::CRQEIterator>
 where
-    W: crate::RQEIteratorBoxed<'index> + 'index,
+    W: crate::RQEIterator<'index> + 'index,
 {
     fn profile_children(self) -> Self {
         OptionalOptimized {

@@ -10,6 +10,7 @@
 #include <inttypes.h>
 #include <stdbool.h>
 
+#include "byte_offsets_ffi.h"
 #include "value_ffi.h"
 #include "document.h"
 #include "rlookup_ffi.h"
@@ -36,7 +37,6 @@
 #include "config.h"
 #include "doc_table.h"
 #include "geo_ffi.h"
-#include "geo_index.h"
 #include "geometry/geometry_types.h"
 #include "geometry_index.h"
 #include "info/index_error.h"
@@ -69,7 +69,6 @@ static void freeDocumentContext(void *p) {
     ForwardIndexFree(aCtx->fwIdx);
   }
 
-  rm_free(aCtx->fspecs);
   rm_free(aCtx->fdatas);
   rm_free(aCtx->fieldChanges);
   if (aCtx->specName) {
@@ -78,59 +77,24 @@ static void freeDocumentContext(void *p) {
   rm_free(aCtx);
 }
 
-#define FIELD_IS_VALID(aCtx, ix) ((aCtx)->fspecs[ix].fieldName != NULL)
-#define FIELD_IS_NULL(aCtx, ix) ((aCtx)->fdatas[ix].isNull)
-
-static int AddDocumentCtx_SetDocument(RSAddDocumentCtx *aCtx, IndexSpec *sp) {
+static void AddDocumentCtx_SetDocument(RSAddDocumentCtx *aCtx, IndexSpec *sp) {
   Document *doc = aCtx->doc;
-
-  aCtx->fspecs = rm_realloc(aCtx->fspecs, sizeof(*aCtx->fspecs) * doc->numFields);
-  aCtx->fdatas = rm_realloc(aCtx->fdatas, sizeof(*aCtx->fdatas) * doc->numFields);
-  // zero out field data. We check at the destructor to see if there is any
-  // left-over tag data here; if we've realloc'd, then this contains
-  // garbage
-  memset(aCtx->fspecs, 0, sizeof(*aCtx->fspecs) * doc->numFields);
-  memset(aCtx->fdatas, 0, sizeof(*aCtx->fdatas) * doc->numFields);
-
+  if (doc->numFields > 0) {
+    aCtx->fdatas = rm_realloc(aCtx->fdatas, sizeof(*aCtx->fdatas) * doc->numFields);
+    // Cleanup also visits fields that preprocessing did not reach.
+    memset(aCtx->fdatas, 0, sizeof(*aCtx->fdatas) * doc->numFields);
+  }
 
   size_t numTextIndexable = 0;
-
-  // size: uint16_t * SPEC_MAX_FIELDS
-  FieldSpecDedupeArray dedupe = {0};
-
   for (size_t i = 0; i < doc->numFields; i++) {
-    DocumentField *f = doc->fields + i;
-    const FieldSpec *fs = IndexSpec_GetField(sp, f->docFieldName);
-    if (!fs || (isSpecHash(sp) && !f->text)) {
-      aCtx->fspecs[i].fieldName = NULL;
-      aCtx->fspecs[i].fieldPath = NULL;
-      aCtx->fspecs[i].types = 0;
-      continue;
-    }
-
-    aCtx->fspecs[i] = *fs;
-    if (dedupe[fs->index]) {
-      QueryError_SetWithUserDataFmt(&aCtx->status, QUERY_ERROR_CODE_DUP_FIELD, "Tried to insert field twice", ": '%s'", HiddenString_GetUnsafe(fs->fieldName, NULL));
-      return -1;
-    }
-
-    dedupe[fs->index] = 1;
-
+    const DocumentField *f = &doc->fields[i];
+    RS_ASSERT(f->schemaIndex < sp->numFields);
+    RS_ASSERT(i == 0 || doc->fields[i - 1].schemaIndex < f->schemaIndex);
+    const FieldSpec *fs = &sp->fields[f->schemaIndex];
+    RS_ASSERT(f->indexAs == fs->types);
     if (FieldSpec_IsSortable(fs)) {
       // mark sortable fields to be updated in the state flags
       aCtx->stateFlags |= ACTX_F_SORTABLES;
-    }
-
-    // See what we want the given field indexed as:
-    if (!f->indexAs) {
-      f->indexAs = fs->types;
-    } else {
-      // Verify the flags:
-      if ((f->indexAs & fs->types) != f->indexAs) {
-        QueryError_SetWithUserDataFmt(&aCtx->status, QUERY_ERROR_CODE_UNSUPP_TYPE,
-                               "Tried to index field as a type that is not specified in schema", ": %s", HiddenString_GetUnsafe(fs->fieldName, NULL));
-        return -1;
-      }
     }
 
     if (FieldSpec_IsIndexable(fs) && (f->indexAs & INDEXFLD_T_FULLTEXT)) {
@@ -146,11 +110,9 @@ static int AddDocumentCtx_SetDocument(RSAddDocumentCtx *aCtx, IndexSpec *sp) {
       (sp->flags & Index_StoreByteOffsets)) {
     if (!aCtx->byteOffsets) {
       aCtx->byteOffsets = NewByteOffsets();
-      ByteOffsetWriter_Init(&aCtx->offsetsWriter);
+      aCtx->offsetsWriter = NewVarintVectorWriter(16);
     }
-    RSByteOffsets_ReserveFields(aCtx->byteOffsets, numTextIndexable);
   }
-  return 0;
 }
 
 // Contract documented on the declaration in document.h.
@@ -158,7 +120,7 @@ bool AddDocumentCtx_ShouldRelabelField(const RSAddDocumentCtx *aCtx, t_fieldInde
   return AddDocumentCtx_FieldChange(aCtx, f_idx) == ChangedFieldInd_VerifiedNo && aCtx->oldDocId != 0;
 }
 
-RSAddDocumentCtx *NewAddDocumentCtx(IndexSpec *sp, Document *doc, QueryError *status) {
+RSAddDocumentCtx *NewAddDocumentCtx(IndexSpec *sp, Document *doc) {
 
   if (!actxPool_g) {
     // Bounded because each pooled context keeps its forward index alive.
@@ -180,6 +142,7 @@ RSAddDocumentCtx *NewAddDocumentCtx(IndexSpec *sp, Document *doc, QueryError *st
   aCtx->spec = sp;
   aCtx->disk.batch = NULL;
   aCtx->oldDocId = 0;
+  aCtx->preprocessFailedField = RS_INVALID_FIELD_INDEX;
   aCtx->disk.oldDocLen = 0;
   aCtx->disk.docLen = 0;
   aCtx->disk.openKey = NULL;
@@ -190,12 +153,7 @@ RSAddDocumentCtx *NewAddDocumentCtx(IndexSpec *sp, Document *doc, QueryError *st
 
   // Assign the document:
   aCtx->doc = doc;
-  if (AddDocumentCtx_SetDocument(aCtx, sp) != 0) {
-    QueryError_CloneFrom(&aCtx->status, status);
-    QueryError_ClearError(&aCtx->status);
-    mempool_release(actxPool_g, aCtx);
-    return NULL;
-  }
+  AddDocumentCtx_SetDocument(aCtx, sp);
 
   // try to reuse the forward index on recycled contexts
   if (aCtx->fwIdx) {
@@ -241,32 +199,20 @@ void AddDocumentCtx_Finish(RSAddDocumentCtx *aCtx) {
 // How many bytes in a document to warrant it being tokenized in a separate thread
 #define SELF_EXEC_THRESHOLD 1024
 
-void AddDocumentCtx_Submit(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx, uint32_t options) {
-  aCtx->options = options;
-
-  // We actually modify (!) the strings in the document, so we always require
-  // ownership
-  Document_MakeStringsOwner(aCtx->doc);
-  aCtx->sctx = sctx;
-  Document_AddToIndexes(aCtx, sctx);
-}
-
 void AddDocumentCtx_Free(RSAddDocumentCtx *aCtx) {
   // Free preprocessed data; this is the only reliable place to do it.
   for (size_t ii = 0; ii < aCtx->doc->numFields; ++ii) {
-    if (FIELD_IS_VALID(aCtx, ii)) {
-      if (FIELD_IS(aCtx->fspecs + ii, INDEXFLD_T_TAG) && aCtx->fdatas[ii].tags) {
-        TagIndex_FreePreprocessedData(aCtx->fdatas[ii].tags);
-        aCtx->fdatas[ii].tags = NULL;
-      } else if (FIELD_IS(aCtx->fspecs + ii, INDEXFLD_T_SPARSE_VECTOR) &&
-                 aCtx->fdatas[ii].sparseVec) {
-        PreparedSparseVector_Free(aCtx->fdatas[ii].sparseVec);
-        aCtx->fdatas[ii].sparseVec = NULL;
-      } else if (FIELD_IS(aCtx->fspecs + ii, INDEXFLD_T_GEO) && aCtx->fdatas[ii].isMulti &&
-                 aCtx->fdatas[ii].arrNumeric && !FIELD_IS_NULL(aCtx, ii)) {
-        array_free(aCtx->fdatas[ii].arrNumeric);
-        aCtx->fdatas[ii].arrNumeric = NULL;
-      }
+    FieldType types = aCtx->doc->fields[ii].indexAs;
+    FieldIndexerData *data = &aCtx->fdatas[ii];
+    if ((types & INDEXFLD_T_TAG) && data->tags) {
+      TagIndex_FreePreprocessedData(data->tags);
+      data->tags = NULL;
+    } else if ((types & INDEXFLD_T_SPARSE_VECTOR) && data->sparseVec) {
+      PreparedSparseVector_Free(data->sparseVec);
+      data->sparseVec = NULL;
+    } else if ((types & INDEXFLD_T_GEO) && data->isMulti && data->arrNumeric && !data->isNull) {
+      array_free(data->arrNumeric);
+      data->arrNumeric = NULL;
     }
   }
 
@@ -283,7 +229,7 @@ void AddDocumentCtx_Free(RSAddDocumentCtx *aCtx) {
   }
 
   if (aCtx->byteOffsets) {
-    RSByteOffsets_Free(aCtx->byteOffsets);
+    RSByteOffsetsBuilder_Free(aCtx->byteOffsets);
     aCtx->byteOffsets = NULL;
   }
 
@@ -293,7 +239,10 @@ void AddDocumentCtx_Free(RSAddDocumentCtx *aCtx) {
     aCtx->tokenizer = NULL;
   }
 
-  ByteOffsetWriter_Cleanup(&aCtx->offsetsWriter);
+  if (aCtx->offsetsWriter) {
+    VVW_Free(aCtx->offsetsWriter);
+    aCtx->offsetsWriter = NULL;
+  }
   QueryError_ClearError(&aCtx->status);
 
   // Disk-mode: the batch handle stays alive across commit/abort and is owned
@@ -311,8 +260,8 @@ void AddDocumentCtx_Free(RSAddDocumentCtx *aCtx) {
  * Write the byte offset of the token to the byte offset writer. This is used for highlighting.
  */
 static void writeByteOffsets(ForwardIndexTokenizerCtx *tokCtx, const Token *tokInfo) {
-  if (tokCtx->allOffsets && tokCtx->allOffsets->vw) {
-    VVW_Write(tokCtx->allOffsets->vw, tokInfo->raw - tokCtx->doc);
+  if (tokCtx->allOffsets) {
+    VVW_Write(tokCtx->allOffsets, tokInfo->raw - tokCtx->doc);
   }
 }
 
@@ -341,6 +290,15 @@ static void writeByteOffsets(ForwardIndexTokenizerCtx *tokCtx, const Token *tokI
 
 #define FIELD_PREPROCESSOR FIELD_HANDLER
 
+bool Document_PutSortString(RSSortingVector *sv, const FieldSpec *fs, const char *str,
+                            QueryError *status) {
+  if (fs->options & FieldSpec_UNF) {
+    RSSortingVector_PutStr(sv, fs->sortIdx, str);
+    return true;
+  }
+  return RSSortingVector_PutStrNormalize(sv, fs->sortIdx, str, status);
+}
+
 FIELD_PREPROCESSOR(fulltextPreprocessor) {
   switch (field->unionType) {
     // JSON NULL value is ignored
@@ -364,14 +322,7 @@ FIELD_PREPROCESSOR(fulltextPreprocessor) {
 
   if (FieldSpec_IsSortable(fs)) {
     if (field->unionType != FLD_VAR_T_ARRAY) {
-      bool is_normalized = (fs->options & FieldSpec_UNF) != 0;
-      if (is_normalized) {
-          RSSortingVector_PutStr(&aCtx->sv, fs->sortIdx, c);
-      } else {
-          if (!RSSortingVector_PutStrNormalize(&aCtx->sv, fs->sortIdx, c, status)) {
-              return -1;
-          }
-      }
+      if (!Document_PutSortString(&aCtx->sv, fs, c, status)) return -1;
     } else if (field->multisv) {
       RSSortingVector_PutRSVal(&aCtx->sv, fs->sortIdx, field->multisv);
       field->multisv = NULL;
@@ -380,19 +331,10 @@ FIELD_PREPROCESSOR(fulltextPreprocessor) {
 
   if (FieldSpec_IsIndexable(fs)) {
     ForwardIndexTokenizerCtx tokCtx;
-    ByteOffsetWriter *curOffsetWriter = NULL;
-    RSByteOffsetField *curOffsetField = NULL;
-    uint32_t offsetsBefore = 0;
-    if (aCtx->byteOffsets) {
-      curOffsetField = RSByteOffsets_AddField(aCtx->byteOffsets, fs->ftId, aCtx->totalTokens + 1);
-      offsetsBefore = ByteOffsetWriter_Count(&aCtx->offsetsWriter);
-      // A multi-value field's byte offsets are relative to each value's own string, and its
-      // positions can have gaps (see multiTextOffsetDelta below) RSByteOffsetIterator cannot
-      // step over, so such a field stores no offsets even when MULTI_TEXT_SLOP is 0 or 1.
-      if (valueCount == 1) {
-        curOffsetWriter = &aCtx->offsetsWriter;
-      }
-    }
+    const uint32_t firstOffsetPos = aCtx->totalTokens + 1;
+    const uint32_t offsetsBefore = aCtx->byteOffsets ? VVW_GetCount(aCtx->offsetsWriter) : 0;
+    // Each value has its own byte offsets, and the cursor cannot step over token position gaps.
+    VarintVectorWriter *curOffsetWriter = valueCount == 1 ? aCtx->offsetsWriter : NULL;
 
     uint32_t options = TOKENIZE_DEFAULT_OPTIONS;
     if (FieldSpec_IsNoStem(fs)) {
@@ -435,21 +377,18 @@ FIELD_PREPROCESSOR(fulltextPreprocessor) {
           tok.allocatedTok = NULL;
         }
       }
-      uint32_t lastTokPos = aCtx->tokenizer->ctx.lastOffset;
-
-      if (curOffsetWriter) {
-        curOffsetField->lastTokPos = lastTokPos;
-      }
-      aCtx->totalTokens = lastTokPos;
+      aCtx->totalTokens = aCtx->tokenizer->ctx.lastOffset;
       Token_Destroy(&tok);
 
       aCtx->tokenizer->ctx.lastOffset += multiTextOffsetDelta;
     }
     // Decrease the last increment
     aCtx->tokenizer->ctx.lastOffset -= multiTextOffsetDelta;
-    // Enforce the RSByteOffsetField offset-range contract.
-    RS_ASSERT(!curOffsetField || ByteOffsetWriter_Count(&aCtx->offsetsWriter) - offsetsBefore ==
-                                     curOffsetField->lastTokPos - curOffsetField->firstTokPos + 1);
+    if (aCtx->byteOffsets) {
+      const uint32_t count = (uint32_t)VVW_GetCount(aCtx->offsetsWriter) - offsetsBefore;
+      RS_ASSERT(count == (curOffsetWriter ? aCtx->totalTokens - firstOffsetPos + 1 : 0));
+      RSByteOffsets_AddField(aCtx->byteOffsets, fs->ftId, firstOffsetPos, count);
+    }
   }
 
   return 0;
@@ -718,6 +657,20 @@ FIELD_BULK_INDEXER(sparseVectorIndexer) {
   return 0;
 }
 
+int Document_ParseGeoHash(const char *str, size_t len, double *hash, QueryError *status) {
+  double lon, lat;
+  if (parseGeo((const uint8_t *)str, len, &lon, &lat, status) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
+  *hash = encodeGeo(lon, lat);
+  if (*hash == INVALID_GEOHASH) {
+    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_GEO_COORDINATES_INVALID,
+                                  "Invalid geo coordinates", ": %f, %f", lon, lat);
+    return REDISMODULE_ERR;
+  }
+  return REDISMODULE_OK;
+}
+
 FIELD_PREPROCESSOR(geoPreprocessor) {
   size_t len;
   double lon, lat;
@@ -766,16 +719,9 @@ FIELD_PREPROCESSOR(geoPreprocessor) {
     RS_ASSERT(fdata->arrNumeric == NULL);
   } else if (str_count == 1) {
     str = DocumentField_GetValueCStr(field, &len);
-    if (parseGeo((const uint8_t *)str, len, &lon, &lat, status) != REDISMODULE_OK) {
+    if (Document_ParseGeoHash(str, len, &fdata->numeric, status) != REDISMODULE_OK) {
       return REDISMODULE_ERR;
     }
-    geohash = encodeGeo(lon, lat);
-    if (geohash == INVALID_GEOHASH) {
-      QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_GEO_COORDINATES_INVALID, "Invalid geo coordinates", ": %f, %f",
-                        lon, lat);
-      return REDISMODULE_ERR;
-    }
-    fdata->numeric = geohash;
   } else if (str_count > 1) {
     fdata->isMulti = 1;
     arrayof(double) arr = array_new(double, str_count);
@@ -802,14 +748,7 @@ FIELD_PREPROCESSOR(geoPreprocessor) {
 
   if (str && FieldSpec_IsSortable(fs)) {
     if (field->unionType != FLD_VAR_T_ARRAY) {
-      bool is_normalized = (fs->options & FieldSpec_UNF) != 0;
-      if (is_normalized) {
-          RSSortingVector_PutStr(&aCtx->sv, fs->sortIdx, str);
-      } else {
-          if (!RSSortingVector_PutStrNormalize(&aCtx->sv, fs->sortIdx, str, status)) {
-              return -1;
-          }
-      }
+      if (!Document_PutSortString(&aCtx->sv, fs, str, status)) return -1;
     } else if (field->multisv) {
       RSSortingVector_PutRSVal(&aCtx->sv, fs->sortIdx, field->multisv);
       field->multisv = NULL;
@@ -824,14 +763,7 @@ FIELD_PREPROCESSOR(tagPreprocessor) {
       if (field->unionType != FLD_VAR_T_ARRAY) {
         size_t fl;
         const char *str = DocumentField_GetValueCStr(field, &fl);
-        bool is_normalized = (fs->options & FieldSpec_UNF) != 0;
-        if (is_normalized) {
-            RSSortingVector_PutStr(&aCtx->sv, fs->sortIdx, str);
-        } else {
-            if (!RSSortingVector_PutStrNormalize(&aCtx->sv, fs->sortIdx, str, status)) {
-                return -1;
-            }
-        }
+        if (!Document_PutSortString(&aCtx->sv, fs, str, status)) return -1;
       } else if (field->multisv) {
         RSSortingVector_PutRSVal(&aCtx->sv, fs->sortIdx, field->multisv);
         field->multisv = NULL;
@@ -872,11 +804,7 @@ FIELD_BULK_INDEXER(tagIndexer) {
  * `IndexerBulkApply`. See `FIELD_BULK_APPLIER` for the contract. */
 
 FIELD_BULK_APPLIER(tagApplier) {
-  // `aCtx->fspecs` is a shallow copy taken in `AddDocumentCtx_SetDocument`.
-  // The TagIndex is lazily allocated by `tagIndexer` via `TagIndex_Ensure` on
-  // the live spec field, so the copy's `tagOpts.tagIndex` may still be NULL
-  // here. Look up the live spec field directly.
-  TagIndex *tidx = TagIndex_Open(&aCtx->spec->fields[fs->index]);
+  TagIndex *tidx = TagIndex_Open(fs);
   if (!tidx) return;
   TagIndex_Commit(tidx, (const char **)fdata->tags, array_len(fdata->tags),
                   &aCtx->spec->stats);
@@ -981,12 +909,21 @@ void IndexerBulkApply(RSAddDocumentCtx *aCtx, const DocumentField *field,
   }
 }
 
-int Document_AddToIndexes(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
-  Document *doc = aCtx->doc;
-  int ourRv = REDISMODULE_OK;
+void AddDocumentCtx_Preprocess(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx, uint32_t options) {
+#ifdef ENABLE_ASSERT
+  // Preprocessing exists to run outside the spec lock; see the declaration.
+  IndexSpec_AssertLockNotHeld();
+#endif
+  aCtx->options = options;
 
+  // We actually modify (!) the strings in the document, so we always require
+  // ownership
+  Document_MakeStringsOwner(aCtx->doc);
+  aCtx->sctx = sctx;
+
+  Document *doc = aCtx->doc;
   for (size_t i = 0; i < doc->numFields; i++) {
-    const FieldSpec *fs = aCtx->fspecs + i;
+    const FieldSpec *fs = &aCtx->spec->fields[doc->fields[i].schemaIndex];
     DocumentField *ff = doc->fields + i;
     FieldIndexerData *fdata = aCtx->fdatas + i;
 
@@ -997,10 +934,9 @@ int Document_AddToIndexes(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
 
       PreprocessorFunc pp = preprocessorMap[ii];
       if (pp(aCtx, sctx, ff, fs, fdata, &aCtx->status) != 0) {
-        IndexError_AddQueryError(&aCtx->spec->stats.indexError, &aCtx->status, doc->docKey);
-        FieldSpec_AddQueryError(&aCtx->spec->fields[fs->index], &aCtx->status, doc->docKey);
-        ourRv = REDISMODULE_ERR;
-        goto cleanup;
+        // The error is recorded on the spec by AddDocumentCtx_Submit, under the write lock.
+        aCtx->preprocessFailedField = fs->index;
+        return;
       }
       if (!(fs->options & FieldSpec_Dynamic)) {
         // Non-dynamic fields are only indexed as a single type.
@@ -1009,24 +945,32 @@ int Document_AddToIndexes(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
       }
     }
   }
+}
 
-  if (IndexDocument(aCtx) != 0) {
-    ourRv = REDISMODULE_ERR;
-    goto cleanup;
+void AddDocumentCtx_Submit(RSAddDocumentCtx *aCtx) {
+#ifdef ENABLE_ASSERT
+  RS_LOG_ASSERT(aCtx->sctx, "AddDocumentCtx_Preprocess must run before AddDocumentCtx_Submit");
+  RS_LOG_ASSERT(IndexSpec_IsLocked(aCtx->spec) && !IndexSpec_IsReadLocked(aCtx->spec),
+                "AddDocumentCtx_Submit requires the spec write lock");
+#endif
+  Document *doc = aCtx->doc;
+
+  if (aCtx->preprocessFailedField != RS_INVALID_FIELD_INDEX) {
+    IndexError_AddQueryError(&aCtx->spec->stats.indexError, &aCtx->status, doc->docKey);
+    FieldSpec_AddQueryError(&aCtx->spec->fields[aCtx->preprocessFailedField], &aCtx->status,
+                            doc->docKey);
+  } else if (IndexDocument(aCtx) == 0) {
+    return;
   }
 
-cleanup:
-  if (ourRv != REDISMODULE_OK) {
-    // if a document did not load properly, it is deleted
-    // to prevent mismatch of index and hash. Reuse the caller's pinned handle
-    // (set by the async scan path) so cleanup does not reopen the key by name —
-    // inside the async scan the key is not addressable by name.
-    IndexSpec_DeleteDoc_Unsafe(aCtx->spec, RSDummyContext, doc->docKey, aCtx->disk.openKey);
+  // if a document did not load properly, it is deleted
+  // to prevent mismatch of index and hash. Reuse the caller's pinned handle
+  // (set by the async scan path) so cleanup does not reopen the key by name —
+  // inside the async scan the key is not addressable by name.
+  IndexSpec_DeleteDoc_Unsafe(aCtx->spec, RSDummyContext, doc->docKey, aCtx->disk.openKey);
 
-    QueryError_SetCode(&aCtx->status, QUERY_ERROR_CODE_GENERIC);
-    AddDocumentCtx_Finish(aCtx);
-  }
-  return ourRv;
+  QueryError_SetCode(&aCtx->status, QUERY_ERROR_CODE_GENERIC);
+  AddDocumentCtx_Finish(aCtx);
 }
 
 /* Evaluate an IF expression (e.g. IF "@foo == 'bar'") against a document, by getting the properties

@@ -8,18 +8,24 @@
  */
 #pragma once
 
-#include "vecsim/quantization/turboquant_kernels.h"
 #include "vecsim/quantization/turboquant_rotation.h"
+#include "vecsim/spaces/IP_space.h"
+#include "vecsim/utils/alignment.h"
 #include "vecsim/utils/vecsim_stl.h"
 #include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <numbers>
 #include <random>
+#include <ranges>
 #include <span>
 #include <stdexcept>
+#ifdef BUILD_TESTS
+class TurboQuantTest;
+#endif
 
 namespace vecsim::quantization {
 
@@ -27,11 +33,13 @@ namespace vecsim::quantization {
 // as [packed codes][scale][x.mean]. For decoded centroids c and rotation R, the scale is
 // ||r|| / ((R*r/||r||).c). Queries split q into its component along the mean and the residual.
 class TurboQuant {
+#ifdef BUILD_TESTS
+    friend class ::TurboQuantTest;
+#endif
     std::shared_ptr<VecSimAllocator> allocator_;
     size_t dim_;
     unsigned bits_;
-    turboquant_detail::PackedDot packed_dot_ = nullptr;
-    turboquant_detail::PackedPairDot stored_pair_dot_ = nullptr;
+    const spaces::TurboQuantKernels kernels_;
     size_t code_bytes_;
     TurboQuantRotation rotation_;
     vecsim_stl::vector<float> centroids_;
@@ -111,40 +119,21 @@ class TurboQuant {
         if (!converged) {
             throw std::runtime_error("TurboQuant sphere codebook did not converge");
         }
-        for (size_t level = 0; level < levels; ++level) {
-            centroids_[level] = static_cast<float>(centers[level]);
+        // Mirroring makes the central midpoint exactly zero, which encode relies on.
+        for (size_t level = 0; level < levels / 2; ++level) {
+            centroids_[levels / 2 + level] = static_cast<float>(centers[levels / 2 + level]);
+            centroids_[levels / 2 - 1 - level] = -centroids_[levels / 2 + level];
         }
     }
 
-    void selectKernels() {
-        packed_dot_ =
-            bits_ == 2 ? turboquant_detail::packedDot<2> : turboquant_detail::packedDot<3>;
-        stored_pair_dot_ =
-            bits_ == 2 ? turboquant_detail::packedPairDot<2> : turboquant_detail::packedPairDot<3>;
-#if defined(CPU_FEATURES_ARCH_AARCH64) && defined(__ARM_NEON)
-        if (cpu_features::GetAarch64Info().features.asimd) {
-            packed_dot_ = bits_ == 2 ? turboquant_detail::packedDotNEON<2>
-                                     : turboquant_detail::packedDotNEON<3>;
-            stored_pair_dot_ = bits_ == 2 ? turboquant_detail::packedPairDotNEON<2>
-                                          : turboquant_detail::packedPairDotNEON<3>;
-        }
-#endif
-    }
-
-    static double readDouble(const unsigned char *bytes) {
-        double value;
-        std::memcpy(&value, bytes, sizeof(value));
-        return value;
-    }
-    static void writeDouble(unsigned char *bytes, double value) {
-        std::memcpy(bytes, &value, sizeof(value));
-    }
     void writeCode(unsigned char *bytes, size_t coordinate, unsigned code) const {
         const size_t start = coordinate * bits_;
         for (unsigned bit = 0; bit < bits_; ++bit) {
             bytes[(start + bit) / 8] |= ((code >> bit) & 1U) << ((start + bit) % 8);
         }
     }
+    // field is a StoredField, declared later in the class.
+    size_t storedFieldOffset(size_t field) const { return code_bytes_ + field * sizeof(double); }
     static float distanceFromInnerProduct(double inner) {
         constexpr double limit = std::numeric_limits<float>::max();
         return static_cast<float>(std::clamp(1.0 - inner, -limit, limit));
@@ -160,12 +149,12 @@ public:
     TurboQuant(std::shared_ptr<VecSimAllocator> allocator, size_t dim, unsigned bits, uint64_t seed,
                std::span<const float> mean)
         : allocator_(std::move(allocator)), dim_(validatedDim(allocator_, dim, bits, mean)),
-          bits_(bits), code_bytes_((dim_ * bits_ + 7) / 8), rotation_(allocator_),
+          bits_(bits), kernels_(spaces::GetTurboQuantKernels(bits)),
+          code_bytes_(codeBytes(dim_, bits_)), rotation_(allocator_),
           centroids_(size_t{1} << bits_, allocator_), bias_mean_(dim_, allocator_) {
         initializeRotation(seed);
         initializeCentroids();
         setMean(mean);
-        selectKernels();
     }
 
     // Writer-only: install a fitted mean before any vector is stored, with readers excluded.
@@ -184,12 +173,33 @@ public:
     const TurboQuantRotation &rotation() const { return rotation_; }
     std::span<const float> centroids() const { return {centroids_.data(), centroids_.size()}; }
     std::span<const float> biasMean() const { return {bias_mean_.data(), bias_mean_.size()}; }
-    // Packed codes followed by an FP64 scale and the FP64 input-to-mean inner product.
+
+    // Restore before publishing the codec or using it to encode a new vector.
+    // The codebook must be symmetric, as initializeCentroids builds it, so that every
+    // coordinate is coded with a centroid of its own sign.
+    void restoreCentroids(std::span<const float> centers) {
+        if (centers.size() != centroids_.size() ||
+            !std::ranges::all_of(
+                centers,
+                [](float center) { return std::isfinite(center) && std::abs(center) <= 1.0f; }) ||
+            std::ranges::adjacent_find(centers, std::greater_equal<float>{}) != centers.end() ||
+            !std::ranges::equal(centers, centers | std::views::reverse, {}, {},
+                                std::negate<float>{})) {
+            throw std::invalid_argument("Invalid persisted TurboQuant centroids");
+        }
+        std::ranges::copy(centers, centroids_.begin());
+    }
+    // FP64 fields after the packed codes of a stored vector, in this order.
+    enum StoredField : size_t { SCALE, INPUT_MEAN_IP, STORED_FIELD_COUNT };
+    // FP64 fields after the FP32 coordinates of a prepared query, in this order.
+    enum QueryField : size_t { QUERY_SCALE, PROJECTION, QUERY_FIELD_COUNT };
+
+    static size_t codeBytes(size_t dim, unsigned bits) { return (dim * bits + 7) / 8; }
     static size_t storageBytes(size_t dim, unsigned bits) {
-        return (dim * bits + 7) / 8 + 2 * sizeof(double);
+        return codeBytes(dim, bits) + STORED_FIELD_COUNT * sizeof(double);
     }
     size_t storageBytes() const { return storageBytes(dim_, bits_); }
-    size_t queryBytes() const { return dim_ * sizeof(float) + 2 * sizeof(double); }
+    size_t queryBytes() const { return dim_ * sizeof(float) + QUERY_FIELD_COUNT * sizeof(double); }
     // Rotation, centroids and mean, each in its own allocation(s).
     static size_t sharedDataBytes(size_t dim, unsigned bits) {
         return TurboQuantRotation::sharedBytesFor(dim) +
@@ -197,25 +207,28 @@ public:
     }
 
     // Encodes x - mean. Reads all of `input` before writing `stored`, so they may alias.
-    void encode(const float *input, void *stored) const {
+    void encode(const void *input, void *stored) const {
+        const auto *input_bytes = static_cast<const unsigned char *>(input);
         // Even the sum of squared differences of finite FP32 values fits in FP64.
         double squared_norm = 0, input_mean_dot = 0;
         for (size_t i = 0; i < dim_; ++i) {
-            const double residual = double(input[i]) - bias_mean_[i];
+            const double value = load_unaligned<float>(input_bytes + i * sizeof(float));
+            const double residual = value - bias_mean_[i];
             squared_norm += residual * residual;
-            input_mean_dot += double(input[i]) * bias_mean_[i];
+            input_mean_dot += value * bias_mean_[i];
         }
         auto *bytes = static_cast<unsigned char *>(stored);
         if (squared_norm == 0) {
             std::memset(bytes, 0, storageBytes());
-            writeDouble(bytes + code_bytes_ + sizeof(double), input_mean_dot);
+            store_unaligned<double>(bytes + storedFieldOffset(INPUT_MEAN_IP), input_mean_dot);
             return;
         }
         const double norm = std::sqrt(squared_norm);
         const double inv_norm = 1.0 / norm;
         vecsim_stl::vector<float> unit(dim_, allocator_);
         for (size_t i = 0; i < dim_; ++i) {
-            unit[i] = static_cast<float>((double(input[i]) - bias_mean_[i]) * inv_norm);
+            const double value = load_unaligned<float>(input_bytes + i * sizeof(float));
+            unit[i] = static_cast<float>((value - bias_mean_[i]) * inv_norm);
         }
         std::memset(bytes, 0, storageBytes());
         {
@@ -233,16 +246,20 @@ public:
             writeCode(bytes, row, code);
             unit_code_dot += double(rotated) * centroids_[code];
         }
-        writeDouble(bytes + code_bytes_, norm / unit_code_dot);
-        writeDouble(bytes + code_bytes_ + sizeof(double), input_mean_dot);
+        // Nonfinite input is not rejected upstream and yields NaN, which must not abort.
+        assert(!(unit_code_dot <= 0));
+        store_unaligned<double>(bytes + storedFieldOffset(SCALE), norm / unit_code_dot);
+        store_unaligned<double>(bytes + storedFieldOffset(INPUT_MEAN_IP), input_mean_dot);
     }
 
-    // The buffer is FP32-aligned and the FP64 trailer is accessed via memcpy.
-    void prepareQuery(const float *input, void *query) const {
+    // The output buffer is FP32-aligned. Input and the FP64 trailer are read as bytes.
+    void prepareQuery(const void *input, void *query) const {
+        const auto *input_bytes = static_cast<const unsigned char *>(input);
         auto *output = static_cast<float *>(query);
         double mean_ip = 0;
         for (size_t i = 0; i < dim_; ++i) {
-            mean_ip += double(bias_mean_[i]) * input[i];
+            const double value = load_unaligned<float>(input_bytes + i * sizeof(float));
+            mean_ip += bias_mean_[i] * value;
         }
         const double projection =
             bias_mean_norm_squared_ == 0 ? 0 : mean_ip / bias_mean_norm_squared_;
@@ -250,17 +267,19 @@ public:
         // to the mean, scaled to keep the FP32 transform and packed dot bounded.
         double query_scale = 0;
         for (size_t i = 0; i < dim_; ++i) {
-            query_scale = std::max(query_scale, std::abs(input[i] - projection * bias_mean_[i]));
+            const double value = load_unaligned<float>(input_bytes + i * sizeof(float));
+            query_scale = std::max(query_scale, std::abs(value - projection * bias_mean_[i]));
         }
         const double inv_scale = query_scale == 0 ? 0 : 1.0 / query_scale;
         for (size_t i = 0; i < dim_; ++i) {
-            output[i] = static_cast<float>((input[i] - projection * bias_mean_[i]) * inv_scale);
+            const double value = load_unaligned<float>(input_bytes + i * sizeof(float));
+            output[i] = static_cast<float>((value - projection * bias_mean_[i]) * inv_scale);
         }
         vecsim_stl::vector<float> scratch(dim_, allocator_);
         rotation_.apply(output, output, scratch.data());
         auto *trailer = reinterpret_cast<unsigned char *>(output + dim_);
-        writeDouble(trailer, query_scale);
-        writeDouble(trailer + sizeof(double), projection);
+        store_unaligned<double>(trailer + QUERY_SCALE * sizeof(double), query_scale);
+        store_unaligned<double>(trailer + PROJECTION * sizeof(double), projection);
     }
 
     // Residual reconstruction and the exact mean term are both linear in the query.
@@ -268,12 +287,13 @@ public:
         const auto *bytes = static_cast<const unsigned char *>(stored);
         const auto *query_bytes = static_cast<const unsigned char *>(query);
         const auto *trailer = query_bytes + dim_ * sizeof(float);
-        const double query_scale = readDouble(trailer);
-        const double scale = readDouble(bytes + code_bytes_);
+        const double query_scale = load_unaligned<double>(trailer + QUERY_SCALE * sizeof(double));
+        const double scale = load_unaligned<double>(bytes + storedFieldOffset(SCALE));
         const double residual_ip =
-            scale * query_scale * packed_dot_(bytes, query_bytes, centroids_.data(), dim_);
-        const double projection = readDouble(trailer + sizeof(double));
-        const double input_mean_ip = readDouble(bytes + code_bytes_ + sizeof(double));
+            scale * query_scale * kernels_.query(bytes, query_bytes, centroids_.data(), dim_);
+        const double projection = load_unaligned<double>(trailer + PROJECTION * sizeof(double));
+        const double input_mean_ip =
+            load_unaligned<double>(bytes + storedFieldOffset(INPUT_MEAN_IP));
         return distanceFromInnerProduct(residual_ip + projection * input_mean_ip);
     }
 
@@ -281,14 +301,16 @@ public:
     float storedDistance(const void *a, const void *b) const {
         const auto *bytes_a = static_cast<const unsigned char *>(a);
         const auto *bytes_b = static_cast<const unsigned char *>(b);
-        const double scale_a = readDouble(bytes_a + code_bytes_);
-        const double scale_b = readDouble(bytes_b + code_bytes_);
-        const double input_mean_a = readDouble(bytes_a + code_bytes_ + sizeof(double));
-        const double input_mean_b = readDouble(bytes_b + code_bytes_ + sizeof(double));
+        const double scale_a = load_unaligned<double>(bytes_a + storedFieldOffset(SCALE));
+        const double scale_b = load_unaligned<double>(bytes_b + storedFieldOffset(SCALE));
+        const double input_mean_a =
+            load_unaligned<double>(bytes_a + storedFieldOffset(INPUT_MEAN_IP));
+        const double input_mean_b =
+            load_unaligned<double>(bytes_b + storedFieldOffset(INPUT_MEAN_IP));
         if (scale_a == 0 || scale_b == 0) {
             return distanceFromInnerProduct(scale_a == 0 ? input_mean_b : input_mean_a);
         }
-        const double dot = stored_pair_dot_(bytes_a, bytes_b, centroids_.data(), dim_);
+        const double dot = kernels_.pair(bytes_a, bytes_b, centroids_.data(), dim_);
         // Add the larger projection to the larger-magnitude negative term first to avoid
         // rounding away the third term before cancellation.
         const auto [smaller, larger] = std::minmax(input_mean_a, input_mean_b);

@@ -27,6 +27,7 @@
 #include "profile/profile.h"
 #include "config.h"
 #include "query_optimizer.h"
+#include "index_loading.h"
 #include "obfuscation/hidden.h"
 #include "hybrid/vector_query_utils.h"
 #include "vector_index.h"
@@ -43,11 +44,11 @@
 #include "aggregate/aggregate_plan.h"
 #include "aggregate/expr/expression.h"
 #include "field_spec.h"
-#include "geo_index.h"
+#include "geo_ffi.h"
 #include "hiredis/sds.h"
 #include "hybrid/hybrid_cursor_mappings.h"
 #include "language.h"
-#include "numeric_filter.h"
+#include "numeric_filter_ffi.h"
 #include "param.h"
 #include "pipeline/pipeline.h"
 #include "pipeline/pipeline_construction.h"
@@ -70,9 +71,9 @@
 #include "rqe_core.h"
 #include "rules.h"
 #include "search_ctx.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "search_options.h"
-#include "slot_ranges.h"
+#include "slots_tracker_ffi.h"
 #include "spec.h"
 #include "stopwords.h"
 #include "util/arr/arr.h"
@@ -423,7 +424,7 @@ static int handleCommonArgs(ParseAggPlanContext *papCtx, ArgsCursor *ac, QueryEr
       QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Need an argument for BM25STD_TANH_FACTOR");
       return ARG_ERROR;
     }
-    if (AC_GetUnsignedLongLong(ac, (unsigned long long *)&papCtx->reqConfig->BM25STD_TanhFactor, AC_F_GE1) != AC_OK) {
+    if (AC_GetUnsigned(ac, &papCtx->reqConfig->BM25STD_TanhFactor, AC_F_GE1) != AC_OK) {
       QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS, "BM25STD_TANH_FACTOR must be between %d and %d inclusive",
       BM25STD_TANH_FACTOR_MIN, BM25STD_TANH_FACTOR_MAX);
       return ARG_ERROR;
@@ -587,18 +588,17 @@ err:
 
 static int parseQueryLegacyArgs(ArgsCursor *ac, RSSearchOptions *options, bool *hasEmptyFilterValue, QueryError *status) {
   if (AC_AdvanceIfMatch(ac, "FILTER")) {
-    // Numeric filter
-    LegacyNumericFilter **curpp = array_ensure_tail(&options->legacy.filters, LegacyNumericFilter *);
-    *curpp = NumericFilter_LegacyParse(ac, hasEmptyFilterValue, status);
-    if (!*curpp) {
+    LegacyNumericFilter filter;
+    if (NumericFilter_LegacyParse(ac, hasEmptyFilterValue, status, &filter) != REDISMODULE_OK) {
       return ARG_ERROR;
     }
+    array_ensure_append_1(options->legacy.filters, filter);
   } else if (AC_AdvanceIfMatch(ac, "GEOFILTER")) {
-    LegacyGeoFilter *cur_gf = rm_new(*cur_gf);
-    array_ensure_append_1(options->legacy.geo_filters, cur_gf);
-    if (GeoFilter_LegacyParse(cur_gf, ac, hasEmptyFilterValue, status) != REDISMODULE_OK) {
+    LegacyGeoFilter cur_gf;
+    if (GeoFilter_LegacyParse(&cur_gf, ac, hasEmptyFilterValue, status) != REDISMODULE_OK) {
       return ARG_ERROR;
     }
+    array_ensure_append_1(options->legacy.geo_filters, cur_gf);
   } else {
     return ARG_UNKNOWN;
   }
@@ -709,14 +709,10 @@ static int parseQueryArgs(ArgsCursor *ac, AREQ *req, RSSearchOptions *searchOpts
       }
     } else if (AC_AdvanceIfMatch(ac, "WITHCOUNT")) {
       AREQ_RemoveRequestFlags(req, QEXEC_OPTIMIZE);
+      // Set for FT.SEARCH too: score skipping must not drop a match WITHCOUNT asks to count.
       AREQ_AddRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
       optimization_specified = true;
     } else if (AC_AdvanceIfMatch(ac, "WITHOUTCOUNT")) {
-      // WITHOUTCOUNT enables the query optimizer (QEXEC_OPTIMIZE), which is unsupported
-      // on disk indexes (it relies on RAM-only structures). Reject rather than silently degrade.
-      if (!SearchDisk_MarkUnsupportedArgumentIfDiskEnabled("WITHOUTCOUNT", status)) {
-        return REDISMODULE_ERR;
-      }
       AREQ_AddRequestFlags(req, QEXEC_OPTIMIZE);
       AREQ_RemoveRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
       optimization_specified = true;
@@ -741,8 +737,6 @@ static int parseQueryArgs(ArgsCursor *ac, AREQ *req, RSSearchOptions *searchOpts
 
   if (!optimization_specified && req->base.reqConfig.dialectVersion >= 4) {
     // If optimize was not enabled/disabled explicitly, enable it by default starting with dialect 4.
-    // Disk specs reject dialect 4 after parseAggPlan (once the dialect is final), so the optimizer
-    // is never actually run for them.
     AREQ_AddRequestFlags(req, QEXEC_OPTIMIZE);
   }
 
@@ -1351,14 +1345,6 @@ int AREQ_Compile(AREQ *req, RedisModuleCtx *ctx, uint32_t offset, bool isDiskInd
       !(AREQ_RequestFlags(req) & (QEXEC_F_SEND_SCORES | QEXEC_F_SENDRAWIDS | QEXEC_F_SEND_PAYLOADS |
                                   QEXEC_F_SEND_SORTKEYS | QEXEC_F_REQUIRED_FIELDS));
 
-  // DIALECT 4 enables the query optimizer (QEXEC_OPTIMIZE), which is unsupported
-  // on disk.
-  if (isDiskIndex && req->base.reqConfig.dialectVersion >= 4) {
-    if (!SearchDisk_MarkUnsupportedArgumentIfDiskEnabled("DIALECT 4", status)) {
-      goto error;
-    }
-  }
-
   // Cap the per-query timeout to _MAX_FOREGROUND_TIMEOUT_LIMIT when workers
   // are disabled; the state flag drives the RESP3 MaxTimeoutCapped warning.
   if (RSConfig_CapQueryTimeoutToForegroundLimit(&req->base.limits.timeout.config.queryTimeoutMS)) {
@@ -1404,10 +1390,9 @@ static int applyGlobalFilters(RSSearchOptions *opts, QueryAST *ast, const RedisS
   /** The following blocks will set filter options on the entire query */
   if (opts->legacy.filters) {
     for (size_t ii = 0; ii < array_len(opts->legacy.filters); ++ii) {
-      LegacyNumericFilter *filter = opts->legacy.filters[ii];
+      LegacyNumericFilter *filter = &opts->legacy.filters[ii];
 
       const FieldSpec *fs = IndexSpec_GetField(sctx->spec, filter->field);
-      filter->base.fieldIndex = fs ? fs->index : RS_INVALID_FIELD_INDEX;
       if (!fs || !FIELD_IS(fs, INDEXFLD_T_NUMERIC)) {
         if (dialect != 1) {
           const HiddenString *fieldName = filter->field;
@@ -1424,27 +1409,22 @@ static int applyGlobalFilters(RSSearchOptions *opts, QueryAST *ast, const RedisS
           continue; // Keep the filter entry in the legacy filters array for AREQ_Free()
         }
       }
-      RS_ASSERT(filter->field);
-      // Need to free the hidden string since we pass the base pointer to the query AST
-      // And we are about to zero out the filter in the legacy filters
-      HiddenString_Free(filter->field, false);
-      filter->field = NULL;
-      QAST_GlobalFilterOptions legacyFilterOpts = {.numeric = &filter->base};
+      QAST_GlobalFilterOptions legacyFilterOpts = {
+        .numeric = LegacyNumericFilter_TakeNumeric(filter, fs->index)
+      };
       QAST_SetGlobalFilters(ast, &legacyFilterOpts);
-      opts->legacy.filters[ii] = NULL;  // so AREQ_Free() doesn't free the filters themselves, which
-                                        // are now owned by the query object
     }
   }
   if (opts->legacy.geo_filters) {
     for (size_t ii = 0; ii < array_len(opts->legacy.geo_filters); ++ii) {
-      LegacyGeoFilter *gf = opts->legacy.geo_filters[ii];
+      LegacyGeoFilter *gf = &opts->legacy.geo_filters[ii];
 
-      const FieldSpec *fs = IndexSpec_GetField(sctx->spec, gf->field);
-      GeoFilter_SetField(&gf->base, fs);
+      const FieldSpec *fs = IndexSpec_GetFieldWithLength(sctx->spec, gf->field, strlen(gf->field));
+      GeoFilter_SetField(gf->base, fs);
       if (!fs || !FIELD_IS(fs, INDEXFLD_T_GEO)) {
         if (dialect != 1) {
           const char *generalError = fs ? "Field is not a geo field" : "Unknown Field";
-          QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_INVAL, generalError, ", field: %s", HiddenString_GetUnsafe(gf->field, NULL));
+          QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_INVAL, generalError, ", field: %s", gf->field);
           return REDISMODULE_ERR;
         } else {
           // On DIALECT 1, we keep the legacy behavior of having an empty iterator when the field is invalid
@@ -1452,15 +1432,9 @@ static int applyGlobalFilters(RSSearchOptions *opts, QueryAST *ast, const RedisS
           QAST_SetGlobalFilters(ast, &legacyOpts);
         }
       } else {
-        RS_ASSERT(gf->field);
-        // Need to free the hidden string since we pass the base pointer to the query AST
-        // And we are about to zero out the filter in the legacy filters
-        HiddenString_Free(gf->field, false);
-        gf->field = NULL;
-        QAST_GlobalFilterOptions legacyOpts = {.geo = &gf->base};
+        QAST_GlobalFilterOptions legacyOpts = {.geo = gf->base};
         QAST_SetGlobalFilters(ast, &legacyOpts);
-        opts->legacy.geo_filters[ii] = NULL;  // so AREQ_Free() doesn't free the filter itself, which is now owned
-                                              // by the query object
+        gf->base = NULL;  // The query AST now owns the filter.
       }
     }
   }
@@ -1801,6 +1775,13 @@ int AREQ_ApplyContext(AREQ *req, RedisSearchCtx *sctx, QueryError *status) {
   if (QAST_EvalParams(ast, opts, dialectVersion, status) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
+
+  // The TAG loader reads its value off the filter's term records, which skipping rich results
+  // drops from a KNN top-k.
+  if (ast->root && IndexLoading_TreeLoadsTag(ast->root)) {
+    opts->flags &= ~Search_CanSkipRichResults;
+  }
+
   if (applyGlobalFilters(opts, ast, sctx, dialectVersion, status) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
@@ -1889,15 +1870,12 @@ void AREQ_Free(AREQ *req) {
 
   if (req->searchopts.legacy.filters) {
     for (size_t ii = 0; ii < array_len(req->searchopts.legacy.filters); ++ii) {
-      LegacyNumericFilter *nf = req->searchopts.legacy.filters[ii];
-      if (nf) {
-        LegacyNumericFilter_Free(req->searchopts.legacy.filters[ii]);
-      }
+      LegacyNumericFilter_Free(&req->searchopts.legacy.filters[ii]);
     }
     array_free(req->searchopts.legacy.filters);
   }
   if (req->searchopts.legacy.geo_filters) {
-    array_foreach(req->searchopts.legacy.geo_filters, gf, if (gf) LegacyGeoFilter_Free(gf));
+    array_foreach(req->searchopts.legacy.geo_filters, gf, if (gf.base) GeoFilter_Free(gf.base));
     array_free(req->searchopts.legacy.geo_filters);
   }
   if (req->searchopts.params) {
@@ -1932,7 +1910,6 @@ AggregationPipelineParams AREQ_MakeAggregationPipelineParams(AREQ *req,
     .maxResultsLimit = IsSearch(req) ? req->maxSearchResults : req->maxAggregateResults,
     .groupByLimits = groupByLimits,
     .language = req->searchopts.language,
-    .diskScoreSkippingQuery = req->base.reqConfig.diskScoreSkippingQuery,
   };
 }
 

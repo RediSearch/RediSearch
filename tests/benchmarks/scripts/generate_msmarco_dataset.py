@@ -43,6 +43,11 @@ Usage:
         --sample-pct 50 \\
         --missing-fields \\
         --output-dir ./output
+
+    # Multi-term TAG query files for a published dataset
+    python3 generate_msmarco_dataset.py \\
+        --tag-queries-only --dataset-name 6M-msmarco-documents \\
+        --num-queries 300000 --output-dir ./output
 """
 
 import argparse
@@ -56,6 +61,7 @@ import re
 import sys
 import tarfile
 import zlib
+from collections.abc import Iterable
 from array import array
 from dataclasses import dataclass
 from glob import glob
@@ -179,8 +185,8 @@ def generate_numeric_fields_for_doc(doc_id: str, body: str) -> Tuple[int, int, i
       duplicates-per-value axis at matched selectivities.
     - n_cat: uniform in [0, 10) — extreme duplication, ~10% of docs per value
     - doc_len: raw body length — natural skewed distribution. Computed from
-      the raw body (before HASH escaping / JSON normalization) so the value is
-      identical across both document formats.
+      the raw body (before normalize_text) so the value does not depend on how
+      line breaks are stored.
     """
     base_hash = zlib.crc32(doc_id.encode('utf-8'))
     # Two independent CRC32s combined into 64 bits: a single 32-bit hash
@@ -315,24 +321,19 @@ def generate_missing_fields_for_doc(doc_id: str) -> List[str]:
     ]
 
 
-def escape_redis_string(s: str) -> str:
-    """Escape special characters for Redis protocol (HSET field values)."""
-    if s is None:
-        return ""
-    return s.replace('\\', '\\\\').replace('"', '\\"').replace('\n', ' ').replace('\r', '')
-
-
 def normalize_text(s: str) -> str:
     """
-    Normalize whitespace for a field value used in a JSON document.
+    Replace each line break (CRLF, LF or a lone CR) in a text field value with
+    one space.
 
-    Mirrors the newline/CR handling of escape_redis_string so the indexed text
-    is identical between the HASH and JSON datasets, but leaves quote/backslash
-    escaping to the JSON serializer (json_dumps), which handles it correctly.
+    The tokenizer does not split on line breaks, so one left in the value, or
+    removed without a space, would index the words around it as a single term.
+    Quotes and backslashes are left alone: a backslash added here would be
+    stored in the value, where the tokenizer reads it as an escape.
     """
     if s is None:
         return ""
-    return s.replace('\n', ' ').replace('\r', '')
+    return s.replace('\r\n', ' ').replace('\r', ' ').replace('\n', ' ')
 
 
 def should_sample_doc(doc_id: str, sample_pct: int) -> bool:
@@ -499,8 +500,6 @@ def generate_setup_commands_from_shards(
                 # comma-separated string (no JSON array) so that indexing it as
                 # TAG with an explicit SEPARATOR "," splits it identically to the
                 # HASH dataset (JSON TAG fields otherwise default to no separator).
-                # json_dumps handles escaping; normalize_text only strips
-                # newlines/CR so the indexed text matches the HASH dataset.
                 json_doc = {
                     "doc_id": doc_id,
                     "url": normalize_text(doc.get("url", "")),
@@ -522,11 +521,10 @@ def generate_setup_commands_from_shards(
                     "WRITE", "W1", "1", "JSON.SET", doc_key, "$", json_dumps(json_doc)
                 ])
             else:
-                # Extract fields
-                url = escape_redis_string(doc.get("url", ""))
-                title = escape_redis_string(doc.get("title", ""))
-                headings = escape_redis_string(doc.get("headings", ""))
-                body = escape_redis_string(doc.get("body", ""))
+                url = normalize_text(doc.get("url", ""))
+                title = normalize_text(doc.get("title", ""))
+                headings = normalize_text(doc.get("headings", ""))
+                body = normalize_text(doc.get("body", ""))
 
                 # Write HSET command row
                 row = [
@@ -590,6 +588,21 @@ BENCHMARK_QUERIES = {
         "@tags:{t01} covid",
         "(@tags:{t01|t02}) @title:diabetes",
         "@tags:{t01} health -@url:wikipedia",
+    ],
+}
+
+# Keep the existing "all" mix stable. These workloads run separately with
+# search-min-prefix=1 so the two-digit vocabulary exercises suffix and infix expansion.
+TAG_QUERY_GROUPS = {
+    "tag_prefix": ["@tags:{t3*}", "@tags:{t4*}", "@tags:{t5*}"],
+    "tag_suffix": ["@tags:{*3}", "@tags:{*4}", "@tags:{*5}"],
+    "tag_contains": ["@tags:{*3*}", "@tags:{*4*}", "@tags:{*5*}"],
+    "tag_wildcard": ["@tags:{w't?3'}", "@tags:{w't?4'}", "@tags:{w't?5'}"],
+    "tag_text": [
+        "@tags:{t3*} @title:diabetes",
+        "@tags:{*5} @body:covid",
+        "@tags:{*4*} @headings:guideline",
+        "@tags:{w't?3'} health",
     ],
 }
 
@@ -908,7 +921,8 @@ def generate_query_commands(
 
     Args:
         output_file: Path to output CSV file
-        query_category: A BENCHMARK_QUERIES or MISSING_QUERY_GROUPS key, or "all"
+        query_category: A key from BENCHMARK_QUERIES, TAG_QUERY_GROUPS,
+            MISSING_QUERY_GROUPS, or "all"
         index_name: RediSearch index name
         num_queries: Number of queries to generate (cycles through available queries)
 
@@ -928,6 +942,9 @@ def generate_query_commands(
             queries.extend(cat_queries)
     elif query_category in BENCHMARK_QUERIES:
         queries = BENCHMARK_QUERIES[query_category]
+    elif query_category in TAG_QUERY_GROUPS:
+        queries = TAG_QUERY_GROUPS[query_category]
+        extra_args = ["DIALECT", "2"]
     elif query_category in MISSING_QUERY_GROUPS:
         queries = MISSING_QUERY_GROUPS[query_category]
         # Per row rather than DEFAULT_DIALECT, so the workload needs no config.
@@ -960,6 +977,18 @@ def generate_query_commands(
 
     print(f"✓ Generated {query_count:,} {query_category} queries (with NOCONTENT)")
     return query_count
+
+
+def write_query_categories(
+    output_dir: Path,
+    dataset_name: str,
+    index_name: str,
+    num_queries: int,
+    categories: Iterable[str],
+) -> None:
+    for category in categories:
+        query_file = output_dir / f"{dataset_name}.redisearch.commands.BENCH.QUERY_{category}.csv"
+        generate_query_commands(query_file, category, index_name, num_queries)
 
 
 def print_tag_stats(tag_counts: dict, doc_count: int):
@@ -1013,7 +1042,7 @@ def main():
     )
 
     # Source options (mutually exclusive)
-    source_group = parser.add_mutually_exclusive_group(required=True)
+    source_group = parser.add_mutually_exclusive_group()
     source_group.add_argument(
         "--shards-dir",
         type=Path,
@@ -1084,13 +1113,30 @@ def main():
         default=100000,
         help="Number of queries per category to generate (default: 100K)"
     )
-    parser.add_argument(
+    query_mode = parser.add_mutually_exclusive_group()
+    query_mode.add_argument(
         "--skip-queries",
         action="store_true",
         help="Skip query file generation (only generate SETUP.csv)"
     )
+    query_mode.add_argument(
+        "--tag-queries-only",
+        action="store_true",
+        help="Generate only the multi-term TAG query CSVs for an existing dataset"
+    )
 
     args = parser.parse_args()
+    if args.tag_queries_only:
+        if args.shards_dir or args.tar_path:
+            parser.error("--tag-queries-only uses an existing dataset and takes no source")
+        if not args.dataset_name:
+            parser.error("--tag-queries-only requires --dataset-name")
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        write_query_categories(args.output_dir, args.dataset_name, args.index_name,
+                               args.num_queries, TAG_QUERY_GROUPS)
+        return
+    if not (args.shards_dir or args.tar_path):
+        parser.error("one of --shards-dir or --tar-path is required for dataset generation")
 
     # MS MARCO bodies contain NUL characters. Python 3.11's csv writer emits
     # them raw, as in the published datasets; older versions raise
@@ -1154,9 +1200,8 @@ def main():
                             "numeric", *NUMERIC_QUERY_GROUPS, *GEO_QUERY_GROUPS, "geo", "all"]
         if args.missing_fields:
             query_categories += MISSING_QUERY_GROUPS
-        for category in query_categories:
-            query_file = args.output_dir / f"{args.dataset_name}.redisearch.commands.BENCH.QUERY_{category}.csv"
-            generate_query_commands(query_file, category, args.index_name, args.num_queries)
+        write_query_categories(args.output_dir, args.dataset_name, args.index_name,
+                               args.num_queries, query_categories)
 
         print("\n")
         geo_in_band = write_geo_match_counts(

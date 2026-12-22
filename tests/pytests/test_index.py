@@ -6,6 +6,7 @@
 # GNU Affero General Public License v3 (AGPLv3).
 
 from common import *
+from test_legacy_module_types import _binary_conn, _dump_payload, _module_string
 
 def validate_spec_invidx_info(env, expected_reply, msg, depth=0):
     debug_output = env.cmd(debug_cmd(), "SPEC_INVIDXES_INFO", "idx")
@@ -13,6 +14,22 @@ def validate_spec_invidx_info(env, expected_reply, msg, depth=0):
     env.assertEqual(to_dict(debug_output), expected_reply, message=msg, depth=depth+1)
 
     return dict_debug_output
+
+def test_update_hash_with_sparse_schema_and_aliases(env):
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SCHEMA',
+               'missing', 'TEXT', 'value', 'AS', 'price', 'NUMERIC',
+               'optional', 'TAG', 'value', 'AS', 'label', 'TAG').ok()
+    conn = getConnectionByEnv(env)
+    conn.execute_command('HSET', 'doc', 'value', '10', 'optional', 'present')
+    env.expect('FT.SEARCH', 'idx', '@price:[10 10] @label:{10} @optional:{present}',
+               'NOCONTENT', 'DIALECT', 2).equal([1, 'doc'])
+
+    conn.execute_command('HDEL', 'doc', 'optional')
+    conn.execute_command('HSET', 'doc', 'value', '20')
+    env.expect('FT.SEARCH', 'idx', '@price:[20 20] @label:{20}',
+               'NOCONTENT', 'DIALECT', 2).equal([1, 'doc'])
+    env.expect('FT.SEARCH', 'idx', '@label:{10}', 'NOCONTENT', 'DIALECT', 2).equal([0])
+
 
 def test_lazy_index_creation(env):
     env = Env(moduleArgs='DEFAULT_DIALECT 2')
@@ -298,6 +315,42 @@ def test_restore_schema_of_existing_aliased_index(env: Env):
     env.assertEqual(sorted(env.cmd('FT.ALIASLIST', 'idx')), ['a1', 'a2'])
 
 @skip(cluster=True)
+def test_restore_rejects_field_strings_without_terminating_nul(env: Env):
+    """Field names and paths are saved with their terminating NUL. A RESTORE payload whose field
+    string is empty, or does not end in NUL, is malformed: RESTORE must reject it and the server must
+    keep running, instead of the loader asserting on the empty string and exiting."""
+    skipOnExistingEnv(env)
+    conn = _binary_conn(env)
+    # `p AS title` saves the path `p` after the name `title`, so both strings are in the payload.
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'p', 'AS', 'title', 'TEXT').ok()
+    dump, encode = env.cmd(debug_cmd(), 'DUMP_SCHEMA', 'idx', NEVER_DECODE=True)
+    encver = int(encode)
+    env.expect('FT.DROPINDEX', 'idx').ok()
+
+    name, path = _module_string(b'title\x00'), _module_string(b'p\x00')
+    for saved in (name, path):
+        env.assertEqual(dump.count(saved), 1, message=saved)
+    malformed = {
+        'empty name': dump.replace(name, _module_string(b'')),
+        'name without NUL': dump.replace(name, _module_string(b'title')),
+        'empty path': dump.replace(path, _module_string(b'')),
+        'path without NUL': dump.replace(path, _module_string(b'p')),
+    }
+    for case, body in malformed.items():
+        key = 'bad:' + case
+        env.expect('RESTORE', key, 0, _dump_payload(conn, 'ft_index0', body, encver)) \
+           .error().contains('Bad data format')
+        env.assertEqual(conn.execute_command('EXISTS', key), 0, message=case)
+        env.assertTrue(env.isUp(), message=case)
+    env.expect('FT._LIST').equal([])
+
+    # The unmodified payload restores, so the rejections above come from the field strings. A plain
+    # RESTORE of a valid payload would store the index as a key that is never freed.
+    env.cmd('DEBUG', 'MARK-INTERNAL-CLIENT')
+    env.expect('_FT._RESTOREIFNX', 'SCHEMA', encode, dump).ok()
+    env.expect('FT._LIST').equal(['idx'])
+
+@skip(cluster=True)
 def test_forward_index_reuse_after_large_document(env: Env):
     """Documents indexed after one with enough unique terms to make the pooled forward index release
     its storage must still get exactly their own terms and positions."""
@@ -315,3 +368,81 @@ def test_forward_index_reuse_after_large_document(env: Env):
     env.assertEqual(res[0], 2, message=res)
     env.assertEqual(sorted(res[1:]), ['after', 'small'], message=res)
     env.expect('FT.SEARCH', 'idx', 'w0', 'NOCONTENT').equal([1, 'big'])
+
+@skip(cluster=True)
+def test_index_names_and_aliases_reject_interior_nul(env: Env):
+    """
+    Index and alias lookups take the name as a C string, so a name holding a
+    NUL could never be found again. FT.CREATE, FT.ALIASADD and FT.ALIASUPDATE
+    reject such names up front instead of creating an unreachable entry.
+    """
+    env.expect('FT.CREATE', 'idx\x00A', 'SCHEMA', 't', 'TEXT').error() \
+        .contains('Index name must not contain NUL bytes')
+    env.expect('FT._LIST').equal([])
+
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+    env.expect('FT.ALIASADD', 'al\x00A', 'idx').error() \
+        .contains('Alias must not contain NUL bytes')
+    env.expect('FT.ALIASUPDATE', 'al\x00A', 'idx').error() \
+        .contains('Alias must not contain NUL bytes')
+    env.expect('FT.INFO', 'al').error().contains('not found')
+
+    # An alias named by the part before the NUL is not touched on the way to the rejection.
+    env.expect('FT.CREATE', 'idx2', 'SCHEMA', 't', 'TEXT').ok()
+    env.expect('FT.ALIASADD', 'al', 'idx2').ok()
+    env.expect('FT.ALIASUPDATE', 'al\x00A', 'idx').error() \
+        .contains('Alias must not contain NUL bytes')
+    env.expect('FT.ALIASDEL', 'al\x00A').error().contains('Alias does not exist')
+    env.expect('FT.SEARCH', 'al', '*').equal([0])
+
+@skip(cluster=True)
+def test_restored_index_names_keep_interior_nul(env: Env):
+    """
+    Index names that hold a NUL byte can no longer be created, but such names
+    may still arrive in persisted data. Restoring a schema loads the name with
+    all of its bytes, so two names that differ only after the NUL stay distinct.
+    FT.DROPINDEX and FT.ALIASDEL, and the commands a replica receives for them,
+    remove each index or alias by its exact name.
+    """
+    env.cmd('DEBUG', 'MARK-INTERNAL-CLIENT')
+    names = [b'idx\x00A', b'idx\x00B']
+    aliases = [b'al\x00A', b'al\x00B']
+    payloads = []
+    # Both aliases go on the first index, so removing one must pick the right one of its own.
+    for name, name_aliases in zip(names, [aliases, []]):
+        # Placeholders have the NUL names' lengths, so the dumped strings' length prefixes stay valid.
+        renames = [(n.replace(b'\x00', b'_'), n) for n in [name] + name_aliases]
+        placeholder = renames[0][0]
+        env.expect('FT.CREATE', placeholder, 'SCHEMA', 't', 'TEXT').ok()
+        for alias_placeholder, _ in renames[1:]:
+            env.expect('FT.ALIASADD', alias_placeholder, placeholder).ok()
+        dump, encode = env.cmd(debug_cmd(), 'DUMP_SCHEMA', placeholder, NEVER_DECODE=True)
+        for before, after in renames:
+            env.assertEqual(dump.count(before + b'\x00'), 1)
+            dump = dump.replace(before + b'\x00', after + b'\x00')
+        payloads.append((encode, dump))
+        env.expect('FT.DROPINDEX', placeholder).ok()
+
+    for encode, dump in payloads:
+        env.expect('_FT._RESTOREIFNX', 'SCHEMA', encode, dump).ok()
+    env.assertEqual(len(env.cmd('FT._LIST')), len(names),
+                    message='restored index names collapsed onto their common prefix')
+
+    # The shared prefix is not an identity of its own.
+    env.expect('FT.ALIASDEL', 'al').error().contains('Alias does not exist')
+    env.expect('FT.ALIASDEL', aliases[1]).ok()
+    # A reload rebuilds the aliases from the index's own list, so it shows which one that dropped.
+    env.expect('DEBUG', 'RELOAD').ok()
+    env.expect('FT.ALIASDEL', aliases[1]).error().contains('Alias does not exist')
+    # A primary's FT.ALIASDEL replicates as this.
+    prefix = 'FT' if RS_TEST_ENTERPRISE else '_FT'
+    env.expect(f'{prefix}._ALIASDELIFX', aliases[0]).ok()
+    env.expect('FT.ALIASDEL', aliases[0]).error().contains('Alias does not exist')
+
+    env.expect('FT.DROPINDEX', 'idx').error().contains('Index not found')
+    env.expect('FT.DROPINDEX', names[0]).ok()
+    # FT._LIST replies with names cut at the NUL, so only the count tells them apart.
+    env.assertEqual(len(env.cmd('FT._LIST')), 1)
+    # A primary's FT.DROPINDEX replicates as this; it replies OK even when nothing is found.
+    env.expect(f'{prefix}._DROPINDEXIFX', names[1]).ok()
+    env.expect('FT._LIST').equal([])

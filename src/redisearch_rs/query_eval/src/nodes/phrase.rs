@@ -95,7 +95,8 @@ pub(crate) fn eval<'index>(
                 config.prioritize_intersect_union_children,
                 max_slop,
                 in_order,
-            );
+            )
+            .with_bound_composition(crate::bound_composition(ctx, config));
             RQEIteratorWrapper::boxed_new_compound(intersection)
         }
     };

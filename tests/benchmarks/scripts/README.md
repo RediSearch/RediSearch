@@ -116,6 +116,13 @@ FT.CREATE ms_marco_idx ON HASH PREFIX 1 doc: SCHEMA
 > `<dataset-name>.query_match_counts.md`: every GEO query's match count over
 > all docs and over one benchmark load, checked against its group's size band.
 
+> **Note**: datasets written by earlier versions of the generator index
+> different text in two ways. HASH datasets store `\"` and `\\` wherever the
+> source text has `"` and `\`; RediSearch reads a backslash in a TEXT value as
+> an escape, so they index terms such as `"the` and a standalone `"` that the
+> JSON datasets do not. Both formats drop a lone carriage return without a
+> space, joining the words around it. Regenerating a dataset removes both.
+
 ### Missing fields (`--missing-fields`)
 
 `--missing-fields` adds three TAG fields for `INDEXMISSING` benchmarks, and

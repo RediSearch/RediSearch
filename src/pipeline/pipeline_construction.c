@@ -29,6 +29,7 @@
 #include "field_spec.h"
 #include "profile/profile.h"
 #include "query.h"
+#include "index_loading.h"
 #include "query_error.h"
 #include "query_error_ffi.h"
 #include "query_flags.h"
@@ -203,22 +204,32 @@ static ResultProcessor *getGroupRP(Pipeline *pipeline, const AggregationPipeline
   return pushRP(&pipeline->qctx, groupRP, rpUpstream);
 }
 
-static ResultProcessor *getAdditionalMetricsRP(RedisSearchCtx* sctx, const QueryAST* ast, RLookup *rl, QueryError *status) {
-  MetricRequest *requests = ast->metricRequests;
+static ResultProcessor *getYieldedValuesLoaderRP(RedisSearchCtx *sctx, const QueryAST *ast,
+                                                 RLookup *rl, QueryError *status) {
+  YieldRequest *requests = ast->yieldRequests;
+  const bool loadsTags = ast->root && IndexLoading_TreeLoadsTag(ast->root);
+  const RLookupKey **keys = loadsTags ? rm_calloc(array_len(requests), sizeof(*keys)) : NULL;
+  uint32_t *numTagReaders =
+      loadsTags ? rm_calloc(array_len(requests), sizeof(*numTagReaders)) : NULL;
+  ResultProcessor *rp = NULL;
   for (size_t i = 0; i < array_len(requests); i++) {
-    const char *name = requests[i].metric_name;
+    const char *name = requests[i].key_name;
     size_t name_len = strlen(name);
     if (IndexSpec_GetFieldWithLength(sctx->spec, name, name_len)) {
       QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_INDEX_EXISTS, "Property", " `%s` already exists in schema", name);
-      return NULL;
+      goto cleanup;
     }
-    // Set HIDDEN flag for internal metrics
+    // Set HIDDEN flag for internal yielded values
     uint32_t flags = requests[i].isInternal ? RLOOKUP_F_HIDDEN : RLOOKUP_F_NOFLAGS;
 
     RLookupKey *key = RLookup_GetKey_WriteEx(rl, name, name_len, flags);
     if (!key) {
       QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_DUP_FIELD, "Property", " `%s` specified more than once", name);
-      return NULL;
+      goto cleanup;
+    }
+    if (keys) {
+      keys[i] = key;
+      numTagReaders[i] = requests[i].numTagReaders;
     }
 
     // In some cases the iterator that requested the additional field can be NULL (if some other iterator knows early
@@ -229,7 +240,12 @@ static ResultProcessor *getAdditionalMetricsRP(RedisSearchCtx* sctx, const Query
       *requests[i].key_handle->key_ptr = key;
     }
   }
-  return RPMetricsLoader_New();
+  rp = RPYieldedValuesLoader_New(keys, numTagReaders, keys ? array_len(requests) : 0);
+
+cleanup:
+  rm_free(keys);
+  rm_free(numTagReaders);
+  return rp;
 }
 
 // Returns true if the pipeline requires an arrange step.
@@ -242,6 +258,31 @@ static bool PipelineRequiresArrange(const AggregationPipelineParams *params) {
   result = IsHybrid(&params->common) ||
           (params->common.optimizer->type != Q_OPT_NO_SORTER);
   return result;
+}
+
+// Whether a step of `plan` before `stp` can write `key`, named `name`, into the rows: a LOAD of it
+// or of every field, or an APPLY that takes its name. Only the scorer may write the score a field
+// sorter publishes as the threshold.
+static bool earlierStepWritesKey(const AGGPlan *plan, const PLN_BaseStep *stp,
+                                 const RLookupKey *key, const char *name) {
+  // A distributed plan has no root step, so the list's own head also ends the walk.
+  for (const PLN_BaseStep *prev = PLN_PREV_STEP(stp);
+       &prev->llnodePln != &plan->steps && prev->type != PLN_T_ROOT; prev = PLN_PREV_STEP(prev)) {
+    if (prev->type == PLN_T_LOAD) {
+      const PLN_LoadStep *load = (const PLN_LoadStep *)prev;
+      if (prev->flags & PLN_F_LOAD_ALL) {
+        return true;
+      }
+      for (size_t i = 0; i < load->nkeys; i++) {
+        if (load->keys[i] == key) {
+          return true;
+        }
+      }
+    } else if (prev->type == PLN_T_APPLY && prev->alias && !strcmp(prev->alias, name)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // The coordinator's RPNet preloads the shard-summed WITHCOUNT total, which a stopped depleter
@@ -321,6 +362,15 @@ static ResultProcessor *getArrangeRP(Pipeline *pipeline, const AggregationPipeli
         up = pushRP(&pipeline->qctx, rpLoader, up);
       }
       rp = RPSorter_NewByFields(maxResults, sortkeys, nkeys, astp->sortAscMap);
+      // A descending sort on the score alone is a sort by score: the sorter can publish its
+      // heap minimum as the threshold, and confirms the key is the scorer's once the chain is
+      // complete. Not on the coordinator, whose rows come from the shards rather than from
+      // iterators, nor with WITHCOUNT, whose total must count every match.
+      if (!IsCoordinator(&params->common) && !HasWithCount(&params->common) && nkeys == 1 &&
+          !SORTASCMAP_GETASC(astp->sortAscMap, 0) &&
+          !earlierStepWritesKey(&pipeline->ap, stp, sortkeys[0], astp->sortKeys[0])) {
+        RPSorter_PublishScoreFieldThreshold(rp, sortkeys[0]);
+      }
       up = pushRP(&pipeline->qctx, rp, up);
 
     } else if (IsHybrid(&params->common) ||
@@ -335,8 +385,7 @@ static ResultProcessor *getArrangeRP(Pipeline *pipeline, const AggregationPipeli
         scoreTieBreakKey = RLookup_GetKey_Read(lk, astp->scoreTieBreakField, RLOOKUP_F_HIDDEN);
       }
       // WITHCOUNT's total must count every match, so it publishes no threshold.
-      rp = RPSorter_NewByScore(maxResults, scoreTieBreakKey,
-                               params->diskScoreSkippingQuery && !HasWithCount(&params->common));
+      rp = RPSorter_NewByScore(maxResults, scoreTieBreakKey, !HasWithCount(&params->common));
       up = pushRP(&pipeline->qctx, rp, up);
     }
   }
@@ -531,10 +580,10 @@ void Pipeline_BuildQueryPart(Pipeline *pipeline, QueryPipelineParams *params, Qu
   PUSH_RP();
   RPQueryIterator_ConfigureAsyncIO(rpUpstream);
 
-  // Load results metrics according to their RLookup key.
-  // We need this RP only if metricRequests is not empty.
-  if (params->ast->metricRequests) {
-    rp = getAdditionalMetricsRP(params->common.sctx, params->ast, first, status);
+  // Load the values the iterators yielded into each row, under their RLookup keys.
+  // We need this RP only if yieldRequests is not empty.
+  if (params->ast->yieldRequests) {
+    rp = getYieldedValuesLoaderRP(params->common.sctx, params->ast, first, status);
     if (!rp) {
       return;
     }

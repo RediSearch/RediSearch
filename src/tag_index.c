@@ -22,7 +22,7 @@
 #include "rmutil/rm_assert.h"
 #include "iterators_ffi.h"
 #include "inverted_index_ffi.h"
-#include "metrics_ffi.h"
+#include "yielded_values_ffi.h"
 #include "query_term_ffi.h"
 #include "search_disk.h"
 #include "spec.h"
@@ -262,7 +262,7 @@ static inline size_t tagIndex_Put(TagIndex *idx, const char *value, size_t len, 
                                   bool hasFieldExpiration, IndexStats *stats, size_t *numRecords) {
   size_t sz;
   RSIndexResult rec = {.data.tag = RSResultData_Virtual, .docId = docId, .freq = 0,
-                       .hasFieldExpiration = hasFieldExpiration, .metrics = MetricsVec_New()};
+                       .hasFieldExpiration = hasFieldExpiration, .yieldedValues = YieldedValues_New()};
   InvertedIndex *iv = TagIndex_OpenIndex(idx, value, len, CREATE_INDEX, &sz);
   uint32_t numDocs = InvertedIndex_NumDocs(iv);
   AddRecordOutcome r = InvertedIndex_WriteEntryGeneric(iv, &rec);
@@ -341,10 +341,12 @@ bool TagIndex_Index(RedisModuleCtx *ctx, TagIndex *idx, const TagIndexIndexCtx *
   return true;
 }
 
-static QueryIterator *TagIndex_GetReader(const TagIndex *idx, const RedisSearchCtx *sctx, InvertedIndex *iv,
-                                         const char *value, size_t len, double weight, t_fieldIndex fieldIndex) {
+static QueryIterator *TagIndex_GetReader(const TagIndex *idx, const RedisSearchCtx *sctx,
+                                         InvertedIndex *iv, const char *value, size_t len,
+                                         int yieldRequestIdx, int yieldTagTermValueIdx,
+                                         double weight, t_fieldIndex fieldIndex) {
   RSToken tok = {.str = (char *)value, .len = len};
-  RSQueryTerm *t = NewQueryTerm(&tok, 0);
+  RSQueryTerm *t = NewQueryTermWithYieldTarget(&tok, 0, yieldRequestIdx, yieldTagTermValueIdx);
   FieldMaskOrIndex fieldMaskOrIndex = {.index_tag = FieldMaskOrIndex_Index, .index = fieldIndex};
   return NewInvIndIterator_TagQuery(iv, idx, sctx, fieldMaskOrIndex, t, weight);
 }
@@ -352,8 +354,10 @@ static QueryIterator *TagIndex_GetReader(const TagIndex *idx, const RedisSearchC
 /* Open an index reader to iterate a tag index for a specific tag. Used at query evaluation time.
  * Returns NULL if there is no such tag in the index. On a disk-index creation failure, returns
  * NULL and populates `status` (when non-null) with the cause. */
-QueryIterator *TagIndex_OpenReader(TagIndex *idx, const RedisSearchCtx *sctx, const char *value, size_t len,
-                                   void *trieValue, double weight, t_fieldIndex fieldIndex, QueryError *status) {
+QueryIterator *TagIndex_OpenReader(TagIndex *idx, const RedisSearchCtx *sctx, const char *value,
+                                   size_t len, void *trieValue, int yieldRequestIdx,
+                                   int yieldTagTermValueIdx, double weight, t_fieldIndex fieldIndex,
+                                   QueryError *status) {
   if (!idx) {
     return NULL;
   }
@@ -366,14 +370,16 @@ QueryIterator *TagIndex_OpenReader(TagIndex *idx, const RedisSearchCtx *sctx, co
   if (idx->diskSpec) {
     size_t numDocs = entry == TRIEMAP_NOTFOUND ? 0 : (uintptr_t)entry;
     RSToken tok = {.str = (char *)value, .len = len};
-    return SearchDisk_NewTagIterator(idx->diskSpec, sctx, &tok, fieldIndex, weight, numDocs, status);
+    return SearchDisk_NewTagIterator(idx->diskSpec, sctx, &tok, yieldRequestIdx,
+                                     yieldTagTermValueIdx, fieldIndex, weight, numDocs, status);
   }
 
   InvertedIndex *iv = entry;
   if (iv == TRIEMAP_NOTFOUND || !iv || InvertedIndex_NumDocs(iv) == 0) {
     return NULL;
   }
-  return TagIndex_GetReader(idx, sctx, iv, value, len, weight, fieldIndex);
+  return TagIndex_GetReader(idx, sctx, iv, value, len, yieldRequestIdx, yieldTagTermValueIdx,
+                            weight, fieldIndex);
 }
 
 /* Open the tag index, returning NULL if it doesn't exist. */

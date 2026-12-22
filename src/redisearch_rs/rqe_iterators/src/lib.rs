@@ -22,7 +22,6 @@ unsafe extern "C" fn QueryIterator_IsBlockedClientTimedOut(
 use std::ptr::NonNull;
 use std::sync::OnceLock;
 
-use index_spec::IndexSpecReadGuard;
 use ref_mode::{Active, Ref};
 use rqe_core::{DocId, FieldIndex};
 use thiserror::Error;
@@ -30,13 +29,16 @@ use thiserror::Error;
 use ::inverted_index::{FieldMask, NumericFilter};
 use index_result::{RSIndexResult, RawIndexResult};
 pub use query_error::QueryError;
-use query_term::RSQueryTerm;
+use query_term::{RSQueryTerm, YieldTarget};
+use query_types::scorers::BuiltInScorer;
 
 pub mod boxed;
 pub mod c2rust;
 mod composite;
 pub mod config;
+pub mod constant_bound;
 pub mod deferred;
+pub mod disk_numeric_ranges;
 pub mod empty;
 pub mod expiration_checker;
 pub mod geo_shape;
@@ -58,6 +60,7 @@ pub mod optional_reducer;
 pub mod profile;
 pub mod profile_print;
 pub mod resume_outcome;
+pub mod score_batch;
 pub mod score_bound;
 pub mod union;
 mod union_flat;
@@ -69,10 +72,11 @@ pub mod utils;
 pub mod wildcard;
 
 pub use boxed::{
-    RQEDynIterator, RQEDynSuspendedIterator, RQEIteratorBoxed, RQESuspendedIterator,
-    TypeErasedRQEIterator, TypeErasedRQESuspendedIterator,
+    RQEDynIterator, RQEDynSuspendedIterator, RQESuspendedIterator, TypeErasedRQEIterator,
+    TypeErasedRQESuspendedIterator,
 };
 pub use config::IteratorsConfig;
+pub use constant_bound::ConstantBound;
 pub use empty::Empty;
 pub use expiration_checker::{ExpirationChecker, FieldExpirationChecker, NoOpChecker};
 pub use geo_shape::{GeoShape, MemTracker, NoTracker};
@@ -84,6 +88,7 @@ pub use inverted_index::{
     Term, TermIndexReader, build_geo_numeric_filters, build_geo_range_iterator,
     build_numeric_filter_iterator, build_term_iterator, extract_geo_unit_factor,
     free_geo_numeric_filters, new_geo_range_iterator, open_numeric_or_geo_index,
+    validate_geo_radius,
 };
 pub use metric::Metric;
 pub use metric_lazy::MetricLazy;
@@ -141,26 +146,46 @@ pub enum RQEIteratorError {
     IoError(#[from] std::io::Error),
 }
 
-#[derive(Debug, PartialEq)]
-/// The status of the iterator after a call to [`revalidate`](RQEIterator::revalidate)
-pub enum RQEValidateStatus<'iterator, 'index> {
-    /// The iterator is still valid and at the same position.
-    Ok,
-    /// The iterator is still valid but its internal state has changed.
-    Moved {
-        /// The new current document the iterator is at, or `None` if the iterator is at EOF.
-        current: Option<&'iterator mut RSIndexResult<'index>>,
-    },
-    /// The iterator is no longer valid, and should not be used or rewound. Should be dropped.
-    Aborted,
-}
-
 /// Trait providing the iterators API.
-pub trait RQEIterator<'index> {
+///
+/// Every iterator is also [`ProfilePrint`](profile_print::ProfilePrint), so a
+/// type-erased iterator can report its real `FT.PROFILE` output through the
+/// [`RQEDynIterator`] vtable rather than a generic placeholder.
+pub trait RQEIterator<'index>: profile_print::ProfilePrint + 'index {
+    /// The suspended counterpart of this iterator. Carries no live
+    /// references into the *index* (those are weakened to raw pointers on
+    /// suspend), but may still borrow query-pipeline data for `'index` — see
+    /// the `'query` parameter on [`RQESuspendedIterator`]. It can therefore be
+    /// held across a lock release/reacquire cycle: the index pointers are
+    /// re-validated on resume, while the query-pipeline borrows stay live.
+    type Suspended: RQESuspendedIterator<'index> + 'index;
+
+    /// Transition to the suspended state.
+    ///
+    /// Must be called while the spec read lock is still held: an implementation may still read
+    /// index memory, as [`CRQEIterator`](c2rust::CRQEIterator) does to snapshot its estimate.
+    ///
+    /// # Implementation
+    ///
+    /// Implementations must reuse the heap allocation: preserving its address
+    /// is what keeps composite aggregate-result pointers valid across the
+    /// cycle. How depends on what the iterator holds:
+    ///
+    /// - A leaf whose `Rf`-dependent fields are all
+    ///   [`SharedPtr`](ref_mode::SharedPtr) (a `#[repr(transparent)]` `NonNull`)
+    ///   relabels the box as its suspended type with a pointer cast, backed by a
+    ///   compile-time proof that the two layouts match.
+    /// - A composite must first suspend each child in place with
+    ///   [`suspend_child_slot_in_place`](boxed::suspend_child_slot_in_place),
+    ///   and only then relabel the box. A bare cast would leave a type-erased
+    ///   child carrying its active vtable, and the resume would then dispatch
+    ///   through the wrong one.
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended>;
+
     /// Return the current [`RSIndexResult`] stored within this [`RQEIterator`].
     ///
-    /// Calls to [`read`](Self::read), [`skip_to`](Self::skip_to) and
-    /// [`revalidate`](Self::revalidate) (moved case) also return this reference.
+    /// Calls to [`read`](Self::read) and [`skip_to`](Self::skip_to) also return
+    /// this reference.
     /// Sometimes however, especially in the case of wrapper iterators, you might
     /// not have an immediate use for the actual result, and would instead want to keep it aside
     /// for later in time. The child iterator already has that result anyway,
@@ -219,56 +244,6 @@ pub trait RQEIterator<'index> {
         doc_id: DocId,
     ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError>;
 
-    /// Called when the iterator is being revalidated after a concurrent index change.
-    ///
-    /// The iterator should check if it is still valid by comparing its stored state
-    /// against the current index state.
-    ///
-    /// # Exhaustion is terminal
-    ///
-    /// An implementation that was at [`at_eof`](Self::at_eof) on entry must still be at
-    /// it on return, and [`Moved`](RQEValidateStatus::Moved)`{ current: Some(_) }` out
-    /// of the exhausted state is forbidden outright — see [`at_eof`](Self::at_eof),
-    /// which owns the rule and why callers cannot undo acting on it.
-    ///
-    /// # Errors
-    ///
-    /// Revalidation re-reads and seeks the index to restore the position, so it can fail with an
-    /// [`RQEIteratorError`] — [`Stopped`](RQEIteratorError::Stopped) or
-    /// [`IoError`](RQEIteratorError::IoError) — which is distinct from
-    /// [`Aborted`](RQEValidateStatus::Aborted). On `Err` the fix-up is left half-applied: children
-    /// may have been repositioned or dropped while the state derived from them was never re-synced.
-    /// The iterator is therefore in an indeterminate state, and the caller must drop it rather than
-    /// read from it or revalidate it again. This mirrors [`RQESuspendedIterator::resume`], which
-    /// consumes the iterator and drops it on the same failure.
-    ///
-    /// At the FFI boundary the two errors are reported apart: `Stopped` becomes
-    /// `VALIDATE_TIMEOUT`, which tells the C caller the result set is incomplete, while `IoError`
-    /// becomes `VALIDATE_ABORTED`, a dead subtree in a query that still has time left.
-    ///
-    /// # Locking
-    ///
-    /// The caller must hold the spec read lock, represented by [`IndexSpecReadGuard`].
-    /// The lock ensures the spec remains valid and unchanged during this call.
-    ///
-    /// # Errors
-    ///
-    /// An error is terminal. It interrupts a fix-up that is already half applied —
-    /// children repositioned or dropped, the state derived from them never re-synced —
-    /// so [`current`](Self::current), [`at_eof`](Self::at_eof) and
-    /// [`last_doc_id`](Self::last_doc_id) stop describing anything, and there is no
-    /// earlier state to roll back to either: the position they would be restored to
-    /// belongs to an index the iterator no longer sits in.
-    ///
-    /// Calling any of them afterwards is therefore meaningless rather than merely
-    /// stale, and so is [`rewind`](Self::rewind). Drop the iterator instead. Composites
-    /// propagate the error rather than handling it, and the C boundary reports
-    /// `VALIDATE_ABORTED`, on which the result processor frees the whole tree.
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError>;
-
     /// Rewind the iterator to the beginning and reset its properties.
     fn rewind(&mut self);
 
@@ -303,11 +278,10 @@ pub trait RQEIterator<'index> {
     /// # Exhaustion is terminal
     ///
     /// Once this is `true` it stays `true` until [`rewind`](Self::rewind), across
-    /// [`revalidate`](Self::revalidate) and [`resume`](RQESuspendedIterator::resume)
-    /// included. Callers act on exhaustion irreversibly: a composite drops the children
-    /// that report it, so one that comes back alive re-enters a parent that has already
-    /// moved on without it, replaying documents from behind the position that parent
-    /// now holds.
+    /// [`resume`](RQESuspendedIterator::resume) included. Callers act on exhaustion
+    /// irreversibly: a composite drops the children that report it, so one that comes
+    /// back alive re-enters a parent that has already moved on without it, replaying
+    /// documents from behind the position that parent now holds.
     fn at_eof(&self) -> bool;
 
     /// Returns the [`IteratorType`] of this iterator.
@@ -333,7 +307,6 @@ pub trait RQEIterator<'index> {
     /// it knows how to bound; a composite only when every child does, since a single unbounded
     /// child makes the composed bound infinite.
     fn reports_score_bounds(&self) -> bool {
-        // TODO(MOD-21193): disk leaves report bounds from their scoring context.
         false
     }
 
@@ -355,6 +328,10 @@ pub trait RQEIterator<'index> {
     /// the value is exact.
     ///
     /// Only meaningful while the iterator is positioned on a result.
+    ///
+    /// Composites build theirs from their children's, as their
+    /// [`BoundComposition`](score_bound::BoundComposition) combines them: [`Intersection`] from
+    /// all of them, [`Union`] from those positioned on the current document.
     fn current_max_score(&self) -> f64 {
         f64::INFINITY
     }
@@ -363,8 +340,15 @@ pub trait RQEIterator<'index> {
     /// to the end of the storage block that holds it, or `None` when it has no block to report.
     ///
     /// Computed, like [`current_max_score`](Self::current_max_score), without I/O, and only
-    /// meaningful while the iterator is positioned on a result: an implementation must return
-    /// `None` rather than a guess when it is not positioned.
+    /// meaningful while the iterator is positioned on a result. Composites skip whole windows of
+    /// documents with it inside [`read_with_threshold`](Self::read_with_threshold), so an
+    /// implementation must return `None` rather than a guess when it is not positioned.
+    ///
+    /// Composites build theirs from their children's, and only when every child they consult
+    /// reports one: the block ends at the earliest
+    /// [`last_doc_id`](score_bound::BlockBound::last_doc_id) among them and its
+    /// [`max_score`](score_bound::BlockBound::max_score) combines theirs as their
+    /// [`BoundComposition`](score_bound::BoundComposition) does.
     fn current_block_bound(&self) -> Option<score_bound::BlockBound> {
         None
     }
@@ -380,7 +364,11 @@ pub trait RQEIterator<'index> {
     /// does must override this.
     ///
     /// The caller passes the threshold its own score is measured against, so a composite must not
-    /// hand it to its children, whose scores are only part of its own.
+    /// hand it to its children, whose scores are only part of its own: [`Intersection`] and
+    /// [`Union`] read their children with plain [`read`](Self::read) and
+    /// [`skip_to`](Self::skip_to), and skip documents their children's
+    /// [`current_block_bound`](Self::current_block_bound)s show cannot reach the threshold: the
+    /// intersection whole windows, the union up to a Block-Max WAND pivot.
     /// [`skip_to`](Self::skip_to) has no thresholded form.
     fn read_with_threshold(
         &mut self,
@@ -390,84 +378,37 @@ pub trait RQEIterator<'index> {
     }
 }
 
-/// [`RQEIterator`] impl for boxed iterators, including type-erased `dyn` variants.
+/// What a disk term iterator is told about how the query scores the term.
 ///
-/// All methods delegate through the vtable to the concrete type's implementation.
-impl<'index, I: RQEIterator<'index> + ?Sized + 'index> RQEIterator<'index> for Box<I> {
-    fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
-        (**self).current()
-    }
-
-    fn read(&mut self) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
-        (**self).read()
-    }
-
-    fn skip_to(
-        &mut self,
-        doc_id: DocId,
-    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
-        (**self).skip_to(doc_id)
-    }
-
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        (**self).revalidate(spec)
-    }
-
-    fn rewind(&mut self) {
-        (**self).rewind()
-    }
-
-    fn num_estimated(&self) -> usize {
-        (**self).num_estimated()
-    }
-
-    fn last_doc_id(&self) -> DocId {
-        (**self).last_doc_id()
-    }
-
-    fn at_eof(&self) -> bool {
-        (**self).at_eof()
-    }
-
-    #[inline(always)]
-    fn type_(&self) -> IteratorType {
-        (**self).type_()
-    }
-
-    fn intersection_sort_weight(&self, prioritize_union_children: bool) -> f64 {
-        (**self).intersection_sort_weight(prioritize_union_children)
-    }
-
-    fn reports_score_bounds(&self) -> bool {
-        (**self).reports_score_bounds()
-    }
-
-    fn current_max_score(&self) -> f64 {
-        (**self).current_max_score()
-    }
-
-    fn current_block_bound(&self) -> Option<score_bound::BlockBound> {
-        (**self).current_block_bound()
-    }
-
-    fn read_with_threshold(
-        &mut self,
-        min_competitive_score: score_bound::MinCompetitiveScore,
-    ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
-        (**self).read_with_threshold(min_competitive_score)
-    }
+/// The term's own [`RSQueryTerm`] still carries both of its IDFs; this
+/// context names the one [`scorer`](Self::scorer) applies, together with the
+/// query- and index-level inputs the scorer combines it with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TermScoringContext {
+    /// The built-in scorer ranking the query's results, or [`None`] for a
+    /// custom (extension) scorer, whose formula the disk index cannot know.
+    pub scorer: Option<BuiltInScorer>,
+    /// The term's IDF as [`scorer`](Self::scorer) applies it: [`RSQueryTerm::bm25_idf`] when
+    /// [`BuiltInScorer::uses_bm25_idf`], [`RSQueryTerm::idf`] otherwise.
+    pub idf: f64,
+    /// The weight each document the iterator yields carries.
+    pub weight: f64,
+    /// The index's average document length when the iterator was created, as
+    /// the C scorers read it ([`ffi::RSIndexStats::avgDocLen`]).
+    pub avg_doc_len: f64,
 }
 
-/// Combined trait for iterators that implement both [`RQEIterator`] and
-/// [`ProfilePrint`](profile_print::ProfilePrint).
-pub trait RQEIteratorPrintable<'index>: RQEIterator<'index> + profile_print::ProfilePrint {}
-
-impl<'index, T> RQEIteratorPrintable<'index> for T where
-    T: RQEIterator<'index> + profile_print::ProfilePrint
-{
+impl TermScoringContext {
+    /// The context for an index without score skipping, whose term iterators read only the
+    /// weight, so the scoring inputs are left unset.
+    pub const fn weight_only(weight: f64) -> Self {
+        Self {
+            scorer: None,
+            idf: 0.0,
+            weight,
+            avg_doc_len: 0.0,
+        }
+    }
 }
 
 /// Global holder for APIs to get iterators for SearchEnterprise. This allows `rqe_iterators`
@@ -484,7 +425,7 @@ pub static SEARCH_ENTERPRISE_ITERATORS: OnceLock<Box<dyn SearchEnterpriseIterato
 /// returned iterator. It is what makes every iterator created for one query agree on which
 /// documents the query can see; there is no fallback for reading without one.
 ///
-/// Every returned iterator's suspended form must uphold the [`RQEIteratorBoxed::Suspended`]
+/// Every returned iterator's suspended form must uphold the [`RQEIterator::Suspended`]
 /// invariant: the query pipeline suspends disk iterators across spec read-lock releases, and
 /// soundness rests on that backend's implementation.
 pub trait SearchEnterpriseIterators: Send + Sync {
@@ -504,8 +445,8 @@ pub trait SearchEnterpriseIterators: Send + Sync {
     /// Iterate over all the terms in the index, loading offset data for each document.
     ///
     /// Each document in the iterator will have the term inside the given `query_term` and will
-    /// have the given weight. The iterator will also filter the results according to the given
-    /// field mask. Use this variant for phrase queries, slop constraints, or any query that needs
+    /// have the weight in `scoring`. The iterator will also filter the results according to the
+    /// given field mask. Use this variant for phrase queries, slop constraints, or any query that needs
     /// term positions.
     ///
     /// `num_docs` is the term's document count from the terms trie, reported as the iterator's
@@ -515,7 +456,7 @@ pub trait SearchEnterpriseIterators: Send + Sync {
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
         query_term: Box<RSQueryTerm>,
         field_mask: FieldMask,
-        weight: f64,
+        scoring: TermScoringContext,
         num_docs: usize,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
     ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>>;
@@ -523,8 +464,8 @@ pub trait SearchEnterpriseIterators: Send + Sync {
     /// Iterate over all the terms in the index, skipping offset data for efficiency.
     ///
     /// Each document in the iterator will have the term inside the given `query_term` and will
-    /// have the given weight. The iterator will also filter the results according to the given
-    /// field mask. Use this variant for BM25_STD queries or any query that doesn't need term
+    /// have the weight in `scoring`. The iterator will also filter the results according to the
+    /// given field mask. Use this variant for BM25_STD queries or any query that doesn't need term
     /// positions.
     ///
     /// `num_docs` is the term's document count from the terms trie, reported as the iterator's
@@ -534,19 +475,30 @@ pub trait SearchEnterpriseIterators: Send + Sync {
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
         query_term: Box<RSQueryTerm>,
         field_mask: FieldMask,
-        weight: f64,
+        scoring: TermScoringContext,
         num_docs: usize,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
     ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>>;
 
     /// Iterate over documents matching one tag value at the given field index.
     ///
+    /// `yield_target` follows the contract of `yieldRequestIdx` / `yieldTagTermValueIdx` on
+    /// `IndexDiskAPI`'s `newTagIterator` (`search_disk_api.h`): with one, every hit is a term
+    /// record carrying a query term built from `token` with it, by
+    /// [`RSQueryTerm::new_bytes_with_yield_target`].
+    ///
     /// `num_docs` is the tag's document count from the TAG trie, reported as the iterator's
     /// estimate. Construction reads no postings from disk.
+    ///
+    /// A query can suspend the returned iterator without telling it, as it does the one
+    /// [`new_wildcard_on_disk`](Self::new_wildcard_on_disk) returns, so it must meet that
+    /// method's cached-state contract.
+    #[expect(clippy::too_many_arguments)]
     fn new_tag_on_disk<'index>(
         &self,
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
         token: &ffi::RSToken,
+        yield_target: Option<YieldTarget>,
         field_index: FieldIndex,
         weight: f64,
         num_docs: usize,
@@ -565,6 +517,10 @@ pub trait SearchEnterpriseIterators: Send + Sync {
 
     /// Iterate over the entries of the numeric index at the given field index whose value
     /// matches `filter`.
+    ///
+    /// A query can suspend the returned iterator without telling it, as it does the one
+    /// [`new_wildcard_on_disk`](Self::new_wildcard_on_disk) returns, so it must meet that
+    /// method's cached-state contract.
     fn new_numeric_on_disk<'index>(
         &self,
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
@@ -582,6 +538,10 @@ pub trait SearchEnterpriseIterators: Send + Sync {
     /// stores them in `gf.numericFilters` (owned by `*gf`, freed by `GeoFilter_Free`).
     /// The disk path then runs each range through the numeric machinery and
     /// post-filters survivors by true great-circle distance.
+    ///
+    /// A query can suspend the returned iterator without telling it, as it does the one
+    /// [`new_wildcard_on_disk`](Self::new_wildcard_on_disk) returns, so it must meet that
+    /// method's cached-state contract.
     fn new_geo_on_disk<'index>(
         &self,
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
@@ -589,4 +549,26 @@ pub trait SearchEnterpriseIterators: Send + Sync {
         field_index: ffi::t_fieldIndex,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
     ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>>;
+
+    /// Value-ordered access to the numeric index at the given field index,
+    /// restricted to `filter`, for the numeric top-k optimizer.
+    ///
+    /// Called under the spec read lock, like the other iterator constructors;
+    /// see [`DiskNumericRanges`](disk_numeric_ranges::DiskNumericRanges) for
+    /// what the provider must capture before the lock is released.
+    ///
+    /// The default reports the optimizer as unsupported, which fails the query
+    /// rather than silently scanning the whole field.
+    fn numeric_ranges_on_disk<'index>(
+        &self,
+        _index: &'index mut ffi::RedisSearchDiskIndexSpec,
+        _field_index: FieldIndex,
+        _filter: &::inverted_index::NumericFilter,
+        _view: NonNull<ffi::RedisSearchDiskQueryView>,
+    ) -> Result<
+        Box<dyn disk_numeric_ranges::DiskNumericRanges<'index> + 'index>,
+        Box<dyn std::error::Error>,
+    > {
+        Err("the numeric top-k optimizer is not supported on disk".into())
+    }
 }

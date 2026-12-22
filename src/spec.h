@@ -30,7 +30,7 @@
 #include "info/index_error.h"
 #include "obfuscation/hidden.h"
 #include "index_flags.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "rs_wall_clock.h"
 
 typedef struct QueryError QueryError;
@@ -82,6 +82,7 @@ struct IndexesScanner;
 #define SPEC_MULTITYPE_STR "MULTITYPE"
 #define SPEC_ASYNC_STR "ASYNC"
 #define SPEC_SKIPINITIALSCAN_STR "SKIPINITIALSCAN"
+#define SPEC_SCORE_SKIPPING_STR "SCORE_SKIPPING"
 #define SPEC_WITHSUFFIXTRIE_STR "WITHSUFFIXTRIE"
 #define SPEC_INDEXEMPTY_STR "INDEXEMPTY"
 #define SPEC_INDEXMISSING_STR "INDEXMISSING"
@@ -198,19 +199,15 @@ extern bool isCrdt;
 extern bool isTrimming; // TODO: remove this when redis deprecates sharding trimming events
 extern bool isFlex;
 
-/**
- * This "ID" type is independent of the field mask, and is used to distinguish
- * between one field and another field. For now, the ID is the position in
- * the array of fields - a detail we'll try to hide.
- */
-typedef uint16_t FieldSpecDedupeArray[SPEC_MAX_FIELDS];
-
 #define INDEX_DEFAULT_FLAGS \
   Index_StoreFreqs | Index_StoreTermOffsets | Index_StoreFieldFlags | Index_StoreByteOffsets
 
-#define INDEX_CURRENT_VERSION 31
-#define INDEX_SPARSE_VECTOR_VERSION 31
-#define INDEX_SST_TAG_VALUES_VERSION 30
+#define INDEX_CURRENT_VERSION 33
+#define INDEX_VECTOR_ALPHA_VERSION 33
+#define INDEX_SPARSE_VECTOR_VERSION 32
+#define INDEX_SST_TAG_VALUES_VERSION 31
+// 30 is reserved for per-index GC settings. Keeping it directly above 29 lets a release branch at
+// 29 adopt it without also taking on the formats above it.
 #define INDEX_SST_SPEC_ID_VERSION 29
 #define INDEX_HNSW_QUANT_VERSION 28
 #define INDEX_VECTOR_RERANK_VERSION 27
@@ -561,18 +558,13 @@ size_t IndexSpec_GetIndexErrorCount(const IndexSpec *sp);
 /* Get the count of total blocks*/
 size_t IndexSpec_TotalBlockCount(const IndexSpec *sp);
 
-/*
- * Parse an index spec from redis command arguments.
- * Returns REDISMODULE_ERR if there's a parsing error.
- * The command only receives the relevant part of argv.
- *
- * The format currently is <field> <weight>, <field> <weight> ...
- */
-StrongRef IndexSpec_ParseRedisArgs(RedisModuleCtx *ctx, const HiddenString *name,
-                                   RedisModuleString **argv, int argc, QueryError *status);
-
 arrayof(FieldSpec *) getFieldsByType(IndexSpec *spec, FieldType type);
 int isRdbLoading(RedisModuleCtx *ctx);
+
+// True when the command is being replayed from a primary or from the AOF rather than sent by a
+// client. Validation added after a command was first accepted must let such a replay through, or
+// the replica or the restarted server silently loses what the original command created.
+bool IsReplayedCommand(RedisModuleCtx *ctx);
 
 /* Build a new index spec from redis arguments and start its GC. Does NOT add it
  * to the global registry or start the initial scan - the caller-facing
@@ -591,7 +583,7 @@ IndexSpec *IndexSpec_CreateNew(RedisModuleCtx *ctx, RedisModuleString **argv, in
 RedisModuleString *IndexSpec_Serialize(IndexSpec *sp);
 
 // Bump whenever the schema members or their hash encoding change.
-#define SCHEMA_FINGERPRINT_VERSION 2
+#define SCHEMA_FINGERPRINT_VERSION 3
 
 // Deterministic hash of schema values, independent of RDB settings and shard data.
 // Includes field definitions, indexing rules, custom stopwords, synonyms, and timeout;
@@ -723,6 +715,12 @@ int IndexSpec_UpdateDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleString 
                         DocumentType type, RedisModuleKey *openKey,
                         RedisModuleString **changedFields, size_t numChangedFields);
 
+// Takes ownership of the optional read handle and closes it after loading, before metadata writes.
+int IndexSpec_UpdateDocFromNotification(IndexSpec *spec, RedisModuleCtx *ctx,
+                                        RedisModuleString *key, DocumentType type,
+                                        RedisModuleKey *readKey, RedisModuleString **changedFields,
+                                        size_t numChangedFields);
+
 // IndexSpec_UpdateDoc for a document an FT.ALTER backfill replaces while its scan is selective.
 // Schema fields at or past `addedFieldsStart` were added by that ALTER, so their VECTOR or
 // GEOSHAPE values are inserted without a comparison; every other field is handled as by
@@ -786,6 +784,10 @@ typedef enum {
   INDEXSPEC_LOAD_NOTIMERUPDATE = 0x04,
   INDEXSPEC_LOAD_NOCOUNTERINC = 0x08,  // Don't increment either command counter
   INDEXSPEC_LOAD_QUERY = 0x10,         // Increment queryCounter instead of adminCounter
+  // With INDEXSPEC_LOAD_KEY_RSTRING: match all of the name's bytes rather than stopping at a NUL,
+  // so an index or alias restored with a NUL in its name can still be removed. A command that
+  // checks ACLs on the coordinator must look the name up the same way there and on the shard.
+  INDEXSPEC_LOAD_EXACT_NAME = 0x20,
 } IndexLoadOptionsFlags;
 
 typedef struct {
@@ -917,9 +919,12 @@ size_t IndexSpec_collect_numeric_overhead(IndexSpec *sp);
  * TODO: fIx so this will account for the entire index memory, preferably by using an allocator,
  * currently it is a best effort that account only for part of the actual memory.
  */
-size_t IndexSpec_TotalMemUsageForInfo(IndexSpec *sp, size_t vector_overhead, size_t disk_memory);
 size_t IndexSpec_TotalMemUsage(IndexSpec *sp, size_t tags_overhead, size_t text_overhead,
   size_t vector_overhead);
+
+/* Uses precomputed TAG/TEXT overheads (including zero) and cached disk memory. */
+size_t IndexSpec_TotalMemUsageForInfo(IndexSpec *sp, size_t tags_overhead, size_t text_overhead,
+                                     size_t vector_overhead, size_t disk_memory);
 
 /**
 * obfuscate argument is used to determine how we will format the index name
@@ -936,7 +941,9 @@ char *IndexSpec_FormatObfuscatedName(const HiddenString *specName);
 
 void CleanPool_ThreadPoolStart();
 void CleanPool_ThreadPoolDestroy();
-// Queue high-priority background work, ahead of queued low-priority jobs. Returns 0 on success.
+// Queue high-priority background work, ahead of queued low-priority jobs. Returns 0 on success,
+// and nonzero if the work was not queued: no pool is running (before start, after destroy, or in a
+// fork child), or the pool rejected it. The caller must then run the work itself.
 int CleanPool_AddWork(void (*work)(void *), void *arg);
 // Block until every queued clean-pool job has finished.
 void CleanPool_Wait();

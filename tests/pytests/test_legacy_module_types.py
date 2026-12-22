@@ -205,7 +205,10 @@ LEGACY_SPEC_EXPIRE_ENC_VER = 13
 LEGACY_SPEC_ALIAS_ENC_VER = 15
 DOCUMENT_DELETED = 0x01
 DOCUMENT_HAS_PAYLOAD = 0x02
+DOCUMENT_HAS_SORT_VECTOR = 0x04
 DOCUMENT_HAS_OFFSET_VECTOR = 0x08
+SORT_VECTOR_NUMBER = 1
+SORT_VECTOR_STRING = 2
 
 
 def _module_string(value):
@@ -234,11 +237,11 @@ def _byte_offsets(fields, data, data_len=None):
     return blob + struct.pack('>I', len(data) if data_len is None else data_len) + data
 
 
-def _legacy_doc(flags, tail):
-    """A doc table record for `doc1` (doc id 1), laid out the same for encver 12 through 16. `tail`
+def _legacy_doc(flags, tail, *, doc_id=1):
+    """A doc table record for `doc1`, laid out the same for encver 12 through 16. `tail`
     holds whatever `flags` says follows the fixed fields: payload, sorting vector, byte offsets."""
     return (_module_string(b'doc1')
-            + _module_uint(1)            # doc id
+            + _module_uint(doc_id)
             + _module_uint(flags)
             + _module_uint(1)            # max term frequency
             + _module_uint(1)            # doc length
@@ -246,24 +249,23 @@ def _legacy_doc(flags, tail):
             + tail)
 
 
-def _legacy_spec_body(doc, encver):
-    """An `ft_index0` value for encver 13 through 16: an index `idx` with no fields and the single doc
-    record `doc`."""
+def _legacy_spec_body(doc, encver, *, max_doc_id=1, max_size=1):
+    """An encver 13–16 `ft_index0` value with no fields and one document, plus the unused ID zero."""
     return (_module_string(b'idx\0')
             + _module_uint(0)            # index flags
             + _module_uint(0)            # number of fields
             + _module_uint(0) * 10       # index stats
-            # Doc table: size (one past the last doc), max doc id, max size.
-            + _module_uint(2) + _module_uint(1) + _module_uint(1)
+            + _module_uint(2) + _module_uint(max_doc_id) + _module_uint(max_size)
             + doc
             + _module_uint(0)            # terms trie size
             + _module_uint(0)            # timeout
             + (_module_uint(0) if encver >= LEGACY_SPEC_ALIAS_ENC_VER else b''))  # aliases
 
 
-def _write_legacy_spec_rdb(env, doc, encver=LEGACY_SPEC_ENC_VER):
+def _write_legacy_spec_rdb(env, doc, encver=LEGACY_SPEC_ENC_VER, *, max_doc_id=1, max_size=1):
     """`_write_legacy_spec_body_rdb` for the spec built by `_legacy_spec_body`."""
-    return _write_legacy_spec_body_rdb(env, _legacy_spec_body(doc, encver), encver)
+    body = _legacy_spec_body(doc, encver, max_doc_id=max_doc_id, max_size=max_size)
+    return _write_legacy_spec_body_rdb(env, body, encver)
 
 
 def _write_legacy_spec_body_rdb(env, body, encver, key=b'idx:idx'):
@@ -292,41 +294,87 @@ def _write_legacy_spec_body_rdb(env, body, encver, key=b'idx:idx'):
     return log_path
 
 
-@skip(cluster=True, asan=True)
-def testLegacySpecWithByteOffsetsLoads():
-    """The fixture itself, and byte offsets that fill their blob exactly, load and upgrade."""
-    env = Env(moduleArgs='UPGRADE_INDEX idx; PREFIX 1 doc')
+def _legacy_upgrade_env(*, fresh=False):
+    env = Env(moduleArgs='UPGRADE_INDEX idx; PREFIX 1 doc', freshEnv=fresh)
     skipOnExistingEnv(env)
-    offsets = _byte_offsets([(0, 1, 1)], b'\x05')
-    _write_legacy_spec_rdb(env, _legacy_doc(DOCUMENT_HAS_OFFSET_VECTOR, _module_string(offsets)))
-    env.start()
-    env.assertEqual(index_info(env, 'idx')['index_name'], 'idx')
+    return env
 
 
-@skip(cluster=True, asan=True)
-def testLegacySpecWithTruncatedByteOffsetsFailsToLoad():
-    """Byte offsets whose length prefix claims more data than the blob holds must fail the load
-    cleanly. The parser used to trust the prefix: it allocated the claimed length and copied it from
-    the end of the blob, crashing the server."""
-    env = Env(moduleArgs='UPGRADE_INDEX idx; PREFIX 1 doc')
-    skipOnExistingEnv(env)
-    offsets = _byte_offsets([], b'', data_len=0x7FFFFFFF)
-    log_path = _write_legacy_spec_rdb(
-        env, _legacy_doc(DOCUMENT_HAS_OFFSET_VECTOR, _module_string(offsets)))
-
-    # Give the server time to fail during the load before RLTest's readiness probe races with it.
+def _assert_legacy_startup_failure(env, log_path, diagnostic, case=None):
+    # Give the server time to fail before RLTest's readiness probe races with it.
     env.envRunner.startupGraceSecs = 1
     try:
         env.start()
     except Exception as e:
-        env.assertContains('Redis server is dead', str(e))
-    env.assertFalse(env.isUp())
+        env.assertContains('Redis server is dead', str(e), message=case)
+    env.assertFalse(env.isUp(), message=case)
 
     with open(log_path) as f:
         log = f.read()
     # Redis writes a bug report for both a signal and a failed assertion.
-    env.assertNotContains('REDIS BUG REPORT', log, message=log[-4000:])
-    env.assertContains('truncated byte offsets for doc id 1', log)
+    env.assertNotContains('REDIS BUG REPORT', log, message=f'{case}: {log[-4000:]}')
+    env.assertContains(diagnostic, log, message=case)
+    env.stop()
+
+
+@skip(cluster=True)
+def testLegacySpecWithCompactedPayloadAndSortVectorLoads():
+    """Startup consumes a live payload and sorting vector for an ID past the bucket limit."""
+    env = _legacy_upgrade_env()
+    vector = _module_uint(1) + _module_uint(SORT_VECTOR_NUMBER) + _module_double(2.5)
+    doc = _legacy_doc(DOCUMENT_HAS_PAYLOAD | DOCUMENT_HAS_SORT_VECTOR,
+                      _module_string(b'pay\0load\0') + vector, doc_id=3)
+    _write_legacy_spec_rdb(env, doc, max_doc_id=3)
+    env.start()
+    env.expect('FT.SEARCH', 'idx', '*', 'NOCONTENT').equal([0])
+
+
+@skip(cluster=True, asan=True)
+def testLegacySpecWithInvalidDocTableFailsToLoad():
+    """The server rejects a nonempty zero-capacity table before reading its records."""
+    env = _legacy_upgrade_env()
+    log_path = _write_legacy_spec_rdb(env, _legacy_doc(0, b''), max_size=0)
+    _assert_legacy_startup_failure(env, log_path, 'non-empty table has zero capacity')
+
+
+@skip(cluster=True, asan=True)
+def testLegacySpecWithTruncatedSortingVectorFailsToLoad():
+    """The server rejects a sorting vector whose string value is missing."""
+    env = _legacy_upgrade_env()
+    short_vector = _module_uint(1) + _module_uint(SORT_VECTOR_STRING)
+    log_path = _write_legacy_spec_rdb(env, _legacy_doc(DOCUMENT_HAS_SORT_VECTOR, short_vector))
+    _assert_legacy_startup_failure(env, log_path, 'IO error while loading document 1')
+
+
+@skip(cluster=True, asan=True)
+def testLegacySpecWithByteOffsetsLoads():
+    """Legacy offsets load and upgrade with either populated or empty byte data."""
+    for name, offsets in (
+        ('one offset', _byte_offsets([(0, 1, 1)], b'\x05')),
+        ('empty field', _byte_offsets([(0, 1, 0)], b'')),
+    ):
+        # Upgrading a legacy spec requires a fresh server with UPGRADE_INDEX enabled.
+        env = _legacy_upgrade_env(fresh=True)
+        _write_legacy_spec_rdb(env, _legacy_doc(DOCUMENT_HAS_OFFSET_VECTOR, _module_string(offsets)))
+        env.start()
+        env.assertEqual(index_info(env, 'idx')['index_name'], 'idx', message=name)
+        env.stop()
+
+
+@skip(cluster=True, asan=True)
+def testLegacySpecWithTruncatedByteOffsetsFailsToLoad():
+    """Truncated counts, field records, lengths and byte data fail loading without a crash."""
+    for name, offsets in (
+        ('missing count', b''),
+        ('short field record', b'\x01\x00\x00\x00\x00\x01'),
+        ('short data length', b'\x00\x00\x00\x00'),
+        ('short data', _byte_offsets([], b'', data_len=0x7FFFFFFF)),
+    ):
+        # Each failed startup needs its own server and log to distinguish load failure from a crash.
+        env = _legacy_upgrade_env(fresh=True)
+        log_path = _write_legacy_spec_rdb(
+            env, _legacy_doc(DOCUMENT_HAS_OFFSET_VECTOR, _module_string(offsets)))
+        _assert_legacy_startup_failure(env, log_path, 'truncated byte offsets for doc id 1', name)
 
 
 @skip(cluster=True)
@@ -334,8 +382,7 @@ def testLegacySpecWithDeletedPayloadDocLoads():
     """A deleted doc flagged as having a payload is dropped during the load without its payload ever
     being read. Its flag used to survive, so freeing the dropped doc dereferenced a NULL payload and
     crashed the server mid-load."""
-    env = Env(moduleArgs='UPGRADE_INDEX idx; PREFIX 1 doc')
-    skipOnExistingEnv(env)
+    env = _legacy_upgrade_env()
     _write_legacy_spec_rdb(env, _legacy_doc(DOCUMENT_DELETED | DOCUMENT_HAS_PAYLOAD, b''))
     env.start()
     env.assertTrue(env.isUp())
@@ -349,8 +396,7 @@ def testLegacySpecWithDeletedPayloadDocLoadsExpireEncoding():
     """Encver 13 saved the payload of a deleted doc anyway. The load must skip that string as well as
     clear the flag: if it left the string unread, every later field would be read out of place and the
     load would fail."""
-    env = Env(moduleArgs='UPGRADE_INDEX idx; PREFIX 1 doc')
-    skipOnExistingEnv(env)
+    env = _legacy_upgrade_env()
     doc = _legacy_doc(DOCUMENT_DELETED | DOCUMENT_HAS_PAYLOAD, _module_string(b'payload\0'))
     _write_legacy_spec_rdb(env, doc, encver=LEGACY_SPEC_EXPIRE_ENC_VER)
     env.start()
@@ -365,9 +411,9 @@ LEGACY_SPEC_NO_FIELD_PATH_ENC_VER = 7
 INDEXFLD_T_FULLTEXT = 0x01
 
 
-def _legacy_spec_body_no_field_path():
-    """An encver-7 `ft_index0` value: an index `idx` with one TEXT field `t` and no documents. Fields
-    of this encoding have a name but no path."""
+def _legacy_spec_body_no_field_path(doc=b''):
+    """An encver-7 `ft_index0` value with a TEXT field named `t` and an optional document.
+    Fields of this encoding have a name but no path."""
     return (_module_string(b'idx\0')
             + _module_uint(0)            # index flags
             + _module_uint(1)            # number of fields
@@ -378,9 +424,22 @@ def _legacy_spec_body_no_field_path():
             + _module_uint(0)            # field options
             + _module_sint(-1)           # sort index: not sortable
             + _module_uint(0) * 10       # index stats
-            # Doc table: size (one past the last doc) and max doc id; this encoding has no max size.
-            + _module_uint(1) + _module_uint(0)
+            # This encoding saves the document count (including ID zero) and max ID only.
+            + _module_uint(2 if doc else 1) + _module_uint(1 if doc else 0)
+            + doc
             + _module_uint(0))           # terms trie size
+
+
+@skip(cluster=True)
+def testLegacySpecWithUncompactedPayloadLoads():
+    """Startup consumes an implicit-ID record with terminated key and payload strings."""
+    env = _legacy_upgrade_env()
+    doc = (_module_string(b'doc1\0') + _module_uint(DOCUMENT_HAS_PAYLOAD)
+           + _module_uint(3) + _module_float(0.5) + _module_string(b'payload\0'))
+    _write_legacy_spec_body_rdb(env, _legacy_spec_body_no_field_path(doc),
+                                LEGACY_SPEC_NO_FIELD_PATH_ENC_VER)
+    env.start()
+    env.expect('FT.SEARCH', 'idx', '*', 'NOCONTENT').equal([0])
 
 
 @skip(cluster=True)
@@ -388,8 +447,7 @@ def testLegacySpecWithoutFieldPathLoads():
     """A field from an encoding that predates field paths loads with its name as its path, so the
     upgraded index serves the field. The path used to stay NULL, which crashed the server while the
     load built the spec's field cache."""
-    env = Env(moduleArgs='UPGRADE_INDEX idx; PREFIX 1 doc')
-    skipOnExistingEnv(env)
+    env = _legacy_upgrade_env()
     _write_legacy_spec_body_rdb(env, _legacy_spec_body_no_field_path(),
                                 LEGACY_SPEC_NO_FIELD_PATH_ENC_VER)
     env.start()
@@ -416,8 +474,7 @@ def testLegacySpecUnderUnexpectedKeyFailsToLoad():
     """The upgrade deletes a legacy spec's key by the name the spec was saved under. A spec stored
     under any other key used to load and stay in the keyspace after the upgrade, and the next save of
     that key crashed the server. Its load must fail instead."""
-    env = Env(moduleArgs='UPGRADE_INDEX idx; PREFIX 1 doc')
-    skipOnExistingEnv(env)
+    env = _legacy_upgrade_env()
     log_path = _write_legacy_spec_body_rdb(
         env, _legacy_spec_body(_legacy_doc(0, b''), LEGACY_SPEC_ENC_VER), LEGACY_SPEC_ENC_VER,
         key=b'legacy:idx')
