@@ -732,8 +732,9 @@ def test_fanout_requires_all_shards_by_default(env: Env):
     wait_for_condition(lambda: connected_shards(2), 'expected both shards to reconnect')
     for shard in shardsConnections(env):
         env.assertEqual(shard.execute_command('FT._LIST'), ['idx'])
-    info = index_info(env, 'idx')
-    env.assertEqual([to_dict(a)['attribute'] for a in info['attributes']], ['tag'])
+        shard.execute_command('DEBUG', 'MARK-INTERNAL-CLIENT')
+        info = to_dict(shard.execute_command('_FT.INFO', 'idx'))
+        env.assertEqual([to_dict(a)['attribute'] for a in info['attributes']], ['tag'])
     env.expect('FT.DROPINDEX', 'idx').ok()
     env.expect('FT.CREATE', 'other', 'SCHEMA', 't', 'TEXT').ok()
 
