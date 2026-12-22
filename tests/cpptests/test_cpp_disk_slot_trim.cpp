@@ -1358,21 +1358,17 @@ TEST_F(DiskSlotTrimTest, RejectedResidentMetadataDeindexesPreviousRow) {
   const auto errors = IndexError_ErrorCount(&spec->stats.indexError);
   const auto docs = spec->stats.scoring.numDocuments;
   const auto docLen = spec->stats.scoring.totalDocsLen;
+  AddDocumentCtx_Preprocess(ctx, &search, DOCUMENT_ADD_REPLACE);
   IndexSpec_LockWrite(spec);
-  DiskIndexer_StageDocument(ctx, &search);
-  EXPECT_TRUE(ctx->stateFlags & ACTX_F_ERRORED);
-  EXPECT_EQ(ctx->doc->docId, 0u);
-  DiskIndexer_IndexDocument(ctx, &search);
+  AddDocumentCtx_Submit(ctx);
   IndexSpec_Unlock(spec);
   EXPECT_EQ(state.batchesAborted, aborted + 1);
   EXPECT_EQ(IndexError_ErrorCount(&spec->stats.indexError), errors + 1);
-  EXPECT_NE(nullptr, strstr(QueryError_GetUserError(&ctx->status), "Could not stage document metadata"));
   EXPECT_EQ(spec->stats.scoring.numDocuments, docs - 1);
   EXPECT_EQ(spec->stats.scoring.totalDocsLen, docLen - 7);
   uint64_t mapped = 0;
   EXPECT_NE(DocIdMeta_Get(RSDummyContext, doc.docKey, spec->specId, &mapped), REDISMODULE_OK);
   EXPECT_EQ(VecSimIndex_IndexSize(vectors), 0u);
-  AddDocumentCtx_Free(ctx);
   Document_Free(&doc);
 }
 

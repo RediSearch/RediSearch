@@ -89,6 +89,10 @@ typedef struct CommonPipelineCtx {
   struct AREQ *areq;
 } CommonPipelineCtx;
 
+static inline bool Pipeline_BuffersReply(RSTimeoutPolicy timeout, RSOomPolicy oom) {
+  return timeout != TimeoutPolicy_Return || oom == OomPolicy_Fail;
+}
+
 void startPipelineCommon(CommonPipelineCtx *ctx, ResultProcessor *rp, SearchResult ***results, SearchResult *r, int *rc);
 
 /**
