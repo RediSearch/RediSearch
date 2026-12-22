@@ -370,6 +370,7 @@ typedef enum {
     HYBRID_BATCHES_TO_ADHOC_BF, // Start with batches and dynamically switched to ad-hoc BF.
     RANGE_QUERY, // Run range query, to return all vectors that are within a given range from the
                  // query vector.
+    FLAT_DENSE_NUMERIC, // Scan numeric columns and vectors together in FLAT slot order.
 } VecSearchMode;
 
 typedef enum {

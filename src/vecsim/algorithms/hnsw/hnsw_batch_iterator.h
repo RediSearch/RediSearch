@@ -227,7 +227,17 @@ HNSW_BatchIterator<DataType, DistType>::getNextResults(size_t n_res, VecSimQuery
     }
     // We ask for at least n_res candidate from the scan. In fact, at most ef results will return,
     // and it could be that ef > n_res.
+    // searchBottomLayerEP takes its own data lock. Only acquire ours afterwards.
+    // No column handle escapes this batch, including on stop and empty results.
+    std::shared_lock<std::shared_mutex> guard;
+    if (this->numeric) {
+        guard = this->index->acquireSharedIndexDataGuard();
+        this->numeric->bind(this->index->numericColumns.get(), this->index->indexSize());
+    }
     auto *top_candidates = this->scanGraph(&batch->code);
+    if (this->numeric) {
+        this->numeric->reader.reset();
+    }
     if (VecSim_OK != batch->code) {
         delete top_candidates;
         return batch;

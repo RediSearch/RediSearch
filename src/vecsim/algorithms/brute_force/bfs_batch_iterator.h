@@ -33,7 +33,11 @@ private:
                 return VecSim_QueryReply_Stopped;
             }
             auto score = this->index->calcDistance(vector, this->getQueryBlob());
-            this->scores.emplace_back(score, this->index->getVectorLabel(curr_id));
+            auto label = this->index->getVectorLabel(curr_id);
+            if (this->numeric) {
+                label = this->numeric->key(label, curr_id);
+            }
+            this->scores.emplace_back(score, label);
             ++curr_id;
         }
         assert(curr_id == this->index->indexSize());

@@ -21,6 +21,7 @@
 #include "vecsim/quantization/sq8_training_state.h"
 #include "vecsim/vec_sim_tiered_index.h"
 #include "hnsw.h"
+#include "hnsw_single.h"
 
 /**
  * Definition of a job that inserts a new vector from flat into HNSW Index.
@@ -232,12 +233,209 @@ protected:
     }
 
 public:
+    bool supportsNumericSlots() const {
+        return !this->isQuantized && !this->frontendIndex->isMultiValue();
+    }
+
+    // The indexer's write lock excludes concurrent user writes. The flat and
+    // label guards exclude migration and swaps while we update both live copies.
+    void setNumeric(labelType label, size_t field, double value, bool (*reserve)(size_t),
+                    void (*release)(size_t)) {
+        if (!supportsNumericSlots()) {
+            return;
+        }
+        std::unique_lock flatLock(this->flatIndexGuard);
+        std::unique_lock labelLock(labelGuard);
+        auto *front =
+            static_cast<BruteForceIndex_Single<DataType, DistType> *>(this->frontendIndex);
+        auto *back = static_cast<HNSWIndex_Single<DataType, DistType> *>(getHNSWIndex());
+        auto data = back->acquireNumericWriteGuard();
+        const bool buffered = this->frontendIndex->isLabelExists(label);
+        const auto id = back->numericSlot(label);
+        if (!buffered && id == INVALID_ID) {
+            return;
+        }
+        auto &a = front->numericColumns;
+        auto &b = back->numericColumns;
+        if (!a) {
+            auto alloc = this->getAllocator();
+            a.reset(new (alloc) VectorNumericColumns(alloc));
+            b.reset(new (alloc) VectorNumericColumns(alloc));
+        }
+        if (!a->find(field) || !b->find(field)) {
+            if (front->indexSize() != size_t(buffered) ||
+                back->indexSize() != size_t(id != INVALID_ID)) {
+                return;
+            }
+            a->registerField(field, reserve, release);
+            b->registerField(field, reserve, release);
+        }
+        if (buffered) {
+            a->write(field, value, front->getIdOfLabel(label), front->indexSize(), reserve,
+                     release);
+        }
+        if (id != INVALID_ID) {
+            b->write(field, value, id, back->indexSize(), reserve, release);
+        }
+    }
+
+    // Score in physical order under the same lock order as tiered ADHOC_BF.
+    // A migrating label can be visible in both tiers. The buffer owns it
+    // until removal, so it may enter the result heap only once.
+    VecSimQueryReply *numericScan(const void *query, size_t k, const VecSimFlatFilter &filter,
+                                  size_t maxLabel, void *stopCtx) {
+        if (!supportsNumericSlots() || !k) {
+            return nullptr;
+        }
+        std::shared_lock flatLock(this->flatIndexGuard);
+        std::shared_lock mainLock(this->mainIndexGuard);
+        std::shared_lock labelLock(labelGuard);
+        auto *front =
+            static_cast<BruteForceIndex_Single<DataType, DistType> *>(this->frontendIndex);
+        auto *back = static_cast<HNSWIndex_Single<DataType, DistType> *>(getHNSWIndex());
+        auto data = back->acquireSharedIndexDataGuard();
+        if (!front->numericColumns || !back->numericColumns ||
+            !front->numericColumns->covers(filter, front->indexSize()) ||
+            !back->numericColumns->covers(filter, back->indexSize())) {
+            return nullptr;
+        }
+        auto processed = this->frontendIndex->preprocessQuery(query);
+        auto *reply = new VecSimQueryReply(this->getAllocator());
+        auto &heap = reply->results;
+        heap.reserve(std::min(k, front->indexSize() + back->indexSize()));
+        const auto better = [](const VecSimQueryResult &a, const VecSimQueryResult &b) {
+            return a.score < b.score || (a.score == b.score && a.id < b.id);
+        };
+        auto offer = [&](labelType label, double score) {
+            if (std::isnan(score)) {
+                return;
+            }
+            VecSimQueryResult candidate{label, score};
+            if (heap.size() == k) {
+                if (!better(candidate, heap.front())) {
+                    return;
+                }
+                std::pop_heap(heap.begin(), heap.end(), better);
+                heap.pop_back();
+            }
+            heap.push_back(candidate);
+            std::push_heap(heap.begin(), heap.end(), better);
+        };
+        auto stop = [&]() {
+            heap.clear();
+            reply->code = VecSim_QueryReply_Stopped;
+            return reply;
+        };
+        const auto buffered = front->numericColumns->reader(filter);
+        const size_t n = front->indexSize();
+        for (size_t i = 0; i < n; ++i) {
+            if (VECSIM_STOP(stopCtx)) {
+                return stop();
+            }
+            if (buffered.matches(i)) {
+                auto label = front->getVectorLabel(i);
+                if (label <= maxLabel) {
+                    offer(label, front->calcDistanceForQuery(front->getDataByInternalId(i),
+                                                             processed.get()));
+                }
+            }
+        }
+        const auto graph = back->numericColumns->reader(filter);
+        const size_t m = back->indexSize();
+        auto score = [&](size_t i) {
+            if (back->isMarkedDeleted(i)) {
+                return;
+            }
+            auto label = back->getExternalLabel(i);
+            if (label > maxLabel || (n && this->frontendIndex->isLabelExists(label))) {
+                return;
+            }
+            offer(label, back->calcDistanceForQuery(back->getDataByInternalId(i), processed.get()));
+        };
+        if (graph.first) {
+            constexpr auto width = VectorNumericColumns::BLOCK_SIZE;
+            bool hits[64];
+            for (size_t i = 0; i < m;) {
+                const auto count = std::min({std::size(hits), m - i, width - i % width});
+                graph.matchRun(i, count, hits);
+                for (size_t j = 0; j < count; ++j) {
+                    if (VECSIM_STOP(stopCtx)) {
+                        return stop();
+                    }
+                    if (hits[j]) {
+                        score(i + j);
+                    }
+                }
+                i += count;
+            }
+        } else {
+            for (size_t i = 0; i < m; ++i) {
+                if (VECSIM_STOP(stopCtx)) {
+                    return stop();
+                }
+                if (graph.matches(i)) {
+                    score(i);
+                }
+            }
+        }
+        std::sort_heap(heap.begin(), heap.end(), better);
+        return reply;
+    }
+
+    // An active batch may already pin the main guard. Never wait for the
+    // frontend in reverse lock order. Backend-only hits can still be served.
+    bool numericMask(const VecSimFlatFilter &filter, const size_t *labels, size_t count,
+                     uint64_t &mask) const {
+        if (!supportsNumericSlots() || count > 64) {
+            return false;
+        }
+        std::shared_lock flatLock(this->flatIndexGuard, std::try_to_lock);
+        std::shared_lock labelLock(labelGuard);
+        auto *back = static_cast<HNSWIndex_Single<DataType, DistType> *>(getHNSWIndex());
+        auto data = back->acquireSharedIndexDataGuard();
+        auto *front =
+            static_cast<BruteForceIndex_Single<DataType, DistType> *>(this->frontendIndex);
+        auto &b = back->numericColumns;
+        if (!b || !b->covers(filter, back->indexSize())) {
+            return false;
+        }
+        if (flatLock && (!front->numericColumns ||
+                         !front->numericColumns->covers(filter, front->indexSize()))) {
+            return false;
+        }
+        mask = 0;
+        if (!count) {
+            return true;
+        }
+        const auto graph = b->reader(filter);
+        std::optional<VectorNumericColumns::Reader> buffered;
+        for (size_t i = 0; i < count; ++i) {
+            auto slot = back->numericSlot(labels[i]);
+            bool hit;
+            if (slot != INVALID_ID) {
+                hit = graph.matches(slot);
+            } else {
+                if (!flatLock || !this->frontendIndex->isLabelExists(labels[i])) {
+                    return false;
+                }
+                if (!buffered) {
+                    buffered.emplace(front->numericColumns->reader(filter));
+                }
+                hit = buffered->matches(front->getIdOfLabel(labels[i]));
+            }
+            mask |= uint64_t(hit) << i;
+        }
+        return true;
+    }
+
     class TieredHNSW_BatchIterator : public TieredIndex_BatchIterator {
     private:
         const TieredHNSWIndex<DataType, DistType> *index;
         std::shared_lock<std::shared_mutex> backend_index_lock;
         VecSimQueryParams *queryParams;
 
+        std::optional<NumericBatchFilter> predicate;
+        size_t lastProbes = 0;
         VecSimBatchIterator *flat_iterator;
         VecSimBatchIterator *hnsw_iterator;
 
@@ -253,6 +451,18 @@ public:
                                  std::shared_ptr<VecSimAllocator> allocator);
 
         ~TieredHNSW_BatchIterator();
+
+        bool enableNumeric(const VecSimFlatFilter &filter, size_t maxLabel) override {
+            if (hnsw_iterator != nullptr || !index->supportsNumericSlots() ||
+                maxLabel > (SIZE_MAX >> 1)) {
+                return false;
+            }
+            predicate.emplace(NumericBatchFilter{filter, true, false, std::nullopt});
+            flat_iterator->numeric = &*predicate;
+            return true;
+        }
+
+        size_t numericProbes() const override { return lastProbes; }
 
         const void *getQueryBlob() const override { return flat_iterator->getQueryBlob(); }
 
@@ -592,6 +802,12 @@ void TieredHNSWIndex<DataType, DistType>::insertVectorToHNSW(
         // we hold the main index lock for exclusive access.
         auto state = hnsw_index->storeNewElement(label, processed_storage_blob);
         if constexpr (releaseFlatGuard) {
+            if (hnsw_index->numericColumns) {
+                auto *front =
+                    static_cast<BruteForceIndex_Single<DataType, DistType> *>(this->frontendIndex);
+                hnsw_index->numericColumns->copyFrom(
+                    *front->numericColumns, front->getIdOfLabel(label), state.newElementId);
+            }
             this->flatIndexGuard.unlock_shared();
         }
 
@@ -618,6 +834,12 @@ void TieredHNSWIndex<DataType, DistType>::insertVectorToHNSW(
         // this call will not resize the index.
         auto state = hnsw_index->storeNewElement(label, processed_storage_blob);
         if constexpr (releaseFlatGuard) {
+            if (hnsw_index->numericColumns) {
+                auto *front =
+                    static_cast<BruteForceIndex_Single<DataType, DistType> *>(this->frontendIndex);
+                hnsw_index->numericColumns->copyFrom(
+                    *front->numericColumns, front->getIdOfLabel(label), state.newElementId);
+            }
             this->flatIndexGuard.unlock_shared();
         }
 
@@ -931,7 +1153,13 @@ HNSWInsertJob *TieredHNSWIndex<DataType, DistType>::addVectorToFlat(const void *
         // increase index capacity.
     }
     // If this label already exists, this will do overwrite.
-    this->frontendIndex->addVector(blob, label);
+    if (this->frontendIndex->addVector(blob, label) && supportsNumericSlots()) {
+        auto *front =
+            static_cast<BruteForceIndex_Single<DataType, DistType> *>(this->frontendIndex);
+        if (front->numericColumns) {
+            front->numericColumns->appendMissing(new_flat_id);
+        }
+    }
 
     auto new_insert_job = new (this->allocator)
         HNSWInsertJob(this->allocator, label, new_flat_id, executeInsertJobWrapper, this);
@@ -1273,7 +1501,15 @@ VecSimQueryReply *TieredHNSWIndex<DataType, DistType>::TieredHNSW_BatchIterator:
         // First call to getNextResults. The call to the BF iterator will include calculating all
         // the distances and access the BF index. We take the lock on this call.
         this->index->flatIndexGuard.lock_shared();
+        if (predicate) {
+            auto *front = static_cast<BruteForceIndex_Single<DataType, DistType> *>(
+                this->index->frontendIndex);
+            predicate->bind(front->numericColumns.get(), front->indexSize());
+        }
         auto cur_flat_results = this->flat_iterator->getNextResults(n_res, BY_SCORE_THEN_ID);
+        if (predicate) {
+            predicate->reader.reset();
+        }
         this->index->flatIndexGuard.unlock_shared();
         if (VecSim_OK != cur_flat_results->code) {
             return cur_flat_results;
@@ -1285,6 +1521,9 @@ VecSimQueryReply *TieredHNSWIndex<DataType, DistType>::TieredHNSW_BatchIterator:
         this->backend_index_lock.lock();
         this->hnsw_iterator = this->index->backendIndex->newBatchIterator(
             this->flat_iterator->getQueryBlob(), queryParams);
+        if (predicate) {
+            this->hnsw_iterator->numeric = &*predicate;
+        }
         auto cur_hnsw_results = this->getNextBackendResults(n_res);
         hnsw_code = cur_hnsw_results->code;
         this->backend_results.swap(cur_hnsw_results->results);
@@ -1351,11 +1590,30 @@ VecSimQueryReply *TieredHNSWIndex<DataType, DistType>::TieredHNSW_BatchIterator:
     else
         batch = compute_current_batch<false>(n_res);
 
+    const size_t batch_len = VecSimQueryReply_Len(batch);
+    this->updateResultsCount(batch_len);
+    lastProbes = 0;
+    if (predicate) {
+        if (predicate->overflow) {
+            // The caller violated its locked label bound. Never expose a truncated ID.
+            batch->results.clear();
+            batch->code = VecSim_QueryReply_Stopped;
+            return batch;
+        }
+        // A failed coverage check returns the complete unfiltered batch for retry.
+        // An empty filtered batch still consumes the original number of candidates.
+        lastProbes = predicate->valid ? batch_len : 0;
+        size_t kept = 0;
+        for (const auto &candidate : batch->results) {
+            if (!predicate->valid || (candidate.id & 1)) {
+                batch->results[kept++] = {candidate.id >> 1, candidate.score};
+            }
+        }
+        batch->results.resize(kept);
+    }
     if (order == BY_ID) {
         sort_results_by_id(batch);
     }
-    size_t batch_len = VecSimQueryReply_Len(batch);
-    this->updateResultsCount(batch_len);
 
     return batch;
 }
@@ -1379,6 +1637,7 @@ void TieredHNSWIndex<DataType, DistType>::TieredHNSW_BatchIterator::reset() {
         this->backend_index_lock.unlock();
     }
     this->resetResultsCount();
+    lastProbes = 0;
     this->flat_iterator->reset();
     this->hnsw_iterator = UNINITIALIZED;
     this->flat_results.clear();

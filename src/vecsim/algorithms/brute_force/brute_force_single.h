@@ -9,6 +9,7 @@
 #pragma once
 
 #include "brute_force.h"
+#include "flat_numeric.h"
 #include "bfs_batch_iterator.h"
 #include "vecsim/utils/vec_utils.h"
 
@@ -19,6 +20,9 @@ protected:
     vecsim_stl::unordered_map<labelType, idType> labelToIdLookup;
 
 public:
+    // Standalone FLAT and the tiered HNSW frontend share these slot operations.
+    std::unique_ptr<VectorNumericColumns> numericColumns;
+
     BruteForceIndex_Single(const BFParams *params,
                            const AbstractIndexInitParams &abstractInitParams,
                            const IndexComponents<DataType, DistType> &components);
@@ -180,6 +184,9 @@ int BruteForceIndex_Single<DataType, DistType>::deleteVector(labelType label) {
     // Remove the pair of the deleted vector.
     labelToIdLookup.erase(label);
 
+    if (numericColumns) {
+        numericColumns->erase(id_to_delete, this->count - 1);
+    }
     this->removeVector(id_to_delete);
     return 1;
 }
@@ -202,6 +209,9 @@ BruteForceIndex_Single<DataType, DistType>::deleteVectorAndGetUpdatedIds(labelTy
     // Remove the pair of the deleted vector.
     labelToIdLookup.erase(label);
     labelType last_id_label = this->idToLabelMapping[this->count - 1];
+    if (numericColumns) {
+        numericColumns->erase(id_to_delete, this->count - 1);
+    }
     this->removeVector(id_to_delete); // this will decrease this->count and make the swap
     if (id_to_delete != this->count) {
         updated_ids[id_to_delete] = {this->count, last_id_label};
