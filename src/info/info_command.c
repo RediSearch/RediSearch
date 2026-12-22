@@ -443,13 +443,6 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     REPLY_KVMAP("text");
     REPLY_KVINT("memtable_bytes", text.memtable_bytes);
     REPLY_KVINT("storage_bytes", text.storage_bytes);
-    REPLY_KVINT("active_memtable_bytes", text.active_memtable_bytes);
-    REPLY_KVINT("immutable_memtable_count", text.immutable_memtable_count);
-    REPLY_KVINT("immutable_memtable_entry_count", text.immutable_memtable_entry_count);
-    REPLY_KVINT("flush_pending_column_family_count", text.flush_pending_column_family_count);
-    REPLY_KVINT("live_version_count", text.live_version_count);
-    REPLY_KVINT("compaction_cycles_total", text.compaction_cycles_total);
-    REPLY_KVINT("compaction_duration_ms_total", text.compaction_duration_ms_total);
     REPLY_MAP_END;
     REPLY_KVMAP("doc_table");
     REPLY_KVINT("memtable_bytes", resources.doc_table.memtable_bytes);
@@ -475,14 +468,6 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     REPLY_KVMAP("tag");
     REPLY_KVINT("memtable_bytes", resources.tag.memtable_bytes);
     REPLY_KVINT("storage_bytes", resources.tag.storage_bytes);
-    REPLY_KVINT("active_memtable_bytes", resources.tag.active_memtable_bytes);
-    REPLY_KVINT("immutable_memtable_count", resources.tag.immutable_memtable_count);
-    REPLY_KVINT("immutable_memtable_entry_count", resources.tag.immutable_memtable_entry_count);
-    REPLY_KVINT("flush_pending_column_family_count",
-                resources.tag.flush_pending_column_family_count);
-    REPLY_KVINT("live_version_count", resources.tag.live_version_count);
-    REPLY_KVINT("compaction_cycles_total", resources.tag.compaction_cycles_total);
-    REPLY_KVINT("compaction_duration_ms_total", resources.tag.compaction_duration_ms_total);
     REPLY_MAP_END;
     REPLY_KVMAP("numeric");
     REPLY_KVINT("memtable_bytes", resources.numeric.memtable_bytes);
@@ -498,12 +483,6 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     REPLY_KVINT("management_ram_bytes", vector_stats.ram.management_ram_bytes);
     REPLY_KVINT("memtable_bytes", resources.vector.memtable_bytes);
     REPLY_KVINT("storage_bytes", resources.vector.storage_bytes);
-    REPLY_KVINT("active_memtable_bytes", resources.vector.active_memtable_bytes);
-    REPLY_KVINT("immutable_memtable_count", resources.vector.immutable_memtable_count);
-    REPLY_KVINT("immutable_memtable_entry_count", resources.vector.immutable_memtable_entry_count);
-    REPLY_KVINT("flush_pending_column_family_count",
-                resources.vector.flush_pending_column_family_count);
-    REPLY_KVINT("live_version_count", resources.vector.live_version_count);
     REPLY_MAP_END;
     REPLY_MAP_END;
   }

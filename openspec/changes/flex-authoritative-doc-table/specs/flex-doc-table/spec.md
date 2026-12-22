@@ -6,12 +6,12 @@ New Flex indexes SHALL default to `RAM_SLIM` on a compatible backend and `DISK` 
 
 #### Scenario: Compatible Flex backend
 
-- **WHEN** a caller creates an index without `DOCTABLE` or specifies `DOCTABLE RAM_SLIM`
+- **WHEN** a caller creates an index without `DOCTABLE-MODE` or specifies `DOCTABLE-MODE RAM_SLIM`
 - **THEN** Search keeps non-key metadata in RAM and resolves keys through the disk backend
 
 #### Scenario: Explicit disk storage
 
-- **WHEN** a caller specifies `DOCTABLE DISK` on a compatible backend
+- **WHEN** a caller specifies `DOCTABLE-MODE DISK` on a compatible backend
 - **THEN** Search keeps the disk layout across save and restore
 
 #### Scenario: Backend lacks resident support
@@ -22,11 +22,11 @@ New Flex indexes SHALL default to `RAM_SLIM` on a compatible backend and `DISK` 
 #### Scenario: Replication or AOF replay
 
 - **WHEN** Search replays a create command
-- **THEN** an omitted mode preserves legacy `DISK` storage and a new defaulted index replays with explicit `DOCTABLE RAM_SLIM`
+- **THEN** an omitted mode preserves legacy `DISK` storage and a new defaulted index replays with explicit `DOCTABLE-MODE RAM_SLIM`
 
 ### Requirement: Experimental full residency
 
-New `DOCTABLE RAM_FULL` requests SHALL require both the unstable-features flag and a compatible backend. Changing the flag SHALL leave existing indexes and the default placement unchanged.
+New `DOCTABLE-MODE RAM_FULL` requests SHALL require both the unstable-features flag and a compatible backend. Changing the flag SHALL leave existing indexes and the default placement unchanged.
 
 #### Scenario: Disabled by default
 
