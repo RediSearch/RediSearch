@@ -2133,24 +2133,26 @@ TEST_F(IndexTest, testLazyKeyMapCursorOutlivesTable) {
   DocTable_KeyMapIteratorReleaseNext(&iter);
 }
 
-// Terms of frequency 0 have no positions, so an aggregate of only those has none and adds no
-// distance to the slop. One of terms of frequency 1 without positions, as in-memory tag values
-// are, still reports them.
+// Terms of frequency 0 have no positions, so an aggregate of only those, or of those beside
+// `Virtual` results, has none and adds no distance to the slop. One holding a term of frequency 1
+// without positions, as in-memory tag values are, still reports them.
 TEST_F(IndexTest, aggregateOfZeroFrequencyTermsHasNoOffsets) {
-  for (uint32_t freq : {0u, 1u}) {
-    RSIndexResult *values[] = {NewTokenRecord(NULL, 1), NewTokenRecord(NULL, 1)};
-    for (RSIndexResult *value : values) {
-      value->freq = freq;
-    }
-    for (RSIndexResult *agg : {NewUnionResult(2, 1), NewIntersectResult(2, 1)}) {
-      for (RSIndexResult *value : values) {
-        AggregateResult_AddChild(agg, value);
+  for (bool besideVirtual : {false, true}) {
+    for (uint32_t freq : {0u, 1u}) {
+      RSIndexResult *term = NewTokenRecord(NULL, 1);
+      term->freq = freq;
+      RSIndexResult *other = besideVirtual ? NewVirtualResult(1, RS_FIELDMASK_ALL)
+                                           : NewTokenRecord(NULL, 1);
+      other->freq = besideVirtual ? 0 : freq;
+      for (RSIndexResult *agg : {NewUnionResult(2, 1), NewIntersectResult(2, 1)}) {
+        AggregateResult_AddChild(agg, other);
+        AggregateResult_AddChild(agg, term);
+        EXPECT_EQ(RSIndexResult_HasOffsets(agg), freq != 0)
+            << "freq " << freq << ", beside a virtual result " << besideVirtual;
+        IndexResult_Free(agg);
       }
-      EXPECT_EQ(RSIndexResult_HasOffsets(agg), freq != 0) << "freq " << freq;
-      IndexResult_Free(agg);
-    }
-    for (RSIndexResult *value : values) {
-      IndexResult_Free(value);
+      IndexResult_Free(term);
+      IndexResult_Free(other);
     }
   }
 }

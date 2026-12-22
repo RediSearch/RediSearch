@@ -31,11 +31,12 @@ int RSIndexResult_HasOffsets(const RSIndexResult *res) {
       // A term's frequency counts its occurrences and its offsets are their positions, so a term
       // of frequency 0 (a disk tag hit that also yields its value) has no positions, as a
       // `Virtual` result has none. An aggregate's frequency is the sum of its children's, so at 0
-      // none of its terms has positions either. The converse does not hold: a term of non-zero
+      // none of its terms has positions either, whatever other results sit beside them (a plain
+      // tag hit in the same union, say). The converse does not hold: a term of non-zero
       // frequency can still lack positions (an in-memory tag value, a NOOFFSETS index), and such
       // an aggregate still reports them. Telling those apart would walk every child for each
       // scored document; reading the aggregate's frequency costs nothing.
-      if (mask == RSResultData_Term && res->freq == 0) {
+      if ((mask & RSResultData_Term) && res->freq == 0) {
         return 0;
       }
       // the intersection and union aggregates can have offsets if they are not purely made of
