@@ -1016,8 +1016,14 @@ typedef struct {
 } RPDocumentKeyResolver;
 
 static RSDocumentMetadata *missingDocumentKey(SearchResult *result) {
-  RSDocumentMetadata *dmd = (RSDocumentMetadata *)SearchResult_GetDocumentMetadata(result);
-  return dmd && !dmd->keyPtr ? dmd : NULL;
+  const RSDocumentMetadata *dmd = SearchResult_GetDocumentMetadata(result);
+  if (!dmd || dmd->keyPtr) {
+    return NULL;
+  }
+  // Only an unshared, query-owned row can receive a deferred key.
+  RS_LOG_ASSERT(__atomic_load_n(&dmd->ref_count, __ATOMIC_ACQUIRE) == 1,
+                "cannot install a key on shared metadata");
+  return (RSDocumentMetadata *)dmd;
 }
 
 static int resolveDocumentKeyNext(ResultProcessor *base, SearchResult *result) {
@@ -1059,8 +1065,12 @@ static int resolveDocumentKeyNext(ResultProcessor *base, SearchResult *result) {
     } while (self->upstreamStatus == RS_RESULT_OK);
     base->parent->resultLimit = savedLimit;
 
-    if (self->upstreamStatus == RS_RESULT_ERROR) {
-      return RS_RESULT_ERROR;
+    if (self->upstreamStatus == RS_RESULT_ERROR ||
+        (self->upstreamStatus == RS_RESULT_STOPPED && RP_StopPolicy(base) != TimeoutPolicy_Return)) {
+      return self->upstreamStatus;
+    }
+    if (self->upstreamStatus == RS_RESULT_STOPPED) {
+      RP_HoldStop(base);
     }
     if (!SearchDisk_ResolveDocumentKeys(self->sctx, missing, numMissing)) {
       QueryError_SetError(base->parent->err, QUERY_ERROR_CODE_GENERIC,
