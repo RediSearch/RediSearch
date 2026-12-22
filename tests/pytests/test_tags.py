@@ -394,6 +394,18 @@ def testTagMultiWordTermCaseAndEscapes(env):
 
     env.assertEqual(sorted(terms(res)), ['Foo Bar', 'x- y'])
 
+def testTagExplainBeforeFirstIndexedValue(env):
+    """Explain normalizes tag values the same way whether or not the field has indexed anything yet."""
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TAG').ok()
+    query = r"@t:{Hello\!|Two\-Part Value|Pre\-Fix*|w'Wild\-Card*'}"
+
+    before = env.cmd('FT.EXPLAIN', 'idx', query, 'DIALECT', 2)
+    conn.execute_command('HSET', 'doc', 't', 'unrelated')
+    after = env.cmd('FT.EXPLAIN', 'idx', query, 'DIALECT', 2)
+    env.assertEqual(before, after)
+    env.assertEqual(before, 'TAG:@t {\n  hello!\n  two-part value\n  PREFIX{pre-fix*}\n  WILDCARD{wild-card*}\n}\n')
+
 @skip(cluster=True)
 def testTagGCClearEmpty(env):
 
