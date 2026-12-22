@@ -558,10 +558,15 @@ impl<S: SpecLockAccess, G: GcStatsSink> Driver<'_, '_, S, G> {
                         }
                         if stopped {
                             // Whether another hold has work: the terminal is not done, or another
-                            // follows it.
-                            return current.is_some()
-                                || next_nested_terminal(guard, field_index, after.as_deref())
-                                    .is_some();
+                            // follows it. The follower is kept as `current`, so the next hold
+                            // does not seek it again; that hold finds its terminal by path
+                            // under its own lock, so one dropped or replaced since is handled
+                            // as for a terminal the walk is part-way through.
+                            if current.is_none() {
+                                current =
+                                    next_nested_terminal(guard, field_index, after.as_deref());
+                            }
+                            return current.is_some();
                         }
                     }
                 };

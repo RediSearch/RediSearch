@@ -106,7 +106,10 @@ impl CompoundFieldIndex {
         let terminal = self.routing.terminal_at_mut(path)?;
         let (result, records_removed) = collect(terminal);
         self.forget_records(records_removed);
-        self.collected.insert(path.to_vec());
+        // A terminal applied in several pieces is listed once: skip the path clone after the first.
+        if !self.collected.contains(path) {
+            self.collected.insert(path.to_vec());
+        }
         Some(result)
     }
 
@@ -132,10 +135,11 @@ impl CompoundFieldIndex {
     ) -> PrunedTerminals {
         let mut pruned = PrunedTerminals::default();
         for _ in 0..max {
-            let Some(path) = self.collected.first().cloned() else {
+            // Borrowed, not cloned: `collected` and `routing` are separate fields.
+            let Some(path) = self.collected.first() else {
                 break;
             };
-            let removed = self.routing.remove_terminal_if(&path, |terminal| {
+            let removed = self.routing.remove_terminal_if(path, |terminal| {
                 finish(terminal);
                 if !terminal.is_empty() {
                     return false;
@@ -146,7 +150,7 @@ impl CompoundFieldIndex {
             });
             pruned.terminals += usize::from(removed);
             // Only now, so a `finish` that panics leaves the terminal listed for the next call.
-            self.collected.remove(&path);
+            self.collected.pop_first();
         }
         pruned
     }
