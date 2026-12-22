@@ -84,18 +84,24 @@ bool ReducerOpts_ResolveKey(const ReducerOptions *options, const char *keyName,
   return true;
 }
 
-const RLookupKey *Aggregate_GetAllValuesKey(RLookup *lookup, const char *name,
-                                            const RLookupKey ***loadKeys, uint32_t reqflags) {
+bool Aggregate_UsesEveryValue(uint32_t reqflags) {
   // FT.HYBRID groups the values its subqueries loaded, so it keeps first values. Its
   // GROUPBY marks it an aggregate too.
-  if (!loadKeys || !(reqflags & QEXEC_F_IS_AGGREGATE) || (reqflags & QEXEC_F_IS_HYBRID_TAIL)) {
+  return (reqflags & QEXEC_F_IS_AGGREGATE) && !(reqflags & QEXEC_F_IS_HYBRID_TAIL);
+}
+
+const RLookupKey *Aggregate_GetAllValuesKey(RLookup *lookup, const char *name,
+                                            const RLookupKey ***loadKeys, uint32_t reqflags) {
+  if (!Aggregate_UsesEveryValue(reqflags)) {
     return NULL;
   }
   bool isNew = false;
   const RLookupKey *key = RLookup_GetKey_AllValues(lookup, name, strlen(name), &isNew);
-  if (isNew) {
+  if (isNew && loadKeys) {
     *loadKeys = array_ensure_append_1(*loadKeys, key);
   }
+  RS_LOG_ASSERT(!isNew || loadKeys || (RLookupKey_GetFlags(key) & RLOOKUP_F_UNRESOLVED),
+                "an all-values key with nothing to load it must be a coordinator's");
   return key;
 }
 

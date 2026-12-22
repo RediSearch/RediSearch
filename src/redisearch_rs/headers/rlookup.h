@@ -115,6 +115,13 @@ enum RLookup_Opt
    * later calls to GetKey in read mode to create a key (from the schema) even if it is not sortable
    */
   RLOOKUP_OPT_ALLLOADED = 0x02,
+  /**
+   * Lets [`RLookup::get_key_all_values`] hand out all-values keys that the
+   * shards load. Set on an FT.AGGREGATE coordinator's lookup, which has no
+   * documents, when the coordinator runs the GROUPBY rather than merging the
+   * shards' groups.
+   */
+  RLOOKUP_OPT_ALLVALUESFROMSHARDS = 0x04,
 };
 #ifndef __cplusplus
 typedef uint32_t RLookup_Opt;
