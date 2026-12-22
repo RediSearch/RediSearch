@@ -2637,8 +2637,8 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
   RM_TRY(
     RedisModule_RegisterNumericConfig(
       ctx, "search-_query-oom-headroom-pct", DEFAULT_QUERY_OOM_HEADROOM_PCT,
-      REDISMODULE_CONFIG_DEFAULT | REDISMODULE_CONFIG_UNPREFIXED, 0,
-      MAX_QUERY_OOM_HEADROOM_PCT, get_uint_numeric_config, set_query_oom_headroom_pct, NULL,
+      REDISMODULE_CONFIG_DEFAULT | REDISMODULE_CONFIG_HIDDEN | REDISMODULE_CONFIG_UNPREFIXED,
+      0, MAX_QUERY_OOM_HEADROOM_PCT, get_uint_numeric_config, set_query_oom_headroom_pct, NULL,
       (void *)&(RSGlobalConfig.queryOomHeadroomPct)
     )
   )
