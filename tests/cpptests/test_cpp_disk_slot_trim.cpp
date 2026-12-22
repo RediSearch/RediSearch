@@ -22,6 +22,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <chrono>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 extern "C" {
@@ -1306,70 +1307,33 @@ TEST_F(DiskSlotTrimTest, RejectedRequeueRetainsAppliedProgressUntilCronRetry) {
   EXPECT_EQ(state.applyCalls, 2u);
   EXPECT_EQ(pendingDeletes(), 6u);
 }
-
 #endif
 
-TEST_F(DiskSlotTrimTest, RejectedResidentMetadataDeindexesPreviousRow) {
-  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
-  spec->diskSpec = nullptr;
-  auto *vectors = openVectorIndex(RSDummyContext, &spec->fields[0], true);
-  ASSERT_NE(vectors, nullptr);
-  spec->diskSpec = reinterpret_cast<RedisSearchDiskIndexSpec *>(spec);
-  const float previous[] = {3, 4};
-  VecSimIndex_AddVector(vectors, previous, 42);
-  ASSERT_EQ(VecSimIndex_IndexSize(vectors), 1u);
-  const float vector[] = {1, 2};
+TEST_F(DiskSlotTrimTest, MetadataStagingFailureIsFatalForEveryPlacement) {
   Document doc{};
-  const char *keyName = "trimmed:resident";
-  Document_Init(&doc, RedisModule_CreateString(nullptr, keyName, strlen(keyName)), 1,
-                RS_LANG_ENGLISH, DocumentType_Hash);
-  doc.flags = DOCUMENT_F_OWNSTRINGS;
-  Document_AddFieldC(&doc, "v", reinterpret_cast<const char *>(vector), sizeof(vector),
-                     INDEXFLD_T_VECTOR);
-  doc.fields[0].schemaIndex = spec->fields[0].index;
-  auto *key = RedisModule_OpenKey(RSDummyContext, doc.docKey, REDISMODULE_WRITE);
-  auto *value =
-      RedisModule_CreateString(nullptr, reinterpret_cast<const char *>(vector), sizeof(vector));
-  RedisModule_HashSet(key, REDISMODULE_HASH_CFIELDS, "v", value, nullptr);
-  RedisModule_FreeString(nullptr, value);
-  RedisModule_CloseKey(key);
-  ASSERT_EQ(DocIdMeta_Set(RSDummyContext, doc.docKey, spec->specId, 42, 7), REDISMODULE_OK);
-  auto *ctx = NewAddDocumentCtx(spec, &doc);
-  ASSERT_NE(ctx, nullptr);
-  ctx->stateFlags |= ACTX_F_NOFREEDOC;
+  doc.docKey = RedisModule_CreateString(nullptr, "staging", 7);
+  ForwardIndex fw{};
+  RSAddDocumentCtx ctx{};
+  ctx.doc = &doc;
+  ctx.fwIdx = &fw;
   RedisSearchCtx search{};
   search.redisCtx = RSDummyContext;
   search.spec = spec;
   api.docTable.putDocument = [](RedisSearchDiskIndexSpec *, SearchDiskWriteBatchHandle *,
                                 const char *, size_t, float, uint32_t, uint32_t, uint32_t,
-                                uint32_t *, t_expirationTimePoint, t_docId *oldId, uint32_t) {
-    EXPECT_EQ(*oldId, 42u);
+                                uint32_t *, t_expirationTimePoint, t_docId *, uint32_t) {
     return t_docId{0};
   };
-  api.index.commitWriteBatch = [](SearchDiskWriteBatchHandle *) {
-    ADD_FAILURE() << "A rejected document must not commit";
-    return false;
-  };
-  api.index.deleteDocumentById = [](RedisSearchDiskIndexSpec *, t_docId id, const char *, size_t) {
-    EXPECT_EQ(id, 42u);
-    return true;
-  };
-  const auto aborted = state.batchesAborted;
-  const auto errors = IndexError_ErrorCount(&spec->stats.indexError);
-  const auto docs = spec->stats.scoring.numDocuments;
-  const auto docLen = spec->stats.scoring.totalDocsLen;
-  AddDocumentCtx_Preprocess(ctx, &search, DOCUMENT_ADD_REPLACE);
-  IndexSpec_LockWrite(spec);
-  AddDocumentCtx_Submit(ctx);
-  IndexSpec_Unlock(spec);
-  EXPECT_EQ(state.batchesAborted, aborted + 1);
-  EXPECT_EQ(IndexError_ErrorCount(&spec->stats.indexError), errors + 1);
-  EXPECT_EQ(spec->stats.scoring.numDocuments, docs - 1);
-  EXPECT_EQ(spec->stats.scoring.totalDocsLen, docLen - 7);
-  uint64_t mapped = 0;
-  EXPECT_NE(DocIdMeta_Get(RSDummyContext, doc.docKey, spec->specId, &mapped), REDISMODULE_OK);
-  EXPECT_EQ(VecSimIndex_IndexSize(vectors), 0u);
-  Document_Free(&doc);
+  const auto flags = spec->flags;
+  for (const auto mode : {0u, unsigned(Index_DiskDocTableRamSlim)}) {
+    spec->flags = static_cast<IndexFlags>(flags | mode);
+    // The Redis mock throws on the production assertion.
+    EXPECT_THROW(DiskIndexer_StageDocument(&ctx, &search), std::runtime_error);
+    ASSERT_NE(ctx.disk.batch, nullptr);
+    SearchDisk_FreeWriteBatch(ctx.disk.batch);
+    ctx.disk.batch = nullptr;
+  }
+  RedisModule_FreeString(nullptr, doc.docKey);
 }
 
 TEST_F(DiskSlotTrimTest, StorageFailureWaitsForCronBeforeRetrying) {
