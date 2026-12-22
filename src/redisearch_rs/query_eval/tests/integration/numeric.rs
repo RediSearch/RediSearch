@@ -22,9 +22,11 @@ use inverted_index::NumericFilter;
 use query::mock::MockQueryNode;
 use query_eval::{Config, EvalResult, QueryEvalContext, QueryNodeMut, eval_node};
 use query_types::{QueryNodeFlags, QueryNodeType};
-use rqe_iterators::{IteratorType, IteratorsConfig, RQEIterator};
+use rqe_iterators::{IteratorType, IteratorsConfig, RQEIterator, ResumeOutcome};
 use rqe_iterators_test_utils::ContractChecker;
-use rqe_iterators_test_utils::{GlobalGuard, TestContext};
+use rqe_iterators_test_utils::{
+    GlobalGuard, ResumeOutcomeExt, TestContext, revalidate_via_resume, revalidate_via_resume_across,
+};
 
 /// Owns everything a `QN_NUMERIC` evaluation borrows — the FFI `TestContext`, the
 /// [`QueryEvalContext`], the config, the filter, and the node — so
@@ -255,4 +257,29 @@ fn eval_zero_weight_union_with_loading_child_aggregates_every_child() {
     }
     // Doc 2 is in both ranges.
     assert_eq!(children_per_doc, [(1, 1), (2, 2), (3, 1)]);
+}
+
+#[test]
+fn a_tree_replaced_behind_the_fields_pointer_aborts_its_iterators() {
+    let mut fixture = NumericFixture::new(1.0, 3.0);
+    let tree_ptr = fixture._context.numeric_range_tree();
+    // The iterator borrows the whole fixture; the spec guard is taken through this pointer.
+    let context: *const TestContext = &raw const fixture._context;
+    let mut it = fixture.eval().expect("the range matches");
+    assert_eq!(it.read().unwrap().map(|r| r.doc_id), Some(1));
+    // SAFETY: the context lives as long as the fixture, and is only read through here.
+    let guard = unsafe { &*context }.spec_read();
+    let it = revalidate_via_resume(it, &guard).unwrap().expect_ok();
+
+    // The same documents in a tree of its own: same shape and revision, another identity.
+    let mut replacement = numeric_range_tree::NumericRangeTree::new(true);
+    for doc_id in 1u64..=3 {
+        replacement.add(doc_id, doc_id as f64, false, false, 0);
+    }
+    let outcome = revalidate_via_resume_across(it, &guard, || {
+        // SAFETY: the iterator is suspended and holds raw pointers only; the field owns the
+        // tree, which this overwrites in place.
+        unsafe { *tree_ptr.as_ptr() = replacement };
+    });
+    assert!(matches!(outcome, Ok(ResumeOutcome::Aborted)));
 }

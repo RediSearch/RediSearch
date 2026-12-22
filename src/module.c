@@ -1628,9 +1628,9 @@ int DisabledCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int ar
   return RedisModule_ReplyWithError(ctx, "Module Disabled in Open Source Redis");
 }
 
-// Enterprise coordinator builds retain their existing runtime guard.
+// Proxy coordinator builds retain their existing runtime guard.
 static RedisModuleCmdFunc SafeCmd(RedisModuleCmdFunc f) {
-#ifdef RS_CLUSTER_ENTERPRISE
+#ifdef RS_PROXY_COORDINATOR
   if (RS_IsEnterpriseServer() && !RS_UsesProxyCoordination()) {
     return DisabledCommandHandler;
   }
@@ -3286,6 +3286,17 @@ static int prepareCommand(MRCommand *cmd, const searchRequestCtx *req, RedisModu
     char buf[32];
     int bufLen = snprintf(buf, sizeof(buf), "%lld", req->requestedResultsCount);
     MRCommand_ReplaceArg(cmd, limitIndex + 2, buf, bufLen);
+  } else if (!limitIndex && req->requestedResultsCount > req->limit) {
+    // No LIMIT: shards would stop at the default page size, below K (see setKNNSpecialCase).
+    // Capped at MAXSEARCHRESULTS, above which the shards reject the LIMIT.
+    long long num = MIN(req->requestedResultsCount, (long long)RSGlobalConfig.maxSearchResults);
+    if (num > req->limit) {
+      MRCommand_AppendLiteral(cmd, "LIMIT");
+      MRCommand_AppendLiteral(cmd, "0");
+      char buf[32];
+      int bufLen = snprintf(buf, sizeof(buf), "%lld", num);
+      MRCommand_Append(cmd, buf, bufLen);
+    }
   }
 
   /* Replace our own FT command with _FT. command */
@@ -3805,13 +3816,12 @@ RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     RSDummyContext = RedisModule_GetDetachedThreadSafeContext(ctx);
   }
 
+  GetRedisVersion(ctx);
+
   // Chain the config into RediSearch's global config and set the default values
   clusterConfig = DEFAULT_CLUSTER_CONFIG;
   RSConfigOptions_AddConfigs(&RSGlobalConfigOptions, GetClusterConfigOptions());
   ClusterConfig_RegisterTriggers();
-
-  // Register the module configuration parameters
-  GetRedisVersion(ctx);
 
   // Disk-based indexes cannot be enabled after server startup
   if (SearchDisk_IsEnabled() &&

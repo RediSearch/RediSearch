@@ -36,6 +36,7 @@ extern bool isFlex;
 #include "query_test_utils.h"
 
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -178,6 +179,10 @@ class DiskSchemaOpenTest : public ::testing::Test {
     };
     api.basic.close = [](RedisModuleCtx *, RedisSearchDisk *) {};
     api.index.markToBeDeleted = [](RedisSearchDiskIndexSpec *) {};
+    // New disk indexes keep score bounds, so queries ask for the maximum document score.
+    api.index.maxDocScore = [](RedisSearchDiskIndexSpec *) {
+      return std::numeric_limits<double>::infinity();
+    };
 
     api.vector.createVectorIndex = [](RedisModuleCtx *, RedisSearchDiskIndexSpec *index,
                                       const VecSimParamsDisk *params) -> void * {
@@ -380,7 +385,7 @@ TEST_P(DiskTurboQuantReplayTest, CreateIsRefusedWhenTheEngineLacksTheQuantizatio
   }
 }
 
-// `SCORE_SKIPPING YES` sets the index's score-skipping flag; `NO` or omitting it leaves it off.
+// `SCORE_SKIPPING YES` or omitting it sets the index's score-skipping flag; `NO` leaves it off.
 TEST_F(DiskSchemaOpenTest, CreateRecordsTheScoreSkippingOptionAsAFlag) {
   QueryError err = QueryError_Default();
   IndexSpec *on = create("skipping_on", {"title", "TEXT"}, &err, {"SCORE_SKIPPING", "YES"});
@@ -394,7 +399,7 @@ TEST_F(DiskSchemaOpenTest, CreateRecordsTheScoreSkippingOptionAsAFlag) {
 
   IndexSpec *omitted = create("skipping_omitted", {"title", "TEXT"}, &err);
   ASSERT_NE(omitted, nullptr) << QueryError_GetUserError(&err);
-  EXPECT_FALSE(omitted->flags & Index_DiskScoreSkipping);
+  EXPECT_TRUE(omitted->flags & Index_DiskScoreSkipping);
 }
 
 TEST_F(DiskSchemaOpenTest, MemoryIndexDoesNotOpenDiskFieldStorage) {
@@ -504,7 +509,7 @@ TEST_F(DiskSchemaOpenTest, CreateIsRefusedAboveTheWriteBufferBudget) {
   EXPECT_EQ(openCalls.size(), 2u);
 }
 
-TEST_F(DiskSchemaOpenTest, CacheLimitPercentageReachesDiskBackend) {
+TEST_F(DiskSchemaOpenTest, BufferCachePercentageReachesDiskBackend) {
   Restore<decltype(RSGlobalConfig.diskMaxMemoryPercentage)> percentage{
       RSGlobalConfig.diskMaxMemoryPercentage};
   static size_t appliedPercentage;
@@ -518,7 +523,7 @@ TEST_F(DiskSchemaOpenTest, CacheLimitPercentageReachesDiskBackend) {
 
   const char *reason = nullptr;
   RSGlobalConfig.diskMaxMemoryPercentage = 45;
-  EXPECT_TRUE(SearchDisk_UpdateCacheLimitPercentage(&reason));
+  EXPECT_TRUE(SearchDisk_UpdateBufferCachePercentage(&reason));
   EXPECT_EQ(appliedPercentage, 45u);
 
   RSGlobalConfig.diskMaxMemoryPercentage = 55;
@@ -526,12 +531,12 @@ TEST_F(DiskSchemaOpenTest, CacheLimitPercentageReachesDiskBackend) {
   EXPECT_EQ(appliedPercentage, 55u);
 
   applyResult = false;
-  EXPECT_FALSE(SearchDisk_UpdateCacheLimitPercentage(&reason));
+  EXPECT_FALSE(SearchDisk_UpdateBufferCachePercentage(&reason));
   ASSERT_NE(reason, nullptr);
   EXPECT_NE(std::string(reason).find("see the log"), std::string::npos) << reason;
 }
 
-TEST_F(DiskSchemaOpenTest, CacheLimitPercentageBelowTheRegisteredIndexesIsRefused) {
+TEST_F(DiskSchemaOpenTest, BufferCachePercentageBelowTheRegisteredIndexesIsRefused) {
   Restore<decltype(RSGlobalConfig.diskMaxMemoryPercentage)> percentage{
       RSGlobalConfig.diskMaxMemoryPercentage};
   static size_t backendCalls;
@@ -552,13 +557,13 @@ TEST_F(DiskSchemaOpenTest, CacheLimitPercentageBelowTheRegisteredIndexesIsRefuse
   // The maximum memory is the budget of one index.
   RSGlobalConfig.diskMaxMemoryPercentage = 25;
   const char *reason = nullptr;
-  EXPECT_FALSE(SearchDisk_UpdateCacheLimitPercentage(&reason));
+  EXPECT_FALSE(SearchDisk_UpdateBufferCachePercentage(&reason));
   ASSERT_NE(reason, nullptr);
   EXPECT_NE(std::string(reason).find("existing disk indexes"), std::string::npos) << reason;
   EXPECT_EQ(backendCalls, 0u);
 
   RSGlobalConfig.diskMaxMemoryPercentage = 50;
-  EXPECT_TRUE(SearchDisk_UpdateCacheLimitPercentage(&reason));
+  EXPECT_TRUE(SearchDisk_UpdateBufferCachePercentage(&reason));
   EXPECT_EQ(backendCalls, 1u);
 }
 
