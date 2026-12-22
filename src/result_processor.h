@@ -75,6 +75,7 @@ typedef enum {
   RP_SAFE_DEPLETER,
   RP_DEPLETER,
   RP_DISK_ASYNC_LOADER,
+  RP_KEY_COPIER,
   RP_MAX, // Marks the last non-debug RP type
   // Debug only result processors
   RP_TIMEOUT,
@@ -323,6 +324,16 @@ ResultProcessor *RPMaxScoreNormalizer_New(const RLookupKey *rlk);
  * The normalization function is provided by pipeline construction logic.
  *******************************************************************************************************************/
 ResultProcessor *RPVectorNormalizer_New(VectorNormFunction normFunc, const RLookupKey *scoreKey);
+
+/*******************************************************************************************************************
+ *  Key Copier Result Processor
+ *
+ * Writes each row's value of `srcKeys[i]` under `dstKeys[i]`, so a LOAD/RETURN alias of a field the
+ * query computes (a score, a vector distance) carries that field's value. A row without a source
+ * value gets no value for its alias. Takes ownership of both arrays, which must be the same length.
+ *******************************************************************************************************************/
+ResultProcessor *RPKeyCopier_New(arrayof(const RLookupKey *) srcKeys,
+                                 arrayof(const RLookupKey *) dstKeys);
 
 /*******************************************************************************
 * Safe Depleter Result Processor

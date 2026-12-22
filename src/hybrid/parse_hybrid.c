@@ -714,6 +714,24 @@ static PLN_LoadStep *createImplicitLoadStep(void) {
     return implicitLoadStep;
 }
 
+static void collectScoreAliases(const PLN_LoadStep *loadStep, arrayof(const char *) *scoreAliases) {
+    // Malformed entries are reported when the subqueries process their copy of this step.
+    QueryError ignored = QueryError_Default();
+    ArgsCursor ac = loadStep->args;
+    while (!AC_IsAtEnd(&ac)) {
+        const char *path, *name;
+        size_t nameLen;
+        if (PLNLoadStep_NextField(&ac, loadStep->strictPrefix, &path, &name, &nameLen, &ignored) !=
+            REDISMODULE_OK) {
+            break;
+        }
+        if (name != path && !strcmp(path, UNDERSCORE_SCORE)) {
+            array_ensure_append_1(*scoreAliases, name);
+        }
+    }
+    QueryError_ClearError(&ignored);
+}
+
 /**
  * Handle load step distribution for hybrid search pipelines.
  *
@@ -723,14 +741,17 @@ static PLN_LoadStep *createImplicitLoadStep(void) {
  * @param tailPlan The tail aggregation plan that may contain load steps
  * @param searchPlan The search subquery aggregation plan
  * @param vectorPlan The vector subquery aggregation plan
+ * @param scoreAliases Receives the aliases the load steps give `@__score`
  */
-static void handleLoadStepForHybridPipelines(AGGPlan *tailPlan, AGGPlan *searchPlan, AGGPlan *vectorPlan) {
+static void handleLoadStepForHybridPipelines(AGGPlan *tailPlan, AGGPlan *searchPlan, AGGPlan *vectorPlan,
+                                             arrayof(const char *) *scoreAliases) {
     PLN_LoadStep *loadStep;
     bool foundAnyLoadStep = false;
 
     // Move all load steps found in the tail plan to the search and vector pipelines
     while ((loadStep = (PLN_LoadStep *)AGPLN_FindStep(tailPlan, NULL, NULL, PLN_T_LOAD)) != NULL) {
         foundAnyLoadStep = true;
+        collectScoreAliases(loadStep, scoreAliases);
         // Pop the load step from the tail plan
         AGPLN_PopStep(&loadStep->base);
         // Clone it to both search and vector pipelines
@@ -986,7 +1007,8 @@ int parseHybridCommand(RedisModuleCtx *ctx, ArgsCursor *ac,
   }
 
   // Handle load step distribution for hybrid pipelines
-  handleLoadStepForHybridPipelines(parsedCmdCtx->tailPlan, &searchRequest->pipeline.ap, &vectorRequest->pipeline.ap);
+  handleLoadStepForHybridPipelines(parsedCmdCtx->tailPlan, &searchRequest->pipeline.ap,
+                                   &vectorRequest->pipeline.ap, &hybridParams->scoreAliases);
 
   if (!(*mergeReqflags & QEXEC_F_NO_SORT)) {
     // No NOSORT - add implicit sort-by-score

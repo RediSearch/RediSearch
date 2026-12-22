@@ -462,46 +462,62 @@ bool hasQuerySortby(const AGGPlan *pln) {
   return arng && array_len(arng->sortKeys);
 }
 
+// A LOAD/RETURN alias of a field the query computes (a score, a vector distance, an APPLY
+// result) takes that field's value: there is no document field of that name to load.
+typedef struct {
+  arrayof(const RLookupKey *) src;
+  arrayof(const RLookupKey *) dst;
+} ComputedFieldAliases;
+
+static bool openComputedFieldAlias(RLookup *lookup, const char *path, const char *name,
+                                   size_t nameLen, uint32_t flags, ComputedFieldAliases *aliases) {
+  if (!strcmp(path, name)) {
+    return false;
+  }
+  const RLookupKey *src = NULL;
+  RLOOKUP_FOREACH(kk, lookup, {
+    if ((RLookupKey_GetFlags(kk) & RLOOKUP_F_QUERYSRC) && !strcmp(RLookupKey_GetName(kk), path)) {
+      src = kk;
+      break;
+    }
+  });
+  if (!src) {
+    return false;
+  }
+  // NULL when `name` is already in the lookup: like a repeated LOAD, the earlier key wins.
+  const RLookupKey *dst = RLookup_GetKey_WriteEx(lookup, name, nameLen, flags);
+  if (dst) {
+    array_ensure_append_1(aliases->src, src);
+    array_ensure_append_1(aliases->dst, dst);
+  }
+  return true;
+}
+
+static ResultProcessor *computedFieldAliasesRP(ComputedFieldAliases *aliases) {
+  if (!aliases->src) {
+    return NULL;
+  }
+  return RPKeyCopier_New(aliases->src, aliases->dst);
+}
+
 static int processLoadStepArgs(PLN_LoadStep *loadStep, RLookup *lookup, uint32_t loadFlags,
-                               QueryError *status) {
+                               ComputedFieldAliases *aliases, QueryError *status) {
   if (!loadStep || !lookup) {
     return REDISMODULE_ERR;
   }
 
-  // Use the original ArgsCursor directly
   ArgsCursor *ac = &loadStep->args;
-
-    // Process all arguments in the ArgsCursor
   while (!AC_IsAtEnd(ac)) {
+    const char *path, *name;
     size_t name_len;
-    const char *name, *path = AC_GetStringNC(ac, &name_len);
-
-    // Handle path prefix (@)
-    path = ExtractKeyName(path, &name_len, status, loadStep->strictPrefix, "LOAD");
-    if (!path) {
+    if (PLNLoadStep_NextField(ac, loadStep->strictPrefix, &path, &name, &name_len, status) !=
+        REDISMODULE_OK) {
       return REDISMODULE_ERR;
     }
-
-    // Check for AS alias
-    if (AC_AdvanceIfMatch(ac, SPEC_AS_STR)) {
-      int rv = AC_GetString(ac, &name, &name_len, 0);
-      if (rv != AC_OK) {
-        if (status) {
-          QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "LOAD path AS name - must be accompanied with NAME");
-        }
-        return REDISMODULE_ERR;
-      } else if (!strcasecmp(name, SPEC_AS_STR)) {
-        if (status) {
-          QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Alias for LOAD cannot be `AS`");
-        }
-        return REDISMODULE_ERR;
-      }
-    } else {
-      // Set the name to the path. name_len is already the length of the path.
-      name = path;
+    if (openComputedFieldAlias(lookup, path, name, name_len, loadFlags, aliases)) {
+      continue;
     }
 
-    // Create the RLookupKey
     RLookupKey *kk = RLookup_GetKey_LoadEx(lookup, name, name_len, path, loadFlags);
     // We only get a NULL return if the key already exists, which means
     // that we don't need to retrieve it again.
@@ -513,17 +529,24 @@ static int processLoadStepArgs(PLN_LoadStep *loadStep, RLookup *lookup, uint32_t
   return REDISMODULE_OK;
 }
 
-ResultProcessor *processLoadStep(PLN_LoadStep *loadStep, RLookup *lookup,
-                                RedisSearchCtx *sctx, uint32_t reqflags, uint32_t loadFlags,
-                                bool forceLoad, uint32_t *outStateFlags, QueryError *status) {
+// Returns the loader RP, or NULL when there is nothing to load. `*copier` receives the RP that
+// fills aliases of computed fields, or NULL; the caller pushes it after the loader.
+static ResultProcessor *processLoadStep(PLN_LoadStep *loadStep, RLookup *lookup,
+                                        RedisSearchCtx *sctx, uint32_t reqflags, uint32_t loadFlags,
+                                        bool forceLoad, uint32_t *outStateFlags,
+                                        ResultProcessor **copier, QueryError *status) {
+  *copier = NULL;
   if (!loadStep || !lookup || !sctx) {
     return NULL;
   }
 
-  // Process the LOAD step arguments to populate keys array
-  if (processLoadStepArgs(loadStep, lookup, loadFlags, status) != REDISMODULE_OK) {
+  ComputedFieldAliases aliases = {0};
+  if (processLoadStepArgs(loadStep, lookup, loadFlags, &aliases, status) != REDISMODULE_OK) {
+    array_free(aliases.src);
+    array_free(aliases.dst);
     return NULL;
   }
+  *copier = computedFieldAliasesRP(&aliases);
 
   if (loadStep->nkeys || loadStep->base.flags & PLN_F_LOAD_ALL) {
     ResultProcessor *rp = getLoaderRP(sctx, reqflags, lookup, loadStep->keys, loadStep->nkeys,
@@ -650,11 +673,16 @@ int buildOutputPipeline(Pipeline *pipeline, const AggregationPipelineParams* par
   RLookup *lookup = AGPLN_GetLookup(pln, NULL, AGPLN_GETLOOKUP_LAST);
   // Add a LOAD step...
   const RLookupKey **loadkeys = NULL;
+  ComputedFieldAliases aliases = {0};
   if (params->outFields->explicitReturn) {
     // Go through all the fields and ensure that each one exists in the lookup stage
     loadFlags |= RLOOKUP_F_EXPLICITRETURN;
     for (size_t ii = 0; ii < params->outFields->numFields; ++ii) {
       const ReturnedField *rf = params->outFields->fields + ii;
+      if (openComputedFieldAlias(lookup, rf->path, rf->name, strlen(rf->name), loadFlags,
+                                 &aliases)) {
+        continue;
+      }
       RLookupKey *lk = RLookup_GetKey_Load(lookup, rf->name, rf->path, loadFlags);
       if (lk) {
         *array_ensure_tail(&loadkeys, const RLookupKey *) = lk;
@@ -675,6 +703,10 @@ int buildOutputPipeline(Pipeline *pipeline, const AggregationPipelineParams* par
       RLookup_DisableOptions(lookup, RLOOKUP_OPT_ALLLOADED);
     }
     array_free(loadkeys);
+    PUSH_RP();
+  }
+  rp = computedFieldAliasesRP(&aliases);
+  if (rp) {
     PUSH_RP();
   }
 
@@ -822,12 +854,17 @@ int Pipeline_BuildAggregationPart(Pipeline *pipeline, const AggregationPipelineP
         }
 
         // Process the complete LOAD step
+        ResultProcessor *copier;
         rp = processLoadStep(lstp, curLookup, params->common.sctx, params->common.reqflags,
-                            loadFlags, forceLoad, outStateFlags, status);
+                             loadFlags, forceLoad, outStateFlags, &copier, status);
         if (QueryError_HasError(status)) {
           return REDISMODULE_ERR;
         }
         if (rp) {
+          PUSH_RP();
+        }
+        if (copier) {
+          rp = copier;
           PUSH_RP();
         }
         break;

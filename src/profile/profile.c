@@ -55,6 +55,7 @@ static double _recursiveProfilePrint(RedisModule_Reply *reply, ResultProcessor *
       case RP_HYBRID_MERGER:
       case RP_DEPLETER:
       case RP_DISK_ASYNC_LOADER:
+      case RP_KEY_COPIER:
         printProfileType(RPTypeToString(rp->type));
         break;
 

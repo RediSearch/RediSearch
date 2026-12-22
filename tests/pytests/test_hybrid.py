@@ -284,7 +284,7 @@ class testHybridSearch:
         self.env.assertEqual(res[3][0], ['__score', '0.25'])
         self.env.assertEqual(res[3][1], ['__score', '0.2'])
 
-        # Currently we don't support aliasing __score
+        # The alias carries the merged score, not either subquery's.
         hybrid_query = (
             "SEARCH '-@text:(both) -@text:(text)' "
             "VSIM @vector $BLOB FILTER @tag:{invalid_tag} "
@@ -292,8 +292,20 @@ class testHybridSearch:
         )
         hybrid_cmd = translate_hybrid_query(hybrid_query, self.vector_blob, self.index_name)
         res = self.env.executeCommand(*hybrid_cmd)
-        self.env.assertEqual(res[3][0], [])
-        self.env.assertEqual(res[3][1], [])
+        self.env.assertEqual(res[3][0], ['my_score', '0.25'])
+        self.env.assertEqual(res[3][1], ['my_score', '0.2'])
+
+        # Next to YIELD_SCORE_AS, both names carry the merged score.
+        hybrid_query = (
+            "SEARCH '-@text:(both) -@text:(text)' "
+            "VSIM @vector $BLOB FILTER @tag:{invalid_tag} "
+            "COMBINE RRF 6 CONSTANT 3 WINDOW 2 YIELD_SCORE_AS yielded LOAD 3 @__score AS my_score"
+        )
+        hybrid_cmd = translate_hybrid_query(hybrid_query, self.vector_blob, self.index_name)
+        res = self.env.executeCommand(*hybrid_cmd)
+        rows = [dict(zip(row[::2], row[1::2])) for row in res[3]]
+        self.env.assertEqual(rows, [{'my_score': '0.25', 'yielded': '0.25'},
+                                    {'my_score': '0.2', 'yielded': '0.2'}], message=res)
 
 
     def test_knn_load_fields(self):

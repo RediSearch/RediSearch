@@ -182,6 +182,11 @@ typedef struct HybridPipelineParams {
      *  HybridRequest_BuildMergePipeline; freed via HybridPipelineParams_Cleanup if
      *  the merge pipeline is never built. NULL ⇒ no EXPLAINSCORE wrapping. */
     HybridExplainContext *explainCtx;
+
+    /** Aliases the LOAD steps give `@__score` (names point into the LOAD arguments). The merged
+     *  score is written under each, since the subqueries only know their own scores. Consumed by
+     *  HybridRequest_BuildMergePipeline; freed via HybridPipelineParams_Cleanup otherwise. */
+    arrayof(const char *) scoreAliases;
 } HybridPipelineParams;
 
 /**

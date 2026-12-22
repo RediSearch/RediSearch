@@ -851,6 +851,26 @@ def testReducerAliasesMayReuseDocumentControlFieldNames(env):
             'REDUCE', 'COUNT', '0', 'AS', alias
         ).equal([1, [alias, '1']])
 
+def testLoadAliasOfScoreCopiesTheScore(env):
+    """LOAD `__score AS alias` exposes the computed score under the alias, like any other aliased
+    field; `__score` stays in the output only because ADDSCORES asks for it."""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+    conn = env.getClusterConnectionIfNeeded()
+    conn.execute_command('HSET', '{doc}:1', 't', 'hello')
+    conn.execute_command('HSET', '{doc}:2', 't', 'hello world')
+
+    res = env.cmd('FT.AGGREGATE', 'idx', 'hello', 'ADDSCORES',
+                  'LOAD', 6, '@__key', 'AS', 'k', '@__score', 'AS', 's', 'SORTBY', 2, '@k', 'ASC')
+    env.assertEqual(res[0], 2, message=res)
+    rows = [dict(zip(row[::2], row[1::2])) for row in res[1:]]
+    env.assertEqual([row['k'] for row in rows], ['{doc}:1', '{doc}:2'], message=res)
+    for row in rows:
+        env.assertEqual(set(row), {'k', '__score', 's'}, message=res)
+        env.assertEqual(row['s'], row['__score'], message=res)
+
+    # Without ADDSCORES there is no computed score, so the alias is as empty as `LOAD @__score`.
+    env.expect('FT.AGGREGATE', 'idx', 'hello', 'LOAD', 3, '@__score', 'AS', 's').equal([ANY, [], []])
+
 def test_groupby_array(env: Env):
   env.expect('FT.CREATE', 'idx', 'SCHEMA', 't1', 'TEXT', 'SORTABLE', 't2', 'TEXT', 'SORTABLE').ok()
   with env.getClusterConnectionIfNeeded() as con:

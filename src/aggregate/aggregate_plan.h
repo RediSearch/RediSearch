@@ -193,6 +193,19 @@ PLN_LoadStep *PLNLoadStep_Clone(const PLN_LoadStep *original);
  */
 int PLNLoadStep_ValidateArgs(const ArgsCursor *args, QueryError *status);
 
+/**
+ * Read the next `path [AS name]` entry of a LOAD argument list.
+ *
+ * @param ac positioned at the entry; advanced past it
+ * @param path receives the field path, without its `@` prefix
+ * @param name receives the alias, or `*path` when there is none
+ * @param nameLen receives the length of `*name`
+ * @param status receives the client-facing error
+ * @return `REDISMODULE_OK`, or `REDISMODULE_ERR` on a malformed entry
+ */
+int PLNLoadStep_NextField(ArgsCursor *ac, bool strictPrefix, const char **path, const char **name,
+                          size_t *nameLen, QueryError *status);
+
 #ifdef __cplusplus
 typedef PLN_GroupStep::PLN_Reducer PLN_Reducer;
 #else

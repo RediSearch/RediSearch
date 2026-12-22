@@ -341,6 +341,7 @@ INSTANTIATE_TEST_SUITE_P(
         ProcessorTypeCase{"SafeLoader", RP_SAFE_LOADER, true},
         ProcessorTypeCase{"KeyNameLoader", RP_KEY_NAME_LOADER, true},
         ProcessorTypeCase{"DiskAsyncLoader", RP_DISK_ASYNC_LOADER, true},
+        ProcessorTypeCase{"KeyCopier", RP_KEY_COPIER, true},
         ProcessorTypeCase{"Profile", RP_PROFILE, true},
         ProcessorTypeCase{"Timeout", RP_TIMEOUT, true}, ProcessorTypeCase{"Pause", RP_PAUSE, true},
         ProcessorTypeCase{"MaxScoreNormalizer", RP_MAX_SCORE_NORMALIZER, false},
