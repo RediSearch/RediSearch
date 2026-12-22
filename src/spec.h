@@ -210,8 +210,8 @@ typedef uint16_t FieldSpecDedupeArray[SPEC_MAX_FIELDS];
 #define INDEX_DEFAULT_FLAGS \
   Index_StoreFreqs | Index_StoreTermOffsets | Index_StoreFieldFlags | Index_StoreByteOffsets
 
-#define INDEX_CURRENT_VERSION 34
-#define INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION 34
+#define INDEX_CURRENT_VERSION 35
+#define INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION 35
 
 static inline IndexFlags IndexSpec_NormalizeDocTableMode(IndexFlags flags, int version) {
   return version < INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION

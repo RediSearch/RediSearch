@@ -888,8 +888,7 @@ static int parseVectorField_hnsw(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Q
     return 0;
   }
 
-  const bool isTq = hnswParams->quantType == VecSimQuant_TQ2 ||
-                    hnswParams->quantType == VecSimQuant_TQ3;
+  const bool isTq = VecSim_IsTurboQuant(hnswParams->quantType);
   if (isTq) {
     if (hnswParams->type != VecSimType_FLOAT32) {
       QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
@@ -936,12 +935,6 @@ static int parseVectorField_hnsw(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Q
   }
   // Disk-mode validation: enforce mandatory parameters
   if (isSpecOnDiskForValidation(sp)) {
-    // Keep this admission gate out of shared parameter validation, which also runs on RDB load.
-    if (isTq) {
-      QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
-                          "Disk index does not support COMPRESSION TQ2 or TQ3");
-      return 0;
-    }
     if (hnswParams->quantType == VecSimQuant_SQ8 && !RSGlobalConfig.diskSq8Enabled) {
       QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
                           "Disk COMPRESSION SQ8 is disabled; enable search-disk-sq8-enabled "
@@ -1738,20 +1731,37 @@ static void IndexSpec_TrackIndexMissingField(IndexSpec *sp, const FieldSpec *fs)
   }
 }
 
-static int validateDiskFloat64Admission(RedisModuleCtx *ctx, const FieldSpec *fs,
-                                        QueryError *status) {
-  if (!FIELD_IS(fs, INDEXFLD_T_VECTOR) || RSGlobalConfig.diskFloat64Enabled) {
+static int validateDiskVectorAdmission(RedisModuleCtx *ctx, const FieldSpec *fs,
+                                       QueryError *status) {
+  if (!FIELD_IS(fs, INDEXFLD_T_VECTOR)) {
     return 1;
   }
-  // Only a tiered (HNSW) field has a primary index to read below. FLOAT64 is always accepted on a
-  // disk FLAT field, which is not tiered.
+  // Only a tiered (HNSW) field has a primary index to read below. Disk FLAT has no COMPRESSION,
+  // and FLOAT64 is always accepted on it.
   if (fs->vectorOpts.vecSimParams.algo != VecSimAlgo_TIERED) {
     return 1;
   }
 
   const VecSimParams *primary =
       fs->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams;
-  if (primary->algoParams.hnswParams.type != VecSimType_FLOAT64) {
+  const HNSWParams *params = &primary->algoParams.hnswParams;
+  // Checked on replay too: this node's engine would fail the first insert anyway.
+  if (!SearchDisk_SupportsVectorQuantization(params->quantType)) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
+                        "Vector compression is not supported by the disk engine");
+    return 0;
+  }
+
+  // The config gates protect receivers that have not upgraded, so a replayed command, which
+  // its sender already admitted, skips them.
+  const char *error;
+  if (params->type == VecSimType_FLOAT64 && !RSGlobalConfig.diskFloat64Enabled) {
+    error = "Disk FLOAT64 is disabled; enable search-disk-float64-enabled "
+            "only after all receivers support it";
+  } else if (VecSim_IsTurboQuant(params->quantType) && !RSGlobalConfig.diskTurboQuantEnabled) {
+    error = "Disk TurboQuant compression is disabled; enable search-disk-turboquant-enabled "
+            "only after all nodes have upgraded";
+  } else {
     return 1;
   }
 
@@ -1759,9 +1769,7 @@ static int validateDiskFloat64Admission(RedisModuleCtx *ctx, const FieldSpec *fs
     return 1;
   }
 
-  QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
-                      "Disk FLOAT64 is disabled; enable search-disk-float64-enabled "
-                      "only after all receivers support it");
+  QueryError_SetError(status, QUERY_ERROR_CODE_INVAL, error);
   return 0;
 }
 
@@ -1856,7 +1864,7 @@ static int IndexSpec_AddFieldsInternal(IndexSpec *sp, StrongRef spec_ref, RedisM
 
     if (isSpecOnDiskForValidation(sp))
     {
-      if (!validateDiskFloat64Admission(ctx, fs, status)) {
+      if (!validateDiskVectorAdmission(ctx, fs, status)) {
         goto reset;
       }
       if (!validateDiskSq4Admission(ctx, fs, status)) {
@@ -3747,6 +3755,12 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
 
   flags = (IndexFlags)LoadUnsigned_IOError(rdb, goto cleanup_name);
   flags = IndexSpec_NormalizeDocTableMode(flags, encver);
+  // Before placement flags, only a keyspace rebuild can choose a new layout.
+  // In newer definitions clear bits explicitly select DISK, even without SSTs.
+  if (encver < INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION && !useSst &&
+      SearchDisk_SupportsDocTableMode(Index_DiskDocTableRamSlim)) {
+    flags |= Index_DiskDocTableRamSlim;
+  }
   if ((flags & Index_DiskDocTableRamSlim) &&
       !SearchDisk_SupportsDocTableMode(Index_DiskDocTableRamSlim)) {
     QueryError_SetError(status, QUERY_ERROR_CODE_DISK_CREATION,
