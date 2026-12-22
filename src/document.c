@@ -959,7 +959,7 @@ void AddDocumentCtx_Submit(RSAddDocumentCtx *aCtx) {
     IndexError_AddQueryError(&aCtx->spec->stats.indexError, &aCtx->status, doc->docKey);
     FieldSpec_AddQueryError(&aCtx->spec->fields[aCtx->preprocessFailedField], &aCtx->status,
                             doc->docKey);
-  } else if (IndexDocument(aCtx) == 0) {
+  } else if (IndexDocument(aCtx) == REDISMODULE_OK) {
     return;
   }
 

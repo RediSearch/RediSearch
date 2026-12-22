@@ -570,6 +570,7 @@ static void indexDocumentMemory(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx,
     indexText(aCtx, ctx);
   }
   bulkIndexFields(aCtx, ctx);
+  if (aCtx->stateFlags & ACTX_F_ERRORED) return;
   writeExistingDocs(aCtx, ctx);
   writeMissingFieldDocs(aCtx, ctx, fes);
 }
@@ -609,10 +610,10 @@ static void Indexer_Process(RSAddDocumentCtx *aCtx) {
 int IndexDocument(RSAddDocumentCtx *aCtx) {
   Indexer_Process(aCtx);
   if (aCtx->stateFlags & ACTX_F_ERRORED) {
-    return -1;
+    return REDISMODULE_ERR;
   }
   AddDocumentCtx_Finish(aCtx);
-  return 0;
+  return REDISMODULE_OK;
 }
 
 bool g_isLoading = false;
