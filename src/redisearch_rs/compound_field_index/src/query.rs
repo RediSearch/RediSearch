@@ -73,6 +73,84 @@ pub enum TerminalFilter<'a> {
     },
 }
 
+/// A numeric range, each end inclusive, exclusive or unbounded.
+pub type Range = (Bound<f64>, Bound<f64>);
+
+/// Replaces `ranges` with disjoint ranges covering exactly the same values, sorted by their lower
+/// end.
+///
+/// Two ranges are joined when they overlap or touch with no value between them, as
+/// `[0 10]` and `(10 20]` do; `[0 10)` and `(10 20]` leave 10 out, so they stay apart. Ends keep
+/// their inclusive or exclusive form.
+pub fn merge_ranges(ranges: &mut Vec<Range>) {
+    ranges.sort_by(|a, b| cmp_start(a.0, b.0));
+    let mut merged: Vec<Range> = Vec::with_capacity(ranges.len());
+    for &(start, end) in ranges.iter() {
+        match merged.last_mut() {
+            Some(last) if joins(last.1, start) => {
+                if cmp_end(end, last.1).is_gt() {
+                    last.1 = end;
+                }
+            }
+            _ => merged.push((start, end)),
+        }
+    }
+    *ranges = merged;
+}
+
+/// Orders lower ends by the first value they admit: unbounded, then by value with an included end
+/// before an excluded one.
+fn cmp_start(a: Bound<f64>, b: Bound<f64>) -> std::cmp::Ordering {
+    let key = |bound: Bound<f64>| match bound {
+        Bound::Unbounded => (f64::NEG_INFINITY, 0),
+        Bound::Included(v) => (v, 1),
+        Bound::Excluded(v) => (v, 2),
+    };
+    let ((va, ka), (vb, kb)) = (key(a), key(b));
+    // An unbounded end sorts before even an included `-inf`.
+    match (a, b) {
+        (Bound::Unbounded, Bound::Unbounded) => std::cmp::Ordering::Equal,
+        (Bound::Unbounded, _) => std::cmp::Ordering::Less,
+        (_, Bound::Unbounded) => std::cmp::Ordering::Greater,
+        _ => va.total_cmp(&vb).then(ka.cmp(&kb)),
+    }
+}
+
+/// Orders upper ends by the last value they admit: by value with an excluded end before an
+/// included one, then unbounded.
+fn cmp_end(a: Bound<f64>, b: Bound<f64>) -> std::cmp::Ordering {
+    let key = |bound: Bound<f64>| match bound {
+        Bound::Excluded(v) => (v, 0),
+        Bound::Included(v) => (v, 1),
+        Bound::Unbounded => (f64::INFINITY, 2),
+    };
+    let ((va, ka), (vb, kb)) = (key(a), key(b));
+    match (a, b) {
+        (Bound::Unbounded, Bound::Unbounded) => std::cmp::Ordering::Equal,
+        (Bound::Unbounded, _) => std::cmp::Ordering::Greater,
+        (_, Bound::Unbounded) => std::cmp::Ordering::Less,
+        _ => va.total_cmp(&vb).then(ka.cmp(&kb)),
+    }
+}
+
+/// Whether a range ending at `end` and a range starting at `start`, which sorts no earlier than
+/// the first, together leave no value out between them.
+fn joins(end: Bound<f64>, start: Bound<f64>) -> bool {
+    match (end, start) {
+        (Bound::Unbounded, _) | (_, Bound::Unbounded) => true,
+        (Bound::Included(e) | Bound::Excluded(e), Bound::Included(s) | Bound::Excluded(s)) => {
+            match s.total_cmp(&e) {
+                std::cmp::Ordering::Less => true,
+                // At the same value, one of the two must hold it.
+                std::cmp::Ordering::Equal => {
+                    matches!(end, Bound::Included(_)) || matches!(start, Bound::Included(_))
+                }
+                std::cmp::Ordering::Greater => false,
+            }
+        }
+    }
+}
+
 /// One conjunction of a group, ready to walk.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Branch<'a> {

@@ -480,7 +480,16 @@ Any              → for every child c: walk(c)
 at the terminal depth: return the terminal
 ```
 
-For each terminal returned, build an existing iterator:
+A terminal that several branches reach is opened once, not once per branch. The walks of all
+branches run first and gather, for each terminal, the conditions of every branch that reached it;
+the terminal is then opened over their union. For `@color:{red} | @size:{M}` the terminal under
+`red/M` is reached by both branches and has one set of readers. A numeric terminal merges its ranges
+where they overlap or leave no value between them (`[0 20]` and `[10 30]` become `[0 30]`;
+`[0 10)` and `(10 20]` stay apart, as 10 is in neither), keeping each end's inclusive or exclusive
+form. A tag terminal opens each distinct value its conditions admit, whether listed, left after a
+negation, or found by a prefix. A prefix keeps its `MAXPREFIXEXPANSIONS` budget per branch.
+
+For each terminal, build an existing iterator:
 
 - **Numeric terminal**: `build_numeric_filter_iterator` over **that** terminal's tree, which is
   already a union of the overlapping leaves

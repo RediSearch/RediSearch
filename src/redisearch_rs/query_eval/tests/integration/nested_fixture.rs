@@ -197,6 +197,15 @@ impl NestedFixture {
         Some(ids)
     }
 
+    /// The number of documents `group`'s iterators estimate they hold, summed over the readers it
+    /// opened: a terminal opened twice counts twice.
+    fn num_estimated(&mut self, group: &mut Query) -> usize {
+        // SAFETY: as in `eval_with`.
+        let node = unsafe { QueryNodeMut::new(group.root()) };
+        let evaluated = eval_node(&mut self.ctx, node, Config::default()).expect("a match");
+        evaluated.into_boxed().num_estimated()
+    }
+
     /// Marks the request with `flag`, as the request that runs the query would.
     fn set_request_flag(&mut self, flag: QEFlag) {
         // SAFETY: `context.qctx()` is a valid, exclusively-owned `QueryEvalCtx`, and nothing is

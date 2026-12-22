@@ -10,17 +10,18 @@
 //! Evaluation of `QN_NESTED` query nodes: a `@field:( … )` group on a NESTED field.
 //!
 //! The group's inner expression is translated into a [`compound_field_index::query::Expr`], planned into
-//! branches, and each branch walks the field's routing levels. Every terminal reached opens the
-//! iterators that apply the branch's condition on the last attribute, and the group is the UNION
-//! of all of them. A document matches when one of its elements matches the whole expression; see
+//! branches, and each branch walks the field's routing levels. The conditions of every branch that
+//! reaches a terminal are gathered first, and the terminal is then opened once, over the union of
+//! those conditions. The group is the UNION of the iterators of all its terminals. A document matches when one of its elements matches the whole expression; see
 //! `docs/design/compound-index.md`, §5.
 
+use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 use std::ptr::{self, NonNull};
 
 use ::query::{QueryNode, WildcardMode};
 use compound_field_index::query::{
-    Branch, Clause, Expr, PlanError, Predicate, TerminalFilter, plan,
+    Clause, Expr, PlanError, Predicate, Range, TerminalFilter, merge_ranges, plan,
 };
 use compound_field_index::{CollectError, CompoundFieldIndex, Constraint, Terminal};
 use field::{FieldExpirationPredicate, FieldFilterContext, FieldMaskOrIndex};
@@ -217,29 +218,76 @@ fn open(
     let branches = plan(index, &inner.borrowed(), config.max_nested_branches)?;
 
     let node_ptr = node.as_non_null();
-    let mut readers = Readers {
-        out: Vec::new(),
-        sctx,
-        field_index,
-        tag_weight,
-        max_prefix_expansions: config.max_prefix_expansions,
-        reached_max_prefix_expansions: false,
-    };
-    for branch in &branches {
+    // The terminals the branches reach, each once, in the order they were first reached, with the
+    // conditions every branch that reaches it puts on it.
+    let mut pending: Vec<Pending<'_>> = Vec::new();
+    let mut position: HashMap<*const Terminal, usize> = HashMap::new();
+    for (branch_index, branch) in branches.iter().enumerate() {
         // No cap on terminals: the request's timeout bounds the walk.
         let terminals = index
             .routing()
             .collect_terminals(&branch.routing, usize::MAX, timeout)
             .map_err(GroupError::Walk)?;
+        for terminal in terminals {
+            let slot = *position.entry(ptr::from_ref(terminal)).or_insert_with(|| {
+                pending.push(Pending {
+                    terminal,
+                    ranges: Vec::new(),
+                    tags: Vec::new(),
+                });
+                pending.len() - 1
+            });
+            match &branch.terminal {
+                TerminalFilter::Numeric { start, end } => pending[slot].ranges.push((*start, *end)),
+                TerminalFilter::Tag(constraint) => {
+                    let tags = &mut pending[slot].tags;
+                    // A prefix is capped per branch, so the same prefix of two branches stays two
+                    // sources; any other repeat adds no value.
+                    let repeated = !matches!(constraint, Constraint::TagPrefix(_))
+                        && tags.iter().any(|(_, seen)| *seen == constraint);
+                    if !repeated {
+                        tags.push((branch_index, constraint));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut readers = Readers {
+        out: Vec::new(),
+        sctx,
+        field_index,
+        tag_weight,
+        reached_max_prefix_expansions: false,
+        filters: Vec::new(),
+    };
+    let mut expansions_left = vec![config.max_prefix_expansions; branches.len()];
+    for terminal in &pending {
         // SAFETY: `node_ptr` is the live group node under evaluation, part of the request's AST,
         // which outlives every iterator the request opens.
-        let opened =
-            unsafe { readers.open_branch(branch, &terminals, node_ptr, timeout, memory_stop) }?;
+        let opened = unsafe {
+            readers.open_terminal(
+                terminal,
+                &mut expansions_left,
+                node_ptr,
+                timeout,
+                memory_stop,
+            )
+        }?;
         if opened == Opened::MemoryStopped {
             break;
         }
     }
     Ok(readers)
+}
+
+/// A terminal some branch reaches, with what the branches that reach it ask of it.
+struct Pending<'a> {
+    terminal: &'a Terminal,
+    /// The ranges of a numeric terminal, one per branch that reaches it.
+    ranges: Vec<Range>,
+    /// The conditions on a tag terminal, each with the index of the branch it came from.
+    tags: Vec<(usize, &'a Constraint<'a>)>,
 }
 
 /// Whether a branch opened all its readers, or stopped for memory pressure.
@@ -265,119 +313,137 @@ struct Readers {
     /// The weight of a tag terminal's readers: 0 in a hybrid request, which leaves tags out of
     /// its scores.
     tag_weight: f64,
-    /// The readers one prefix opens in a branch, across all its terminals, as
-    /// [`Config::max_prefix_expansions`] caps a top-level tag prefix.
-    max_prefix_expansions: usize,
-    /// Set once a prefix stopped at [`Readers::max_prefix_expansions`].
+    /// Set once a prefix stopped at [`Config::max_prefix_expansions`].
     reached_max_prefix_expansions: bool,
+    /// The filters made so far, which the numeric terminals with the same range share.
+    filters: Vec<(Range, NonNull<NumericFilter>)>,
 }
 
 impl Readers {
-    /// Opens the iterators of `branch` on each of its `terminals`.
+    /// Opens the iterators of everything the branches ask of `pending`'s terminal, once.
+    ///
+    /// A numeric terminal is opened over the union of its ranges, merged where they overlap. A
+    /// tag terminal is opened for each distinct value its conditions admit. `expansions_left` holds,
+    /// per branch, the readers its prefix may still open across all its terminals, as
+    /// [`Config::max_prefix_expansions`] caps a top-level tag prefix.
     ///
     /// The deadline is checked for every terminal and every tag value considered, including a
-    /// value a negation skips, so a walk over a large terminal stops at the deadline as the
-    /// routing walk does. The memory checkpoint is read before each reader is opened.
+    /// value a negation skips or another condition already opened, so a walk over a large
+    /// terminal stops at the deadline as the routing walk does. The memory checkpoint is read
+    /// before each reader is opened.
     ///
     /// # Safety
     ///
     /// 1. `node` is the live `QN_NESTED` node under evaluation, part of an AST that outlives
     ///    every iterator opened here.
-    unsafe fn open_branch(
+    unsafe fn open_terminal(
         &mut self,
-        branch: &Branch<'_>,
-        terminals: &[&Terminal],
+        pending: &Pending<'_>,
+        expansions_left: &mut [usize],
         node: NonNull<ffi::RSQueryNode>,
         timeout: &mut impl TimeoutChecker,
         memory_stop: &mut impl FnMut() -> bool,
     ) -> Result<Opened, GroupError> {
-        match &branch.terminal {
-            TerminalFilter::Numeric { start, end } => {
+        let terminal = pending.terminal;
+        if terminal.numeric_ptr().is_some() {
+            let mut ranges = pending.ranges.clone();
+            merge_ranges(&mut ranges);
+            for range in ranges {
+                check_deadline(timeout)?;
+                if memory_stop() {
+                    return Ok(Opened::MemoryStopped);
+                }
                 // SAFETY: guaranteed by 1.
-                let filter = unsafe { self.numeric_filter(*start, *end, node) };
-                for terminal in terminals {
-                    check_deadline(timeout)?;
-                    if memory_stop() {
-                        return Ok(Opened::MemoryStopped);
-                    }
-                    let tree = terminal
-                        .numeric_ptr()
-                        .expect("the index's terminals are all numeric");
-                    let field_ctx = self.field_ctx();
-                    // SAFETY: 1. the search context and its spec outlive the query's
-                    // iterators. 2. `field_ctx` names the field by index. 3. `tree` is the
-                    // owner's pointer to the terminal's tree (`Terminal::numeric_ptr`). It lives
-                    // until the collector drops the terminal, which revokes the terminal's token
-                    // first, so the iterators stop reading it; writers take the spec write lock,
-                    // which the query releases only while its iterators are parked, revalidating
-                    // them after.
-                    let variants = unsafe {
-                        NumericIteratorVariant::from_tree_with_owner(
-                            tree,
-                            Some(terminal.alive().clone()),
-                            self.sctx,
-                            filter,
-                            &field_ctx,
-                            None,
-                        )
-                    };
-                    for variant in variants {
-                        self.out.push(CRQEIterator::from_rust_leaf(variant));
-                    }
+                let filter = unsafe { self.numeric_filter(range, node) };
+                let tree = terminal
+                    .numeric_ptr()
+                    .expect("the index's terminals are all numeric");
+                let field_ctx = self.field_ctx();
+                // SAFETY: 1. the search context and its spec outlive the query's
+                // iterators. 2. `field_ctx` names the field by index. 3. `tree` is the
+                // owner's pointer to the terminal's tree (`Terminal::numeric_ptr`). It lives
+                // until the collector drops the terminal, which revokes the terminal's token
+                // first, so the iterators stop reading it; writers take the spec write lock,
+                // which the query releases only while its iterators are parked, revalidating
+                // them after.
+                let variants = unsafe {
+                    NumericIteratorVariant::from_tree_with_owner(
+                        tree,
+                        Some(terminal.alive().clone()),
+                        self.sctx,
+                        filter,
+                        &field_ctx,
+                        None,
+                    )
+                };
+                for variant in variants {
+                    self.out.push(CRQEIterator::from_rust_leaf(variant));
                 }
             }
-            TerminalFilter::Tag(constraint) => {
-                let mut expansions_left = self.max_prefix_expansions;
-                for terminal in terminals {
-                    let tags = terminal.tag().expect("the index's terminals are all tag");
-                    match constraint {
-                        Constraint::TagIn(values) => {
-                            // A value with a NUL byte is never indexed.
-                            for tag in values.values().iter().filter_map(|value| Tag::new(value)) {
-                                check_deadline(timeout)?;
-                                if memory_stop() {
-                                    return Ok(Opened::MemoryStopped);
-                                }
-                                self.open_tag(terminal, tag);
-                            }
+            return Ok(Opened::All);
+        }
+
+        let tags = terminal.tag().expect("the index's terminals are all tag");
+        // The values already opened, kept only when several conditions could admit one value.
+        let mut opened: Option<HashSet<Vec<u8>>> = (pending.tags.len() > 1).then(HashSet::new);
+        let mut is_new = |tag: Tag<'_>| match &mut opened {
+            Some(opened) => opened.insert(tag.as_bytes().to_vec()),
+            None => true,
+        };
+        for &(branch, constraint) in &pending.tags {
+            match constraint {
+                Constraint::TagIn(values) => {
+                    // A value with a NUL byte is never indexed.
+                    for tag in values.values().iter().filter_map(|value| Tag::new(value)) {
+                        check_deadline(timeout)?;
+                        if !is_new(tag) {
+                            continue;
                         }
-                        Constraint::Any | Constraint::TagNotIn(_) => {
-                            let excluded = match constraint {
-                                Constraint::TagNotIn(excluded) => Some(excluded),
-                                _ => None,
-                            };
-                            let mut it = tags.value_iter();
-                            while let Some((tag, _)) = it.advance() {
-                                check_deadline(timeout)?;
-                                if excluded
-                                    .is_some_and(|excluded| excluded.contains(tag.as_bytes()))
-                                {
-                                    continue;
-                                }
-                                if memory_stop() {
-                                    return Ok(Opened::MemoryStopped);
-                                }
-                                self.open_tag(terminal, tag);
-                            }
+                        if memory_stop() {
+                            return Ok(Opened::MemoryStopped);
                         }
-                        Constraint::TagPrefix(prefix) => {
-                            let Some(prefix) = Tag::new(prefix) else {
-                                continue;
-                            };
-                            let mut it = tags.value_iter_filtered(prefix, IterMode::Prefix);
-                            while let Some((tag, _)) = it.advance() {
-                                check_deadline(timeout)?;
-                                if expansions_left == 0 {
-                                    self.reached_max_prefix_expansions = true;
-                                    break;
-                                }
-                                if memory_stop() {
-                                    return Ok(Opened::MemoryStopped);
-                                }
-                                expansions_left -= 1;
-                                self.open_tag(terminal, tag);
-                            }
+                        self.open_tag(terminal, tag);
+                    }
+                }
+                Constraint::Any | Constraint::TagNotIn(_) => {
+                    let excluded = match constraint {
+                        Constraint::TagNotIn(excluded) => Some(excluded),
+                        _ => None,
+                    };
+                    let mut it = tags.value_iter();
+                    while let Some((tag, _)) = it.advance() {
+                        check_deadline(timeout)?;
+                        if excluded.is_some_and(|excluded| excluded.contains(tag.as_bytes())) {
+                            continue;
                         }
+                        if !is_new(tag) {
+                            continue;
+                        }
+                        if memory_stop() {
+                            return Ok(Opened::MemoryStopped);
+                        }
+                        self.open_tag(terminal, tag);
+                    }
+                }
+                Constraint::TagPrefix(prefix) => {
+                    let Some(prefix) = Tag::new(prefix) else {
+                        continue;
+                    };
+                    let mut it = tags.value_iter_filtered(prefix, IterMode::Prefix);
+                    while let Some((tag, _)) = it.advance() {
+                        check_deadline(timeout)?;
+                        if expansions_left[branch] == 0 {
+                            self.reached_max_prefix_expansions = true;
+                            break;
+                        }
+                        expansions_left[branch] -= 1;
+                        if !is_new(tag) {
+                            continue;
+                        }
+                        if memory_stop() {
+                            return Ok(Opened::MemoryStopped);
+                        }
+                        self.open_tag(terminal, tag);
                     }
                 }
             }
@@ -424,18 +490,26 @@ impl Readers {
     }
 
     /// A filter for a numeric terminal's range, handed to the group's node, which frees it with
-    /// the AST.
+    /// the AST. Terminals opened over the same range share one filter.
     ///
     /// # Safety
     ///
     /// 1. `node` is the live `QN_NESTED` node under evaluation.
     /// 2. The returned filter is not used once the AST holding `node` is freed.
     unsafe fn numeric_filter<'ast>(
-        &self,
-        start: Bound<f64>,
-        end: Bound<f64>,
+        &mut self,
+        (start, end): Range,
         node: NonNull<ffi::RSQueryNode>,
     ) -> &'ast NumericFilter {
+        if let Some((_, filter)) = self
+            .filters
+            .iter()
+            .find(|(range, _)| *range == (start, end))
+        {
+            // SAFETY: the filter is owned by the node, which 1. keeps alive; 2. bounds the
+            // reference by. It is never written again.
+            return unsafe { filter.as_ref() };
+        }
         let (min, min_inclusive) = match start {
             Bound::Included(v) => (v, true),
             Bound::Excluded(v) => (v, false),
@@ -459,9 +533,11 @@ impl Readers {
         }));
         // SAFETY: guaranteed by 1; the node takes ownership of the filter.
         unsafe { ffi::QueryNestedNode_AddFilter(node.as_ptr(), filter.cast()) };
+        let filter = NonNull::new(filter).expect("`Box::into_raw` is never null");
+        self.filters.push(((start, end), filter));
         // SAFETY: `filter` came from `Box::into_raw`, so it is valid and aligned. It lives as long
         // as the AST, which 2. bounds the reference by, and is never written again.
-        unsafe { &*filter }
+        unsafe { filter.as_ref() }
     }
 }
 

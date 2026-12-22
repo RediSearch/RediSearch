@@ -764,6 +764,29 @@ def testProfileShowsTheGroup(env):
 
 
 @skip(no_json=True, cluster=True)
+def testProfileShowsOneChildPerTerminalWhenBranchesOverlap(env):
+    """Branches of an OR that reach the same terminal open it once, so the profile lists it once."""
+    conn = getConnectionByEnv(env)
+    create(env).ok()
+    for key, items in PAIRED.items():
+        put(conn, key, items)
+    env.cmd(config_cmd(), 'SET', '_PRINT_PROFILE_CLOCK', 'false')
+
+    def children(query):
+        res = env.cmd('FT.PROFILE', 'idx', 'SEARCH', 'QUERY', query, 'NOCONTENT', 'DIALECT', 2)
+        profile = to_dict(res[1][1][0][3])
+        env.assertEqual((profile['Type'], profile['Query type']), ('UNION', 'NESTED'))
+        return [to_dict(child) for child in profile['Child iterators']]
+
+    # red reaches red/M and red/L, M reaches red/M and blue/M: three terminals, red/M shared.
+    env.assertEqual([c['Type'] for c in children('@items:( @color:{red} | @size:{M} )')],
+                    ['NUMERIC'] * 3)
+    # Overlapping ranges on the terminal are read as one range.
+    env.assertEqual(len(children('@items:( @price:[0 30] | @price:[10 60] )')), 4)
+    env.assertEqual(ids(env, '@items:( @color:{red} | @size:{M} )'), ['doc:1', 'doc:2'])
+
+
+@skip(no_json=True, cluster=True)
 def testAnUpdatedDocumentMatchesOnlyItsNewElements(env):
     """Replacing or deleting a document drops its old elements from every group."""
     conn = getConnectionByEnv(env)

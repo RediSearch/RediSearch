@@ -202,6 +202,119 @@ fn a_group_reads_every_terminal_it_reaches() {
 }
 
 #[test]
+fn a_terminal_reached_by_two_branches_is_opened_once() {
+    let mut fixture = NestedFixture::priced(&paired());
+    let field = fixture.field_index;
+    // `red` reaches the terminals red/m and red/l, `m` reaches red/m and blue/m: red/m is shared.
+    let or_of = |q: &mut Query| {
+        let red = q.tag_values(field, 0, &["red"]);
+        let m = q.tag_values(field, 1, &["m"]);
+        let or = q.combine(QueryNodeType::Union, &[red, m]);
+        q.group(field, or);
+    };
+    let mut q = Query::default();
+    or_of(&mut q);
+    assert_eq!(fixture.eval(&mut q), Some(vec![1, 2]));
+    // One document per terminal: three distinct terminals, not four readers.
+    let mut q = Query::default();
+    or_of(&mut q);
+    assert_eq!(fixture.num_estimated(&mut q), 3);
+}
+
+#[test]
+fn overlapping_ranges_on_the_terminal_open_the_merged_range_once() {
+    let docs = (1..=30_u32)
+        .map(|n| (u64::from(n), vec![priced("red", "m", f64::from(n))]))
+        .collect::<Vec<_>>();
+    let mut fixture = NestedFixture::priced(&docs);
+    let field = fixture.field_index;
+    let mut or_of = Query::default();
+    let low = or_of.range(field, 2, 0.0, 20.0);
+    let high = or_of.range(field, 2, 10.0, 30.0);
+    let or = or_of.combine(QueryNodeType::Union, &[low, high]);
+    or_of.group(field, or);
+    let mut merged = Query::default();
+    let all = merged.range(field, 2, 0.0, 30.0);
+    merged.group(field, all);
+
+    assert_eq!(
+        fixture.eval(&mut or_of),
+        Some((1..=30_u64).collect::<Vec<_>>())
+    );
+    assert_eq!(
+        fixture.num_estimated(&mut or_of),
+        fixture.num_estimated(&mut merged)
+    );
+}
+
+#[test]
+fn disjoint_ranges_on_the_terminal_stay_apart() {
+    let docs = (1..=30_u32)
+        .map(|n| (u64::from(n), vec![priced("red", "m", f64::from(n))]))
+        .collect::<Vec<_>>();
+    let mut fixture = NestedFixture::priced(&docs);
+    let field = fixture.field_index;
+    let mut q = Query::default();
+    let low = q.range(field, 2, 1.0, 3.0);
+    let high = q.range(field, 2, 20.0, 22.0);
+    let or = q.combine(QueryNodeType::Union, &[low, high]);
+    q.group(field, or);
+    assert_eq!(fixture.eval(&mut q), Some(vec![1, 2, 3, 20, 21, 22]));
+}
+
+#[test]
+fn a_tag_value_admitted_by_two_branches_is_opened_once() {
+    let docs = vec![
+        (1, vec![tags(&["red", "steel"]), tags(&["blue", "wood"])]),
+        (2, vec![tags(&["red", "wood"]), tags(&["red", "stone"])]),
+    ];
+    let mut fixture = NestedFixture::new(&[COLOR, MATERIAL], &docs);
+    let field = fixture.field_index;
+    // `steel` and `not wood` both admit steel; the negation also admits stone, never wood.
+    let or_of = |q: &mut Query| {
+        let steel = q.tag_values(field, 1, &["steel"]);
+        let wood = q.tag_values(field, 1, &["wood"]);
+        let not_wood = q.combine(QueryNodeType::Not, &[wood]);
+        let or = q.combine(QueryNodeType::Union, &[steel, not_wood]);
+        q.group(field, or);
+    };
+    let mut q = Query::default();
+    or_of(&mut q);
+    assert_eq!(fixture.eval(&mut q), Some(vec![1, 2]));
+    // red/steel and red/stone: two readers, not three.
+    let mut q = Query::default();
+    or_of(&mut q);
+    assert_eq!(fixture.num_estimated(&mut q), 2);
+}
+
+#[test]
+fn a_prefix_and_a_listed_value_admitting_the_same_tag_open_it_once() {
+    let docs = vec![
+        (1, vec![tags(&["red", "steel"]), tags(&["blue", "wood"])]),
+        (2, vec![tags(&["red", "wood"]), tags(&["red", "stone"])]),
+    ];
+    let mut fixture = NestedFixture::new(&[COLOR, MATERIAL], &docs);
+    let field = fixture.field_index;
+    // `st*` admits steel and stone, `steel` and a second `st*` admit steel again: red/steel and
+    // red/stone are opened once each.
+    let or_of = |q: &mut Query| {
+        let st = q.affix("st", true, false);
+        let prefixed = q.tag(field, 1, &[st]);
+        let steel = q.tag_values(field, 1, &["steel"]);
+        let st_again = q.affix("st", true, false);
+        let prefixed_again = q.tag(field, 1, &[st_again]);
+        let or = q.combine(QueryNodeType::Union, &[prefixed, steel, prefixed_again]);
+        q.group(field, or);
+    };
+    let mut q = Query::default();
+    or_of(&mut q);
+    assert_eq!(fixture.eval(&mut q), Some(vec![1, 2]));
+    let mut q = Query::default();
+    or_of(&mut q);
+    assert_eq!(fixture.num_estimated(&mut q), 2);
+}
+
+#[test]
 fn a_walk_past_the_deadline_fails_the_query_with_a_timeout() {
     // An open color level over more colors than the walk enters between two clock reads, and a
     // size no element has: the walk enters every color and reaches no terminal, so only the

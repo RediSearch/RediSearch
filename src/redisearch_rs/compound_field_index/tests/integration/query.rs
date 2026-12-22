@@ -10,7 +10,7 @@
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 
 use compound_field_index::query::{
-    Branch, Clause, Expr, PlanError, Predicate, TerminalFilter, plan,
+    Branch, Clause, Expr, PlanError, Predicate, Range, TerminalFilter, merge_ranges, plan,
 };
 use compound_field_index::{
     CompoundFieldIndex, Constraint, FloatCompression, TagLevel, TagSet, TerminalKind,
@@ -489,4 +489,92 @@ fn an_unconstrained_group_is_one_open_branch() {
             terminal: ANY_PRICE,
         }]
     );
+}
+
+fn merged(ranges: &[Range]) -> Vec<Range> {
+    let mut ranges = ranges.to_vec();
+    merge_ranges(&mut ranges);
+    ranges
+}
+
+#[test]
+fn overlapping_and_touching_ranges_merge() {
+    assert_eq!(
+        merged(&[
+            (Included(10.0), Included(30.0)),
+            (Included(0.0), Included(20.0))
+        ]),
+        [(Included(0.0), Included(30.0))]
+    );
+    // 10 is in the first range, so nothing lies between them.
+    assert_eq!(
+        merged(&[
+            (Included(0.0), Included(10.0)),
+            (Excluded(10.0), Included(20.0))
+        ]),
+        [(Included(0.0), Included(20.0))]
+    );
+    assert_eq!(
+        merged(&[
+            (Included(0.0), Excluded(10.0)),
+            (Included(10.0), Excluded(20.0))
+        ]),
+        [(Included(0.0), Excluded(20.0))]
+    );
+    assert_eq!(
+        merged(&[(Unbounded, Included(5.0)), (Included(1.0), Unbounded)]),
+        [(Unbounded, Unbounded)]
+    );
+}
+
+#[test]
+fn ranges_leaving_a_value_out_stay_apart() {
+    // 10 belongs to neither.
+    let apart = [
+        (Included(0.0), Excluded(10.0)),
+        (Excluded(10.0), Included(20.0)),
+    ];
+    assert_eq!(merged(&apart), apart);
+    let apart = [
+        (Included(0.0), Included(1.0)),
+        (Included(2.0), Included(3.0)),
+    ];
+    assert_eq!(merged(&apart), apart);
+}
+
+#[test]
+fn a_range_inside_another_is_absorbed_with_the_wider_end_kept() {
+    assert_eq!(
+        merged(&[
+            (Included(0.0), Excluded(20.0)),
+            (Included(5.0), Included(6.0)),
+            (Excluded(0.0), Excluded(20.0))
+        ]),
+        [(Included(0.0), Excluded(20.0))]
+    );
+    assert_eq!(
+        merged(&[
+            (Included(0.0), Excluded(20.0)),
+            (Included(5.0), Included(20.0))
+        ]),
+        [(Included(0.0), Included(20.0))]
+    );
+}
+
+proptest! {
+    /// The merged ranges hold exactly the values the originals hold, and none touch.
+    #[test]
+    fn merging_ranges_keeps_their_union(
+        ranges in prop::collection::vec((bound(), bound()), 0..6),
+        probes in prop::collection::vec(-6.0f64..6.0, 24),
+    ) {
+        let merged = merged(&ranges);
+        let probes = probes.into_iter().chain((-6..=6).map(f64::from));
+        for value in probes {
+            let before = ranges.iter().any(|&(s, e)| in_range(value, s, e));
+            let after = merged.iter().any(|&(s, e)| in_range(value, s, e));
+            prop_assert_eq!(before, after, "{} in {:?} merged to {:?}", value, ranges, merged);
+        }
+        prop_assert!(merged.len() <= ranges.len());
+    }
 }
