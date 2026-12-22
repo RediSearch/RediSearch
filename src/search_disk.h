@@ -318,6 +318,25 @@ bool SearchDisk_IndexNumerics(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *ind
                               size_t numValues, t_docId docId, t_fieldIndex fieldIndex,
                               FieldType fieldType);
 
+/** Stage a document's keys for one tag terminal of a NESTED field of `levels` levels; false
+ * requires aborting the batch. See IndexDiskAPI.indexTagsWithLengths. */
+bool SearchDisk_IndexTagsWithLengths(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index,
+                                     SearchDiskWriteBatchHandle *batch, const char *const *values,
+                                     const size_t *lengths, size_t numValues, t_docId docId,
+                                     t_fieldIndex fieldIndex, size_t levels);
+
+/** Stage a document's values for one numeric terminal of a NESTED field; false requires
+ * aborting the batch. See IndexDiskAPI.indexNestedNumerics. */
+bool SearchDisk_IndexNestedNumerics(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index,
+                                      SearchDiskWriteBatchHandle *batch, const double *values,
+                                      size_t numValues, t_docId docId, t_fieldIndex fieldIndex,
+                                      uint64_t terminalId);
+
+/** Free a numeric terminal's storage once GC has removed its last posting; true when it has
+ * none. Disk GC thread only, without the spec lock. See IndexDiskAPI.dropNestedNumericTerminal. */
+bool SearchDisk_DropNestedNumericTerminal(RedisSearchDiskIndexSpec *index,
+                                            t_fieldIndex fieldIndex, uint64_t terminalId);
+
 /**
  * @brief Open a new write batch bound to the given disk index.
  *
@@ -450,6 +469,15 @@ QueryIterator* SearchDisk_NewTermIterator(RedisSearchDiskIndexSpec *index, const
  * @return Pointer to the IndexIterator, or NULL on error
  */
 QueryIterator* SearchDisk_NewTagIterator(RedisSearchDiskIndexSpec *index, const RedisSearchCtx *sctx, const RSToken *tok, int yieldRequestIdx, int yieldTagTermValueIdx, t_fieldIndex fieldIndex, double weight, size_t numDocs, QueryError *status);
+
+/** Open one tag terminal of a NESTED field of `levels` levels through sctx's query read view;
+ * `tok` is the terminal's full key. See IndexDiskAPI.newNestedTagIterator. */
+QueryIterator *SearchDisk_NewNestedTagIterator(RedisSearchDiskIndexSpec *index,
+                                                 const RedisSearchCtx *sctx, const RSToken *tok,
+                                                 int yieldRequestIdx, int yieldTagTermValueIdx,
+                                                 t_fieldIndex fieldIndex, size_t levels,
+                                                 double weight, size_t numDocs,
+                                                 QueryError *status);
 
 /**
  * @brief Open a per-query read view of this index.

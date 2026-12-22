@@ -519,6 +519,28 @@ pub trait SearchEnterpriseIterators: Send + Sync {
         view: NonNull<ffi::RedisSearchDiskQueryView>,
     ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>>;
 
+    /// Iterate over the entries of one numeric terminal of a NESTED field whose value matches
+    /// `filter`, as [`new_numeric_on_disk`](Self::new_numeric_on_disk) does for a NUMERIC field.
+    ///
+    /// `terminal_id` is the terminal's id within the field at `field_index`. A terminal with no
+    /// values staged yet returns an empty iterator, not an error.
+    ///
+    /// The returned iterator meets the cached-state contract of
+    /// [`new_wildcard_on_disk`](Self::new_wildcard_on_disk), as the one
+    /// [`new_numeric_on_disk`](Self::new_numeric_on_disk) returns does.
+    ///
+    /// The default reports NESTED numeric terminals as unsupported, which fails the query.
+    fn new_nested_numeric_on_disk<'index>(
+        &self,
+        _index: &'index mut ffi::RedisSearchDiskIndexSpec,
+        _filter: &NumericFilter,
+        _field_index: FieldIndex,
+        _terminal_id: u64,
+        _view: NonNull<ffi::RedisSearchDiskQueryView>,
+    ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>> {
+        Err("NESTED numeric terminals are not supported on disk".into())
+    }
+
     /// Iterate over the entries of the geo (numeric-encoded geohash) index at
     /// the given field index whose `(lon, lat)` falls within the radius
     /// described by `gf`.
