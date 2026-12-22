@@ -8,13 +8,11 @@
  */
 
 #include "gtest/gtest.h"
-#include "config.h"
 #include "spec.h"
 #include <vector>
 
 class CreateOptionsTest : public ::testing::Test {
  protected:
-  const bool previousUnstableFeatures = RSGlobalConfig.enableUnstableFeatures;
   QueryError error = QueryError_Default();
   IndexSpecOptions options = {};
   ArgsCursor cursor = {};
@@ -28,7 +26,6 @@ class CreateOptionsTest : public ::testing::Test {
   }
 
   void TearDown() override {
-    RSGlobalConfig.enableUnstableFeatures = previousUnstableFeatures;
     QueryError_ClearError(&error);
   }
 };
@@ -94,7 +91,6 @@ TEST_F(CreateOptionsTest, FlexDocTablePlacement) {
   EXPECT_TRUE(options.flags & Index_DiskScoreSkipping);
   EXPECT_TRUE(options.flags & Index_DiskDocTableRamSlim);
 
-  RSGlobalConfig.enableUnstableFeatures = true;
   ASSERT_EQ(REDISMODULE_OK, parse({"DOCTABLE-MODE", "ram_full", "SCHEMA"}, true));
   EXPECT_TRUE(options.flags & Index_DiskDocTableRamFull);
   EXPECT_FALSE(options.flags & Index_DiskDocTableRamSlim);
@@ -111,10 +107,6 @@ TEST_F(CreateOptionsTest, FlexDocTablePlacement) {
                QueryError_GetUserError(&error));
   EXPECT_EQ(REDISMODULE_ERR, parse({"DOCTABLE-MODE", "RAM"}, true));
   EXPECT_STREQ("SEARCH_PARSE_ARGS DOCTABLE-MODE requires DISK, RAM_SLIM or RAM_FULL",
-               QueryError_GetUserError(&error));
-  RSGlobalConfig.enableUnstableFeatures = false;
-  EXPECT_EQ(REDISMODULE_ERR, parse({"DOCTABLE-MODE", "RAM"}, true));
-  EXPECT_STREQ("SEARCH_PARSE_ARGS DOCTABLE-MODE requires DISK or RAM_SLIM",
                QueryError_GetUserError(&error));
   EXPECT_EQ(REDISMODULE_ERR, parse({"DOCTABLE-MODE", "RAM_SLIM", "DOCTABLE-MODE", "RAM_FULL"}, true));
   EXPECT_STREQ("SEARCH_QUERY_BAD DOCTABLE-MODE may only be specified once", QueryError_GetUserError(&error));

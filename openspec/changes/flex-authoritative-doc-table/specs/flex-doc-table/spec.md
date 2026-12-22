@@ -2,7 +2,7 @@
 
 ### Requirement: Per-index doc-table layout
 
-New Flex indexes SHALL default to `RAM_SLIM` on a compatible backend and `DISK` otherwise. A caller MAY select either layout explicitly. Restore SHALL preserve the saved layout, including `DISK` for encodings that predate placement flags.
+New Flex indexes SHALL default to `RAM_SLIM` on a compatible backend and `DISK` otherwise. A caller MAY explicitly select `DISK`, `RAM_SLIM` or `RAM_FULL`. Restore SHALL preserve the saved layout, including `DISK` for encodings that predate placement flags.
 
 #### Scenario: Compatible Flex backend
 
@@ -24,21 +24,21 @@ New Flex indexes SHALL default to `RAM_SLIM` on a compatible backend and `DISK` 
 - **WHEN** Search replays a create command
 - **THEN** an omitted mode preserves legacy `DISK` storage and a new defaulted index replays with explicit `DOCTABLE-MODE RAM_SLIM`
 
-### Requirement: Experimental full residency
+### Requirement: Full residency
 
-New `DOCTABLE-MODE RAM_FULL` requests SHALL require both the unstable-features flag and a compatible backend. Changing the flag SHALL leave existing indexes and the default placement unchanged.
+An explicit `DOCTABLE-MODE RAM_FULL` SHALL require backend support for full residency. Acceptance SHALL be independent of `search-enable-unstable-features`.
 
-#### Scenario: Disabled by default
+#### Scenario: Explicit full residency
 
-- **WHEN** a client requests `RAM_FULL` while unstable features are disabled
-- **THEN** Search rejects the request and names `CONFIG SET search-enable-unstable-features yes`
+- **WHEN** a client requests `RAM_FULL` on a compatible backend with unstable features disabled
+- **THEN** Search stores the metadata and keys in RAM and keeps `RAM_SLIM` as the default for subsequent creates
 
-#### Scenario: Enabled on a compatible backend
+#### Scenario: Backend lacks full residency
 
-- **WHEN** a client requests `RAM_FULL` while unstable features are enabled
-- **THEN** Search stores the metadata and keys in RAM
+- **WHEN** a client requests `RAM_FULL` on a backend that only supports `RAM_SLIM` and `DISK`
+- **THEN** Search rejects the create
 
-#### Scenario: Flag disabled after creation
+#### Scenario: Saved or replicated layout
 
-- **WHEN** Search restores or replays a previously accepted `RAM_FULL` index
+- **WHEN** Search restores or replays a `RAM_FULL` index
 - **THEN** Search preserves the saved mode on a compatible backend and rejects an incompatible backend
