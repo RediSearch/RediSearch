@@ -7,7 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-//! QN_SPARSE_VECTOR → the metric request its score is yielded under.
+//! QN_SPARSE_VECTOR → the yield request its score is yielded under.
 //!
 //! The request is reserved before the field's index is opened, so a field no
 //! document has written to — which has no index and matches nothing — is
@@ -54,7 +54,7 @@ enum Score {
 }
 
 /// Evaluate a sparse-vector node over a field with no index, and report
-/// whether the metric request it reserved is internal.
+/// whether the yield request it reserved is internal.
 fn reserved_request_is_internal(score: Score) -> bool {
     let _guard = GlobalGuard::default();
     let mut context = TestContext::numeric(std::iter::empty(), false);
@@ -85,13 +85,14 @@ fn reserved_request_is_internal(score: Score) -> bool {
         "a field with no index matches nothing"
     );
 
-    let requests = ctx.metric_requests();
+    let requests = ctx.yield_requests();
     assert_eq!(requests.len(), 1);
     let is_internal = requests[0].is_internal;
     drop(ctx);
-    // The evaluation borrowed the distance field without taking it, so it is
-    // still this test's allocation from the module allocator.
-    redis_mock::allocator::free_shim(node.opts_mut().dist_field.cast::<c_void>());
+    // SAFETY: 1. The evaluation borrowed the distance field without taking it,
+    // so it is still this test's live allocation from the module allocator,
+    // and nothing reads it afterwards.
+    unsafe { redis_mock::allocator::free_shim(node.opts_mut().dist_field.cast::<c_void>()) };
     is_internal
 }
 
@@ -102,7 +103,7 @@ fn eval_sparse_vector_yields_its_score_in_the_response() {
 }
 
 #[test]
-fn eval_sparse_vector_hidden_score_reserves_an_internal_metric_request() {
+fn eval_sparse_vector_hidden_score_reserves_an_internal_yield_request() {
     // An FT.HYBRID VSIM arm without YIELD_SCORE_AS flags its default score name
     // hidden: computed, but kept out of the response, as a dense arm's is.
     assert!(reserved_request_is_internal(Score::Hidden));
