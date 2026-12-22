@@ -70,6 +70,36 @@ impl<'index, 'params> BatchIterator<'index, 'params> {
         unsafe { VecSimBatchIterator_HasNext(self.inner.as_ptr()) }
     }
 
+    /// Test labels synchronously inside VecSim, after deduplication. A successful
+    /// empty reply still advances the iterator. The predicate must never unwind.
+    pub fn next_filtered<F: FnMut(usize) -> bool>(
+        &mut self,
+        n: NonZeroUsize,
+        order: ReplyOrder,
+        mut matches: F,
+    ) -> Result<Option<QueryReply>, QueryError> {
+        unsafe extern "C" fn invoke<F: FnMut(usize) -> bool>(
+            ctx: *mut std::ffi::c_void,
+            label: usize,
+        ) -> bool {
+            // SAFETY: NextFiltered invokes this serially with our exclusively borrowed closure.
+            unsafe { (&mut *ctx.cast::<F>())(label) }
+        }
+        // SAFETY: The iterator is live. VecSim neither retains the context nor
+        // accesses it concurrently. Both arguments describe the same F.
+        let raw = unsafe {
+            ffi::VecSimBatchIterator_NextFiltered(
+                self.inner.as_ptr(),
+                n.get(),
+                order.as_raw(),
+                Some(invoke::<F>),
+                std::ptr::from_mut(&mut matches).cast(),
+            )
+        };
+        // SAFETY: The caller owns the fresh reply just as for next().
+        unsafe { QueryReply::from_raw_checked(raw, order) }
+    }
+
     /// Fetch the next batch of at most `n` results.
     ///
     /// Returns `Ok(None)` if VecSim returned a null reply (depleted iterator

@@ -72,6 +72,23 @@ VecSimQueryReply *VecSimBatchIterator_Next(VecSimBatchIterator *iterator, size_t
     return iterator->getNextResults(n_results, order);
 }
 
+VecSimQueryReply *VecSimBatchIterator_NextFiltered(VecSimBatchIterator *iterator, size_t n_results,
+                                                   VecSimQueryReply_Order order,
+                                                   VecSimLabelPredicate matches, void *context) {
+    auto *reply = VecSimBatchIterator_Next(iterator, n_results, order);
+    if (!reply || reply->code != VecSim_QueryReply_OK || !matches) {
+        return reply;
+    }
+    size_t kept = 0;
+    for (const auto &candidate : reply->results) {
+        if (matches(context, candidate.id)) {
+            reply->results[kept++] = candidate;
+        }
+    }
+    reply->results.resize(kept);
+    return reply;
+}
+
 bool VecSimBatchIterator_HasNext(VecSimBatchIterator *iterator) { return !iterator->isDepleted(); }
 
 void VecSimBatchIterator_Free(VecSimBatchIterator *iterator) {

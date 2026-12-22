@@ -84,6 +84,7 @@ const HEADERS: &[HeaderAllowlist] = &[
             "VecSimBatchIterator_Free",
             "VecSimBatchIterator_HasNext",
             "VecSimBatchIterator_Next",
+            "VecSimBatchIterator_NextFiltered",
             "VecSimQueryReply_Free",
             "VecSimQueryReply_GetCode",
             "VecSimQueryReply_GetIterator",
