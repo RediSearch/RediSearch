@@ -58,6 +58,7 @@ typedef struct BasicDiskAPI {
    * @param flags The index's `IndexSpec::flags`. Selects which per-posting data TEXT
    *              postings store (`Index_StoreTermOffsets`, `Index_StoreFieldFlags`), and
    *              whether term blocks keep score bounds (`Index_DiskScoreSkipping`).
+   *              The doc-table mode must be supported by the linked backend.
    * @param fields Borrowed schema declarations, used to open CFs with their final options.
    * @param numFields Number of declarations in fields.
    * @param callbacks Callback table for applying compaction delta updates during GC.
@@ -905,6 +906,8 @@ typedef struct DocTableDiskAPI {
    * Requires a live, non-NULL pool created with isProfiled=true and no concurrent mutation.
    */
   uint64_t (*asyncReadPoolGetAsyncWaitTime)(RedisSearchDiskAsyncReadPool pool);
+  // Mask of resident IndexFlags the backend accepts on create and restore. Zero keeps DISK.
+  uint32_t supportedModes;
 } DocTableDiskAPI;
 
 typedef struct VectorDiskAPI {

@@ -293,6 +293,34 @@ TEST_F(RdbMockTest, testIndexSpecRdbLoadNormalizesInvalidStorageFlags) {
     EXPECT_FALSE(loadedSpec->flags & Index_StoreFieldFlags);
 }
 
+TEST_F(RdbMockTest, testDocTableModeUsesOnlyItsOwnEncoding) {
+  const auto previous = static_cast<IndexFlags>(INDEX_DEFAULT_FLAGS | Index_DiskScoreSkipping);
+  const auto flags = static_cast<IndexFlags>(previous | Index_DiskDocTableRamSlim);
+  EXPECT_EQ(IndexSpec_NormalizeDocTableMode(flags, INDEX_VECTOR_ALPHA_VERSION), previous);
+  EXPECT_EQ(IndexSpec_NormalizeDocTableMode(flags, INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION),
+            flags);
+}
+
+TEST_F(RdbMockTest, testIndexSpecRdbDocTableMode) {
+  const char *args[] = {"SCHEMA", "title", "TEXT"};
+  QueryError status = QueryError_Default();
+  auto originalRef = IndexSpec_ParseC(nullptr, "doc_table_mode", args, std::size(args), &status);
+  auto *original = static_cast<IndexSpec *>(StrongRef_Get(originalRef));
+  ASSERT_NE(original, nullptr) << QueryError_GetUserError(&status);
+  std::unique_ptr<IndexSpec, std::function<void(IndexSpec *)>> originalPtr(
+      original, [](IndexSpec *spec) { StrongRef_Release(spec->own_ref); });
+  original->flags = static_cast<IndexFlags>(original->flags | Index_DiskDocTableRamSlim);
+  std::unique_ptr<RedisModuleIO, decltype(&RMCK_FreeRdbIO)> io(RMCK_CreateRdbIO(), RMCK_FreeRdbIO);
+  IndexSpec_RdbSave(io.get(), original, 0);
+  ASSERT_EQ(RMCK_IsIOError(io.get()), 0);
+
+  io->read_pos = 0;
+  EXPECT_EQ(nullptr, IndexSpec_RdbLoad(io.get(), INDEX_CURRENT_VERSION, false, &status));
+  EXPECT_TRUE(QueryError_HasError(&status));
+  EXPECT_NE(nullptr, strstr(QueryError_GetUserError(&status), "compatible Flex backend"));
+  QueryError_ClearError(&status);
+}
+
 TEST_F(RdbMockTest, testIndexSpecRdbLoadRejectsNumericStorageFlag) {
   const char *args[] = {"SCHEMA", "title", "TEXT", "price", "NUMERIC"};
   QueryError status = QueryError_Default();
