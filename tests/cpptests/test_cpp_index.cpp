@@ -34,6 +34,7 @@ extern RedisSearchDiskAPI *disk;
 #include "util/arr.h"
 #include "util/references.h"
 #include "types_ffi.h"
+#include "extension.h"
 
 #include "rmutil/alloc.h"
 
@@ -2130,4 +2131,41 @@ TEST_F(IndexTest, testLazyKeyMapCursorOutlivesTable) {
   DocTable_KeyMapIteratorReleaseNext(&iter);
   EXPECT_EQ(iter.next, nullptr);
   DocTable_KeyMapIteratorReleaseNext(&iter);
+}
+
+// Terms of frequency 0 have no positions, so an aggregate of only those has none and adds no
+// distance to the slop. One of terms of frequency 1 without positions, as in-memory tag values
+// are, still reports them.
+TEST_F(IndexTest, aggregateOfZeroFrequencyTermsHasNoOffsets) {
+  for (uint32_t freq : {0u, 1u}) {
+    RSIndexResult *values[] = {NewTokenRecord(NULL, 1), NewTokenRecord(NULL, 1)};
+    for (RSIndexResult *value : values) {
+      value->freq = freq;
+    }
+    for (RSIndexResult *agg : {NewUnionResult(2, 1), NewIntersectResult(2, 1)}) {
+      for (RSIndexResult *value : values) {
+        AggregateResult_AddChild(agg, value);
+      }
+      EXPECT_EQ(RSIndexResult_HasOffsets(agg), freq != 0) << "freq " << freq;
+      IndexResult_Free(agg);
+    }
+    for (RSIndexResult *value : values) {
+      IndexResult_Free(value);
+    }
+  }
+}
+
+// A term of frequency 0 adds nothing under BM25STD, as a `Virtual` result of frequency 0 does,
+// even where the average document length is 0 because the index holds no text.
+TEST_F(IndexTest, bm25StdScoresAZeroFrequencyTermZero) {
+  ScoringFunctionArgs args = {};
+  ExtScoringFunctionCtx *scorer = Extensions_GetScoringFunction(&args, BM25_STD_SCORER_NAME);
+  ASSERT_TRUE(scorer);
+  args.indexStats.avgDocLen = 0;
+  RSDocumentMetadata dmd = {};
+  dmd.score = 1;
+  RSIndexResult *term = NewTokenRecord(makeTestQueryTerm(), 1);
+  ASSERT_EQ(term->freq, 0);
+  EXPECT_EQ(scorer->sf(&args, term, &dmd, 0), 0);
+  IndexResult_Free(term);
 }
