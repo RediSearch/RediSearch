@@ -351,6 +351,40 @@ def test_restore_rejects_field_strings_without_terminating_nul(env: Env):
     env.expect('FT._LIST').equal(['idx'])
 
 @skip(cluster=True)
+def test_restore_rejects_rule_and_synonym_strings_without_terminating_nul(env: Env):
+    """The rule's type, filter and field names, and each synonym term and group ID, are saved with
+    their terminating NUL and loaded as C strings. A RESTORE payload where one of them is empty, or
+    does not end in NUL, is malformed: RESTORE must reject it rather than read past the string."""
+    skipOnExistingEnv(env)
+    conn = _binary_conn(env)
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'FILTER', '@flt>0', 'LANGUAGE_FIELD', 'lngf',
+               'SCORE_FIELD', 'scrf', 'PAYLOAD_FIELD', 'pldf', 'SCHEMA', 'title', 'TEXT').ok()
+    env.expect('FT.SYNUPDATE', 'idx', 'syngrp', 'synterm').ok()
+    dump, encode = env.cmd(debug_cmd(), 'DUMP_SCHEMA', 'idx', NEVER_DECODE=True)
+    encver = int(encode)
+    env.expect('FT.DROPINDEX', 'idx').ok()
+
+    for value in (b'HASH', b'@flt>0', b'lngf', b'scrf', b'pldf', b'synterm', b'syngrp'):
+        saved = _module_string(value + b'\x00')
+        env.assertEqual(dump.count(saved), 1, message=value)
+        for case, replacement in (('empty', b''), ('without NUL', value)):
+            key = f'bad:{value.decode()} {case}'
+            body = dump.replace(saved, _module_string(replacement))
+            env.expect('RESTORE', key, 0, _dump_payload(conn, 'ft_index0', body, encver)) \
+               .error().contains('Bad data format')
+            env.assertEqual(conn.execute_command('EXISTS', key), 0, message=key)
+            env.assertTrue(env.isUp(), message=key)
+    env.expect('FT._LIST').equal([])
+
+    # The unmodified payload restores with its rule and synonyms, so the rejections above come from
+    # the modified strings. A plain RESTORE of a valid payload would store the index as a key that is
+    # never freed.
+    env.cmd('DEBUG', 'MARK-INTERNAL-CLIENT')
+    env.expect('_FT._RESTOREIFNX', 'SCHEMA', encode, dump).ok()
+    env.expect('FT._LIST').equal(['idx'])
+    env.expect('FT.SYNDUMP', 'idx').equal(['synterm', ['syngrp']])
+
+@skip(cluster=True)
 def test_forward_index_reuse_after_large_document(env: Env):
     """Documents indexed after one with enough unique terms to make the pooled forward index release
     its storage must still get exactly their own terms and positions."""

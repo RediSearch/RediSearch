@@ -4078,16 +4078,6 @@ static void compileLoadedJsonPaths(IndexSpec *sp) {
   }
 }
 
-// Index names and aliases are saved with their terminating NUL, and their length is the saved one
-// minus that NUL: they may hold interior NULs, so strlen would cut them short.
-static bool savedNameLength(const char *buf, size_t *len) {
-  if (*len == 0 || buf[*len - 1] != '\0') {
-    return false;
-  }
-  --*len;
-  return true;
-}
-
 IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryError *status) {
   IndexSpec *sp = NULL;
   StrongRef spec_ref = {0};
@@ -4103,7 +4093,7 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
   bool loadTagDictionaries = false;
 
   rawName = LoadStringBuffer_IOError(rdb, &len, goto cleanup_no_index);
-  if (!savedNameLength(rawName, &len)) {
+  if (!savedCStringLength(rawName, &len)) {
     RedisModule_Free(rawName);
     QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Index name is not NUL-terminated");
     goto cleanup_no_index;
@@ -4190,7 +4180,7 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
   for (size_t ii = 0; ii < narr; ++ii) {
     size_t aliasLen = 0;
     char *s = LoadStringBuffer_IOError(rdb, &aliasLen, goto cleanup);
-    if (!savedNameLength(s, &aliasLen)) {
+    if (!savedCStringLength(s, &aliasLen)) {
       RedisModule_Free(s);
       QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Index alias is not NUL-terminated");
       goto cleanup;
@@ -4432,9 +4422,16 @@ void *IndexSpec_LegacyRdbLoad(RedisModuleIO *rdb, int encver) {
   if (encver >= INDEX_MIN_ALIAS_VERSION) {
     size_t narr = RedisModule_LoadUnsigned(rdb);
     for (size_t ii = 0; ii < narr; ++ii) {
-      size_t dummy;
-      char *s = RedisModule_LoadStringBuffer(rdb, &dummy);
-      HiddenString *alias = NewHiddenString(s, strlen(s), true);
+      size_t aliasLen = 0;
+      char *s = RedisModule_LoadStringBuffer(rdb, &aliasLen);
+      // This loader does not check for short reads elsewhere, but a truncated alias leaves s NULL.
+      if (RedisModule_IsIOError(rdb) || !savedCStringLength(s, &aliasLen)) {
+        RedisModule_Free(s);
+        RedisModule_LogIOError(rdb, "warning", "Legacy index alias is not NUL-terminated");
+        IndexSpec_RdbLoadDiscard(spec_ref);
+        return NULL;
+      }
+      HiddenString *alias = NewHiddenString(s, aliasLen, true);
       sp->restoredAliases = array_ensure_append_1(sp->restoredAliases, alias);
       RedisModule_Free(s);
     }

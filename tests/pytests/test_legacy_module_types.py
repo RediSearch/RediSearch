@@ -497,6 +497,31 @@ def testLegacySpecUnderUnexpectedKeyFailsToLoad():
     env.assertContains('Refusing a legacy index that is not stored under its index key in db 0', log)
 
 
+@skip(cluster=True, asan=True)
+def testLegacySpecAliasWithoutTerminatingNulFailsToLoad():
+    """Legacy aliases are saved with their terminating NUL. An alias that is empty, or does not end
+    in NUL, fails the load instead of being read past its end."""
+    def body(alias):
+        spec = _legacy_spec_body(_legacy_doc(0, b''), LEGACY_SPEC_ENC_VER)
+        no_aliases = _module_uint(0)
+        env.assertTrue(spec.endswith(no_aliases))
+        return spec[:-len(no_aliases)] + _module_uint(1) + _module_string(alias)
+
+    for name, alias in (('empty', b''), ('without NUL', b'al')):
+        # Each failed startup needs its own server and log to distinguish load failure from a crash.
+        env = _legacy_upgrade_env(fresh=True)
+        log_path = _write_legacy_spec_body_rdb(env, body(alias), LEGACY_SPEC_ENC_VER)
+        _assert_legacy_startup_failure(env, log_path, 'Legacy index alias is not NUL-terminated',
+                                       name)
+
+    # The same spec with a terminated alias loads, so the failures above come from the alias.
+    env = _legacy_upgrade_env(fresh=True)
+    _write_legacy_spec_body_rdb(env, body(b'al\x00'), LEGACY_SPEC_ENC_VER)
+    env.start()
+    env.expect('FT.SEARCH', 'al', '*', 'NOCONTENT').equal([0])
+    env.stop()
+
+
 def _fail_full_sync(env, shard_mock, sync_failed):
     """Make the server a replica of `shard_mock` and cut its full sync short, so the load fails.
 

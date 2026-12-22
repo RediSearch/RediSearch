@@ -463,6 +463,20 @@ RedisModuleString *SchemaRule_HashPayload(RedisModuleCtx *rctx, const SchemaRule
 
 //---------------------------------------------------------------------------------------------
 
+// The rule's type, filter and field names are saved with their terminating NUL (see
+// SchemaRule_RdbSave) and used as C strings. Returns NULL on a short read or a malformed string.
+static char *loadRuleString(RedisModuleIO *rdb, QueryError *status) {
+  size_t len = 0;
+  char *s = LoadStringBuffer_IOError(rdb, &len, return NULL);
+  if (!savedCStringLength(s, &len)) {
+    RedisModule_Free(s);
+    QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                        "Schema rule string is not NUL-terminated");
+    return NULL;
+  }
+  return s;
+}
+
 int SchemaRule_RdbLoad(StrongRef ref, RedisModuleIO *rdb, int encver, QueryError *status) {
   SchemaRuleArgs args = {0};
   size_t len;
@@ -479,7 +493,11 @@ int SchemaRule_RdbLoad(StrongRef ref, RedisModuleIO *rdb, int encver, QueryError
   IndexSpec *sp = NULL;
 
   int ret = REDISMODULE_OK;
-  args.type = LoadStringBuffer_IOError(rdb, &len, goto cleanup);
+  args.type = loadRuleString(rdb, status);
+  if (!args.type) {
+    ret = REDISMODULE_ERR;
+    goto cleanup;
+  }
 
   nprefixes_u64 = LoadUnsigned_IOError(rdb, goto cleanup);
 
@@ -516,19 +534,35 @@ int SchemaRule_RdbLoad(StrongRef ref, RedisModuleIO *rdb, int encver, QueryError
 
   exist = LoadUnsigned_IOError(rdb, goto cleanup);
   if (exist) {
-    args.filter_exp_str = LoadStringBuffer_IOError(rdb, &len, goto cleanup);
+    args.filter_exp_str = loadRuleString(rdb, status);
+    if (!args.filter_exp_str) {
+      ret = REDISMODULE_ERR;
+      goto cleanup;
+    }
   }
   exist = LoadUnsigned_IOError(rdb, goto cleanup);
   if (exist) {
-    args.lang_field = LoadStringBuffer_IOError(rdb, &len, goto cleanup);
+    args.lang_field = loadRuleString(rdb, status);
+    if (!args.lang_field) {
+      ret = REDISMODULE_ERR;
+      goto cleanup;
+    }
   }
   exist = LoadUnsigned_IOError(rdb, goto cleanup);
   if (exist) {
-    args.score_field = LoadStringBuffer_IOError(rdb, &len, goto cleanup);
+    args.score_field = loadRuleString(rdb, status);
+    if (!args.score_field) {
+      ret = REDISMODULE_ERR;
+      goto cleanup;
+    }
   }
   exist = LoadUnsigned_IOError(rdb, goto cleanup);
   if (exist) {
-    args.payload_field = LoadStringBuffer_IOError(rdb, &len, goto cleanup);
+    args.payload_field = loadRuleString(rdb, status);
+    if (!args.payload_field) {
+      ret = REDISMODULE_ERR;
+      goto cleanup;
+    }
   }
   score_default = LoadDouble_IOError(rdb, goto cleanup);
   lang_default_u64 = LoadUnsigned_IOError(rdb, goto cleanup);

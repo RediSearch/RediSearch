@@ -1062,7 +1062,7 @@ TEST_F(RdbMockTest, testSynonymMapRdbLoadDuplicateTerms) {
       if (integerGroups) {
         RMCK_SaveUnsigned(io.get(), i + 1);
       } else {
-        RMCK_SaveStringBuffer(io.get(), groups[i], 1);
+        RMCK_SaveStringBuffer(io.get(), groups[i], strlen(groups[i]) + 1);
       }
     }
     io->read_pos = 0;
