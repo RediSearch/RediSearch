@@ -74,7 +74,8 @@ bool QueryMemory_RatioIsOom(float ratio) {
   // Atomic because this runs on any thread while CONFIG SET writes the headroom on the main thread.
   const uint32_t headroomPct =
       __atomic_load_n(&RSGlobalConfig.queryOomHeadroomPct, __ATOMIC_RELAXED);
-  return ratio >= REDIS_MEMORY_OOM_RATIO + (float)headroomPct / 100.0f;
+  // Sum in percent units and divide once, so 18% gives exactly 1.18f (no double rounding).
+  return ratio >= (REDIS_MEMORY_OOM_RATIO * 100.0f + (float)headroomPct) / 100.0f;
 }
 
 static float readRatio(void) {

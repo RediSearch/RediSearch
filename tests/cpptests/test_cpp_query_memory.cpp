@@ -99,6 +99,15 @@ TEST_F(QueryMemoryTest, RatioIsOomIncludesHeadroom) {
   RSGlobalConfig.queryOomHeadroomPct = DEFAULT_QUERY_OOM_HEADROOM_PCT;
   EXPECT_FALSE(QueryMemory_RatioIsOom(1.49f));
   EXPECT_TRUE(QueryMemory_RatioIsOom(1.5f));
+
+  RSGlobalConfig.queryOomHeadroomPct = 18;
+  EXPECT_FALSE(QueryMemory_RatioIsOom(1.179f));
+  EXPECT_TRUE(QueryMemory_RatioIsOom(1.18f));
+
+  for (uint32_t pct = 0; pct <= 1000; ++pct) {
+    RSGlobalConfig.queryOomHeadroomPct = pct;
+    EXPECT_TRUE(QueryMemory_RatioIsOom((100 + pct) / 100.0f)) << pct;
+  }
 }
 
 TEST_F(QueryMemoryTest, ReadsMemoryOncePerInterval) {
