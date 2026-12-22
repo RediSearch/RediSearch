@@ -5,9 +5,11 @@
 # (RSALv2); or (b) the Server Side Public License v1 (SSPLv1), version 1; or (c) the
 # GNU Affero General Public License v3 (AGPLv3).
 
+import struct
 import time
 
 from RLTest import Env
+from common import getConnectionByEnv, skip
 
 
 def test_dense_field_schema_and_reload():
@@ -89,3 +91,60 @@ def test_dense_field_schema_and_reload():
         env.assertContains("SORTABLE", flags["price"])
         env.expect("FT.SEARCH", "items", "@added:[7 7]", "SORTBY", "price",
                    "NOCONTENT", "DIALECT", 2).equal([1, "i:1"])
+
+
+@skip(cluster=True)
+def test_dense_label_callback():
+    """Two vector indexes share numeric rows across block moves and field updates."""
+    env = Env(env="oss", decodeResponses=True)
+    conn = getConnectionByEnv(env)
+    gate = "search-enable-unstable-features"
+    enabled = "search-_dense-numeric-knn"
+    previous = {k: env.cmd("CONFIG", "GET", k)[1] for k in (gate, enabled)}
+    opts = (6, "TYPE", "FLOAT32", "DIM", 2, "DISTANCE_METRIC", "L2")
+    try:
+        env.expect("CONFIG", "SET", gate, "yes").ok()
+        env.expect("CONFIG", "SET", enabled, "no").ok()
+        env.expect("FT.CREATE", "idx", "ON", "HASH", "PREFIX", 1, "d:", "SCHEMA",
+                   "a", "NUMERIC", "DENSE", "b", "NUMERIC", "DENSE", "plain", "NUMERIC",
+                   "v", "VECTOR", "HNSW", *opts, "u", "VECTOR", "FLAT", *opts).ok()
+        for i in range(513):
+            conn.hset(f"d:{i}", mapping={"a": i, "b": 1, "plain": i,
+                                         "v": struct.pack("<2f", i, 0),
+                                         "u": struct.pack("<2f", 0, 512 - i)})
+        env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+
+        def check(field, expr, keys, callback=True, policy="BATCHES BATCH_SIZE 7"):
+            # Force empty early batches. Compare ordered IDs and distances on the same graph.
+            ef = "EF_RUNTIME 1024 " if field == "v" and policy.startswith("BATCHES") else ""
+            args = (f"({expr})=>[KNN 3 @{field} $q {ef}HYBRID_POLICY {policy} AS dist]",
+                    "SORTBY", "dist", "RETURN", 1, "dist", "PARAMS", 2, "q",
+                    struct.pack("<2f", 0, 0), "DIALECT", 4)
+            env.expect("CONFIG", "SET", enabled, "no").ok()
+            baseline = env.cmd("FT.SEARCH", "idx", *args)
+            env.expect("CONFIG", "SET", enabled, "yes").ok()
+            result, profile = env.cmd("FT.PROFILE", "idx", "SEARCH", "QUERY", *args)
+            env.assertEqual(result, baseline)
+            env.assertEqual(result[0], len(keys))
+            env.assertEqual(result[1::2], keys)
+            env.assertEqual("DENSE callback probes" in repr(profile), callback)
+            for key, fields in zip(result[1::2], result[2::2]):
+                i = int(key.split(":")[1])
+                expected = i if field == "v" else 512 - i
+                env.assertEqual(float(fields[1]), float(expected ** 2))
+
+        # Delete across the block boundary. The last document must keep its values.
+        conn.delete("d:4")
+        expr = "@a:[510 512] @b:[1 1]"
+        check("v", expr, ["d:510", "d:511", "d:512"])
+        check("u", expr, ["d:512", "d:511", "d:510"])
+        conn.hset("d:510", "a", -1)
+        conn.hdel("d:511", "b")
+        env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+        check("v", expr, ["d:512"])
+        check("u", "(@a:[510 512] | @a:[-1 -1]) -@b:[1 1]", ["d:511"])
+        check("v", "@a:[510 512] @plain:[512 512]", ["d:512"], callback=False)
+        check("v", expr, ["d:512"], callback=False, policy="ADHOC_BF")
+    finally:
+        for name in (enabled, gate):
+            env.expect("CONFIG", "SET", name, previous[name]).ok()

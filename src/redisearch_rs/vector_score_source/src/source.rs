@@ -93,6 +93,9 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     /// request-owned timeout referenced by [`VecSimQueryParams::stopCtx`]. The
     /// [`VectorScoreSource::new`] contract guarantees that both outlive this iterator.
     batch_iter: Option<BatchIterator<'index, 'index>>,
+    /// Optional complete membership predicate, dropped before the specification unlocks.
+    batch_predicate: Option<Box<dyn Fn(usize) -> bool + Send>>,
+    pub(crate) predicate_probes: usize,
     /// Number of batches consumed over the whole evaluation.
     pub num_iterations: usize,
     /// Largest batch size used over the whole evaluation; only ever grows. Read
@@ -142,6 +145,21 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
 unsafe impl<E: ExpirationChecker + Send> Send for VectorScoreSource<'_, E> {}
 
 impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
+    /// Install an exact replacement for the filter child in RAM batch mode.
+    /// Exact searches and automatic switches to ADHOC_BF still use the child.
+    ///
+    /// # Safety
+    /// The predicate must cover the entire metric-only child, must not unwind,
+    /// and must remain valid until release_index_handles or iterator destruction.
+    pub unsafe fn set_batch_predicate(
+        &mut self,
+        predicate: impl Fn(usize) -> bool + Send + 'static,
+    ) {
+        if !self.index.is_disk() {
+            self.batch_predicate = Some(Box::new(predicate));
+        }
+    }
+
     /// Create a new `VectorScoreSource`.
     ///
     /// `timeout` points to request-owned state that is consulted dynamically, so a cursor may
@@ -192,6 +210,8 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
             adhoc_state,
             should_rerank,
             batch_iter: None,
+            batch_predicate: None,
+            predicate_probes: 0,
             fixed_batch_size,
             num_iterations: 0,
             max_batch_size: 0,
@@ -409,9 +429,16 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         }
 
         let batch_iter = self.batch_iter.as_mut().expect("just initialised above");
-        let reply = batch_iter
-            .next(batch_size, ReplyOrder::ById)
-            .map_err(|QueryError::Stopped| RQEIteratorError::Stopped)?;
+        let reply = if let Some(matches) = &self.batch_predicate {
+            let probes = &mut self.predicate_probes;
+            batch_iter.next_filtered(batch_size, ReplyOrder::ById, |label| {
+                *probes += 1;
+                matches(label)
+            })
+        } else {
+            batch_iter.next(batch_size, ReplyOrder::ById)
+        }
+        .map_err(|QueryError::Stopped| RQEIteratorError::Stopped)?;
         Ok(reply
             .and_then(|r| r.into_results())
             .map(VecSimScoreBatch::new))
@@ -663,7 +690,12 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         true
     }
 
+    fn batch_is_filtered(&self) -> bool {
+        self.batch_predicate.is_some()
+    }
+
     fn release_index_handles(&mut self) {
+        self.batch_predicate = None;
         // The batch iterator is the one thing here that outlives its guarantee:
         // it stores a raw VecSim index pointer and dereferences it on `next`
         // *and* on `Drop`, so carrying it across a lock release makes even

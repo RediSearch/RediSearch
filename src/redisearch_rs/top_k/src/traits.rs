@@ -86,6 +86,11 @@ pub trait ScoreSource {
     /// [`TopKIterator`]: crate::TopKIterator
     fn next_batch(&mut self) -> Result<Option<Self::Batch>, RQEIteratorError>;
 
+    /// Whether the returned batch already satisfies the entire filter child.
+    fn batch_is_filtered(&self) -> bool {
+        false
+    }
+
     /// Single-shot query returning all results directly, without a heap.
     ///
     /// Called exactly once by [`TopKIterator`] in [`Unfiltered`](crate::TopKMode::Unfiltered)

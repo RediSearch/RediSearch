@@ -75,6 +75,12 @@ pub(crate) fn eval<'index>(
         node.num_children() <= 1,
         "a vector node has at most one (filter) child"
     );
+    // The child may be rewritten by evaluation. Copy resolved bounds first.
+    let predicate = if ctx.opts().denseNumericKnn && node.num_children() == 1 {
+        crate::dense_numeric_knn::BatchPredicate::prepare(ctx, &node.as_ref().child(0), vq)
+    } else {
+        None
+    };
     let child = if node.num_children() == 0 {
         None
     } else {
@@ -106,6 +112,26 @@ pub(crate) fn eval<'index>(
         }
         return None;
     };
+
+    if let Some(plan) = predicate {
+        // SAFETY: NewVectorIterator returned a live, exclusively held header.
+        if unsafe { it.as_ref() }.type_ == IteratorType::Hybrid {
+            // SAFETY: For a hybrid KNN result NewVectorIterator always boxes a
+            // VectorTopKIterator with the default field checker and a C child.
+            // The wrapper remains exclusively owned until we publish the result.
+            let wrapper = unsafe {
+                RQEIteratorWrapper::<VectorTopKIterator<'_>>::mut_ref_from_header_ptr(it)
+            };
+            // SAFETY: The complete metric-only child is bound to this spec.
+            // Suspension clears the predicate before releasing its read lock.
+            unsafe {
+                wrapper
+                    .inner_mut()
+                    .source_mut()
+                    .set_batch_predicate(move |id| plan.matches(id))
+            };
+        }
+    }
 
     if let Some(id) = request_id {
         bind_yield_request(ctx, id, it);
