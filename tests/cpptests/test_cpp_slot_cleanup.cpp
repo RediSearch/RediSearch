@@ -857,6 +857,17 @@ TEST_F(DiskSlotAsyncVisibilityTest, ResidentKeyResolverKeepsKeysEagerUnderStrict
   EXPECT_EQ(pool.adds, 6);
 }
 
+TEST_F(DiskSlotAsyncVisibilityTest, CompletedTrimInvalidatesResidentAdmission) {
+  const auto before = IndexSpec_TrimState();
+  EXPECT_EQ(before & 1, 0u);
+  IndexSpec_SetTrimming(true);
+  EXPECT_EQ(IndexSpec_TrimState() & 1, 1u);
+  IndexSpec_SetTrimming(false);
+  const auto after = IndexSpec_TrimState();
+  EXPECT_EQ(after & 1, 0u);
+  EXPECT_NE(before, after);
+}
+
 TEST_F(DiskSlotAsyncVisibilityTest, ResidentKeyResolverProfilesWithoutEnteringTimeoutDrain) {
   ResultProcessor root = {};
   root.type = RP_INDEX;

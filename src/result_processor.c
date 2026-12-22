@@ -291,26 +291,28 @@ enum KeySlotValidation {
   ValidateQuerySlots = 1 << 1,
 };
 
-static unsigned keySlotValidation(const RPQueryIterator *self) {
-  return (isTrimming && RedisModule_ShardingGetKeySlot ? ValidateShardingRange : 0) |
+static unsigned keySlotValidation(const RPQueryIterator *self, uint64_t trim) {
+  return ((trim & 1) && RedisModule_ShardingGetKeySlot ? ValidateShardingRange : 0) |
          (querySlotsNeedValidation(self) ? ValidateQuerySlots : 0);
 }
 
 static bool tryResidentCount(const RPQueryIterator *self, t_docId docId, bool *visible) {
-  if (keySlotValidation(self) ||
+  const uint64_t trim = IndexSpec_TrimState();
+  if (keySlotValidation(self, trim) ||
       !SearchDisk_GetResidentVisibility(self->sctx, docId, visible)) {
     return false;
   }
   // Migration or the keyspace version may change while visibility is looked up.
-  return !keySlotValidation(self);
+  return trim == IndexSpec_TrimState() && !querySlotsNeedValidation(self);
 }
 
 static bool tryResidentRow(RPQueryIterator *self, t_docId docId, const RSDocumentMetadata **dmd) {
   RSDocumentMetadata row = { .id = docId, .ref_count = 1, .sortVector = RSSortingVector_Empty() };
   bool visible;
-  const bool admitted = !keySlotValidation(self) &&
+  const uint64_t trim = IndexSpec_TrimState();
+  const bool admitted = !keySlotValidation(self, trim) &&
       SearchDisk_GetResidentMetadata(self->sctx, docId, self->residentKeyBinding, &row, &visible);
-  if (!admitted || keySlotValidation(self)) {
+  if (!admitted || trim != IndexSpec_TrimState() || querySlotsNeedValidation(self)) {
     // Preserve iterator order if subsequent rows have to enter the async read pool.
     self->residentRows = false;
     return false;
@@ -414,7 +416,7 @@ static bool validateDmdSlot(const RPQueryIterator *self, const RSDocumentMetadat
     return false;
   }
 
-  const unsigned validation = keySlotValidation(self);
+  const unsigned validation = keySlotValidation(self, IndexSpec_TrimState());
   if (validation & ValidateShardingRange) {
     RedisModuleString *key = RedisModule_CreateString(NULL, dmd->keyPtr, sdslen(dmd->keyPtr));
     int slot = RedisModule_ShardingGetKeySlot(key);
@@ -1434,6 +1436,7 @@ static bool keepsScoreThreshold(const ResultProcessor *rp) {
     case RP_LOADER:
     case RP_SAFE_LOADER:
     case RP_KEY_NAME_LOADER:
+    case RP_DOCUMENT_KEY_RESOLVER:
     case RP_DISK_ASYNC_LOADER:
     // Time or interrupt the chain without touching rows.
     case RP_PROFILE:

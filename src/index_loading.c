@@ -37,9 +37,20 @@ int IndexLoading_ApplyAlias(QueryNode *qn, QueryAttribute *attr, QueryError *sta
                         "Enable it with `CONFIG SET search-enable-unstable-features yes`");
     return 0;
   }
-  if (qn->type != QN_NUMERIC && qn->type != QN_TAG) {
+  if ((qn->type == QN_NUMERIC && qn->nn.subField != NESTED_NO_SUB_FIELD) ||
+      (qn->type == QN_TAG && qn->tag.subField != NESTED_NO_SUB_FIELD)) {
     QueryError_SetError(status, QUERY_ERROR_CODE_BAD_ATTR,
-                        "`$as` is supported only on NUMERIC and TAG clauses");
+                        "`$as` applies to a whole NESTED group, not to a clause inside it");
+    return 0;
+  }
+  if (qn->type == QN_NESTED && !qn->nested.numericTerminal) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_BAD_ATTR,
+                        "`$as` on a NESTED group requires a NUMERIC last sub-field");
+    return 0;
+  }
+  if (qn->type != QN_NUMERIC && qn->type != QN_TAG && qn->type != QN_NESTED) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_BAD_ATTR,
+                        "`$as` is supported only on NUMERIC and TAG clauses and NESTED groups");
     return 0;
   }
   if (!isValidPropertyName(attr->value, attr->vallen)) {

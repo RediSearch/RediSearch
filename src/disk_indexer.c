@@ -87,8 +87,7 @@ void DiskIndexer_StageDocument(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx) {
         aCtx->disk.docLen, &oldLen, aCtx->doc->docExpirationTime, &aCtx->oldDocId, oldDocLen)
     : 0;
 
-  // Resident allocation can fail before commit. The batch abort leaves the
-  // previously published document intact.
+  aCtx->doc->docId = docId;
   if (docId == 0 && aCtx->disk.batch && (spec->flags & Index_DiskDocTableRamSlim)) {
     QueryError_SetError(&aCtx->status, QUERY_ERROR_CODE_GENERIC,
                         "Could not stage document metadata");
@@ -102,7 +101,6 @@ void DiskIndexer_StageDocument(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx) {
                            aCtx->disk.batch ? "SearchDisk_PutDocument returned 0"
                                             : "SearchDisk_CreateWriteBatch returned NULL");
 
-  aCtx->doc->docId = docId;
   aCtx->disk.oldDocLen = oldLen;
   // No in-memory mutations here — the post-commit apply step in
   // `DiskIndexer_IndexDocument` runs them once the batch has committed.
@@ -180,6 +178,11 @@ static void bulkStageFields(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
 static bool commitDocument(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx) {
   if (aCtx->stateFlags & ACTX_F_ERRORED) {
     SearchDisk_AbortWriteBatch(aCtx->disk.batch);
+    if (!aCtx->doc->docId && aCtx->oldDocId) {
+      // Redis already changed. Keeping the old mapping lets the next partial
+      // update relabel a vector that no longer matches the hash.
+      IndexSpec_DeleteDoc_Unsafe(ctx->spec, ctx->redisCtx, aCtx->doc->docKey, aCtx->disk.openKey);
+    }
     // `bulkStageFields` records the originating field error in stats and then
     // clears `aCtx->status`, so by the time we get here `aCtx->status` may be
     // empty. Ensure the reply path sees an error.
