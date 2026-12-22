@@ -209,9 +209,21 @@ static void reportWrongFieldType(QueryParseCtx *ctx, FieldName *f, const char *e
 static bool nestedGroupIsSupported(const struct RSQueryNode *n) {
   switch (n->type) {
     case QN_TAG:
-      // A lexicographic range hangs off a tag node, and a group does not answer one.
+      // A group answers tag values, multi-word values and prefixes. A suffix, an infix, a
+      // wildcard pattern or a lexicographic range hangs off a tag node too, and a group answers
+      // none of them.
       for (size_t i = 0; i < QueryNode_NumChildren(n); i++) {
-        if (n->children[i]->type == QN_LEXRANGE) return false;
+        const struct RSQueryNode *child = n->children[i];
+        switch (child->type) {
+          case QN_TOKEN:
+          case QN_PHRASE:
+            break;
+          case QN_PREFIX:
+            if (child->pfx.suffix) return false;
+            break;
+          default:
+            return false;
+        }
       }
       return true;
     case QN_NUMERIC:

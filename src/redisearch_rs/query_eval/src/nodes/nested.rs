@@ -26,13 +26,16 @@ use compound_field_index::{CollectError, CompoundFieldIndex, Constraint, Termina
 use field::{FieldExpirationPredicate, FieldFilterContext, FieldMaskOrIndex};
 use inverted_index::NumericFilter;
 use query_error::QueryErrorCode;
+use query_flags::QEFlag;
 use query_types::QueryNodeType;
 use rqe_core::FieldIndex;
-use rqe_iterators::utils::{NoTimeoutChecker, TimeoutChecker, TimeoutContextRequest};
+use rqe_iterators::utils::{
+    NoTimeoutChecker, TimeoutCheckResult, TimeoutChecker, TimeoutContextRequest,
+};
 use rqe_iterators::{NumericIteratorVariant, c2rust::CRQEIterator, union_opaque::build_union};
 use tag_index::{IterMode, Tag, TrieLookup};
 
-use crate::{Config, Evaluated, QueryEvalContext, QueryNodeMut};
+use crate::{Config, Evaluated, QueryEvalContext, QueryNodeMut, expansion::memory_stop};
 
 /// Why a group could not be evaluated.
 #[derive(Debug, thiserror::Error)]
@@ -46,7 +49,8 @@ enum GroupError {
     /// The inner expression could not be planned.
     #[error("NESTED group: {0}")]
     Plan(#[from] PlanError),
-    /// An alternative's walk failed: the request timed out, or a range cuts a bucket.
+    /// An alternative's walk failed, or the request timed out while the group opened its
+    /// readers.
     #[error("NESTED group: {0}")]
     Walk(CollectError),
 }
@@ -103,6 +107,15 @@ pub(crate) fn eval<'index>(
 
     let sctx = NonNull::new(ctx.sctx_ptr().cast_mut()).expect("a query has a search context");
     let composition = crate::bound_composition(ctx, config);
+    // A hybrid request scores its search subquery without tag scores, as a TAG field's readers.
+    let tag_weight = if ctx
+        .req_flags()
+        .intersects(QEFlag::IsHybridSearchSubquery | QEFlag::IsHybridVectorAggregateSubquery)
+    {
+        0.0
+    } else {
+        1.0
+    };
     let opened = match NonNull::new(ctx.sctx().limits) {
         Some(limits) => {
             // SAFETY: the request owns its limits at a stable address and outlives evaluation.
@@ -117,9 +130,12 @@ pub(crate) fn eval<'index>(
                 sctx,
                 field_index,
                 config,
+                tag_weight,
                 &mut timeout,
+                &mut || memory_stop(ctx),
             )
         }
+        // Without request limits there is no deadline and no memory checkpoint.
         None => open(
             index,
             def,
@@ -127,7 +143,9 @@ pub(crate) fn eval<'index>(
             sctx,
             field_index,
             config,
+            tag_weight,
             &mut NoTimeoutChecker,
+            &mut || false,
         ),
     };
     match opened {
@@ -163,10 +181,14 @@ pub(crate) fn eval<'index>(
 const WALK_TIMEOUT_GRANULARITY: u32 = 100;
 
 /// The iterators of every terminal the group `node` reaches. `timeout` is shared by all the
-/// group's alternatives.
+/// group's alternatives: by their routing walks, and by the readers they open on the terminals.
+/// `memory_stop` is the request's memory checkpoint, read before each reader is opened. Once it
+/// stops the request, the group opens no more readers and returns those it has, as a top-level
+/// tag expansion does; the build checkpoint then answers with the ON_OOM policy.
 ///
 /// Each iterator holds its terminal's [`Terminal::alive`] token and checks it before reading the
 /// terminal again, as the collector frees terminals it empties.
+#[expect(clippy::too_many_arguments)]
 fn open(
     index: &CompoundFieldIndex,
     def: &ffi::NestedDef,
@@ -174,7 +196,9 @@ fn open(
     sctx: NonNull<ffi::RedisSearchCtx>,
     field_index: FieldIndex,
     config: Config,
+    tag_weight: f64,
     timeout: &mut impl TimeoutChecker,
+    memory_stop: &mut impl FnMut() -> bool,
 ) -> Result<Readers, GroupError> {
     debug_assert_eq!(node.num_children(), 1, "a group has one inner expression");
     let inner = translate(node.child_mut(0), def, config.min_term_prefix as usize)?;
@@ -185,10 +209,10 @@ fn open(
         out: Vec::new(),
         sctx,
         field_index,
+        tag_weight,
         max_prefix_expansions: config.max_prefix_expansions,
         reached_max_prefix_expansions: false,
     };
-    // The terminal budget is shared by all alternatives.
     for branch in &branches {
         // No cap on terminals: the request's timeout bounds the walk.
         let terminals = index
@@ -197,9 +221,28 @@ fn open(
             .map_err(GroupError::Walk)?;
         // SAFETY: `node_ptr` is the live group node under evaluation, part of the request's AST,
         // which outlives every iterator the request opens.
-        unsafe { readers.open_branch(branch, &terminals, node_ptr) };
+        let opened =
+            unsafe { readers.open_branch(branch, &terminals, node_ptr, timeout, memory_stop) }?;
+        if opened == Opened::MemoryStopped {
+            break;
+        }
     }
     Ok(readers)
+}
+
+/// Whether a branch opened all its readers, or stopped for memory pressure.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Opened {
+    All,
+    MemoryStopped,
+}
+
+/// Fails the group once the request has timed out.
+fn check_deadline(timeout: &mut impl TimeoutChecker) -> Result<(), GroupError> {
+    match timeout.check_timeout() {
+        TimeoutCheckResult::TimedOut => Err(GroupError::Walk(CollectError::TimedOut)),
+        TimeoutCheckResult::Ok => Ok(()),
+    }
 }
 
 /// The iterators a group opens, one per numeric range or tag value of each terminal reached.
@@ -207,6 +250,9 @@ struct Readers {
     out: Vec<CRQEIterator>,
     sctx: NonNull<ffi::RedisSearchCtx>,
     field_index: FieldIndex,
+    /// The weight of a tag terminal's readers: 0 in a hybrid request, which leaves tags out of
+    /// its scores.
+    tag_weight: f64,
     /// The readers one prefix opens in a branch, across all its terminals, as
     /// [`Config::max_prefix_expansions`] caps a top-level tag prefix.
     max_prefix_expansions: usize,
@@ -217,6 +263,10 @@ struct Readers {
 impl Readers {
     /// Opens the iterators of `branch` on each of its `terminals`.
     ///
+    /// The deadline is checked for every terminal and every tag value considered, including a
+    /// value a negation skips, so a walk over a large terminal stops at the deadline as the
+    /// routing walk does. The memory checkpoint is read before each reader is opened.
+    ///
     /// # Safety
     ///
     /// 1. `node` is the live `QN_NESTED` node under evaluation, part of an AST that outlives
@@ -226,12 +276,18 @@ impl Readers {
         branch: &Branch<'_>,
         terminals: &[&Terminal],
         node: NonNull<ffi::RSQueryNode>,
-    ) {
+        timeout: &mut impl TimeoutChecker,
+        memory_stop: &mut impl FnMut() -> bool,
+    ) -> Result<Opened, GroupError> {
         match &branch.terminal {
             TerminalFilter::Numeric { start, end } => {
                 // SAFETY: guaranteed by 1.
                 let filter = unsafe { self.numeric_filter(*start, *end, node) };
                 for terminal in terminals {
+                    check_deadline(timeout)?;
+                    if memory_stop() {
+                        return Ok(Opened::MemoryStopped);
+                    }
                     let tree = terminal
                         .numeric_ptr()
                         .expect("the index's terminals are all numeric");
@@ -266,6 +322,10 @@ impl Readers {
                         Constraint::TagIn(values) => {
                             // A value with a NUL byte is never indexed.
                             for tag in values.values().iter().filter_map(|value| Tag::new(value)) {
+                                check_deadline(timeout)?;
+                                if memory_stop() {
+                                    return Ok(Opened::MemoryStopped);
+                                }
                                 self.open_tag(terminal, tag);
                             }
                         }
@@ -276,11 +336,16 @@ impl Readers {
                             };
                             let mut it = tags.value_iter();
                             while let Some((tag, _)) = it.advance() {
-                                if !excluded
+                                check_deadline(timeout)?;
+                                if excluded
                                     .is_some_and(|excluded| excluded.contains(tag.as_bytes()))
                                 {
-                                    self.open_tag(terminal, tag);
+                                    continue;
                                 }
+                                if memory_stop() {
+                                    return Ok(Opened::MemoryStopped);
+                                }
+                                self.open_tag(terminal, tag);
                             }
                         }
                         Constraint::TagPrefix(prefix) => {
@@ -289,9 +354,13 @@ impl Readers {
                             };
                             let mut it = tags.value_iter_filtered(prefix, IterMode::Prefix);
                             while let Some((tag, _)) = it.advance() {
+                                check_deadline(timeout)?;
                                 if expansions_left == 0 {
                                     self.reached_max_prefix_expansions = true;
                                     break;
+                                }
+                                if memory_stop() {
+                                    return Ok(Opened::MemoryStopped);
                                 }
                                 expansions_left -= 1;
                                 self.open_tag(terminal, tag);
@@ -301,6 +370,7 @@ impl Readers {
                 }
             }
         }
+        Ok(Opened::All)
     }
 
     /// Opens the reader of one value of a tag terminal, if any document holds it.
@@ -319,8 +389,16 @@ impl Readers {
         // and is mutated only under the revalidation protocol. 2. The search context and its
         // spec outlive the query's iterators. 3. `lookup` resolves `tags`, the index behind
         // `tags_ptr`.
-        let reader =
-            unsafe { tags.open_reader(self.sctx, tag, None, 1.0, self.field_index, lookup) };
+        let reader = unsafe {
+            tags.open_reader(
+                self.sctx,
+                tag,
+                None,
+                self.tag_weight,
+                self.field_index,
+                lookup,
+            )
+        };
         if let Some(reader) = reader {
             self.out.push(CRQEIterator::from_rust_leaf(reader));
         }
