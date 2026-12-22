@@ -822,6 +822,10 @@ static int parseVectorField_hnsw(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Q
         QERR_MKBADARGS_AC(status, VECSIM_ALGO_PARAM_MSG(VECSIM_ALGORITHM_HNSW, VECSIM_M), rc);
         return 0;
       }
+      if (hnswParams->M < HNSW_MIN_M || hnswParams->M > HNSW_MAX_M) {
+        QERR_MKBADARGS_AC(status, VECSIM_ALGO_PARAM_MSG(VECSIM_ALGORITHM_HNSW, VECSIM_M), AC_ERR_ELIMIT);
+        return 0;
+      }
       mandM = true;
     } else if (AC_AdvanceIfMatch(&subAc, VECSIM_EFCONSTRUCTION)) {
       if ((rc = AC_GetSize(&subAc, &hnswParams->efConstruction, AC_F_GE1)) != AC_OK) {
@@ -3504,6 +3508,16 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
       if (encver >= INDEX_VECTOR_ALPHA_VERSION) {
         params->alpha = LoadDouble_IOError(rdb, goto fail);
         if (!isfinite(params->alpha) || params->alpha <= 0) goto fail;
+      }
+      // The parser used to accept M outside [HNSW_MIN_M, HNSW_MAX_M]. The disk
+      // index is constructed from these params on load and would fail to
+      // build, so clamp M instead of failing the load (0 means the default).
+      if (SearchDisk_IsEnabled() && params->M) {
+        const size_t m = MIN(MAX(params->M, HNSW_MIN_M), HNSW_MAX_M);
+        if (m != params->M) {
+          RedisModule_Log(RSDummyContext, "warning", "Vector field %u: clamping HNSW M from %zu to %zu on load", f->index, params->M, m);
+          params->M = m;
+        }
       }
     }
     // Disk-backed vector field's in-memory state rides inline with the

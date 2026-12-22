@@ -78,6 +78,10 @@ bool VectorIndex_GetBlobSize(size_t dim, VecSimType type, size_t *size, QueryErr
 
 #define HNSW_QUANT_DEFAULT_TRAINING_THRESHOLD (10 * DEFAULT_BLOCK_SIZE)
 #define HNSW_QUANT_MAX_TRAINING_THRESHOLD (100 * DEFAULT_BLOCK_SIZE)
+// Bounds the RAM and disk HNSW constructors enforce: level generation divides
+// by log(M), and the level-0 degree 2*M must fit in 16 bits.
+#define HNSW_MIN_M 2
+#define HNSW_MAX_M (UINT16_MAX / 2)
 
 #define VECSIM_ERR_MANDATORY(status,algorithm,arg) \
   QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS, "Missing mandatory parameter: cannot create", " %s index without specifying %s argument", algorithm, arg)
