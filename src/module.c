@@ -693,8 +693,8 @@ int CreateIndexCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) 
   // Several source shards can send the same index to one replica.
   const char *cmd = CMD_FOR_COORDINATOR(RS_CREATE_IF_NX_CMD);
   if (defaultedToRamSlim) {
-    RedisModule_Replicate(ctx, cmd, "sccv", argv[1], "DOCTABLE", "RAM_SLIM", argv + 2,
-                          (size_t)argc - 2);
+    RedisModule_Replicate(ctx, cmd, "sccv", argv[1], SPEC_DOCTABLE_MODE_STR, "RAM_SLIM",
+                          argv + 2, (size_t)argc - 2);
   } else {
     RedisModule_Replicate(ctx, cmd, "v", argv + 1, (size_t)argc - 1);
   }
@@ -1631,9 +1631,9 @@ int DisabledCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int ar
   return RedisModule_ReplyWithError(ctx, "Module Disabled in Open Source Redis");
 }
 
-// Enterprise coordinator builds retain their existing runtime guard.
+// Proxy coordinator builds retain their existing runtime guard.
 static RedisModuleCmdFunc SafeCmd(RedisModuleCmdFunc f) {
-#ifdef RS_CLUSTER_ENTERPRISE
+#ifdef RS_PROXY_COORDINATOR
   if (RS_IsEnterpriseServer() && !RS_UsesProxyCoordination()) {
     return DisabledCommandHandler;
   }
@@ -3808,13 +3808,12 @@ RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     RSDummyContext = RedisModule_GetDetachedThreadSafeContext(ctx);
   }
 
+  GetRedisVersion(ctx);
+
   // Chain the config into RediSearch's global config and set the default values
   clusterConfig = DEFAULT_CLUSTER_CONFIG;
   RSConfigOptions_AddConfigs(&RSGlobalConfigOptions, GetClusterConfigOptions());
   ClusterConfig_RegisterTriggers();
-
-  // Register the module configuration parameters
-  GetRedisVersion(ctx);
 
   // Disk-based indexes cannot be enabled after server startup
   if (SearchDisk_IsEnabled() &&
