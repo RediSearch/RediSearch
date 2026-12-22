@@ -1535,12 +1535,32 @@ static int prepareExecutionPlan(AREQ *req, QueryError *status) {
   // Setting the timeout context should be done in the same thread that executes the query.
   SearchCtx_UpdateCurrentTime(sctx);
 
+  // Run optimizer analysis under the spec read lock so data-dependent guards (such as JSON
+  // non-scalar / multivalue checks) match the exact index state that `QAST_Iterate` and
+  // `QueryIteratorTree_Optimize` execute against.
+  if (IsOptimized(req)) {
+    QOptimizer_Parse(req);
+    QOptimizer_QueryNodes(&ast->root, req->optimizer);
+  }
+
   req->iteratorTree = QAST_Iterate(ast, opts, sctx, AREQ_RequestFlags(req), status);
   const bool timedOutWhileBuilding = AREQ_EmptyTreeOnBuildTimeout(req, status);
 
   // check possible optimization after creation of QueryIterator tree
   if (IsOptimized(req)) {
-    if (!QueryIteratorTree_Optimize(req->iteratorTree, req->optimizer, ast->root, sctx, status)) {
+    QueryIteratorTree *boundaryTree = NULL;
+    if (req->optimizer->boundaryNode && !QueryError_HasError(status)) {
+      QueryNode *savedRoot = ast->root;
+      ast->root = req->optimizer->boundaryNode;
+      boundaryTree = QAST_Iterate(ast, opts, sctx, AREQ_RequestFlags(req), status);
+      ast->root = savedRoot;
+      if (QueryError_HasError(status)) {
+        QueryIteratorTree_Free(boundaryTree);
+        return REDISMODULE_ERR;
+      }
+    }
+    if (!QueryIteratorTree_Optimize(req->iteratorTree, req->optimizer, ast->root, boundaryTree,
+                                    sctx, status)) {
       return REDISMODULE_ERR;
     }
   }

@@ -210,6 +210,12 @@ typedef struct FieldSpec {
 
   // Owned indexing path; NULL for HASH, invalid paths, and snapshots.
   JSONPath compiledPath;
+
+  // Set once any document stores an array / multi-value (`FLD_VAR_T_ARRAY`) under this field,
+  // including arrays with a single or zero numeric postings such as `[null, 10]` or `[null]` where
+  // the sorting vector compares a non-scalar `RSValue` rather than a plain scalar. Runtime-only:
+  // rebuilt from keyspace on RDB load alongside `tree`.
+  bool hasNonScalarValues;
 } FieldSpec;
 
 #define FIELD_IS(f, t) (((f)->types) & (t))
