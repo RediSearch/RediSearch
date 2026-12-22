@@ -626,6 +626,29 @@ static int parseVectorField_GetQuantBits(ArgsCursor *ac, VecSimSvsQuantBits *qua
 #define ACTUAL_MEMORY_LIMIT ((memoryLimit == 0) ? SIZE_MAX : memoryLimit)
 #define BLOCK_MEMORY_LIMIT ((RSGlobalConfig.vssMaxResize) ? RSGlobalConfig.vssMaxResize : ACTUAL_MEMORY_LIMIT / 10)
 
+// The disk index keeps an SQ8 copy (1 byte per dim) in RAM plus per-vector bookkeeping (metadata,
+// lock, label map); the graph lives on disk. The overheads are rounded approximations, and multi
+// assumes one vector per document.
+#define DISK_HNSW_SINGLE_OVERHEAD 64
+#define DISK_HNSW_MULTI_OVERHEAD 128
+
+static void logDiskHnswBlockRam(const HNSWParams *hnswParams) {
+  const VecSimParams flatParams = {.algo = VecSimAlgo_BF,
+                                   .algoParams.bfParams = {.type = hnswParams->type,
+                                                           .dim = hnswParams->dim,
+                                                           .metric = hnswParams->metric,
+                                                           .multi = hnswParams->multi}};
+  const size_t indexPerVector =
+      hnswParams->dim + (hnswParams->multi ? DISK_HNSW_MULTI_OVERHEAD : DISK_HNSW_SINGLE_OVERHEAD);
+  const size_t flatPerVector = VecSimIndex_EstimateElementSize(&flatParams);
+  RedisModule_Log(RSDummyContext, REDISMODULE_LOGLEVEL_NOTICE,
+                  "Creating vector index of type HNSW on disk. Block of %zu vectors: "
+                  "~%zuB RAM in the index (compressed vectors), "
+                  "~%zuB in the flat buffer (full vectors)",
+                  hnswParams->blockSize, indexPerVector * hnswParams->blockSize,
+                  flatPerVector * hnswParams->blockSize);
+}
+
 static int parseVectorField_validate_hnsw(VecSimParams *params, QueryError *status) {
   VecSimParams *primaryParams = params->algo == VecSimAlgo_TIERED
                                     ? params->algoParams.tieredParams.primaryIndexParams
@@ -650,6 +673,12 @@ static int parseVectorField_validate_hnsw(VecSimParams *params, QueryError *stat
                                   elementSize, BLOCK_MEMORY_LIMIT);
     return 0;
   }
+
+  if (SearchDisk_IsEnabledForValidation()) {
+    logDiskHnswBlockRam(hnswParams);
+    return 1;
+  }
+
   size_t index_size_estimation = VecSimIndex_EstimateInitialSize(estimateParams);
   index_size_estimation += elementSize * hnswParams->blockSize;
 
@@ -2089,22 +2118,22 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
   ACArgSpec *argopts = flex ? flex_argopts : non_flex_argopts;
   // The option table overwrites repeated values. Check the persisted mode once at its boundary.
   while ((rc = AC_ParseArgSpec(ac, argopts, &errarg)) == AC_ERR_ENOENT &&
-         flex && AC_AdvanceIfMatch(ac, "DOCTABLE")) {
-    if (options->hasDocTable) {
-      QueryError_SetError(status, QUERY_ERROR_CODE_INVAL, "DOCTABLE may only be specified once");
+         flex && AC_AdvanceIfMatch(ac, SPEC_DOCTABLE_MODE_STR)) {
+    if (options->hasDocTableMode) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_INVAL, "DOCTABLE-MODE may only be specified once");
       return REDISMODULE_ERR;
     }
-    options->hasDocTable = true;
+    options->hasDocTableMode = true;
     const char *mode;
     size_t modeLen;
     if (AC_GetString(ac, &mode, &modeLen, 0) != AC_OK) {
-      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "DOCTABLE requires DISK or RAM_SLIM");
+      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "DOCTABLE-MODE requires DISK or RAM_SLIM");
       return REDISMODULE_ERR;
     }
     if (modeLen == sizeof("RAM_SLIM") - 1 && !strncasecmp(mode, "RAM_SLIM", modeLen)) {
       options->flags |= Index_DiskDocTableRamSlim;
     } else if (modeLen != sizeof("DISK") - 1 || strncasecmp(mode, "DISK", modeLen)) {
-      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "DOCTABLE requires DISK or RAM_SLIM");
+      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "DOCTABLE-MODE requires DISK or RAM_SLIM");
       return REDISMODULE_ERR;
     }
   }
@@ -2128,6 +2157,8 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
                                     scoreSkipping);
       return REDISMODULE_ERR;
     }
+  } else if (flex) {
+    options->flags |= Index_DiskScoreSkipping;
   }
   if ((options->flags & Index_WideSchema) && !(options->flags & Index_StoreFieldFlags)) {
     QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
@@ -2160,17 +2191,17 @@ static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, IndexSpec *sp
   SchemaRuleArgs *rule_args = &options.rule;
   ArgsCursor *rule_prefixes = &options.prefixes;
   ArgsCursor *acStopwords = &options.stopwords;
-  // Older primaries recorded DISK creates without a DOCTABLE option.
+  // Older primaries recorded DISK creates without a DOCTABLE-MODE option.
   const bool supportsSlim = SearchDisk_SupportsDocTableMode(Index_DiskDocTableRamSlim);
   if (rc != REDISMODULE_OK) {
     goto failure;
   }
-  *defaultedToRamSlim = !options.hasDocTable && supportsSlim && !(ctx && IsReplayedCommand(ctx));
+  *defaultedToRamSlim = !options.hasDocTableMode && supportsSlim && !(ctx && IsReplayedCommand(ctx));
   if (*defaultedToRamSlim) {
     spec->flags |= Index_DiskDocTableRamSlim;
   } else if ((spec->flags & Index_DiskDocTableRamSlim) && !supportsSlim) {
     QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
-                        "DOCTABLE RAM_SLIM requires a compatible Flex backend");
+                        "DOCTABLE-MODE RAM_SLIM requires a compatible Flex backend");
     goto failure;
   }
   if (spec->flags & Index_Temporary) {
@@ -3753,7 +3784,7 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
   if ((flags & Index_DiskDocTableRamSlim) &&
       !SearchDisk_SupportsDocTableMode(Index_DiskDocTableRamSlim)) {
     QueryError_SetError(status, QUERY_ERROR_CODE_DISK_CREATION,
-                        "Cannot restore DOCTABLE RAM_SLIM without a compatible Flex backend");
+                        "Cannot restore DOCTABLE-MODE RAM_SLIM without a compatible Flex backend");
     goto cleanup_name;
   }
   if (flags & Index_StoreNumeric) {

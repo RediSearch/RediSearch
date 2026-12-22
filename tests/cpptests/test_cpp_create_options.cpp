@@ -33,8 +33,8 @@ class CreateOptionsTest : public ::testing::Test {
 TEST_F(CreateOptionsTest, DefaultsAndSchemaBoundary) {
   for (bool flex : {false, true}) {
     ASSERT_EQ(REDISMODULE_OK, parse({"SCHEMA", "TEMPORARY", "TEXT"}, flex));
-    EXPECT_EQ(INDEX_DEFAULT_FLAGS, options.flags);
-    EXPECT_FALSE(options.hasDocTable);
+    EXPECT_EQ(INDEX_DEFAULT_FLAGS | (flex ? Index_DiskScoreSkipping : 0), options.flags);
+    EXPECT_FALSE(options.hasDocTableMode);
     EXPECT_EQ(-1000, options.timeout);
     EXPECT_FALSE(AC_IsInitialized(&options.prefixes));
     EXPECT_FALSE(AC_IsInitialized(&options.stopwords));
@@ -81,26 +81,28 @@ TEST_F(CreateOptionsTest, DeferredUnknownAndUnsupportedOptions) {
 
 TEST_F(CreateOptionsTest, FlexDocTablePlacement) {
   ASSERT_EQ(REDISMODULE_OK,
-            parse({"ON", "HASH", "DOCTABLE", "ram_slim", "SKIPINITIALSCAN", "SCHEMA"}, true));
+            parse({"ON", "HASH", "doctable-mode", "ram_slim", "SKIPINITIALSCAN", "SCHEMA"}, true));
   EXPECT_TRUE(options.flags & Index_DiskDocTableRamSlim);
   EXPECT_TRUE(options.flags & Index_SkipInitialScan);
   EXPECT_STREQ("SCHEMA", AC_GetStringNC(&cursor, nullptr));
 
-  ASSERT_EQ(REDISMODULE_OK, parse({"SCORE_SKIPPING", "YES", "DOCTABLE", "RAM_SLIM", "SCHEMA"}, true));
+  ASSERT_EQ(REDISMODULE_OK,
+            parse({"SCORE_SKIPPING", "YES", "DOCTABLE-MODE", "RAM_SLIM", "SCHEMA"}, true));
   EXPECT_TRUE(options.flags & Index_DiskScoreSkipping);
   EXPECT_TRUE(options.flags & Index_DiskDocTableRamSlim);
 
-  ASSERT_EQ(REDISMODULE_OK, parse({"DOCTABLE", "DISK", "SCHEMA"}, true));
+  ASSERT_EQ(REDISMODULE_OK,
+            parse({"DOCTABLE-MODE", "DISK", "SCORE_SKIPPING", "NO", "SCHEMA"}, true));
   EXPECT_EQ(INDEX_DEFAULT_FLAGS, options.flags);
-  EXPECT_TRUE(options.hasDocTable);
-  EXPECT_EQ(REDISMODULE_OK, parse({"DOCTABLE", "DISK"}));
-  EXPECT_STREQ("DOCTABLE", AC_GetStringNC(&cursor, nullptr));
-  EXPECT_EQ(REDISMODULE_ERR, parse({"DOCTABLE"}, true));
-  EXPECT_STREQ("SEARCH_PARSE_ARGS DOCTABLE requires DISK or RAM_SLIM", QueryError_GetUserError(&error));
-  EXPECT_EQ(REDISMODULE_ERR, parse({"DOCTABLE", "RAM"}, true));
-  EXPECT_STREQ("SEARCH_PARSE_ARGS DOCTABLE requires DISK or RAM_SLIM", QueryError_GetUserError(&error));
-  EXPECT_EQ(REDISMODULE_ERR, parse({"DOCTABLE", "DISK", "DOCTABLE", "RAM_SLIM"}, true));
-  EXPECT_STREQ("SEARCH_QUERY_BAD DOCTABLE may only be specified once", QueryError_GetUserError(&error));
+  EXPECT_TRUE(options.hasDocTableMode);
+  EXPECT_EQ(REDISMODULE_OK, parse({"DOCTABLE-MODE", "DISK"}));
+  EXPECT_STREQ("DOCTABLE-MODE", AC_GetStringNC(&cursor, nullptr));
+  EXPECT_EQ(REDISMODULE_ERR, parse({"DOCTABLE-MODE"}, true));
+  EXPECT_STREQ("SEARCH_PARSE_ARGS DOCTABLE-MODE requires DISK or RAM_SLIM", QueryError_GetUserError(&error));
+  EXPECT_EQ(REDISMODULE_ERR, parse({"DOCTABLE-MODE", "RAM"}, true));
+  EXPECT_STREQ("SEARCH_PARSE_ARGS DOCTABLE-MODE requires DISK or RAM_SLIM", QueryError_GetUserError(&error));
+  EXPECT_EQ(REDISMODULE_ERR, parse({"DOCTABLE-MODE", "DISK", "DOCTABLE-MODE", "RAM_SLIM"}, true));
+  EXPECT_STREQ("SEARCH_QUERY_BAD DOCTABLE-MODE may only be specified once", QueryError_GetUserError(&error));
 }
 
 TEST_F(CreateOptionsTest, ScoreSkippingIsAFlexOptionTakingYesOrNo) {
@@ -108,11 +110,10 @@ TEST_F(CreateOptionsTest, ScoreSkippingIsAFlexOptionTakingYesOrNo) {
   EXPECT_TRUE(options.flags & Index_DiskScoreSkipping);
   ASSERT_EQ(REDISMODULE_OK, parse({"SCORE_SKIPPING", "yes", "SCHEMA"}, true));
   EXPECT_TRUE(options.flags & Index_DiskScoreSkipping);
-  for (auto input : {std::initializer_list<const char *>{"SCORE_SKIPPING", "NO", "SCHEMA"},
-                     std::initializer_list<const char *>{"SCHEMA"}}) {
-    ASSERT_EQ(REDISMODULE_OK, parse(input, true));
-    EXPECT_FALSE(options.flags & Index_DiskScoreSkipping);
-  }
+  ASSERT_EQ(REDISMODULE_OK, parse({"SCORE_SKIPPING", "NO", "SCHEMA"}, true));
+  EXPECT_FALSE(options.flags & Index_DiskScoreSkipping);
+  ASSERT_EQ(REDISMODULE_OK, parse({"SCHEMA"}, true));
+  EXPECT_TRUE(options.flags & Index_DiskScoreSkipping);
   for (auto input : {std::initializer_list<const char *>{"SCORE_SKIPPING", "MAYBE", "SCHEMA"},
                      std::initializer_list<const char *>{"SCORE_SKIPPING"}}) {
     ASSERT_EQ(REDISMODULE_ERR, parse(input, true));

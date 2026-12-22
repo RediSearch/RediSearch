@@ -82,6 +82,7 @@ struct IndexesScanner;
 #define SPEC_MULTITYPE_STR "MULTITYPE"
 #define SPEC_ASYNC_STR "ASYNC"
 #define SPEC_SKIPINITIALSCAN_STR "SKIPINITIALSCAN"
+#define SPEC_DOCTABLE_MODE_STR "DOCTABLE-MODE"
 #define SPEC_SCORE_SKIPPING_STR "SCORE_SKIPPING"
 #define SPEC_WITHSUFFIXTRIE_STR "WITHSUFFIXTRIE"
 #define SPEC_INDEXEMPTY_STR "INDEXEMPTY"
@@ -620,7 +621,7 @@ typedef struct {
   SchemaRuleArgs rule;
   ArgsCursor prefixes;
   ArgsCursor stopwords;
-  bool hasDocTable;
+  bool hasDocTableMode;
   bool unsupportedOption;  // The stopping token is a known option unsupported by Flex.
 } IndexSpecOptions;
 
