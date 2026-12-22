@@ -6,6 +6,8 @@ The index encoding records the mode independently of score skipping. Encodings p
 
 ## Creation and replay
 
-On a compatible Flex backend an omitted mode selects the same default during creation and command replay. A simulated Flex environment validates options without enabling resident storage. RDB, SST, and slot migration restore saved mode flags.
+On a compatible Flex backend an omitted mode selects the same default during creation and command replay. A simulated Flex environment validates options without enabling resident storage. Stored placement wins on restore and transfer, including explicit DISK. A pre-placement definition on compatible Flex selects SLIM on a plain rebuild and DISK when reopening SSTs.
 
 On a new implicit `RAM_SLIM` create, the primary records `DOCTABLE-MODE RAM_SLIM` in the replicated command and AOF. Explicit modes pass through unchanged. This assumes a single compatible release across the deployment. Upgrading a previous disk deployment or replaying its untagged creates is outside the supported scope.
+
+If replacement metadata cannot be staged, abort the batch and logically remove the previous indexed row. The Redis key survives. The next successful reindex must read its current vectors.

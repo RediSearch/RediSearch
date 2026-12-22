@@ -62,6 +62,10 @@ struct IndexesScanner;
   "SPARSEVECTOR is unavailable when `ENABLE_UNSTABLE_FEATURES` is off. Enable it " \
   "with `CONFIG SET search-enable-unstable-features yes`"
 
+#define SPEC_NESTED_STR "NESTED"
+// A NESTED sub-field that takes the name of an object member.
+#define SPEC_NESTED_KEY_STR "KEY"
+
 #define SPEC_NOOFFSETS_STR "NOOFFSETS"
 #define SPEC_NOFIELDS_STR "NOFIELDS"
 #define SPEC_NOFREQS_STR "NOFREQS"
@@ -203,8 +207,8 @@ extern bool isFlex;
 #define INDEX_DEFAULT_FLAGS \
   Index_StoreFreqs | Index_StoreTermOffsets | Index_StoreFieldFlags | Index_StoreByteOffsets
 
-#define INDEX_CURRENT_VERSION 34
-#define INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION 34
+#define INDEX_CURRENT_VERSION 35
+#define INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION 35
 
 static inline IndexFlags IndexSpec_NormalizeDocTableMode(IndexFlags flags, int version) {
   return version < INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION
@@ -212,6 +216,11 @@ static inline IndexFlags IndexSpec_NormalizeDocTableMode(IndexFlags flags, int v
       : flags;
 }
 
+// The first version with NESTED fields. Only a NESTED field writes its block, so other indexes
+// are unaffected.
+#define INDEX_NESTED_VERSION 34
+// The layout of a NESTED field's RDB definition, saved first so it can change on its own.
+#define NESTED_RDB_FORMAT 1
 #define INDEX_VECTOR_ALPHA_VERSION 33
 #define INDEX_SPARSE_VECTOR_VERSION 32
 #define INDEX_SST_TAG_VALUES_VERSION 31
@@ -994,10 +1003,8 @@ void IndexSpec_AssertLockNotHeld(void);
 void IndexSpec_SuppressUnlock(IndexSpec *sp);
 void IndexSpec_AllowUnlock(IndexSpec *sp);
 
-// =============================================================================
-// Compaction FFI Functions (called by Rust during GC)
-// =============================================================================
-
+// ======================================================================// Compaction FFI Functions (called by Rust during GC)
+// ======================================================================
 /**
  * @brief Acquire the IndexSpec write lock
  * @param sp Pointer to the IndexSpec

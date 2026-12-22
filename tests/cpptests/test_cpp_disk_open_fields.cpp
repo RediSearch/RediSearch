@@ -698,6 +698,23 @@ const std::vector<Desc> kLoadedFields = {
     {2, INDEXFLD_T_VECTOR},
 };
 
+TEST_F(DiskSchemaOpenLoadTest, PlainRebuildDefaultsOnlyPrePlacementDefinitionsToSlim) {
+  Restore support{api.docTable.supportedModes};
+  api.docTable.supportedModes = Index_DiskDocTableRamSlim;
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad("pre_placement", {"title", "TEXT"},
+                                     {"DOCTABLE-MODE", "DISK"},
+                                     INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION - 1));
+  EXPECT_TRUE(loaded->flags & Index_DiskDocTableRamSlim);
+}
+
+TEST_F(DiskSchemaOpenLoadTest, PlainRebuildPreservesExplicitDisk) {
+  Restore support{api.docTable.supportedModes};
+  api.docTable.supportedModes = Index_DiskDocTableRamSlim;
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad("explicit_disk", {"title", "TEXT"},
+                                     {"DOCTABLE-MODE", "DISK"}));
+  EXPECT_FALSE(loaded->flags & Index_DiskDocTableRamSlim);
+}
+
 TEST_F(DiskSchemaOpenLoadTest, LegacyHnswSchemaUsesHistoricalPruning) {
   // The previous schema encoding ended the HNSW options immediately after RERANK.
   constexpr double alpha = 1.125;
