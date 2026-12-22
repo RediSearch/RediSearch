@@ -14,6 +14,9 @@
 // generated into this header by cheadergen.
 #include "query_types.h"
 
+/** Whether a built-in scorer accepts document metadata without key bytes. */
+bool DefaultScorer_IsKeyIndependent(RSScoringFunction scorer);
+
 int DefaultExtensionInit(RSExtensionCtx *ctx);
 
 #endif
