@@ -32,6 +32,7 @@ extern RedisSearchDiskAPI *disk;
 extern bool isFlex;
 }
 
+#include <limits>
 #include <algorithm>
 #include <optional>
 #include <string>
@@ -174,6 +175,10 @@ class DiskSchemaOpenTest : public ::testing::Test {
     };
     api.basic.close = [](RedisModuleCtx *, RedisSearchDisk *) {};
     api.index.markToBeDeleted = [](RedisSearchDiskIndexSpec *) {};
+    // New disk indexes keep score bounds, so queries ask for the maximum document score.
+    api.index.maxDocScore = [](RedisSearchDiskIndexSpec *) {
+      return std::numeric_limits<double>::infinity();
+    };
 
     api.vector.createVectorIndex = [](RedisModuleCtx *, RedisSearchDiskIndexSpec *index,
                                       const VecSimParamsDisk *params) -> void * {
@@ -376,7 +381,7 @@ TEST_P(DiskTurboQuantReplayTest, CreateIsRefusedWhenTheEngineLacksTheQuantizatio
   }
 }
 
-// `SCORE_SKIPPING YES` sets the index's score-skipping flag; `NO` or omitting it leaves it off.
+// `SCORE_SKIPPING YES` or omitting it sets the index's score-skipping flag; `NO` leaves it off.
 TEST_F(DiskSchemaOpenTest, CreateRecordsTheScoreSkippingOptionAsAFlag) {
   QueryError err = QueryError_Default();
   IndexSpec *on = create("skipping_on", {"title", "TEXT"}, &err, {"SCORE_SKIPPING", "YES"});
@@ -390,7 +395,7 @@ TEST_F(DiskSchemaOpenTest, CreateRecordsTheScoreSkippingOptionAsAFlag) {
 
   IndexSpec *omitted = create("skipping_omitted", {"title", "TEXT"}, &err);
   ASSERT_NE(omitted, nullptr) << QueryError_GetUserError(&err);
-  EXPECT_FALSE(omitted->flags & Index_DiskScoreSkipping);
+  EXPECT_TRUE(omitted->flags & Index_DiskScoreSkipping);
 }
 
 TEST_F(DiskSchemaOpenTest, MemoryIndexDoesNotOpenDiskFieldStorage) {
