@@ -268,10 +268,11 @@ typedef struct {
   // Collect storage-engine statistics for disk indexes, reported by FT.DEBUG DISK_STATS.
   // Load-time only: statistics must be attached before each index database opens.
   bool diskStatistics;
-  // Admit new disk SQ8 fields only after every node has upgraded; existing indexes still load.
+  // Admit new SQ8, SQ4, TurboQuant and FLOAT64 disk fields only after every node has upgraded;
+  // existing indexes still load.
   bool diskSq8Enabled;
-  // Admit new disk SQ4 fields only after every node has upgraded; existing indexes still load.
   bool diskSq4Enabled;
+  bool diskTurboQuantEnabled;
   bool diskFloat64Enabled;
   // Open SST readers that all disk indexes of the shard share. Load-time only: the pool is created
   // before the first index database opens.
@@ -472,8 +473,9 @@ static_assert(MAX_GC_THREADS <= UINT8_MAX, "search-gc-threads is kept in a byte"
 #define DEFAULT_MIN_TRIM_DELAY 2000  // 2 seconds in milliseconds
 #define DEFAULT_MAX_TRIM_DELAY 5000  // 5 seconds in milliseconds
 #define DEFAULT_TRIMMING_STATE_CHECK_DELAY 100 // 0.1 seconds in milliseconds (We check the trimming state every 0.1 seconds, between MIN_TRIM_DELAY and MAX_TRIM_DELAY)
-#define DEFAULT_DISK_MAX_MEMORY_PERCENTAGE 30
-#define DISK_MAX_MEMORY_PERCENTAGE_MIN 1
+#define DEFAULT_DISK_MAX_MEMORY_PERCENTAGE 20
+// Memtables are charged against this capacity too; below this they have too little room.
+#define DISK_MAX_MEMORY_PERCENTAGE_MIN 5
 #define DISK_MAX_MEMORY_PERCENTAGE_MAX 100
 // Part of the shared WBM capacity that each disk index must have. An index that does not fit
 // is not created.
@@ -560,6 +562,7 @@ static_assert(DISK_ASYNC_READ_POOL_SIZE_MAX * DISK_ASYNC_READ_QUEUE_FACTOR_MAX <
     .requestConfigParams.diskScoreSkippingQuery = true,                        \
     .diskSq8Enabled = false,                                                   \
     .diskSq4Enabled = false,                                                   \
+    .diskTurboQuantEnabled = false,                                            \
     .diskFloat64Enabled = false,                                               \
     .diskSstReaderPoolSize = DEFAULT_DISK_SST_READER_POOL_SIZE,                \
     .diskAsyncReadPoolSize = DEFAULT_DISK_ASYNC_READ_POOL_SIZE,                \

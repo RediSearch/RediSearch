@@ -197,7 +197,10 @@ extern Version redisVersion;
 extern Version rlecVersion;
 extern bool isEnterprise;
 extern bool isCrdt;
-extern bool isTrimming; // TODO: remove this when redis deprecates sharding trimming events
+// A complete trim can start and finish while a worker reads a resident row.
+// The low bit marks an active trim. Compare the full value across the read.
+uint64_t IndexSpec_TrimState(void);
+void IndexSpec_SetTrimming(bool active);
 extern bool isFlex;
 
 /**
@@ -210,9 +213,9 @@ typedef uint16_t FieldSpecDedupeArray[SPEC_MAX_FIELDS];
 #define INDEX_DEFAULT_FLAGS \
   Index_StoreFreqs | Index_StoreTermOffsets | Index_StoreFieldFlags | Index_StoreByteOffsets
 
-#define INDEX_CURRENT_VERSION 35
-#define INDEX_DISK_DOC_TABLE_FULL_RAM_VERSION 35
-#define INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION 34
+#define INDEX_CURRENT_VERSION 36
+#define INDEX_DISK_DOC_TABLE_FULL_RAM_VERSION 36
+#define INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION 35
 
 static inline IndexFlags IndexSpec_NormalizeDocTableMode(IndexFlags flags, int version) {
   if (version < INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION) {
