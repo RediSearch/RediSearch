@@ -759,6 +759,16 @@ bool SearchDisk_IsVectorWriteThrottling(void);
 // Vector API wrappers
 
 /**
+ * @brief Report whether the disk engine can create vector fields with this quantization.
+ *
+ * True when no engine is loaded, since validation-only mode creates no disk index.
+ *
+ * @param quantType Requested HNSW quantization
+ * @return true if a new disk vector field may use quantType
+ */
+bool SearchDisk_SupportsVectorQuantization(VecSimQuantType quantType);
+
+/**
  * @brief Create a disk-based vector index
  *
  * Creates an HNSW index that stores vectors on disk. The returned handle
@@ -1059,7 +1069,7 @@ void SearchDisk_CloseConsistencyWindow(IndexSpec *sp, bool reopenNumericGate);
 void SearchDisk_UpdateMemoryLimit(size_t memoryLimitBytes);
 
 /**
- * @brief Update the Search disk resource limits to the current search-disk-cache-limit-percentage.
+ * @brief Update the Search disk resource limits to the current search-disk-buffer-cache-percentage.
  *
  * Call only when SearchDisk_IsInitialized().
  *
@@ -1067,7 +1077,7 @@ void SearchDisk_UpdateMemoryLimit(size_t memoryLimitBytes);
  * @return false if the registered disk indexes do not fit the new maximum memory, or if the disk
  *         backend rejected the value. The limits are then unchanged.
  */
-bool SearchDisk_UpdateCacheLimitPercentage(const char **reason);
+bool SearchDisk_UpdateBufferCachePercentage(const char **reason);
 
 // VecSimDisk's global consistency lock. Declared here to avoid pulling in the full
 // vecsim header (which depends on C++ types); resolved at link time.

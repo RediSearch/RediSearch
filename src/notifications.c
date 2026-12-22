@@ -442,16 +442,16 @@ void ShardingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subevent,
   switch (subevent) {
     case REDISMODULE_SUBEVENT_SHARDING_SLOT_RANGE_CHANGED:
       RedisModule_Log(ctx, "notice", "%s", "Got slot range change event, enter trimming phase.");
-      isTrimming = true;
+      IndexSpec_SetTrimming(true);
       break;
     case REDISMODULE_SUBEVENT_SHARDING_TRIMMING_STARTED:
       RedisModule_Log(ctx, "notice", "%s", "Got trimming started event, enter trimming phase.");
-      isTrimming = true;
+      IndexSpec_SetTrimming(true);
       workersThreadPool_OnEventStart();
       break;
     case REDISMODULE_SUBEVENT_SHARDING_TRIMMING_ENDED:
       RedisModule_Log(ctx, "notice", "%s", "Got trimming ended event, exit trimming phase.");
-      isTrimming = false;
+      IndexSpec_SetTrimming(false);
       // Since trimming is done in a part-time job while redis is running other commands, we notify
       // the thread pool to no longer receive new jobs (in RCE mode), and terminate the threads
       // ONCE ALL PENDING JOBS ARE DONE.
