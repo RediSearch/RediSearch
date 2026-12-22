@@ -19,7 +19,9 @@
 
 namespace vecsim::quantization {
 
-inline bool isTurboQuant(VecSimQuantType type) { return VecSim_IsTurboQuant(type); }
+inline bool isTurboQuant(VecSimQuantType type) {
+    return type == VecSimQuant_TQ2 || type == VecSimQuant_TQ3;
+}
 inline unsigned turboQuantBits(VecSimQuantType type) {
     assert(isTurboQuant(type));
     return type == VecSimQuant_TQ2 ? 2 : 3;
@@ -45,19 +47,19 @@ public:
                               unsigned char alignment) const override {
         assert(!blob);
         blob = this->allocator->allocate_aligned(codec_->storageBytes(), alignment);
-        codec_->encode(original_blob, blob);
+        codec_->encode(static_cast<const float *>(original_blob), blob);
         input_blob_size = codec_->storageBytes();
     }
     void preprocessQuery(const void *original_blob, void *&blob, size_t &input_blob_size,
                          unsigned char alignment) const override {
         assert(!blob);
         blob = this->allocator->allocate_aligned(codec_->queryBytes(), alignment);
-        codec_->prepareQuery(original_blob, blob);
+        codec_->prepareQuery(static_cast<const float *>(original_blob), blob);
         input_blob_size = codec_->queryBytes();
     }
     void preprocessStorageInPlace(void *original_blob, size_t input_blob_size) const override {
         assert(input_blob_size >= codec_->storageBytes());
-        codec_->encode(original_blob, original_blob);
+        codec_->encode(static_cast<const float *>(original_blob), original_blob);
     }
 };
 

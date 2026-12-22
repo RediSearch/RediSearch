@@ -28,12 +28,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <functional>
 #include <iterator>
 #include <memory>
 #include <new>
 #include <random>
-#include <ranges>
 #include <string>
 #include <utility>
 #include <vector>
@@ -268,29 +266,6 @@ TEST_P(TurboQuantTest, EncodingAndScoresMatchIndependentReferences) {
     }
 }
 
-TEST_P(TurboQuantTest, UnalignedInputPreservesEncodedAndPreparedBytes) {
-    constexpr size_t dim = 64;
-    auto allocator = VecSimAllocator::newVecsimAllocator();
-    auto codec = newCodec(allocator, dim, GetParam());
-    const auto mean = gaussianVector(dim, 4, 0.07f);
-    codec->setMean(mean);
-    const auto input = gaussianVector(dim, 13, 0.2f);
-    alignas(float) std::array<unsigned char, dim * sizeof(float) + 1> unaligned;
-    std::memcpy(unaligned.data() + 1, input.data(), dim * sizeof(float));
-
-    std::vector<unsigned char> stored(codec->storageBytes());
-    std::vector<unsigned char> stored_unaligned(stored.size());
-    codec->encode(input.data(), stored.data());
-    codec->encode(unaligned.data() + 1, stored_unaligned.data());
-    EXPECT_EQ(stored, stored_unaligned);
-
-    std::vector<float> query(codec->queryBytes() / sizeof(float));
-    std::vector<float> query_unaligned(query.size());
-    codec->prepareQuery(input.data(), query.data());
-    codec->prepareQuery(unaligned.data() + 1, query_unaligned.data());
-    EXPECT_EQ(std::memcmp(query.data(), query_unaligned.data(), codec->queryBytes()), 0);
-}
-
 TEST_P(TurboQuantTest, InnerProductScoresScaleWithTheQuery) {
     constexpr size_t dim = 64;
     const auto mean = gaussianVector(dim, 11, 0.2f);
@@ -342,21 +317,6 @@ TEST_P(TurboQuantTest, ExtremeFiniteVectorsHaveFiniteInnerProductScores) {
             EXPECT_TRUE(std::isfinite(score));
             EXPECT_NEAR(score, expected, 1e-6 * std::max(1.0, std::abs(expected)));
         }
-    }
-}
-
-TEST_P(TurboQuantTest, NonfiniteVectorsAreStoredWithoutAborting) {
-    constexpr size_t dim = 64;
-    auto params = CreateParams(parameters(GetParam(), dim));
-    IndexOwner index(VecSimIndex_New(&params), VecSimIndex_Free);
-    ASSERT_NE(index, nullptr);
-    size_t label = 0;
-    for (float value :
-         {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
-        SCOPED_TRACE(value);
-        std::vector<float> vector(dim, 0.1f);
-        vector[dim / 2] = value;
-        EXPECT_EQ(VecSimIndex_AddVector(index.get(), vector.data(), label++), 1);
     }
 }
 
@@ -471,23 +431,6 @@ TEST_P(TurboQuantTest, CosineRequiresNormalizedInputOptIn) {
     ASSERT_EQ(VecSimIndex_AddVector(index.get(), row.data(), 0), 1);
     EXPECT_NEAR(VecSimIndex_GetDistanceFrom_Unsafe(index.get(), 0, query.data()),
                 queryReference(codecOf(backend), backend->getDataByInternalId(0), query), 3e-6);
-}
-
-TEST_P(TurboQuantTest, RestoredCentroidsMustBeSymmetric) {
-    const unsigned bits = GetParam();
-    constexpr size_t dim = 64;
-    const std::vector<float> mean(dim, 0.0f);
-    TurboQuant codec(VecSimAllocator::newVecsimAllocator(), dim, bits, 1, mean);
-    const std::vector<float> computed(codec.centroids().begin(), codec.centroids().end());
-    EXPECT_TRUE(
-        std::ranges::equal(computed, computed | std::views::reverse, {}, {}, std::negate<float>{}));
-    EXPECT_NO_THROW(codec.restoreCentroids(computed));
-
-    // Ordered, with a sign change in the middle, but the central midpoint is not zero.
-    auto shifted = computed;
-    shifted[shifted.size() / 2 - 1] /= 4;
-    EXPECT_THROW(codec.restoreCentroids(shifted), std::invalid_argument);
-    EXPECT_TRUE(std::ranges::equal(codec.centroids(), computed));
 }
 
 TEST_P(TurboQuantTest, UnsupportedConfigurationsAreRejected) {

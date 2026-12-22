@@ -268,11 +268,10 @@ typedef struct {
   // Collect storage-engine statistics for disk indexes, reported by FT.DEBUG DISK_STATS.
   // Load-time only: statistics must be attached before each index database opens.
   bool diskStatistics;
-  // Admit new SQ8, SQ4, TurboQuant and FLOAT64 disk fields only after every node has upgraded;
-  // existing indexes still load.
+  // Admit new disk SQ8 fields only after every node has upgraded; existing indexes still load.
   bool diskSq8Enabled;
+  // Admit new disk SQ4 fields only after every node has upgraded; existing indexes still load.
   bool diskSq4Enabled;
-  bool diskTurboQuantEnabled;
   bool diskFloat64Enabled;
   // Open SST readers that all disk indexes of the shard share. Load-time only: the pool is created
   // before the first index database opens.
@@ -562,7 +561,6 @@ static_assert(DISK_ASYNC_READ_POOL_SIZE_MAX * DISK_ASYNC_READ_QUEUE_FACTOR_MAX <
     .requestConfigParams.diskScoreSkippingQuery = true,                        \
     .diskSq8Enabled = false,                                                   \
     .diskSq4Enabled = false,                                                   \
-    .diskTurboQuantEnabled = false,                                            \
     .diskFloat64Enabled = false,                                               \
     .diskSstReaderPoolSize = DEFAULT_DISK_SST_READER_POOL_SIZE,                \
     .diskAsyncReadPoolSize = DEFAULT_DISK_ASYNC_READ_POOL_SIZE,                \

@@ -17,6 +17,7 @@
 #include <sys/param.h>
 
 #include "aggregate/aggregate.h"
+#include "aggregate/aggregate_exec_common.h"
 #include "types_ffi.h"
 #include "query_term_ffi.h"
 #include "value_ffi.h"
@@ -1123,6 +1124,11 @@ void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearch
   // must not run the deferred disk reader. Cursors must not retain the key view.
   if (!allowDeferredKeys || qctx->timeoutPolicy == TimeoutPolicy_ReturnStrict ||
       (sctx->spec->flags & Index_DiskDocTableRamFull)) {
+    return;
+  }
+
+  // Once a streaming reply starts, a later key batch cannot report an error.
+  if (!Pipeline_BuffersReply(qctx->timeoutPolicy, qctx->oomPolicy)) {
     return;
   }
 

@@ -9,7 +9,6 @@
 #pragma once
 
 #include "cpu_features_macros.h"
-#include "vecsim/utils/alignment.h"
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -21,6 +20,12 @@
 // Packed TQ2/TQ3 inner products. dim is a multiple of 8 (TurboQuant requires a multiple of 64),
 // so every kernel works on whole blocks of 8 codes.
 namespace vecsim::quantization::turboquant_detail {
+
+inline float loadFloat(const unsigned char *bytes) {
+    float value;
+    std::memcpy(&value, bytes, sizeof(value));
+    return value;
+}
 
 template <unsigned Bits>
 inline unsigned loadPackedBlock(const unsigned char *bytes) {
@@ -40,7 +45,7 @@ inline float packedDot(const unsigned char *codes, const unsigned char *query,
         const unsigned packed = loadPackedBlock<Bits>(codes + i / 8 * Bits);
         for (unsigned lane = 0; lane < 8; ++lane) {
             const unsigned code = (packed >> (lane * Bits)) & ((1U << Bits) - 1);
-            sum += load_unaligned<float>(query + (i + lane) * sizeof(float)) * centroids[code];
+            sum += loadFloat(query + (i + lane) * sizeof(float)) * centroids[code];
         }
     }
     return sum;
