@@ -1134,6 +1134,9 @@ static void initAREQRequest(AREQ *req, RedisModuleString **argv, uint32_t argc) 
   req->internalRespSchema = false;
   QueryRequest_Init(&req->base, QUERY_REQUEST_KIND_AREQ, &RSGlobalConfig.requestConfigParams,
                     &RSGlobalConfig.timeoutConfigParams, argv, argc);
+  // Capture both switches before dispatch. A later CONFIG SET affects only new requests.
+  req->base.reqConfig.denseNumericKnn =
+      req->base.reqConfig.denseNumericKnn && RSGlobalConfig.enableUnstableFeatures;
   QueryRequest_SetEndProcRef(&req->base, &req->pipeline.qctx.endProc);
   // The request's single error slot, valid before any pipeline is built (transient AREQs that
   // only ever produce an empty reply never build one).

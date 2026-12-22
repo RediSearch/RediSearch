@@ -1352,6 +1352,27 @@ static bool startsFieldDefinition(const ArgsCursor *ac) {
   return false;
 }
 
+// A field may be named DENSE, and the next fields may be named after their
+// types. Count consecutive type keywords in name/type pairs. An odd one out
+// needs DENSE as its field name, as in "dense NUMERIC as TEXT". An even run
+// such as "DENSE text TEXT vector VECTOR FLAT ..." leaves DENSE as an option.
+// Include AS in the lookahead because it can itself be a field name.
+static bool consumeNumericOption(ArgsCursor *ac, const char *option) {
+  size_t len = 0;
+  const char *token = AC_StringArg(ac, ac->offset, &len);
+  if (len != strlen(option) || strncasecmp(token, option, len)) {
+    return false;
+  }
+  ArgsCursor probe = *ac;
+  bool isOption = true;
+  while (startsFieldDefinition(&probe)) {
+    probe.offset++;
+    isOption = !isOption;
+  }
+  if (isOption) AC_Advance(ac);
+  return isOption;
+}
+
 // Field creation already parsed the path; validation only checks its result.
 static bool validateJsonFieldPath(const IndexSpec *sp, const FieldSpec *fs, QueryError *status) {
   if (fs->compiledPath) {
@@ -1646,6 +1667,22 @@ static int parseFieldSpec(ArgsCursor *ac, IndexSpec *sp, StrongRef sp_ref, Field
       }
     } else if (AC_AdvanceIfMatch(ac, SPEC_NOINDEX_STR)) {
       fs->options |= FieldSpec_NotIndexable;
+    } else if (consumeNumericOption(ac, SPEC_DENSE_STR)) {
+      if (!FIELD_IS(fs, INDEXFLD_T_NUMERIC) || FieldSpec_IsDense(fs)) {
+        QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                            "DENSE is allowed once on a NUMERIC field");
+        goto error;
+      }
+      if (!isSpecHash(sp)) {
+        QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                            "NUMERIC DENSE requires an ON HASH index");
+        goto error;
+      }
+      fs->options |= FieldSpec_Dense;
+    } else if (FieldSpec_IsDense(fs) && !FieldSpec_IndexesMissing(fs) &&
+               consumeNumericOption(ac, SPEC_INDEXMISSING_STR)) {
+      // Apply the same field-name lookahead after intervening numeric modifiers.
+      fs->options |= FieldSpec_IndexMissing;
     } else if (startsFieldDefinition(ac)) {
       break;
     } else {
@@ -1662,6 +1699,12 @@ static int parseFieldSpec(ArgsCursor *ac, IndexSpec *sp, StrongRef sp_ref, Field
   }
   if (FIELD_IS(fs, INDEXFLD_T_FULLTEXT | INDEXFLD_T_TAG) && !FieldSpec_IndexesEmpty(fs)) {
     sp->flags |= Index_HasNonEmpty;
+  }
+  if (FieldSpec_IsDense(fs) && !FieldSpec_IsIndexable(fs)) {
+    QueryError_SetError(
+        status, QUERY_ERROR_CODE_PARSE_ARGS,
+        "DENSE requires an indexed NUMERIC field and cannot be combined with NOINDEX");
+    goto error;
   }
   // We don't allow both NOINDEX and INDEXMISSING, since the missing values will
   // not contribute and thus this doesn't make sense.
@@ -1752,9 +1795,12 @@ static void IndexSpec_EnsureSuffixForField(IndexSpec *sp, const FieldSpec *fs) {
   }
 }
 
-// Records `fs` in IndexSpec.missing.fields. Call once per field, after its
+// Record schema-wide properties once per field, after its
 // options are final and the field is guaranteed to stay in the schema.
-static void IndexSpec_TrackIndexMissingField(IndexSpec *sp, const FieldSpec *fs) {
+static void IndexSpec_TrackFieldOptions(IndexSpec *sp, const FieldSpec *fs) {
+  if (FieldSpec_IsDense(fs)) {
+    sp->hasDenseNumeric = true;
+  }
   if (FieldSpec_IndexesMissing(fs)) {
     array_append(sp->missing.fields, fs->index);
   }
@@ -1910,6 +1956,11 @@ static int IndexSpec_AddFieldsInternal(IndexSpec *sp, StrongRef spec_ref, RedisM
         QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL, "Disk index does not support NOINDEX fields");
         goto reset;
       }
+      if (FieldSpec_IsDense(fs)) {
+        QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
+                            "Disk index does not support DENSE fields");
+        goto reset;
+      }
       if (fs->options & FieldSpec_Sortable) {
         QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL, "Disk index does not support SORTABLE fields");
         goto reset;
@@ -1986,7 +2037,7 @@ static int IndexSpec_AddFieldsInternal(IndexSpec *sp, StrongRef spec_ref, RedisM
 
   for (size_t ii = prevNumFields; ii < sp->numFields; ++ii) {
     FieldsGlobalStats_UpdateStats(sp->fields + ii, 1);
-    IndexSpec_TrackIndexMissingField(sp, sp->fields + ii);
+    IndexSpec_TrackFieldOptions(sp, sp->fields + ii);
   }
 
   return 1;
@@ -3026,6 +3077,12 @@ fail:
   return REDISMODULE_ERR;
 }
 
+// The wire word is unsigned, but older readers keep only its low 16 bits in
+// FieldSpec.options. Keep this optional accelerator outside that range so an
+// older reader gets an ordinary NUMERIC field, including its SORTABLE flag.
+// Saving the in-memory DENSE bit directly would break older Rust flag readers.
+#define RDB_FIELD_DENSE (UINT64_C(1) << 16)
+
 static void FieldSpec_RdbSave(RedisModuleIO *rdb, FieldSpec *f, int contextFlags,
                               bool saveTagDictionary, bool takeLocks) {
   HiddenString_SaveToRdb(f->fieldName, rdb);
@@ -3036,7 +3093,9 @@ static void FieldSpec_RdbSave(RedisModuleIO *rdb, FieldSpec *f, int contextFlags
     RedisModule_SaveUnsigned(rdb, 0);
   }
   RedisModule_SaveUnsigned(rdb, f->types);
-  RedisModule_SaveUnsigned(rdb, f->options);
+  uint64_t options = f->options & ~FieldSpec_Dense;
+  if (FieldSpec_IsDense(f)) options |= RDB_FIELD_DENSE;
+  RedisModule_SaveUnsigned(rdb, options);
   RedisModule_SaveSigned(rdb, f->sortIdx);
   // Save text specific options
   if (FIELD_IS(f, INDEXFLD_T_FULLTEXT) || (f->options & FieldSpec_Dynamic)) {
@@ -3108,6 +3167,7 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
   char* name = NULL;
   size_t len = 0;
   uint64_t types = 0;
+  uint64_t options = 0;
   LoadStringBufferAlloc_IOErrors(rdb, name, &len, goto fail);
   if (memchr(name, '\0', len)) {
     rm_free(name);
@@ -3131,7 +3191,11 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
     goto fail;
   }
   f->types = types;
-  f->options = LoadUnsigned_IOError(rdb, goto fail);
+  options = LoadUnsigned_IOError(rdb, goto fail);
+  f->options = options & (UINT16_MAX & ~FieldSpec_Dense);
+  if (encver >= INDEX_DENSE_NUMERIC_VERSION && (options & RDB_FIELD_DENSE)) {
+    f->options |= FieldSpec_Dense;
+  }
   f->sortIdx = LoadSigned_IOError(rdb, goto fail);
 
   if (encver < INDEX_MIN_MULTITYPE_VERSION) {
@@ -3458,6 +3522,7 @@ void IndexSpec_AddToInfo(RedisModuleInfoCtx *ctx, IndexSpec *sp, bool obfuscate,
       snprintf(buf, sizeof(buf), "\"%c\"", fs->tagOpts.tagSep);
       RedisModule_InfoAddFieldCString(ctx, SPEC_TAG_SEPARATOR_STR, buf);
     }
+    if (FieldSpec_IsDense(fs)) RedisModule_InfoAddFieldCString(ctx, SPEC_DENSE_STR, "ON");
     if (FieldSpec_IsSortable(fs))
       RedisModule_InfoAddFieldCString(ctx, SPEC_SORTABLE_STR, "ON");
     if (FieldSpec_IsNoStem(fs))
@@ -3794,7 +3859,7 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
     if (FieldSpec_IsSortable(fs)) {
       sp->numSortableFields++;
     }
-    IndexSpec_TrackIndexMissingField(sp, fs);
+    IndexSpec_TrackFieldOptions(sp, fs);
     IndexSpec_EnsureSuffixForField(sp, fs);
   }
   // After loading all the fields, we can build the spec cache
@@ -3802,6 +3867,11 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
 
   if (SchemaRule_RdbLoad(spec_ref, rdb, encver, status) != REDISMODULE_OK) {
     QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Failed to load schema rule");
+    goto cleanup;
+  }
+  if (sp->hasDenseNumeric && !isSpecHash(sp)) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                        "NUMERIC DENSE requires an ON HASH index");
     goto cleanup;
   }
   if (isSpecJson(sp)) {
@@ -4025,7 +4095,7 @@ void *IndexSpec_LegacyRdbLoad(RedisModuleIO *rdb, int encver) {
     if (FieldSpec_IsSortable(fs)) {
       sp->numSortableFields++;
     }
-    IndexSpec_TrackIndexMissingField(sp, fs);
+    IndexSpec_TrackFieldOptions(sp, fs);
   }
   // After loading all the fields, we can build the spec cache
   sp->spcache = IndexSpec_BuildSpecCache(sp);

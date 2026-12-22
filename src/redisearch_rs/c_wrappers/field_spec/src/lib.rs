@@ -34,6 +34,7 @@ pub enum FieldSpecOption {
     UndefinedOrder = 0x80,
     IndexEmpty = 0x100,   // Index empty values (i.e., empty strings)
     IndexMissing = 0x200, // Index missing values (non-existing field)
+    Dense = ffi::FieldSpecOptions_FieldSpec_Dense,
 }
 pub type FieldSpecOptions = BitFlags<FieldSpecOption>;
 
@@ -95,6 +96,11 @@ impl FieldSpec {
     /// Return the field types as a typed [`FieldSpecTypes`] bitmask.
     pub fn types(&self) -> FieldSpecTypes {
         BitFlags::from_bits_truncate(self.0.types())
+    }
+
+    /// Whether the field opts into vector-aligned numeric storage.
+    pub fn is_dense(&self) -> bool {
+        FieldSpecOptions::from_bits_truncate(self.0.options()).contains(FieldSpecOption::Dense)
     }
 
     /// Return a reference to the numeric range tree, or `None` if not initialised.

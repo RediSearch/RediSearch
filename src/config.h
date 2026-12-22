@@ -128,6 +128,8 @@ typedef struct {
   // bounds is always correct, so it can be flipped at any time; a query keeps the value it was
   // created with, and it affects reads only.
   bool diskScoreSkippingQuery;
+  // A request can use DENSE for KNN only when unstable features are also enabled.
+  bool denseNumericKnn;
 } RequestConfig;
 
 typedef struct {

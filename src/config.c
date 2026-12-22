@@ -2817,6 +2817,10 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
     )
   )
 
+  RM_TRY(RedisModule_RegisterBoolConfig(
+      ctx, "search-_dense-numeric-knn", 0, REDISMODULE_CONFIG_UNPREFIXED, get_bool_config,
+      set_bool_config, NULL, (void *)&(RSGlobalConfig.requestConfigParams.denseNumericKnn)))
+
   RM_TRY(
     RedisModule_RegisterBoolConfig(
       ctx, "search-optimize-partial-update", DEFAULT_OPTIMIZE_PARTIAL_UPDATE,
