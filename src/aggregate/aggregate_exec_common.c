@@ -203,7 +203,7 @@ static inline void debugCheckAndPauseAfterAggregateResult(AREQ *areq) {}
    // The loops check memory only from the second row of a read on, so a read that starts under a
    // standing stop is cut here (a cursor read of one row would otherwise never be).
    const bool cutBeforeFirstRow = heldRowsOverLimit(ctx->limits, ctx->oomPolicy);
-   if (ctx->limits->timeout.config.timeoutPolicy != TimeoutPolicy_Return || ctx->oomPolicy == OomPolicy_Fail) {
+   if (Pipeline_BuffersReply(ctx->limits->timeout.config.timeoutPolicy, ctx->oomPolicy)) {
      // Aggregate all results before populating the response
      if (cutBeforeFirstRow) {
        *results = array_new(SearchResult *, 0);

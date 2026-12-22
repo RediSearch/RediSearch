@@ -2,7 +2,7 @@
 
 A Flex index owns one document-table layout for its lifetime. In `RAM_SLIM`, visibility and scoring metadata remain in RAM while the backend resolves binary keys by document ID. `DISK` keeps the existing layout. The backend advertises supported resident modes through its document-table API.
 
-The index encoding records the mode independently of score skipping. Encodings predating the mode load as `DISK`. Plain RDB load rebuilds from the keyspace and checkpoint restore checks that the saved backend state matches the requested mode. Incompatible resident modes fail before opening the index.
+The index encoding records the mode independently of score skipping. Plain RDB load rebuilds from the keyspace and checkpoint restore checks that the saved backend state matches the requested mode. Incompatible resident modes fail before opening the index.
 
 ## Creation and replay
 
