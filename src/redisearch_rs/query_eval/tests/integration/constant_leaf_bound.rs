@@ -206,7 +206,9 @@ pub(crate) type ScoringFunction = unsafe extern "C" fn(
 
 /// The default scorers, registered in the process-wide extension registry for as long as this
 /// lives, and freed with it so no registration outlives the test.
-pub(crate) struct DefaultScorers(#[expect(dead_code, reason = "held for its lock")] MutexGuard<'static, ()>);
+pub(crate) struct DefaultScorers(
+    #[expect(dead_code, reason = "held for its lock")] MutexGuard<'static, ()>,
+);
 
 impl DefaultScorers {
     pub(crate) fn register() -> Self {

@@ -193,6 +193,10 @@ fn no_bound_from_unusable_inputs() {
 #[test]
 fn a_negative_max_doc_score_counts_as_zero() {
     for scorer in BOUNDED {
-        assert_eq!(term_list_bound(scorer, 2.0, 1.0, -1.0), Some(0.0), "{scorer:?}");
+        assert_eq!(
+            term_list_bound(scorer, 2.0, 1.0, -1.0),
+            Some(0.0),
+            "{scorer:?}"
+        );
     }
 }

@@ -198,7 +198,9 @@ impl<'index> RQEIterator<'index> for ScoredLeaf<'index> {
             posting: self.posting,
             list_bound: self.list_bound,
             next: self.next,
-            result: RSIndexResult::build_virt().doc_id(self.result.doc_id).build(),
+            result: RSIndexResult::build_virt()
+                .doc_id(self.result.doc_id)
+                .build(),
         })
     }
 
