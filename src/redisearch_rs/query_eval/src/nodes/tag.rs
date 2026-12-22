@@ -84,7 +84,7 @@ fn suffix_reader_should_stop(ctx: &mut QueryEvalContext, remaining: &mut u32) ->
 /// `QN_TAG` — evaluate exact values and tag-specific expansions against a tag
 /// field's own index.
 ///
-/// On a node with a `$as` alias, every tag reader's query term carries a
+/// On a node with a `$yield_value_as` alias, every tag reader's query term carries a
 /// [`YieldTarget`]: the clause's [`index_load::yield_request_idx`] and the
 /// reader's position among the readers the clause opens; see
 /// [`index_load::reserve_alias_request`] for when the alias is rejected

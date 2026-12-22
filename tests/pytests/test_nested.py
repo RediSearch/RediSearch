@@ -1288,12 +1288,12 @@ def testThreadGCKeepsACursorOnTheTerminalsLeft():
     a_cursor_survives_gc_dropping_terminals('THREAD')
 
 
-# `$as` on a whole group: the value of an element that matched the whole group.
+# `$yield_value_as` on a whole group: the value of an element that matched the whole group.
 
 @skip(no_json=True)
 @with_unstable_features
 def testAGroupYieldsTheValueOfAnElementThatMatchedIt(env):
-    """`$as` on a group with a NUMERIC terminal yields the number of an element that matched the
+    """`$yield_value_as` on a group with a NUMERIC terminal yields the number of an element that matched the
     whole group, never one of an element that matched only part of it."""
     conn = getConnectionByEnv(env)
     create(env).ok()
@@ -1304,7 +1304,7 @@ def testAGroupYieldsTheValueOfAnElementThatMatchedIt(env):
     put(conn, 'doc:b', [{'color': 'red', 'size': 's', 'price': 17},
                         {'color': 'red', 'size': 's', 'price': 18}])
     group = '@items:( @color:{red} @size:{s} @price:[10 20] )'
-    aliased = group + ' => {$as: amount}'
+    aliased = group + ' => {$yield_value_as: amount}'
 
     def rows(query):
         res = env.cmd('FT.AGGREGATE', 'idx', query, 'SORTBY', 2, '@amount', 'ASC',
@@ -1331,29 +1331,29 @@ def testAGroupYieldsTheValueOfAnElementThatMatchedIt(env):
 @with_unstable_features
 def testExplainShowsTheAliasOfAGroup(env):
     create(env).ok()
-    res = env.cmd('FT.EXPLAIN', 'idx', '@items:( @color:{red} @price:[10 20] ) => {$as: amount}',
+    res = env.cmd('FT.EXPLAIN', 'idx', '@items:( @color:{red} @price:[10 20] ) => {$yield_value_as: amount}',
                   'DIALECT', 2)
-    env.assertContains('} => {$as: amount}', res)
+    env.assertContains('} => {$yield_value_as: amount}', res)
 
 
 @skip(no_json=True, cluster=True)
 @with_unstable_features
 def testAsIsRejectedWhereAGroupHasNoValueToYield(env):
-    """`$as` goes on a whole group with a NUMERIC terminal, outside any negation."""
+    """`$yield_value_as` goes on a whole group with a NUMERIC terminal, outside any negation."""
     conn = getConnectionByEnv(env)
     create(env).ok()
     put(conn, 'doc:1', [{'color': 'red', 'size': 's', 'price': 1}])
     group = '@items:( @color:{red} @price:[0 20] )'
     for query, message in [
-            ('-' + group + ' => {$as: amount}', 'negation'),
-            ('@items:( @color:{red} @price:[0 20] => {$as: amount} )', 'whole NESTED group'),
-            ('@items:( @color:{red} => {$as: c} @price:[0 20] )', 'whole NESTED group')]:
+            ('-' + group + ' => {$yield_value_as: amount}', 'negation'),
+            ('@items:( @color:{red} @price:[0 20] => {$yield_value_as: amount} )', 'whole NESTED group'),
+            ('@items:( @color:{red} => {$yield_value_as: c} @price:[0 20] )', 'whole NESTED group')]:
         env.expect('FT.AGGREGATE', 'idx', query, 'DIALECT', 2).error().contains(message)
 
     env.expect('FT.CREATE', 'tags', 'ON', 'JSON', 'PREFIX', 1, 'tag:', 'SCHEMA',
                '$.items[*]', 'AS', 'items', 'NESTED', 2,
                '$.color', 'AS', 'color', 'TAG', '$.size', 'AS', 'size', 'TAG').ok()
-    env.expect('FT.AGGREGATE', 'tags', '@items:( @color:{red} ) => {$as: value}',
+    env.expect('FT.AGGREGATE', 'tags', '@items:( @color:{red} ) => {$yield_value_as: value}',
                'DIALECT', 2).error().contains('NUMERIC last sub-field')
 
 
@@ -1439,6 +1439,6 @@ def testAsOnTheBracketShorthand(env):
     create(env).ok()
     put(conn, 'doc:1', [{'color': 'red', 'size': 'M', 'price': 20},
                         {'color': 'red', 'size': 'L', 'price': 25}])
-    res = env.cmd('FT.AGGREGATE', 'idx', '@items[red][M]:[0 30] => {$as: p}',
+    res = env.cmd('FT.AGGREGATE', 'idx', '@items[red][M]:[0 30] => {$yield_value_as: p}',
                   'SORTBY', 2, '@p', 'ASC', 'DIALECT', 2)
     env.assertEqual([float(to_dict(row)['p']) for row in res[1:]], [20])

@@ -930,8 +930,8 @@ typedef struct {
   const RSQueryTerm **rowTerms;
   // The values of each TAG clause's terms, by yield request index.
   TagTermValues *tagTermValues;
-  // The number of the query's yield requests, every one counted (NUMERIC `$as` and vector
-  // distances included); the entries of those that are not TAG clauses stay empty in `rowTerms`
+  // The number of the query's yield requests, every one counted (NUMERIC `$yield_value_as` and
+  // vector distances included); the entries of those that are not TAG clauses stay empty in `rowTerms`
   // and `tagTermValues`. 0 when no TAG clause loads its value.
   size_t numYielded;
 } RPYieldedValuesLoader;

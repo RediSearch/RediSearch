@@ -33,9 +33,9 @@ use crate::{
 /// sub-ranges. Returns `None` when the field has no numeric index yet,
 /// no sub-range matches, or, with the failure reported via
 /// [`status`](QueryEvalContext::status), when the disk iterator cannot be
-/// created or the node's `$as` alias is rejected.
+/// created or the node's `$yield_value_as` alias is rejected.
 ///
-/// A node with a `$as` alias is otherwise wrapped by
+/// A node with a `$yield_value_as` alias is otherwise wrapped by
 /// [`index_load::wrap_in_value_loader`].
 pub(crate) fn eval<'index>(
     ctx: &'index mut QueryEvalContext,
