@@ -122,6 +122,16 @@ int IndexGCSettings_RdbLoad(RedisModuleIO *rdb, IndexGCSettings *settings);
 // indexes it holds.
 void IndexGCSettings_ReportSkipped(void);
 
+struct RedisModule_Reply;
+
+// Replies with FT.INFO's gc_settings map, keyed by config name: every setting the index's GC reads
+// on this node, and every other setting the index has a value for. Each is a map of its
+// `override`, null when unset, and its `effective` value, null for a setting the GC doesn't read.
+// Disk GC ignores the index's values and the policy, so a disk index lists the
+// search-thread-gc-* run interval and clean threshold with the global values as `effective`.
+void IndexGCSettings_RenderInfo(struct RedisModule_Reply *reply, const IndexGCSettings *settings,
+                                bool disk);
+
 #ifdef __cplusplus
 }
 #endif

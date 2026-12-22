@@ -1359,3 +1359,13 @@ def test_add_shard_and_migrate_keeps_gc_overrides():
     reply = new_shard.execute_command(debug_cmd(), 'GC_TIMER_INFO', 'idx')
     timer = {reply[i]: reply[i + 1] for i in range(0, len(reply), 2)}
     env.assertEqual(timer.get('interval_ms'), 77 * 1000, message=str(timer))
+
+    # Asked of the new shard itself: the coordinator's FT.INFO copies gc_settings from the first
+    # shard that replies, so it would pass even if the migrated index had lost its overrides.
+    new_shard.execute_command('DEBUG', 'MARK-INTERNAL-CLIENT')
+    info = to_dict(new_shard.execute_command('_FT.INFO', 'idx'))
+    gc = {name: to_dict(value) for name, value in to_dict(info['gc_settings']).items()}
+    env.assertEqual(gc, {'search-thread-gc-run-interval': {'override': 77, 'effective': 77},
+                         'search-thread-gc-clean-threshold': {'override': 0, 'effective': 0},
+                         'search-gc-clean-ratio-ppm': {'override': None, 'effective': ANY}},
+                    message=str(info))

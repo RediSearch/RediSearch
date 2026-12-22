@@ -19,6 +19,7 @@
 #include "module.h"
 #include "query_error_ffi.h"
 #include "rdb.h"
+#include "reply.h"
 #include "rmutil/rm_assert.h"
 #include "util/strconv.h"
 
@@ -320,4 +321,39 @@ void IndexGCSettings_ReportSkipped(void) {
                     (unsigned long long)skippedSinceReport_g);
     skippedSinceReport_g = 0;
   }
+}
+
+// Disk GC reads the THREAD globals and ignores the index's values and the policy.
+static bool diskReads(IndexGCSettingKey key) {
+  return key == INDEX_GC_THREAD_RUN_INTERVAL || key == INDEX_GC_THREAD_CLEAN_THRESHOLD;
+}
+
+void IndexGCSettings_RenderInfo(RedisModule_Reply *reply, const IndexGCSettings *settings,
+                                bool disk) {
+  RedisModule_Reply_Map(reply);
+  for (size_t i = 0; i < INDEX_GC_SETTINGS_COUNT; ++i) {
+    const IndexGCSettingKey key = (IndexGCSettingKey)i;
+    const IndexGCSettingDef *def = IndexGCSettings_Def(key);
+    const IndexGCOverride *override = &settings->overrides[key];
+    const bool read = disk ? diskReads(key) : IndexGCSettings_ActiveKey(def->role) == key;
+    if (!read && !override->isSet) {
+      continue;
+    }
+    RedisModule_ReplyKV_Map(reply, def->name);
+    if (override->isSet) {
+      RedisModule_ReplyKV_LongLong(reply, "override", (long long)override->value);
+    } else {
+      RedisModule_ReplyKV_Null(reply, "override");
+    }
+    if (!read) {
+      RedisModule_ReplyKV_Null(reply, "effective");
+    } else if (disk) {
+      RedisModule_ReplyKV_LongLong(reply, "effective", (long long)*def->global);
+    } else {
+      RedisModule_ReplyKV_LongLong(reply, "effective",
+                                   (long long)IndexGCSettings_Effective(settings, key));
+    }
+    RedisModule_Reply_MapEnd(reply);
+  }
+  RedisModule_Reply_MapEnd(reply);
 }
