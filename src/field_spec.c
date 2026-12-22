@@ -174,10 +174,13 @@ int FieldSpec_RdbLoadNestedTerminals(RedisModuleIO *rdb, FieldSpec *fs) {
   int rc = REDISMODULE_ERR;
   // The routing values of the terminal being read, to free on every path out.
   size_t loaded = 0;
+  // Declared before the first jump to cleanup, which must not skip an initialization.
+  uint64_t id, next;
+  bool ok;
 
   uint64_t numTerminals = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR);
   for (uint64_t t = 0; t < numTerminals; t++) {
-    uint64_t id = LoadUnsigned_IOError(rdb, goto cleanup);
+    id = LoadUnsigned_IOError(rdb, goto cleanup);
     for (loaded = 0; loaded < numKeys;) {
       keys[loaded] = RedisModule_LoadStringBuffer(rdb, &keyLens[loaded]);
       if (!keys[loaded]) goto cleanup;
@@ -185,8 +188,7 @@ int FieldSpec_RdbLoadNestedTerminals(RedisModuleIO *rdb, FieldSpec *fs) {
       loaded++;
       if (RedisModule_IsIOError(rdb)) goto cleanup;
     }
-    bool ok =
-        CompoundFieldIndex_RestoreTerminal(index, keys, keyLens, numKeys, id, err, sizeof(err));
+    ok = CompoundFieldIndex_RestoreTerminal(index, keys, keyLens, numKeys, id, err, sizeof(err));
     for (size_t i = 0; i < loaded; i++) {
       RedisModule_Free((char *)keys[i]);
     }
@@ -196,7 +198,7 @@ int FieldSpec_RdbLoadNestedTerminals(RedisModuleIO *rdb, FieldSpec *fs) {
       goto cleanup;
     }
   }
-  uint64_t next = LoadUnsigned_IOError(rdb, goto cleanup);
+  next = LoadUnsigned_IOError(rdb, goto cleanup);
   if (!CompoundFieldIndex_RestoreNextTerminalId(index, next, err, sizeof(err))) {
     RedisModule_LogIOError(rdb, "warning", "Invalid NESTED terminal id: %s", err);
     goto cleanup;
