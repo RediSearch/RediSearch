@@ -12,6 +12,7 @@
 
 // Forward declarations for C++
 #ifdef __cplusplus
+#include <functional>
 #include <vector>
 #include <map>
 #include <string>
@@ -21,6 +22,8 @@ struct RedisModuleIO {
   std::vector<uint8_t> buffer;
   size_t read_pos = 0;
   bool error_flag = false;
+  // Runs once, after the next RMCK_SaveUnsigned, so a test can change state partway through a save.
+  std::function<void()> after_next_save_unsigned;
 };
 
 // Minimal INFO-context recorder: RMCK_InfoAddFieldCString appends the

@@ -39,6 +39,7 @@ extern crate search_result_ffi as _;
 extern crate slots_tracker_ffi as _;
 extern crate sorting_vector_ffi as _;
 extern crate sparse_vector_index_ffi as _;
+extern crate spec_id_registry_ffi as _;
 extern crate stemmer_ffi as _;
 extern crate stopwords_ffi as _;
 extern crate tokenize_ffi as _;

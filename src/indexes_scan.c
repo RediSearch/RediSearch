@@ -47,13 +47,13 @@
 #include "trie/rune_util.h"
 #include "trie/trie_node.h"
 #include "util/dict/dict.h"
+#include "spec_id_registry_ffi.h"
 
 extern DebugCTX globalDebugCtx;
 
-// Registry globals (data-only dependency): specDict_g/specIdDict_g are defined
-// in indexes.c, legacySpecDict in spec.c.
+// Registry globals (data-only dependency): specDict_g is defined in indexes.c,
+// legacySpecDict in spec.c.
 extern dict *specDict_g;
-extern dict *specIdDict_g;
 extern dict *legacySpecDict;
 
 typedef struct {
@@ -658,7 +658,7 @@ void Indexes_UpgradeLegacyIndexes() {
 
     // put the new index in the global spec dictionaries (by name and by specId)
     dictAdd(specDict_g, (void*)sp->specName, spec_ref.rm);
-    dictAdd(specIdDict_g, (void*)(uintptr_t)sp->specId, spec_ref.rm);
+    SpecIdRegistry_Insert(sp->specId, spec_ref.rm);
     SearchDisk_ActivateUsage(sp);
   }
   dictReleaseIterator(iter);

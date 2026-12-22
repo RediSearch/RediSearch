@@ -9,7 +9,7 @@
 
 // indexes.c -- the global index registry and keyspace dispatch.
 //
-// Owns the global spec dictionaries (specDict_g / specIdDict_g) and everything
+// Owns the global index registry (specDict_g and the spec-id registry) and everything
 // that operates over them: RDB load/save, propagation, the
 // Indexes_*MatchingWithSchemaRules keyspace-notification dispatch, the RDB-load
 // lifecycle events, and replica-side SST replication completion/abort.
@@ -49,6 +49,7 @@
 #include "rules.h"
 #include "doc_types.h"
 #include "doc_id_meta.h"
+#include "spec_id_registry_ffi.h"
 #include "rdb.h"
 #include "info/global_stats.h"
 #include "info/info_redis/threads/current_thread.h"
@@ -76,10 +77,9 @@
 #include "util/arr/arr.h"
 #include "rs_wall_clock.h"
 
-// The global index registry, keyed by name and by spec id. Other translation
-// units read these as externs (declared in indexes.h).
+// The global index registry by name. Other translation units read it as an
+// extern (declared in indexes.h).
 dict *specDict_g = NULL;
-dict *specIdDict_g = NULL;
 
 // Legacy (pre-RDB-event) spec staging dictionaries are defined in spec.c.
 extern dict *legacySpecDict;
@@ -147,7 +147,7 @@ IndexSpec *Indexes_CreateNewSpec(RedisModuleCtx *ctx, RedisModuleString **argv, 
     RS_ABORT("dictAdd shouldn't fail here - index shouldn't exists in the dictionary");
     return NULL;
   }
-  if (dictAdd(specIdDict_g, (void *)(uintptr_t)sp->specId, spec_ref.rm) != DICT_OK) {
+  if (!SpecIdRegistry_Insert(sp->specId, spec_ref.rm)) {
     dictDelete(specDict_g, sp->specName);
     RedisModule_Log(ctx, "warning", "Failed adding index to global spec ID dictionary");
     StrongRef_Release(spec_ref);
@@ -167,7 +167,7 @@ IndexSpec *Indexes_CreateNewSpec(RedisModuleCtx *ctx, RedisModuleString **argv, 
 void Spec_AddToDict(RefManager *rm) {
   IndexSpec *spec = ((IndexSpec *)__RefManager_Get_Object(rm));
   dictAdd(specDict_g, (void *)spec->specName, (void *)rm);
-  dictAdd(specIdDict_g, (void *)(uintptr_t)spec->specId, (void *)rm);
+  SpecIdRegistry_Insert(spec->specId, rm);
 }
 
 // Assumes this is called from the main thread with no competing threads.
@@ -183,7 +183,7 @@ void Indexes_RemoveSpecFromGlobals(StrongRef spec_ref, bool removeActive) {
   SearchDisk_CloseSpec(RSDummyContext, spec, false);
   // Remove spec from the global index registry (by name and by specId)
   dictDelete(specDict_g, spec->specName);
-  dictDelete(specIdDict_g, (void *)(uintptr_t)spec->specId);
+  SpecIdRegistry_Remove(spec->specId);
 
   // Unwind the spec's remaining global state and consume the reference.
   IndexSpec_Unlink(spec_ref, removeActive);
@@ -295,7 +295,7 @@ static IndexSpec *Indexes_LoadSpecFromRdb(RedisModuleIO *rdb, int encver, bool u
   // An SST load adopts the saved specId. The load drops every spec first and one
   // process never saves two specs under the same id, so a clash means a corrupt
   // RDB. Loading anyway would point the keys' DocIdMeta at the wrong index.
-  if (!sp->isDuplicate && dictFetchValue(specIdDict_g, (void *)(uintptr_t)sp->specId) != NULL) {
+  if (!sp->isDuplicate && SpecIdRegistry_Contains(sp->specId)) {
     QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Saved index id is already in use");
     IndexSpec_RdbLoadDiscard(sp->own_ref);
     return NULL;
@@ -348,8 +348,8 @@ int Indexes_RdbLoad(RedisModuleIO *rdb, int encver, int when) {
 }
 
 // Finalize a spec loaded from RDB: detect a name collision against the registry,
-// then either discard the duplicate or publish the spec into specDict_g/
-// specIdDict_g and start its GC. Owns the registry writes for the load path.
+// then either discard the duplicate or publish the spec into specDict_g and
+// the spec-id registry and start its GC. Owns the registry writes for the load path.
 int Indexes_StoreSpecAfterRdbLoad(IndexSpec *sp) {
   if (!sp) {
     addPendingIndexDrop();
@@ -395,7 +395,7 @@ int Indexes_StoreSpecAfterRdbLoad(IndexSpec *sp) {
     // See the call in the create path above.
     quiesceSpecIfWindowOpen(sp);
     dictAdd(specDict_g, (void *)sp->specName, spec_ref.rm);
-    dictAdd(specIdDict_g, (void *)(uintptr_t)sp->specId, spec_ref.rm);
+    SpecIdRegistry_Insert(sp->specId, spec_ref.rm);
     SearchDisk_ActivateUsage(sp);
 
     for (int i = 0; i < sp->numFields; i++) {
@@ -583,9 +583,6 @@ static void onFlush(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subevent
 void Indexes_Init(RedisModuleCtx *ctx) {
   if (!specDict_g) {
     specDict_g = dictCreate(&dictTypeHeapHiddenStrings, NULL);
-  }
-  if (!specIdDict_g) {
-    specIdDict_g = dictCreate(&dictTypeUint64, NULL);
   }
   RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_FlushDB, onFlush);
   SchemaPrefixes_Create();

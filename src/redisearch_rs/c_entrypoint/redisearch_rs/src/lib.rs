@@ -47,6 +47,7 @@ pub use search_result_ffi as search_result;
 pub use slots_tracker_ffi as slots_tracker;
 pub use sorting_vector_ffi as sorting_vector;
 pub use sparse_vector_index_ffi as sparse_vector_index;
+pub use spec_id_registry_ffi as spec_id_registry;
 pub use spellcheck_dictionary_ffi as spellcheck_dictionary;
 pub use stemmer_ffi as stemmer;
 pub use stopwords_ffi as stopwords;

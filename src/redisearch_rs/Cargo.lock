@@ -2518,6 +2518,7 @@ dependencies = [
  "slots_tracker_ffi",
  "sorting_vector_ffi",
  "sparse_vector_index_ffi",
+ "spec_id_registry_ffi",
  "spellcheck_dictionary_ffi",
  "stemmer_ffi",
  "stopwords_ffi",
@@ -2916,6 +2917,7 @@ dependencies = [
  "slots_tracker_ffi",
  "sorting_vector_ffi",
  "sparse_vector_index_ffi",
+ "spec_id_registry_ffi",
  "stemmer_ffi",
  "stopwords_ffi",
  "tokenize_ffi",
@@ -3358,6 +3360,14 @@ dependencies = [
  "ffi",
  "redis_reply",
  "sparse_vector_index",
+ "workspace_hack",
+]
+
+[[package]]
+name = "spec_id_registry_ffi"
+version = "0.0.1"
+dependencies = [
+ "libc",
  "workspace_hack",
 ]
 

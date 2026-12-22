@@ -140,7 +140,7 @@ struct IndexesScanner;
 #define MAX_DIALECT_VERSION 4 // MAX_DIALECT_VERSION may not exceed MIN_DIALECT_VERSION + 7.
 
 // Generic helpers to read a StrongRef out of a dict entry. (The global index
-// registry dictionaries specDict_g / specIdDict_g are declared in indexes.h.)
+// registry dictionary specDict_g is declared in indexes.h.)
 #define dictGetRef(he) ((StrongRef){dictGetVal(he)})
 #define dictFetchRef(dict, key) ((StrongRef){dictFetchValue((dict), (key))})
 
@@ -829,7 +829,7 @@ StrongRef IndexSpec_GetStrongRefUnsafe(const IndexSpec *spec);
 /**
  * @brief Tears down a spec's non-registry global state (aliases, schema
  * prefixes, timeout timer, global field stats) and consumes the strong
- * reference. Does NOT touch the global registry (specDict_g/specIdDict_g).
+ * reference. Does NOT touch the global registry (specDict_g and the spec-id registry).
  * Used on the create/parse failure path, where the spec was never registered;
  * Indexes_RemoveSpecFromGlobals (indexes.h) calls it after the registry deletion.
  *
