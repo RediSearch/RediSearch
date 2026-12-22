@@ -1296,6 +1296,13 @@ def test_ram_float64_ignores_disk_admission(env):
 
 
 @with_simulate_in_flex(True)
+def test_doc_table_mode_keyword_is_length_checked(env):
+    env.expect('FT.CREATE', 'idx', b'DOCTABLE-MODE\x00extra', 'DISK',
+               'SCHEMA', 'value', 'TEXT').error().contains('Unknown argument')
+    env.expect('FT.CREATE', 'idx', 'doctable-mode', 'DISK', 'SCHEMA', 'value', 'TEXT').ok()
+
+
+@with_simulate_in_flex(True)
 def test_resident_doc_table_requires_backend_capability(env):
     env.expect('FT.CREATE', 'resident', 'DOCTABLE-MODE', 'RAM_SLIM',
                'SCHEMA', 'value', 'TEXT').error().contains('compatible Flex backend')

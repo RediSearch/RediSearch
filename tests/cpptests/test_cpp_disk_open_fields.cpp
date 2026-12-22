@@ -303,22 +303,22 @@ TEST_F(DiskSchemaOpenTest, ReplicationMakesOnlyImplicitRamSlimExplicit) {
   }
 }
 
-TEST_F(DiskSchemaOpenTest, LegacyReplayKeepsDiskWhileExplicitRamSlimSurvives) {
+TEST_F(DiskSchemaOpenTest, ReplayUsesTheSameDefaultAndHonorsExplicitDisk) {
   Restore support{api.docTable.supportedModes};
   Restore flags{RedisModule_GetContextFlags};
   Restore clientId{RedisModule_GetClientId};
   api.docTable.supportedModes = Index_DiskDocTableRamSlim;
   RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
   QueryError err = QueryError_Default();
-  ASSERT_NE(create("replicated_disk", {"title", "TEXT"}, &err), nullptr);
+  ASSERT_NE(create("replicated_disk", {"title", "TEXT"}, &err, {"DOCTABLE-MODE", "DISK"}), nullptr);
   EXPECT_FALSE(flagsAtOpen.back() & Index_DiskDocTableRamSlim);
-  ASSERT_NE(create("replicated_slim", {"title", "TEXT"}, &err, {"DOCTABLE-MODE", "RAM_SLIM"}), nullptr);
+  ASSERT_NE(create("replicated_slim", {"title", "TEXT"}, &err), nullptr);
   EXPECT_TRUE(flagsAtOpen.back() & Index_DiskDocTableRamSlim);
 
   RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_AOF; };
   RedisModule_GetClientId = [](RedisModuleCtx *) -> unsigned long long { return UINT64_MAX; };
-  ASSERT_NE(create("aof_disk", {"title", "TEXT"}, &err), nullptr);
-  EXPECT_FALSE(flagsAtOpen.back() & Index_DiskDocTableRamSlim);
+  ASSERT_NE(create("aof_default", {"title", "TEXT"}, &err), nullptr);
+  EXPECT_TRUE(flagsAtOpen.back() & Index_DiskDocTableRamSlim);
   RedisModule_GetClientId = [](RedisModuleCtx *) { return 1ULL; };
   ASSERT_NE(create("aof_client", {"title", "TEXT"}, &err), nullptr);
   EXPECT_TRUE(flagsAtOpen.back() & Index_DiskDocTableRamSlim);
