@@ -28,6 +28,18 @@ int RSIndexResult_HasOffsets(const RSIndexResult *res) {
       const RSAggregateResult *agg = IndexResult_AggregateRefUnchecked(res);
 
       const uint8_t mask = AggregateResult_KindMask(agg);
+      if (mask == RSResultData_Term) {
+        // Terms of frequency 0 (disk tag hits that also yield their value) have no positions,
+        // as `Virtual` results don't, so an aggregate of only those has none either.
+        AggregateRecordsSlice children = AggregateResult_GetRecordsSlice(agg);
+        bool anyFrequency = false;
+        for (size_t i = 0; i < children.len && !anyFrequency; i++) {
+          anyFrequency = children.ptr[i]->freq != 0;
+        }
+        if (!anyFrequency) {
+          return 0;
+        }
+      }
       // the intersection and union aggregates can have offsets if they are not purely made of
       // virtual results
       return mask != RSResultData_Virtual && mask != RS_RESULT_NUMERIC;
