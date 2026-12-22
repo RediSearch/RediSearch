@@ -82,10 +82,6 @@ typedef enum {
     VecSimQuant_TQ3 = 4,
 } VecSimQuantType;
 
-static inline bool VecSim_IsTurboQuant(VecSimQuantType type) {
-    return type == VecSimQuant_TQ2 || type == VecSimQuant_TQ3;
-}
-
 // Algorithm type/library.
 typedef enum { VecSimAlgo_BF, VecSimAlgo_HNSWLIB, VecSimAlgo_TIERED, VecSimAlgo_SVS } VecSimAlgo;
 
