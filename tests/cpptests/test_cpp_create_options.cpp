@@ -9,6 +9,7 @@
 
 #include "gtest/gtest.h"
 #include "spec.h"
+#include <string>
 #include <vector>
 
 class CreateOptionsTest : public ::testing::Test {
@@ -97,4 +98,40 @@ TEST_F(CreateOptionsTest, ScoreSkippingIsAFlexOptionTakingYesOrNo) {
   EXPECT_FALSE(options.flags & Index_DiskScoreSkipping);
   EXPECT_FALSE(options.unsupportedOption);
   EXPECT_STREQ("SCORE_SKIPPING", AC_GetStringNC(&cursor, nullptr));
+}
+
+static IndexNameCheck checkName(const std::string& name) {
+  return IndexName_Check(name.data(), name.size());
+}
+
+TEST(IndexNameCheckTest, BlankNames) {
+  EXPECT_EQ(INDEX_NAME_BLANK, checkName(""));
+  EXPECT_EQ(INDEX_NAME_BLANK, checkName(" "));
+  EXPECT_EQ(INDEX_NAME_BLANK, checkName("   "));
+}
+
+TEST(IndexNameCheckTest, ControlBytesAnywhere) {
+  for (int c = 0x01; c < 0x20; ++c) {
+    const std::string byte(1, static_cast<char>(c));
+    EXPECT_EQ(INDEX_NAME_HAS_CONTROL_CHAR, checkName(byte)) << c;
+    EXPECT_EQ(INDEX_NAME_HAS_CONTROL_CHAR, checkName("a" + byte)) << c;
+    EXPECT_EQ(INDEX_NAME_HAS_CONTROL_CHAR, checkName(byte + "a")) << c;
+    EXPECT_EQ(INDEX_NAME_HAS_CONTROL_CHAR, checkName("a" + byte + "b")) << c;
+  }
+  EXPECT_EQ(INDEX_NAME_HAS_CONTROL_CHAR, checkName("x\x7f"));
+  // Spaces around a control byte do not make the name blank: the control byte is reported.
+  EXPECT_EQ(INDEX_NAME_HAS_CONTROL_CHAR, checkName(" \t "));
+}
+
+TEST(IndexNameCheckTest, NulIsReportedFirst) {
+  EXPECT_EQ(INDEX_NAME_HAS_NUL, checkName(std::string("\0", 1)));
+  EXPECT_EQ(INDEX_NAME_HAS_NUL, checkName(std::string("a\x01\0", 3)));
+  EXPECT_EQ(INDEX_NAME_HAS_NUL, checkName(std::string(" \0 ", 3)));
+}
+
+TEST(IndexNameCheckTest, AcceptedNames) {
+  for (const char* name : {"idx", " idx", "idx ", "my idx", "\xc3\xadndice",
+                           "\xe7\xb4\xa2\xe5\xbc\x95", "\xff\xfe", "\x80", "~"}) {
+    EXPECT_EQ(INDEX_NAME_OK, checkName(name)) << name;
+  }
 }

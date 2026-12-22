@@ -1085,16 +1085,11 @@ int AlterIndexCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   return AlterIndexInternalCommand(ctx, argv, argc, false);
 }
 
+// Callers validate the alias with IndexName_ValidateNew before changing any state.
 static int aliasAddCommon(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
                           QueryError *error, bool skipIfExists) {
   size_t length = 0;
   const char *rawAlias = RedisModule_StringPtrLen(argv[1], &length);
-  // Alias lookups take the name as a C string, so an alias holding a NUL could never be reached.
-  // Older versions accepted such aliases, so a replay of their FT.ALIASADD must still succeed.
-  if (memchr(rawAlias, '\0', length) && !IsReplayedCommand(ctx)) {
-    QueryError_SetError(error, QUERY_ERROR_CODE_PARSE_ARGS, "Alias must not contain NUL bytes");
-    return REDISMODULE_ERR;
-  }
   ArgsCursor ac = {0};
   ArgsCursor_InitRString(&ac, argv + 1, argc - 1);
   IndexLoadOptions loadOpts = {
@@ -1137,7 +1132,10 @@ static int AliasAddCommandCommon(RedisModuleCtx *ctx, RedisModuleString **argv, 
     return RedisModule_WrongArity(ctx);
   }
   QueryError e = QueryError_Default();
-  if (aliasAddCommon(ctx, argv, argc, &e, ifNx) != REDISMODULE_OK) {
+  // Refuse aliases with a NUL or control byte, and blank aliases. Older versions accepted them, so
+  // a replay of their FT.ALIASADD still succeeds.
+  if (!IndexName_ValidateNew(ctx, argv[1], INDEX_NAME_KIND_ALIAS, &e) ||
+      aliasAddCommon(ctx, argv, argc, &e, ifNx) != REDISMODULE_OK) {
     return QueryError_ReplyAndClear(ctx, &e);
   } else {
     RedisModule_Replicate(ctx, CMD_FOR_COORDINATOR(RS_ALIASADD_IF_NX), "v", argv + 1, (size_t)argc - 1);
@@ -1208,6 +1206,11 @@ static int AliasUpdateCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int
   }
 
   QueryError status = QueryError_Default();
+  // Validate before the old alias is removed below, so a refused alias leaves the alias table as
+  // it was. FT.ALIASUPDATE replicates verbatim, so a replay of an older one still succeeds.
+  if (!IndexName_ValidateNew(ctx, argv[1], INDEX_NAME_KIND_ALIAS, &status)) {
+    return QueryError_ReplyAndClear(ctx, &status);
+  }
   IndexLoadOptions lOpts = {.nameR = argv[1],
                             .flags = INDEXSPEC_LOAD_KEY_RSTRING | INDEXSPEC_LOAD_EXACT_NAME};
   StrongRef Orig_ref = Indexes_LoadIndexSpecUnsafeEx(&lOpts);
@@ -2778,6 +2781,40 @@ static int FanoutCommandHandlerIndexless(RedisModuleCtx *ctx,
   return MastersFanoutCommandHandler(ctx, argv, argc, -1, 0);
 }
 
+// Refuse a new index name or alias on the coordinator, before the fanout, with the same error each
+// shard would return. Returns true when it replied. Only checks when the shard's arity check would
+// pass (`argc` within [minArgc, maxArgc]), so arity errors keep coming from the shards.
+static bool replyIfNewNameRejected(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
+                                   int minArgc, int maxArgc, IndexNameKind kind) {
+  if (argc < minArgc || argc > maxArgc) {
+    return false;
+  }
+  QueryError status = QueryError_Default();
+  if (IndexName_ValidateNew(ctx, argv[1], kind, &status)) {
+    return false;
+  }
+  QueryError_ReplyAndClear(ctx, &status);
+  return true;
+}
+
+// FT.CREATE. FT._CREATEIFNX and FT._ALIASADDIFNX are left to the shards: like a standalone server,
+// they answer OK for a name that already exists before checking it.
+static int CreateIndexFanoutCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv,
+                                           int argc) {
+  if (replyIfNewNameRejected(ctx, argv, argc, 5, INT_MAX, INDEX_NAME_KIND_INDEX)) {
+    return REDISMODULE_OK;
+  }
+  return FanoutCommandHandlerIndexless(ctx, argv, argc);
+}
+
+// FT.ALIASADD and FT.ALIASUPDATE
+static int AliasAddFanoutCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+  if (replyIfNewNameRejected(ctx, argv, argc, 3, 3, INDEX_NAME_KIND_ALIAS)) {
+    return REDISMODULE_OK;
+  }
+  return FanoutCommandHandlerWithIndexAtSecondArg(ctx, argv, argc);
+}
+
 void RSExecDistAggregate(void *arg);
 int RSAggregateCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 
@@ -3890,7 +3927,7 @@ RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   // Public metadata fan-out commands when Search handles routing.
   if (!RS_UsesProxyCoordination()) {
     SearchCommand writeCommands[] = {
-      DEFINE_COMMAND("FT.CREATE",         SafeCmd(FanoutCommandHandlerIndexless),                  "write deny-oom", SetFtCreateInfo,                SET_COMMAND_INFO,      "",                     true,                noKeyArgs, false),
+      DEFINE_COMMAND("FT.CREATE",         SafeCmd(CreateIndexFanoutCommandHandler),                "write deny-oom", SetFtCreateInfo,                SET_COMMAND_INFO,      "",                     true,                noKeyArgs, false),
       DEFINE_COMMAND("FT._CREATEIFNX",    SafeCmd(FanoutCommandHandlerIndexless),                  "write deny-oom", SetFtCreateInfo,                SET_COMMAND_INFO,      "",                     true,                noKeyArgs, false),
       DEFINE_COMMAND("FT.ALTER",          SafeCmd(DiskDisabledCmd(FanoutCommandHandlerWithIndexAtFirstArg)),        "write deny-oom", SetFtAlterInfo,                 SET_COMMAND_INFO,      "",                     true,                noKeyArgs, false),
       DEFINE_COMMAND("FT._ALTERIFNX",     SafeCmd(DiskDisabledCmd(FanoutCommandHandlerWithIndexAtFirstArg)),        "write deny-oom", SetFtAlterInfo,                 SET_COMMAND_INFO,      "",                     true,                noKeyArgs, false),
@@ -3899,11 +3936,11 @@ RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
       DEFINE_COMMAND("FT._DROPINDEXIFX",  SafeCmd(FanoutCommandHandlerIndexless),                  "write",          SetFtDropindexInfo,             SET_COMMAND_INFO,      "write slow dangerous", true,                noKeyArgs, false),
       DEFINE_COMMAND("FT.DICTADD",        SafeCmd(DiskDisabledCmd(FanoutCommandHandlerIndexless)),    "write deny-oom", SetFtDictaddInfo,               SET_COMMAND_INFO,      "",                     true,                noKeyArgs, false),
       DEFINE_COMMAND("FT.DICTDEL",        SafeCmd(DiskDisabledCmd(FanoutCommandHandlerIndexless)),    "write",          SetFtDictdelInfo,               SET_COMMAND_INFO,      "",                     true,                noKeyArgs, false),
-      DEFINE_COMMAND("FT.ALIASADD",       SafeCmd(FanoutCommandHandlerWithIndexAtSecondArg),       "write deny-oom", SetFtAliasaddInfo,              SET_COMMAND_INFO,      "",                     true,                noKeyArgs, false),
+      DEFINE_COMMAND("FT.ALIASADD",       SafeCmd(AliasAddFanoutCommandHandler),                   "write deny-oom", SetFtAliasaddInfo,              SET_COMMAND_INFO,      "",                     true,                noKeyArgs, false),
       DEFINE_COMMAND("FT._ALIASADDIFNX",  SafeCmd(FanoutCommandHandlerIndexless),                  "write deny-oom", SetFtAliasaddInfo,              SET_COMMAND_INFO,      "",                     true,                noKeyArgs, false),
       DEFINE_COMMAND("FT.ALIASDEL",       SafeCmd(FanoutCommandHandlerIndexless),                  "write",          SetFtAliasdelInfo,              SET_COMMAND_INFO,      "",                     true,                noKeyArgs, false),
       DEFINE_COMMAND("FT._ALIASDELIFX",   SafeCmd(FanoutCommandHandlerIndexless),                  "write",          SetFtAliasdelInfo,              SET_COMMAND_INFO,      "",                     true,                noKeyArgs, false),
-      DEFINE_COMMAND("FT.ALIASUPDATE",    SafeCmd(FanoutCommandHandlerWithIndexAtSecondArg),       "write deny-oom", SetFtAliasupdateInfo,           SET_COMMAND_INFO,      "",                     true,                noKeyArgs, false),
+      DEFINE_COMMAND("FT.ALIASUPDATE",    SafeCmd(AliasAddFanoutCommandHandler),                   "write deny-oom", SetFtAliasupdateInfo,           SET_COMMAND_INFO,      "",                     true,                noKeyArgs, false),
       DEFINE_COMMAND("FT.SYNUPDATE",      SafeCmd(DiskDisabledCmd(FanoutCommandHandlerWithIndexAtFirstArg)),        "write deny-oom", SetFtSynupdateInfo,             SET_COMMAND_INFO,      "",                     true,                noKeyArgs, false),
       DEFINE_COMMAND("FT.CONFIG",         NULL,                                                    "readonly",       RegisterCoordConfigSubCommands, SUBSCRIBE_SUBCOMMANDS, "admin",                !isClusterEnabled,   noKeyArgs, false),
 

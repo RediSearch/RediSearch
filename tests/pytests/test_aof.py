@@ -161,3 +161,48 @@ def testAofReplayKeepsNulNamedIndexAndAlias():
     env.expect('FT.ALIASDEL', alias).ok()
     env.expect('FT.DROPINDEX', name).ok()
     env.expect('FT._LIST').equal(['plain'])
+
+
+@skip(cluster=True)
+def testAofReplayKeepsBlankAndControlCharNames():
+    """An AOF written by a version that accepted blank index names and aliases, or ones holding
+    control bytes, must still recreate them on replay, through FT.CREATE, FT.ALIASADD and
+    FT.ALIASUPDATE alike, even though clients can no longer create such names."""
+    env = Env(useAof=True)
+    if env.env == 'existing-env':
+        env.skip()
+    env.expect('CONFIG', 'SET', 'appendfsync', 'always').ok()
+    # Placeholders have the replayed names' lengths, so swapping them keeps the RESP framing valid.
+    renames = {
+        b'idx_A': b'id\r\nA',   # index name with control bytes
+        b'idx_B': b'     ',     # blank index name
+        b'al_A': b'    ',       # blank alias, added by FT.ALIASADD
+        b'al_B': b'\x1b[1m',    # alias with control bytes, added by FT.ALIASUPDATE
+    }
+    env.expect('FT.CREATE', 'idx_A', 'ON', 'HASH', 'SCHEMA', 't', 'TEXT').ok()
+    env.expect('FT.CREATE', 'idx_B', 'ON', 'HASH', 'SCHEMA', 't', 'TEXT').ok()
+    env.expect('FT.CREATE', 'plain', 'ON', 'HASH', 'SCHEMA', 't', 'TEXT').ok()
+    env.expect('FT.ALIASADD', 'al_A', 'plain').ok()
+    env.expect('FT.ALIASUPDATE', 'al_B', 'plain').ok()
+
+    path = _incr_aof_path(env)
+    with open(path, 'rb') as f:
+        logged = f.read()
+    for placeholder, name in renames.items():
+        env.assertEqual(logged.count(placeholder), 1)
+        logged = logged.replace(placeholder, name)
+    with open(path, 'r+b') as f:
+        f.write(logged)
+
+    env.expect('DEBUG', 'LOADAOF').ok()
+    # FT._LIST escapes control bytes in the names it prints, so check the count instead.
+    env.assertEqual(len(env.cmd('FT._LIST')), 3, message='replayed indexes were not recreated')
+    env.assertEqual(sorted(env.cmd('FT.ALIASLIST', 'plain')), sorted(['    ', '\x1b[1m']),
+                    message='replayed aliases were not recreated')
+    for name in renames.values():
+        env.expect('FT.SEARCH', name, '*').equal([0])
+    env.expect('FT.ALIASDEL', renames[b'al_A']).ok()
+    env.expect('FT.ALIASDEL', renames[b'al_B']).ok()
+    env.expect('FT.DROPINDEX', renames[b'idx_A']).ok()
+    env.expect('FT.DROPINDEX', renames[b'idx_B']).ok()
+    env.expect('FT._LIST').equal(['plain'])

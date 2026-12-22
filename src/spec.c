@@ -280,6 +280,55 @@ bool IsReplayedCommand(RedisModuleCtx *ctx) {
          (RedisModule_GetClientId && RedisModule_IsAOFClient(RedisModule_GetClientId(ctx)));
 }
 
+IndexNameCheck IndexName_Check(const char *name, size_t len) {
+  bool hasControlChar = false;
+  bool onlySpaces = true;
+  for (size_t i = 0; i < len; ++i) {
+    const unsigned char c = (unsigned char)name[i];
+    if (c == '\0') {
+      return INDEX_NAME_HAS_NUL;
+    }
+    if (c < 0x20 || c == 0x7F) {
+      hasControlChar = true;
+    } else if (c != ' ') {
+      onlySpaces = false;
+    }
+  }
+  if (hasControlChar) {
+    return INDEX_NAME_HAS_CONTROL_CHAR;
+  }
+  return onlySpaces ? INDEX_NAME_BLANK : INDEX_NAME_OK;
+}
+
+static const char *indexNameCheckMessage(IndexNameCheck check, IndexNameKind kind) {
+  const bool alias = kind == INDEX_NAME_KIND_ALIAS;
+  switch (check) {
+    case INDEX_NAME_HAS_NUL:
+      return alias ? "Alias must not contain NUL bytes" : "Index name must not contain NUL bytes";
+    case INDEX_NAME_HAS_CONTROL_CHAR:
+      return alias ? "Alias must not contain control characters"
+                   : "Index name must not contain control characters";
+    case INDEX_NAME_BLANK:
+      return alias ? "Alias must not be empty or contain only spaces"
+                   : "Index name must not be empty or contain only spaces";
+    case INDEX_NAME_OK:
+      break;
+  }
+  return NULL;
+}
+
+bool IndexName_ValidateNew(RedisModuleCtx *ctx, RedisModuleString *name, IndexNameKind kind,
+                           QueryError *status) {
+  size_t len = 0;
+  const char *raw = RedisModule_StringPtrLen(name, &len);
+  const IndexNameCheck check = IndexName_Check(raw, len);
+  if (check == INDEX_NAME_OK || IsReplayedCommand(ctx)) {
+    return true;
+  }
+  QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, indexNameCheckMessage(check, kind));
+  return false;
+}
+
 /* Check if Redis is currently loading from RDB. Our thread starts before RDB loading is finished */
 int isRdbLoading(RedisModuleCtx *ctx) {
   long long isLoading = 0;
