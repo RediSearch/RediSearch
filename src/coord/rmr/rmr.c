@@ -81,9 +81,7 @@ typedef struct MRCtx {
   MRCommand cmd;
   IORuntimeCtx *ioRuntime;
 
-  /* If true, the command should validate that all connections
-   are up before sending the command to the cluster */
-  bool validateConnections;
+  bool allowPartialFanout;
 
   MRCtxBeforeFanoutCB beforeFanout;
 
@@ -213,12 +211,8 @@ bool MRCtx_IsAborted(const struct MRCtx *ctx) {
   return ctx->abortFlag && RS_AtomicBoolLoadRelaxed(ctx->abortFlag);
 }
 
-void MRCtx_SetValidateConnections(struct MRCtx *ctx, bool validateConnections) {
-  ctx->validateConnections = validateConnections;
-}
-
-bool MRCtx_GetValidateConnections(struct MRCtx *ctx) {
-  return ctx->validateConnections;
+void MRCtx_AllowPartialFanout(struct MRCtx *ctx) {
+  ctx->allowPartialFanout = true;
 }
 
 static void freePrivDataCB(RedisModuleCtx *ctx, void *p) {
@@ -324,8 +318,8 @@ static void dispatchFanout(MRCtx *mrctx, redisCallbackFn *callback) {
 #ifdef ENABLE_ASSERT
   SyncPoint_Wait("BeforeCoordFanout");
 #endif
-  mrctx->numExpected = MRCluster_FanoutCommand(ioRuntime, &mrctx->cmd, callback, mrctx,
-                                               MRCtx_GetValidateConnections(mrctx));
+  mrctx->numExpected =
+      MRCluster_FanoutCommand(ioRuntime, &mrctx->cmd, callback, mrctx, !mrctx->allowPartialFanout);
 }
 
 /* The fanout request received in the event loop in a thread safe manner */
