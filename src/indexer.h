@@ -53,8 +53,9 @@ typedef struct FieldIndexerData {
 
 
 /**
- * Add a document to the indexing queue. If successful, the indexer now takes
- * ownership of the document context (until it DocumentAddCtx_Finish).
+ * Index the document and finish its context. Returns non-zero, leaving the
+ * context unfinished, if indexing failed after the document may already have
+ * been added: the caller must de-index the document and finish the context.
  */
 int IndexDocument(RSAddDocumentCtx *aCtx);
 

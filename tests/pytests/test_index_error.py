@@ -304,30 +304,32 @@ def test_geo_index_failures(env):
 )
 
 
-# TODO: Talk with Omer about this test
+@skip(asan=True)
+def test_geoshape_index_failures(env):
+  con = getConnectionByEnv(env)
+  env.expect('FT.CREATE', 'idx', 'SCHEMA', 'geom', 'GEOSHAPE', 'FLAT').ok()
 
-# def test_geoshape_index_failures(env):
-#   con = getConnectionByEnv(env)
-#   # Create a geoshape index.
+  # A GEOSHAPE value is only parsed once the document already has a doc-id, so the
+  # failed document must be removed rather than left half-indexed.
+  con.execute_command('HSET', 'doc{1}', 'geom', 'POLIKON((1 1, 1 100, 100 100, 100 1, 1 1))')
+  con.execute_command('HSET', 'doc{2}', 'geom', 'POLYGON((1 1, 1 100, 100 100, 100 1, 1 1))')
+  # An indexed document that is updated to an invalid value must not remain in its old version.
+  con.execute_command('HSET', 'doc{3}', 'geom', 'POLYGON((1 1, 1 100, 100 100, 100 1, 1 1))')
+  con.execute_command('HSET', 'doc{3}', 'geom', 'POLIKON((1 1, 1 100, 100 100, 100 1, 1 1))')
 
-#   env.expect('FT.CREATE', 'idx', 'SCHEMA', 'geom', 'GEOSHAPE', 'FLAT').ok()
+  for _ in env.reloadingIterator():
+    info = index_info(env)
+    env.assertEqual(info['num_docs'], 1)
+    env.expect('FT.SEARCH', 'idx', '*', 'NOCONTENT').equal([1, 'doc{2}'])
+    env.expect('FT.SEARCH', 'idx', '@geom:[WITHIN $poly]', 'PARAMS', 2, 'poly',
+               'POLYGON((0 0, 0 200, 200 200, 200 0, 0 0))', 'NOCONTENT', 'DIALECT', 2).equal([1, 'doc{2}'])
 
-#   con.execute_command('HSET', 'doc{1}', 'geom', 'POLIKON(()())')
-#   con.execute_command('HSET', 'doc{2}', 'geom', 'POLYGON((0 0, 1 1, 2 2, 0 0))')
-
-#   for _ in env.reloadingIterator():
-#     info = index_info(env)
-#     env.assertEqual(info['num_docs'], 2)
-
-#     field_spec_dict = get_field_stats_dict(info)
-
-#     env.assertEqual(field_spec_dict['indexing failures'], '1')
-#     env.assertEqual(field_spec_dict['last indexing error key'], 'doc{1}')
-#     env.assertEqual(field_spec_dict['last indexing error'], 'Invalid geoshape string')
-
-#     env.assertEqual(info['indexing_failures'], '1')
-#     env.assertEqual(info['last indexing error key'], 'doc{1}')
-#     env.assertEqual(info['last indexing error'], 'Invalid geoshape string')
+    error_dict = to_dict(get_field_stats_dict(info)[index_errors_str])
+    env.assertEqual(error_dict[indexing_failures_str], 2)
+    # A reload re-scans the keyspace, so either failing key can be the last one.
+    env.assertContains(error_dict[last_indexing_error_key_str], ['doc{1}', 'doc{3}'])
+    env.assertContains("Error indexing geoshape: Should start with 'POLYGON'",
+                       error_dict[last_indexing_error_str])
 
 def test_partial_doc_index_failures(env):
   # Create an index with a text field as the first field and a numeric field as the second field.

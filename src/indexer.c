@@ -608,6 +608,9 @@ static void Indexer_Process(RSAddDocumentCtx *aCtx) {
 
 int IndexDocument(RSAddDocumentCtx *aCtx) {
   Indexer_Process(aCtx);
+  if (aCtx->stateFlags & ACTX_F_ERRORED) {
+    return -1;
+  }
   AddDocumentCtx_Finish(aCtx);
   return 0;
 }
