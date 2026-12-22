@@ -2117,8 +2117,14 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
   };
   ACArgSpec *argopts = flex ? flex_argopts : non_flex_argopts;
   // The option table overwrites repeated values. Check the persisted mode once at its boundary.
-  while ((rc = AC_ParseArgSpec(ac, argopts, &errarg)) == AC_ERR_ENOENT &&
-         flex && AC_AdvanceIfMatch(ac, SPEC_DOCTABLE_MODE_STR)) {
+  while ((rc = AC_ParseArgSpec(ac, argopts, &errarg)) == AC_ERR_ENOENT && flex) {
+    const char *keyword;
+    size_t keywordLen;
+    if (AC_GetString(ac, &keyword, &keywordLen, AC_F_NOADVANCE) != AC_OK ||
+        !STR_EQCASE(keyword, keywordLen, SPEC_DOCTABLE_MODE_STR)) {
+      break;
+    }
+    AC_Advance(ac);
     if (options->hasDocTableMode) {
       QueryError_SetError(status, QUERY_ERROR_CODE_INVAL, "DOCTABLE-MODE may only be specified once");
       return REDISMODULE_ERR;
@@ -2191,12 +2197,11 @@ static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, IndexSpec *sp
   SchemaRuleArgs *rule_args = &options.rule;
   ArgsCursor *rule_prefixes = &options.prefixes;
   ArgsCursor *acStopwords = &options.stopwords;
-  // Older primaries recorded DISK creates without a DOCTABLE-MODE option.
   const bool supportsSlim = SearchDisk_SupportsDocTableMode(Index_DiskDocTableRamSlim);
   if (rc != REDISMODULE_OK) {
     goto failure;
   }
-  *defaultedToRamSlim = !options.hasDocTableMode && supportsSlim && !(ctx && IsReplayedCommand(ctx));
+  *defaultedToRamSlim = !options.hasDocTableMode && supportsSlim;
   if (*defaultedToRamSlim) {
     spec->flags |= Index_DiskDocTableRamSlim;
   } else if ((spec->flags & Index_DiskDocTableRamSlim) && !supportsSlim) {
