@@ -43,7 +43,8 @@ typedef struct {
 
 typedef struct AREQ AREQ;
 
-// Resolve the KNN K forwarding params for a parsed vector subquery.
+// Resolve the KNN K forwarding params for a parsed dense vector subquery, or NULL when the
+// request has no dense VSIM arm (nothing is forwarded then).
 HybridKnnWireParams HybridKnnWireParams_Resolve(const AREQ *vectorRequest);
 
 void RSExecDistHybrid(void *arg);

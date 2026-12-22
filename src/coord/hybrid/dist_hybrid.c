@@ -359,8 +359,9 @@ static void MRCommand_appendCombine(MRCommand *xcmd, const HybridCombineWirePara
 }
 
 HybridKnnWireParams HybridKnnWireParams_Resolve(const AREQ *vectorRequest) {
-  const VectorQuery *vq = (vectorRequest->ast.root && vectorRequest->ast.root->type == QN_VECTOR)
-                      ? vectorRequest->ast.root->vn.vq : NULL;
+  // A request without a dense VSIM arm has no K to forward.
+  const QueryNode *root = vectorRequest ? vectorRequest->ast.root : NULL;
+  const VectorQuery *vq = (root && root->type == QN_VECTOR) ? root->vn.vq : NULL;
   // A resolved K of 0 (e.g. MAXSEARCHRESULTS 0) isn't wire-representable
   // (shards reject "K 0"), so nothing gets forwarded in that case.
   const bool forwardResolvedKnnK = vq && vq->type == VECSIM_QT_KNN && vq->knn.k > 0;
@@ -828,7 +829,7 @@ static int HybridRequest_prepareForExecution(HybridRequest *hreq,
       return REDISMODULE_ERR;
     }
 
-    shardWireParams.knn = HybridKnnWireParams_Resolve(hreq->requests[VECTOR_INDEX]);
+    shardWireParams.knn = HybridKnnWireParams_Resolve(HybridRequest_Arm(hreq, VECTOR_INDEX));
 
     // Construct the command string.
     MRCommand xcmd;
