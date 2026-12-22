@@ -729,9 +729,8 @@ typedef struct DocTableDiskAPI {
    * The new document ID is assigned synchronously and returned; even if the batch is
    * later aborted, the ID is not reused.
    *
-   * Returns 0 on failure (input rejected, internal staging error). The caller
-   * is expected to mark the add-document context errored so the batch is later
-   * aborted by the OSS indexing flow.
+   * Returns 0 on an internal staging failure. The caller must stop the process
+   * because the keyspace write may already be visible and cleanup can also fail.
    *
    * @param handle Handle to the document table
    * @param batch Open write batch to append the write to (must have been returned by `createWriteBatch(handle)`)
