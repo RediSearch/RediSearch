@@ -830,7 +830,7 @@ where
     read
 }
 
-/// The loop of [`max_score_read`], with the walk buffers taken out of `lanes`.
+/// The steps of [`max_score_read`], with the walk buffers taken out of `lanes`.
 fn max_score_steps<'index, U>(
     union: &mut U,
     lanes: &mut MaxScoreLanes,
@@ -840,34 +840,30 @@ fn max_score_steps<'index, U>(
 where
     U: PivotingUnion<'index>,
 {
-    loop {
-        if union.at_eof() {
-            return Ok(MaxScoreRead::Ended);
-        }
-        lanes.refresh(union);
-        let weak = lanes.weak(union.score_weight(), min_competitive_score);
-        if weak == 0 {
-            return Ok(MaxScoreRead::NoWeakChild);
-        }
-        let walked = max_score_walk(union, lanes, weak, scratch, min_competitive_score);
-        if walked.is_err() {
-            // A move that failed was not taken in, so the union resyncs from its children.
-            union.children_moved();
-            union.mark_children_ahead();
-        } else {
-            union.children_settled();
-        }
-        let Some(candidate) = walked? else {
-            union.finish();
-            return Ok(MaxScoreRead::Ended);
-        };
-        union.settle_on(candidate);
-        if !score_bound::can_drop(union.current_max_score(), min_competitive_score) {
-            return Ok(MaxScoreRead::Found);
-        }
-        // The union now stands on the dropped candidate, and the children it moved may have
-        // changed slots, so the lanes are checked afresh.
+    if union.at_eof() {
+        return Ok(MaxScoreRead::Ended);
     }
+    lanes.refresh(union);
+    let weak = lanes.weak(union.score_weight(), min_competitive_score);
+    if weak == 0 {
+        return Ok(MaxScoreRead::NoWeakChild);
+    }
+    let walked = max_score_walk(union, lanes, weak, scratch, min_competitive_score);
+    if walked.is_err() {
+        // A move that failed was not taken in, so the union resyncs from its children.
+        union.children_moved();
+        union.mark_children_ahead();
+    } else {
+        union.children_settled();
+    }
+    let Some(candidate) = walked? else {
+        union.finish();
+        return Ok(MaxScoreRead::Ended);
+    };
+    // The walk kept the candidate on the bounds of the very children standing on it, the ones the
+    // union's `current_max_score` folds once it settles there, so that check is not taken again.
+    union.settle_on(candidate);
+    Ok(MaxScoreRead::Found)
 }
 
 /// Buffers a [`max_score_walk`] reuses across candidates.
