@@ -10,7 +10,9 @@ On a compatible Flex backend an omitted mode selects the same default during cre
 
 On a new implicit `RAM_SLIM` create, the primary records `DOCTABLE-MODE RAM_SLIM` in the replicated command and AOF. Explicit modes pass through unchanged. This assumes a single compatible release across the deployment. Upgrading a previous disk deployment or replaying its untagged creates is outside the supported scope.
 
-If replacement metadata cannot be staged, abort the batch and logically remove the previous indexed row. The Redis key survives. The next successful reindex must read its current vectors.
+## Internal write failures
+
+All placements use the existing disk indexing contract. Failure to open a batch or stage document metadata stops the process. Continuing could leave a replica without a result for an acknowledged write or associate an old vector with a new document. Ordinary field validation and batch commit errors keep their existing handling.
 
 ## Full residency
 
