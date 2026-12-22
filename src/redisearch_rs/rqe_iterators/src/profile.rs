@@ -278,6 +278,10 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for Profile<'index, I> 
         self.child.max_score()
     }
 
+    fn bound_is_constant(&self) -> bool {
+        self.child.bound_is_constant()
+    }
+
     fn read_with_threshold(
         &mut self,
         min_competitive_score: crate::score_bound::MinCompetitiveScore,
