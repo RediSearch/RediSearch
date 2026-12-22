@@ -1355,6 +1355,8 @@ def testAsIsRejectedWhereAGroupHasNoValueToYield(env):
                '$.color', 'AS', 'color', 'TAG', '$.size', 'AS', 'size', 'TAG').ok()
     env.expect('FT.AGGREGATE', 'tags', '@items:( @color:{red} ) => {$as: value}',
                'DIALECT', 2).error().contains('NUMERIC last sub-field')
+
+
 @skip(no_json=True)
 def testTheBracketShorthandIsTheGroup(env):
     """Each shorthand answers what the group it stands for answers."""
@@ -1381,6 +1383,7 @@ def testTheBracketShorthandIsTheGroup(env):
     env.assertEqual(ids(env, '@items[$c][$s]:[$lo $hi]', 'PARAMS', 8, 'c', 'red', 's', 'M',
                         'lo', 10, 'hi', 60), ['doc:1', 'doc:3'])
 
+
 @skip(no_json=True)
 def testTheBracketShorthandOnAKeySubField(env):
     conn = getConnectionByEnv(env)
@@ -1390,6 +1393,7 @@ def testTheBracketShorthandOnAKeySubField(env):
     env.assertEqual(ids(env, '@metrics[revenue_fy2024]:[(1000000000 +inf]'), ['doc:1'])
     env.assertEqual(ids(env, '@metrics[headcount]:[(1000000000 +inf]'), ['doc:2'])
 
+
 @skip(no_json=True, cluster=True)
 def testExplainShowsTheShorthandAsItsGroup(env):
     create(env).ok()
@@ -1397,6 +1401,7 @@ def testExplainShowsTheShorthandAsItsGroup(env):
     group = env.cmd('FT.EXPLAIN', 'idx', '@items:( @color:{red} @size:{M} @price:[0 30] )',
                     'DIALECT', 2)
     env.assertEqual(shorthand, group)
+
 
 @skip(no_json=True, cluster=True)
 def testBadBracketShorthandsAreRejected(env):
@@ -1415,6 +1420,7 @@ def testBadBracketShorthandsAreRejected(env):
             ('idx', '@items[][M]:[0 30]', 'Syntax error')]:
         env.expect('FT.SEARCH', index, query, 'DIALECT', 2).error().contains(message)
 
+
 @skip(no_json=True)
 def testTooManyBracketsAreRejectedWithoutTheSchema(env):
     """A query mentioning KNN is parsed on the coordinator without the schema. The bracket count
@@ -1424,6 +1430,7 @@ def testTooManyBracketsAreRejectedWithoutTheSchema(env):
         query = '@items' + '[KNN]' * count + ':[0 30]'
         env.expect('FT.SEARCH', 'idx', query, 'DIALECT', 2).error().contains('at most 3 values')
         env.expect('FT.AGGREGATE', 'idx', query, 'DIALECT', 2).error().contains('at most 3 values')
+
 
 @skip(no_json=True, cluster=True)
 @with_unstable_features
