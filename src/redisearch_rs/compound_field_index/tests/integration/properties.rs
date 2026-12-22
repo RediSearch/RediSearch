@@ -9,7 +9,7 @@
 
 //! A document is indexed whole or not at all, checked over generated documents.
 
-use compound_field_index::{CompoundFieldIndex, Constraint, Terminal};
+use compound_field_index::{CompoundFieldIndex, Constraint};
 use proptest::prelude::*;
 use timeout::NoTimeoutChecker;
 
@@ -38,9 +38,11 @@ fn total_entries(index: &CompoundFieldIndex) -> usize {
         )
         .unwrap()
         .iter()
-        .map(|terminal| match terminal {
-            Terminal::Numeric(tree) => tree.num_entries(),
-            Terminal::Tag(_) => unreachable!("the index has numeric terminals"),
+        .map(|terminal| {
+            terminal
+                .numeric()
+                .expect("the index has numeric terminals")
+                .num_entries()
         })
         .sum()
 }

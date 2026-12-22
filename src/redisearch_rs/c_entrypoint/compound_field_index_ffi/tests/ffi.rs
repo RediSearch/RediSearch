@@ -227,7 +227,7 @@ fn raw_doc_ids_selects_the_encoding_of_new_tag_posting_lists() {
 
         // SAFETY: `index` is live and not written concurrently.
         let terminal = unsafe { &*index }.routing().get(&[b"red".as_slice()]);
-        let Some(compound_field_index::Terminal::Tag(tags)) = terminal else {
+        let Some(tags) = terminal.and_then(compound_field_index::Terminal::tag) else {
             panic!("expected a tag terminal, got {terminal:?}");
         };
         let raw = matches!(
