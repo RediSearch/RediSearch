@@ -397,9 +397,9 @@ combined with another type or with `Dynamic` (they share the options union), and
 ### Flex (in progress)
 
 On Flex the **nested structure stays in memory** (the routing levels and terminals), and only
-the **posting lists** go to disk, in the engine's existing TAG and NUMERIC storage. NESTED fields
-are accepted on Flex only with `ENABLE_UNSTABLE_FEATURES` until that work is done. The routing
-layer and the planner's walk (§5) are unchanged.
+the **posting lists** go to disk, in the engine's existing TAG and NUMERIC storage. Flex rejects
+NESTED fields at `FT.CREATE` until that work is done. The routing layer and the planner's walk
+(§5) are unchanged.
 
 A disk index is not rescanned on load, so its SST RDB keeps every terminal's path and id after
 the definition, and the next id. Each terminal gets its id from a counter per field when ingest

@@ -54,14 +54,14 @@ pub enum RestoreError {
     DuplicatePath,
     /// A terminal's id is not above every id restored or assigned before. Saved terminals come
     /// in increasing order of id, so this also catches an id used twice.
-    #[error("terminal id {id} is not above {next_free}, the next free id")]
+    #[error("terminal id {id} is below {next_free}, the next free id")]
     IdNotIncreasing {
         /// The rejected id.
         id: u64,
         /// The lowest id still free.
         next_free: u64,
     },
-    /// A terminal's id is the largest `u64`, which leaves no id after it.
+    /// A terminal id, or the saved next id, is the largest `u64`, which leaves no id after it.
     #[error("terminal id {id} is out of range")]
     IdOutOfRange {
         /// The rejected id.

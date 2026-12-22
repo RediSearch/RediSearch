@@ -20,6 +20,7 @@
 #include "sparse_vector_index_ffi.h"
 #include "compound_field_index_ffi.h"
 #include "nested_field.h"
+#include "rdb.h"
 #include "info/global_stats.h"
 #include "obfuscation/obfuscation_api.h"
 #include "search_disk.h"
@@ -143,6 +144,70 @@ bool FieldSpec_BuildCompoundIndex(FieldSpec *fs, char *err, size_t errLen) {
   CompoundFieldIndex_Free(fs->nestedOpts.compoundIndex);
   fs->nestedOpts.compoundIndex = index;
   return true;
+}
+
+/* Save one terminal of a NESTED field: its id, then its routing values. */
+static void saveNestedTerminal(void *ctx, uint64_t id, const char *const *keys,
+                                 const size_t *keyLens, size_t numKeys) {
+  RedisModuleIO *rdb = ctx;
+  RedisModule_SaveUnsigned(rdb, id);
+  for (size_t i = 0; i < numKeys; i++) {
+    RedisModule_SaveStringBuffer(rdb, keys[i], keyLens[i]);
+  }
+}
+
+void FieldSpec_RdbSaveNestedTerminals(RedisModuleIO *rdb, const FieldSpec *fs) {
+  RS_ASSERT(FIELD_IS(fs, INDEXFLD_T_NESTED));
+  const struct CompoundFieldIndex *index = fs->nestedOpts.compoundIndex;
+  RedisModule_SaveUnsigned(rdb, CompoundFieldIndex_NumTerminals(index));
+  CompoundFieldIndex_ForEachTerminalById(index, saveNestedTerminal, rdb);
+  RedisModule_SaveUnsigned(rdb, CompoundFieldIndex_NextTerminalId(index));
+}
+
+int FieldSpec_RdbLoadNestedTerminals(RedisModuleIO *rdb, FieldSpec *fs) {
+  RS_ASSERT(FIELD_IS(fs, INDEXFLD_T_NESTED));
+  struct CompoundFieldIndex *index = fs->nestedOpts.compoundIndex;
+  const size_t numKeys = fs->nestedOpts.def->numSubFields - 1;
+  const char *keys[NESTED_MAX_SUBFIELDS - 1] = {0};
+  size_t keyLens[NESTED_MAX_SUBFIELDS - 1] = {0};
+  char err[256];
+  int rc = REDISMODULE_ERR;
+  // The routing values of the terminal being read, to free on every path out.
+  size_t loaded = 0;
+
+  uint64_t numTerminals = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR);
+  for (uint64_t t = 0; t < numTerminals; t++) {
+    uint64_t id = LoadUnsigned_IOError(rdb, goto cleanup);
+    for (loaded = 0; loaded < numKeys;) {
+      keys[loaded] = RedisModule_LoadStringBuffer(rdb, &keyLens[loaded]);
+      if (!keys[loaded]) goto cleanup;
+      // Counted before the error check, so a buffer returned with an error is freed too.
+      loaded++;
+      if (RedisModule_IsIOError(rdb)) goto cleanup;
+    }
+    bool ok =
+        CompoundFieldIndex_RestoreTerminal(index, keys, keyLens, numKeys, id, err, sizeof(err));
+    for (size_t i = 0; i < loaded; i++) {
+      RedisModule_Free((char *)keys[i]);
+    }
+    loaded = 0;
+    if (!ok) {
+      RedisModule_LogIOError(rdb, "warning", "Invalid NESTED terminal: %s", err);
+      goto cleanup;
+    }
+  }
+  uint64_t next = LoadUnsigned_IOError(rdb, goto cleanup);
+  if (!CompoundFieldIndex_RestoreNextTerminalId(index, next, err, sizeof(err))) {
+    RedisModule_LogIOError(rdb, "warning", "Invalid NESTED terminal id: %s", err);
+    goto cleanup;
+  }
+  rc = REDISMODULE_OK;
+
+cleanup:
+  for (size_t i = 0; i < loaded; i++) {
+    RedisModule_Free((char *)keys[i]);
+  }
+  return rc;
 }
 
 bool FieldSpec_CompileNestedPaths(FieldSpec *fs) {

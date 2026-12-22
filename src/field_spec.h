@@ -219,6 +219,10 @@ typedef struct FieldSpec {
 #define TAG_FIELD_DEFAULT_HASH_SEP ','
 #define TAG_FIELD_DEFAULT_JSON_SEP '\0' // by default, JSON fields have no separator
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define FieldSpec_IsSortable(fs) ((fs)->options & FieldSpec_Sortable)
 #define FieldSpec_IsNoStem(fs) ((fs)->options & FieldSpec_NoStemming)
 #define FieldSpec_IsPhonetics(fs) ((fs)->options & FieldSpec_Phonetics)
@@ -240,6 +244,16 @@ void FieldSpec_InitNested(FieldSpec *fs);
 /* Build a NESTED field's empty index from its sub-fields, replacing any existing one. Returns
  * false, with a NUL-terminated reason in `err`, when the index rejects the number of levels. */
 bool FieldSpec_BuildCompoundIndex(FieldSpec *fs, char *err, size_t errLen);
+
+/* Save a NESTED field's terminals: their number, each terminal's id and routing values in
+ * increasing order of id, then the next terminal id. A disk index saves them in its SST RDB, since
+ * it is not rebuilt from the keyspace on load. */
+void FieldSpec_RdbSaveNestedTerminals(RedisModuleIO *rdb, const FieldSpec *fs);
+
+/* Restore what `FieldSpec_RdbSaveNestedTerminals` saved into the field's empty index, as empty
+ * terminals. The saved state is checked, not trusted: returns REDISMODULE_ERR, after logging the
+ * reason, on a read error or state the index rejects. */
+int FieldSpec_RdbLoadNestedTerminals(RedisModuleIO *rdb, FieldSpec *fs);
 
 /* Compile every sub-field path of a NESTED field that is not compiled yet; `KEY` has none.
  * Needs RedisJSON. Returns false when a path does not parse. */
@@ -284,5 +298,9 @@ static inline void FieldSpec_AddQueryError(FieldSpec *fs, const QueryError *quer
 }
 
 size_t FieldSpec_GetIndexErrorCount(const FieldSpec *);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* SRC_FIELD_SPEC_H_ */

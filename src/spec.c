@@ -62,7 +62,6 @@
 #include "disk_spec.h"
 #include "search_disk_utils.h"
 #include "iterators_ffi.h"
-#include "compound_field_index_ffi.h"
 #include "vecsim/vec_sim.h"
 #include "geometry/geometry_types.h"
 #include "geometry_index.h"
@@ -1790,11 +1789,7 @@ static int parseFieldSpec(ArgsCursor *ac, IndexSpec *sp, StrongRef sp_ref, Field
     // Like dense vectors, sparse vectors take no SORTABLE or NOINDEX options.
     return 1;
   } else if (AC_AdvanceIfMatch(ac, SPEC_NESTED_STR)) {  // nested field
-    // NESTED fields on Flex are being built: until then, only with unstable features enabled.
-    const bool flexAllowed = SearchDisk_IsEnabled() && RSGlobalConfig.enableUnstableFeatures;
-    if (!flexAllowed &&
-        !SearchDisk_MarkUnsupportedFieldIfDiskEnabled(SPEC_NESTED_STR, fs, status))
-      goto error;
+    if (!SearchDisk_MarkUnsupportedFieldIfDiskEnabled(SPEC_NESTED_STR, fs, status)) goto error;
     if (!parseNestedField(sp, fs, ac, status)) goto error;
     // Sub-fields carry their own options; the field takes no SORTABLE or NOINDEX.
     return 1;
@@ -2075,8 +2070,9 @@ static int IndexSpec_AddFieldsInternal(IndexSpec *sp, StrongRef spec_ref, RedisM
       if (!validateDiskJsonPath(sp, fs, status)) {
         goto reset;
       }
-      // NESTED gets here only past its unstable-features check, in `parseFieldSpec`.
-      if (!FIELD_IS(fs, INDEXFLD_T_FULLTEXT) && !FIELD_IS(fs, INDEXFLD_T_VECTOR) && !FIELD_IS(fs, INDEXFLD_T_TAG) && !FIELD_IS(fs, INDEXFLD_T_NUMERIC) && !FIELD_IS(fs, INDEXFLD_T_GEO) && !FIELD_IS(fs, INDEXFLD_T_NESTED)) {
+      if (!FIELD_IS(fs, INDEXFLD_T_FULLTEXT) && !FIELD_IS(fs, INDEXFLD_T_VECTOR) &&
+          !FIELD_IS(fs, INDEXFLD_T_TAG) && !FIELD_IS(fs, INDEXFLD_T_NUMERIC) &&
+          !FIELD_IS(fs, INDEXFLD_T_GEO)) {
         QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL, "Disk index does not support non-TEXT/VECTOR/TAG/NUMERIC/GEO fields");
         goto reset;
       }
@@ -3202,23 +3198,6 @@ fail:
   return REDISMODULE_ERR;
 }
 
-/* Save one terminal of a NESTED field: its id, then its routing values. */
-static void saveCompoundTerminal(void *ctx, uint64_t id, const char *const *keys,
-                                 const size_t *keyLens, size_t numKeys) {
-  RedisModuleIO *rdb = ctx;
-  RedisModule_SaveUnsigned(rdb, id);
-  for (size_t i = 0; i < numKeys; i++) {
-    RedisModule_SaveStringBuffer(rdb, keys[i], keyLens[i]);
-  }
-}
-
-/* Save a NESTED field's terminals, in increasing order of id, then the next terminal id. */
-static void saveCompoundTerminals(RedisModuleIO *rdb, const struct CompoundFieldIndex *index) {
-  RedisModule_SaveUnsigned(rdb, CompoundFieldIndex_NumTerminals(index));
-  CompoundFieldIndex_ForEachTerminalById(index, saveCompoundTerminal, rdb);
-  RedisModule_SaveUnsigned(rdb, CompoundFieldIndex_NextTerminalId(index));
-}
-
 static void FieldSpec_RdbSave(RedisModuleIO *rdb, FieldSpec *f, int contextFlags,
                               bool saveTagDictionary, bool takeLocks) {
   HiddenString_SaveToRdb(f->fieldName, rdb);
@@ -3299,7 +3278,7 @@ static void FieldSpec_RdbSave(RedisModuleIO *rdb, FieldSpec *f, int contextFlags
     // A disk index is not rebuilt from the keyspace on load, so it keeps its routing levels:
     // every terminal's path and id, and the next id, so no id is given out twice.
     if (saveTagDictionary) {
-      saveCompoundTerminals(rdb, f->nestedOpts.compoundIndex);
+      FieldSpec_RdbSaveNestedTerminals(rdb, f);
     }
   }
 }
@@ -3371,48 +3350,6 @@ static int loadNestedField(RedisModuleIO *rdb, FieldSpec *f) {
     return REDISMODULE_ERR;
   }
   return REDISMODULE_OK;
-}
-
-/* Load the terminals `saveCompoundTerminals` writes into a NESTED field's empty index. */
-static int loadCompoundTerminals(RedisModuleIO *rdb, FieldSpec *f) {
-  struct CompoundFieldIndex *index = f->nestedOpts.compoundIndex;
-  const size_t numKeys = f->nestedOpts.def->numSubFields - 1;
-  const char *keys[NESTED_MAX_SUBFIELDS - 1] = {0};
-  size_t keyLens[NESTED_MAX_SUBFIELDS - 1] = {0};
-  char err[256];
-  int rc = REDISMODULE_ERR;
-  size_t loaded = 0;
-
-  uint64_t numTerminals = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR);
-  for (uint64_t t = 0; t < numTerminals; t++) {
-    uint64_t id = LoadUnsigned_IOError(rdb, goto cleanup);
-    for (loaded = 0; loaded < numKeys; loaded++) {
-      keys[loaded] = RedisModule_LoadStringBuffer(rdb, &keyLens[loaded]);
-      if (RedisModule_IsIOError(rdb) || !keys[loaded]) goto cleanup;
-    }
-    bool ok =
-        CompoundFieldIndex_RestoreTerminal(index, keys, keyLens, numKeys, id, err, sizeof(err));
-    for (size_t i = 0; i < loaded; i++) {
-      RedisModule_Free((char *)keys[i]);
-    }
-    loaded = 0;
-    if (!ok) {
-      RedisModule_LogIOError(rdb, "warning", "Invalid NESTED terminal: %s", err);
-      goto cleanup;
-    }
-  }
-  uint64_t next = LoadUnsigned_IOError(rdb, goto cleanup);
-  if (!CompoundFieldIndex_RestoreNextTerminalId(index, next, err, sizeof(err))) {
-    RedisModule_LogIOError(rdb, "warning", "Invalid NESTED terminal id: %s", err);
-    goto cleanup;
-  }
-  rc = REDISMODULE_OK;
-
-cleanup:
-  for (size_t i = 0; i < loaded; i++) {
-    RedisModule_Free((char *)keys[i]);
-  }
-  return rc;
 }
 
 static const FieldType fieldTypeMap[] = {[IDXFLD_LEGACY_FULLTEXT] = INDEXFLD_T_FULLTEXT,
@@ -3666,7 +3603,8 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
       goto fail;
     }
     if (loadNestedField(rdb, f) != REDISMODULE_OK) goto fail;
-    if (loadTagDictionary && loadCompoundTerminals(rdb, f) != REDISMODULE_OK) goto fail;
+    if (loadTagDictionary && FieldSpec_RdbLoadNestedTerminals(rdb, f) != REDISMODULE_OK)
+      goto fail;
   }
 
   return REDISMODULE_OK;

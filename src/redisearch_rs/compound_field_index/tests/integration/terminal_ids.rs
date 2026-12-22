@@ -233,3 +233,19 @@ fn restoring_rejects_a_counter_below_an_id_in_use() {
     assert_eq!(index.next_terminal_id(), id(6));
     index.restore_next_terminal_id(id(6)).unwrap();
 }
+
+#[test]
+fn restoring_rejects_a_counter_that_leaves_no_id_to_give_out() {
+    let mut index = priced();
+    assert_eq!(
+        index.restore_next_terminal_id(id(u64::MAX)),
+        Err(RestoreError::IdOutOfRange { id: u64::MAX })
+    );
+    assert_eq!(index.next_terminal_id(), id(0));
+    // The largest counter accepted still gives out its value.
+    index.restore_next_terminal_id(id(u64::MAX - 1)).unwrap();
+    index
+        .index_document(1, &elements(&[item("red", "m", 1.0)]), PARAMS)
+        .unwrap();
+    assert_eq!(id_at(&index, &["red", "m"]), id(u64::MAX - 1));
+}

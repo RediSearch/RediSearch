@@ -238,8 +238,12 @@ impl CompoundFieldIndex {
     }
 
     /// Restores the saved [`CompoundFieldIndex::next_terminal_id`], after the terminals. It can
-    /// be above every restored id, since ids of dropped terminals are not reused.
+    /// be above every restored id, since ids of dropped terminals are not reused. The largest
+    /// `u64` is rejected, as for a terminal id: the next terminal created could not take it.
     pub const fn restore_next_terminal_id(&mut self, next: TerminalId) -> Result<(), RestoreError> {
+        if next.get() == u64::MAX {
+            return Err(RestoreError::IdOutOfRange { id: next.get() });
+        }
         if next.get() < self.next_terminal_id {
             return Err(RestoreError::NextIdBehind {
                 next: next.get(),
