@@ -1522,6 +1522,52 @@ def testGCAlterSyntax():
     env.expect('FT.ALTER', 'idx', 'SKIPINITIALSCAN', 'SCHEMA', 'ADD', 'm', 'NUMERIC').ok()
 
 
+# Every name FT.ALTER CONFIG SET takes, with the range CONFIG SET registers for it in src/config.c.
+# FT.ALTER checks its own copy of each range, in src/gc/index_gc_settings.c.
+PER_INDEX_GC_RANGES = [
+    (FORK_RI, 1, LLONG_MAX),
+    (FORK_CT, 0, LLONG_MAX),
+    (THREAD_RI, 1, GC_MAX_INTERVAL_SEC),
+    (THREAD_CT, 0, LLONG_MAX),
+]
+
+
+@skip(cluster=True)
+def testGCAlterRangesMatchConfigSet():
+    """FT.ALTER accepts a value for a name exactly when CONFIG SET does, at each end of the
+    range. If either copy of a range changes alone, the two commands disagree at one of these
+    values."""
+    env = gcPolicyEnv('FORK')
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+
+    def accepts(*args):
+        try:
+            env.cmd(*args)
+            return True
+        except redis_exceptions.ResponseError:
+            return False
+
+    for name, low, high in PER_INDEX_GC_RANGES:
+        original = env.cmd('CONFIG', 'GET', name)[1]
+        # Neither command takes a negative value, so 0 is the lowest edge.
+        for value in [v for v in (low - 1, low, high, high + 1) if v >= 0]:
+            by_config = accepts('CONFIG', 'SET', name, value)
+            # Keeps the values at the edges, where a change to one copy shows.
+            env.assertEqual(by_config, low <= value <= high,
+                            message=f'CONFIG SET {name} {value}: update PER_INDEX_GC_RANGES')
+            env.assertEqual(accepts('FT.ALTER', 'idx', 'CONFIG', 'SET', name, value), by_config,
+                            message=f'FT.ALTER and CONFIG SET disagree on {name} {value}')
+        env.expect('CONFIG', 'SET', name, original).ok()
+        alterConfig(env, 'idx', name, 'DEFAULT').ok()
+
+    # A GC config that FT.ALTER takes but the list above lacks would go unchecked.
+    listed = {name for name, _, _ in PER_INDEX_GC_RANGES}
+    for name in env.cmd('CONFIG', 'GET', 'search-*gc*')[::2]:
+        if name not in listed:
+            env.expect('FT.ALTER', 'idx', 'CONFIG', 'SET', name, 1).error() \
+                .contains("can't be set per index")
+
+
 def otherPolicysNamesHaveNoEffect(policy):
     """Values for the other policy's names are accepted and kept, but the index's GC never reads
     them (test_replicate.py shows they are kept). The other policy's ranges still apply."""
