@@ -3784,6 +3784,7 @@ static int RediSearch_InitModuleConfig(RedisModuleCtx *ctx, RedisModuleString **
     RedisModule_Log(ctx, "warning", "Could not run RedisModule_LoadConfigs(ctx)");
     return REDISMODULE_ERR;
   }
+  QueryMemory_UpdateOomThreshold();
   return REDISMODULE_OK;
 }
 

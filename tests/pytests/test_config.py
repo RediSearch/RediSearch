@@ -1802,6 +1802,7 @@ configOnlyNumericConfigs = [
     ('search-gc-threads', 1, 1, 64, '_GC_THREADS'),
     ('search-gc-clean-ratio-ppm', 1000, 0, 1_000_000, 'GC_CLEAN_RATIO_PPM'),
     ('search-_query-oom-headroom-pct', 50, 0, 1000, '_QUERY_OOM_HEADROOM_PCT'),
+    ('search-_query-oom-process-mem-pct', 90, 1, 100, '_QUERY_OOM_PROCESS_MEM_PCT'),
     ('search-thread-gc-run-interval', 7, 1, LLONG_MAX // 4 // 1000 // 1000, 'THREAD_GC_RUN_INTERVAL'),
     ('search-thread-gc-clean-threshold', 100, 0, LLONG_MAX, 'THREAD_GC_CLEAN_THRESHOLD'),
 ]
@@ -1827,6 +1828,16 @@ def testConfigAPIConfigOnlyNumericParams():
 
         env.expect(config_cmd(), 'GET', legacyName).equal([])
         env.expect(config_cmd(), 'SET', legacyName, defaultValue).error().contains('Invalid option')
+
+@skip(redis_less_than='7.9.227')
+def testQueryOomConfigsAreHidden():
+    env = Env(noDefaultModuleArgs=True)
+    conn = env.getOSSMasterNodesConnectionList()[0] if env.isCluster() else env.getConnection()
+    listed = conn.execute_command('CONFIG', 'GET', 'search-*')
+    for name in ('search-_query-oom-headroom-pct', 'search-_query-oom-process-mem-pct'):
+        # Hidden from the pattern, still readable by exact name.
+        env.assertNotContains(name, listed[::2])
+        env.assertEqual(len(conn.execute_command('CONFIG', 'GET', name)), 2)
 
 def _testModuleLoadexBooleanParam(configName, argName, defaultValue, isFlag):
     """Run the MODULE LOADEX scenarios for a single boolean config."""

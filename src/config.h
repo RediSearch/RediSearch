@@ -246,6 +246,9 @@ typedef struct {
   uint32_t bgIndexingOomPauseTimeBeforeRetry;
   // Percent above a full memory limit at which queries are stopped for OOM.
   uint32_t queryOomHeadroomPct;
+  // Percent of the Redis Enterprise per-node process memory cap (`max-process-mem`) at which
+  // queries are stopped for OOM.
+  uint32_t queryOomProcessMemPct;
   // Minimum delay before checking trimming state after slot migration (in milliseconds)
   uint32_t minTrimDelayMS;
   // Maximum delay before enabling trimming after slot migration (in milliseconds)
@@ -471,6 +474,9 @@ static_assert(MAX_GC_THREADS <= UINT8_MAX, "search-gc-threads is kept in a byte"
 #define DEFAULT_QUERY_OOM_HEADROOM_PCT 50
 // 11x the limit: far past it the process is gone before the guard matters, so this is "off".
 #define MAX_QUERY_OOM_HEADROOM_PCT 1000
+// The process memory cap is a safety limit that Redis Enterprise acts on (it kills at 1.1x), so
+// queries stop at a share of it, well before the cap.
+#define DEFAULT_QUERY_OOM_PROCESS_MEM_PCT 90
 #define DEFAULT_INDEXER_YIELD_EVERY_OPS 1000
 #define DEFAULT_BG_INDEX_SLEEP_DURATION_US 1
 #define DEFAULT_SHARD_WINDOW_RATIO 1.0
@@ -552,6 +558,7 @@ static_assert(DISK_ASYNC_READ_POOL_SIZE_MAX * DISK_ASYNC_READ_QUEUE_FACTOR_MAX <
     .requestConfigParams.BM25STD_TanhFactor = DEFAULT_BM25STD_TANH_FACTOR,     \
     .bgIndexingOomPauseTimeBeforeRetry = DEFAULT_BG_OOM_PAUSE_TIME_BEFOR_RETRY,\
     .queryOomHeadroomPct = DEFAULT_QUERY_OOM_HEADROOM_PCT,                     \
+    .queryOomProcessMemPct = DEFAULT_QUERY_OOM_PROCESS_MEM_PCT,                \
     .indexerYieldEveryOpsWhileLoading = DEFAULT_INDEXER_YIELD_EVERY_OPS,       \
     .bgIndexingSleepDurationMicroseconds = DEFAULT_BG_INDEX_SLEEP_DURATION_US, \
     .requestConfigParams.oomPolicy = DEFAULT_OOM_POLICY,                       \

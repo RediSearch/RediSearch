@@ -191,3 +191,144 @@ def test_force_timeout_hook(env):
     finally:
         force_timeout('RESET')
         env.cmd(config_cmd(), 'SET', 'ON_TIMEOUT', 'RETURN')
+
+
+# The cached ratio at which queries stop. The process memory path (max-process-mem, set by Redis
+# Enterprise) cannot run here because open source Redis has no such config; the threshold
+# arithmetic is covered by the C++ unit tests of QueryMemory_ComputeOomThreshold.
+HEADROOM = 'search-_query-oom-headroom-pct'
+PROCESS_MEM_PCT = 'search-_query-oom-process-mem-pct'
+
+
+def _shard_connections(env):
+    return [env.getConnection(i) for i in range(1, env.shardsCount + 1)]
+
+
+def _oom_threshold(conn):
+    res = conn.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'OOM_THRESHOLD')
+    # The server stores a float: round the reply to the digits the tests state.
+    return {'threshold': round(float(res[1]), 6), 'ram_limit': int(res[3]), 'process_mem_limit': int(res[5])}
+
+
+def _config_all(env, name, value):
+    for conn in _shard_connections(env):
+        env.assertEqual(conn.execute_command('CONFIG', 'SET', name, value), 'OK')
+
+
+def _has_process_mem_limit(conn):
+    return len(conn.execute_command('CONFIG', 'GET', 'max-process-mem')) != 0
+
+
+def _oom_threshold_follows_the_limits(env):
+    conns = _shard_connections(env)
+    if _has_process_mem_limit(conns[0]):
+        env.skip()
+    originals = [conn.execute_command('CONFIG', 'GET', 'maxmemory')[1] for conn in conns]
+    try:
+        # No limit is known: the default headroom, 1 + 50%.
+        _config_all(env, 'maxmemory', '0')
+        for conn in conns:
+            env.assertEqual(_oom_threshold(conn),
+                            {'threshold': 1.5, 'ram_limit': 0, 'process_mem_limit': 0})
+
+        # CONFIG SET maxmemory is picked up, and the headroom stays over it.
+        _config_all(env, 'maxmemory', '100gb')
+        for conn in conns:
+            env.assertEqual(_oom_threshold(conn),
+                            {'threshold': 1.5, 'ram_limit': 100 * 2 ** 30, 'process_mem_limit': 0})
+
+        # The headroom config is applied at once. Without a process memory cap, the process
+        # memory share has no effect, including at its extremes.
+        _config_all(env, HEADROOM, 18)
+        for conn in conns:
+            env.assertEqual(_oom_threshold(conn)['threshold'], 1.18)
+        for pct in (1, 100):
+            _config_all(env, PROCESS_MEM_PCT, pct)
+            for conn in conns:
+                env.assertEqual(_oom_threshold(conn)['threshold'], 1.18)
+        _config_all(env, HEADROOM, 0)
+        for conn in conns:
+            env.assertEqual(_oom_threshold(conn)['threshold'], 1.0)
+    finally:
+        _config_all(env, HEADROOM, 50)
+        _config_all(env, PROCESS_MEM_PCT, 90)
+        for conn, original in zip(conns, originals):
+            conn.execute_command('CONFIG', 'SET', 'maxmemory', original)
+        memory_pressure(env, 'RESET')
+
+
+@skip(cluster=True)
+def test_oom_threshold_follows_the_limits(env):
+    """The cached OOM threshold is recomputed when maxmemory or one of the query OOM configs
+    changes."""
+    _oom_threshold_follows_the_limits(env)
+
+
+@skip(cluster=False)
+def test_oom_threshold_follows_the_limits_on_every_shard(env):
+    """The same on every shard of a cluster."""
+    _oom_threshold_follows_the_limits(env)
+
+
+def _forced_ratio_at_the_threshold(env):
+    conns = _shard_connections(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'name', 'TEXT').ok()
+    conn = getConnectionByEnv(env)
+    conn.execute_command('HSET', 'doc', 'name', 'hello')
+    found = [1, 'doc', ['name', 'hello']]
+    try:
+        allShards_change_oom_policy(env, 'fail')
+        for headroom, below, at in ((18, '1.17', '1.18'), (0, '0.99', '1.0'),
+                                    (50, '1.49', '1.5')):
+            _config_all(env, HEADROOM, headroom)
+            memory_pressure(env, 'RATIO', below)
+            env.assertEqual(env.cmd('FT.SEARCH', 'idx', '*'), found)
+            memory_pressure(env, 'RATIO', at)
+            env.expect('FT.SEARCH', 'idx', '*').error().contains(OOM_QUERY_ERROR)
+        for conn in conns:
+            env.assertEqual(_oom_threshold(conn)['threshold'], 1.5)
+    finally:
+        memory_pressure(env, 'RESET')
+        _config_all(env, HEADROOM, 50)
+        allShards_change_oom_policy(env, 'return')
+
+
+@skip(cluster=True)
+def test_forced_ratio_at_the_threshold(env):
+    """A forced ratio stops the query entry guard at the cached threshold and not below it."""
+    _forced_ratio_at_the_threshold(env)
+
+
+@skip(cluster=False)
+def test_forced_ratio_at_the_coordinator_threshold(env):
+    """The same through the coordinator's entry guard."""
+    _forced_ratio_at_the_threshold(env)
+
+
+@skip(cluster=True)
+def test_oom_threshold_on_a_replica_ignores_maxmemory(env):
+    """A replica that ignores maxmemory has no RAM limit: Redis divides by max-process-mem alone,
+    so the threshold is recomputed on a role change and when the setting changes."""
+    if _has_process_mem_limit(env):
+        env.skip()
+    original = env.cmd('CONFIG', 'GET', 'maxmemory')[1]
+    gib = 2 ** 30
+    try:
+        env.expect('CONFIG', 'SET', 'maxmemory', '10gb').ok()
+        env.assertEqual(_oom_threshold(env)['ram_limit'], 10 * gib)
+
+        # Pointing at a port nothing listens on is enough to change the role.
+        env.expect('REPLICAOF', '127.0.0.1', '1').ok()
+        env.assertEqual(_oom_threshold(env)['ram_limit'], 0)
+
+        env.expect('CONFIG', 'SET', 'replica-ignore-maxmemory', 'no').ok()
+        env.assertEqual(_oom_threshold(env)['ram_limit'], 10 * gib)
+        env.expect('CONFIG', 'SET', 'replica-ignore-maxmemory', 'yes').ok()
+        env.assertEqual(_oom_threshold(env)['ram_limit'], 0)
+
+        env.expect('REPLICAOF', 'NO', 'ONE').ok()
+        env.assertEqual(_oom_threshold(env)['ram_limit'], 10 * gib)
+    finally:
+        env.cmd('REPLICAOF', 'NO', 'ONE')
+        env.cmd('CONFIG', 'SET', 'replica-ignore-maxmemory', 'yes')
+        env.cmd('CONFIG', 'SET', 'maxmemory', original)

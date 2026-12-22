@@ -17,6 +17,7 @@
 
 #include "config.h"
 #include "notifications.h"
+#include "query_memory.h"
 #include "disk_events.h"
 #include "doc_id_meta.h"
 #include "spec.h"
@@ -672,8 +673,14 @@ void ConfigChangedCallback(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t e
     return;
   }
   RedisModuleConfigChangeV1 *ei = data;
+  bool queryOomLimitChanged = false;
   for (unsigned int i = 0; i < ei->num_changes; i++) {
     const char *conf = ei->config_names[i];
+    // The limits behind the query OOM threshold (see QueryMemory_UpdateOomThreshold).
+    queryOomLimitChanged |= !strcmp(conf, "maxmemory") || !strcmp(conf, "bigredis-max-ram") ||
+                            !strcmp(conf, "max-process-mem") ||
+                            !strcmp(conf, "replica-ignore-maxmemory") ||
+                            !strcmp(conf, "slave-ignore-maxmemory");
     if (!strcmp(conf, HIDE_USER_DATA_FROM_LOGS)) {
       onUpdatedHideUserDataFromLogs(ctx);
     }
@@ -681,6 +688,9 @@ void ConfigChangedCallback(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t e
     if (strcmp(conf, REDIS_LOGLEVEL) == 0) {
       onUpdatedLogLevel(ctx);
     }
+  }
+  if (queryOomLimitChanged) {
+    QueryMemory_UpdateOomThreshold();
   }
 }
 
@@ -826,6 +836,8 @@ void RoleChangeCallback(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t sube
     Indexes_SetTempSpecsTimers(TimerOp_Del);
     break;
   }
+  // A replica ignores maxmemory, which changes the denominator of the memory ratio.
+  QueryMemory_UpdateOomThreshold();
 }
 
 void Initialize_RoleChangeNotifications(RedisModuleCtx *ctx) {
