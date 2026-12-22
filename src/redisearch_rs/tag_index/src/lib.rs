@@ -126,12 +126,16 @@
 //!
 
 mod disk;
+mod gc;
 mod iter;
 mod preprocess;
 mod suffix;
 mod unique_id;
 
 pub use disk::OnDiskMode;
+pub use gc::{
+    RemovedTagValue, TagGcOutcome, TagGcScan, TagSnapshotWalk, TagValueGcDelta, TagValueSnapshot,
+};
 pub use iter::{IterMode, MemTagIndexIterator, SuffixEntryIterator, TagIndexIterator};
 pub use preprocess::{PreprocessOptions, preprocess};
 
@@ -160,7 +164,7 @@ use inverted_index::{
 use lending_iterator::LendingIterator as _;
 use query_term::{RSQueryTerm, YieldTarget};
 use rqe_iterators::{
-    FieldExpirationChecker, TypeErasedRQEIterator,
+    AliveToken, FieldExpirationChecker, TypeErasedRQEIterator,
     inverted_index::{Tag as TagIterator, TagLookup},
     utils::duration_from_redis_timespec,
 };
@@ -486,8 +490,10 @@ impl TagIndex<InMemoryMode> {
     /// [`RSQueryTerm::yield_target`]), which every hit's term record carries.
     ///
     /// # Safety
-    /// 1. `self` must outlive the returned iterator, and must not be mutated while
-    ///    it is in use except under the standard revalidation protocol.
+    /// 1. `self` must outlive the returned iterator, or, with a lookup built
+    ///    [`with_owner`](TrieLookup::with_owner), live until that token is revoked; and must not
+    ///    be mutated while the iterator is in use except under the standard revalidation
+    ///    protocol.
     /// 2. `sctx` and `sctx.spec` must be valid and outlive the returned iterator.
     /// 3. `lookup` must resolve `self`, checked by a `debug_assert!` below.
     pub unsafe fn open_reader(
@@ -499,7 +505,7 @@ impl TagIndex<InMemoryMode> {
         field_index: t_fieldIndex,
         lookup: TrieLookup,
     ) -> Option<TypeErasedRQEIterator<'_>> {
-        debug_assert!(std::ptr::eq(lookup.0.as_ptr().cast_const(), self));
+        debug_assert!(std::ptr::eq(lookup.index.as_ptr().cast_const(), self));
         let ii = self.find_value(tag.as_bytes())?;
         if ii.unique_docs() == 0 {
             return None;
@@ -536,6 +542,15 @@ impl TagIndex<InMemoryMode> {
     pub fn find_value_mut(&mut self, tag: &[u8]) -> Option<&mut PostingList> {
         self.values.find_mut(dictionary_key(tag)).map(Box::as_mut)
     }
+
+    /// Whether `key` is registered in the [suffix index](TagSuffixIndex), as a full tag term
+    /// or as a suffix of one. `false` when suffix indexing is disabled.
+    #[cfg(feature = "unittest")]
+    pub fn suffix_contains(&self, key: &[u8]) -> bool {
+        self.suffix
+            .as_ref()
+            .is_some_and(|suffix| suffix.find(key).is_some())
+    }
 }
 
 pub(crate) fn expansion_deadline(timeout: Option<timespec>) -> Option<Instant> {
@@ -548,7 +563,11 @@ pub(crate) fn expansion_deadline(timeout: Option<timespec>) -> Option<Instant> {
 /// the garbage collector removed or replaced a tag's inverted index.
 ///
 /// Only a memory-mode index has an in-memory posting list to re-resolve a tag to.
-pub struct TrieLookup(NonNull<TagIndex<InMemoryMode>>);
+pub struct TrieLookup {
+    index: NonNull<TagIndex<InMemoryMode>>,
+    /// Set when the index's owner may free the index itself; see [`TrieLookup::with_owner`].
+    owner: Option<AliveToken>,
+}
 
 impl TrieLookup {
     /// Create a lookup over the given [`TagIndex`].
@@ -566,7 +585,23 @@ impl TrieLookup {
     /// 3. The index may only be mutated while the lookup is alive under the
     ///    standard revalidation protocol.
     pub const unsafe fn new(idx: NonNull<TagIndex<InMemoryMode>>) -> Self {
-        Self(idx)
+        Self {
+            index: idx,
+            owner: None,
+        }
+    }
+
+    /// The same lookup, for an index whose owner may free it: [`TagLookup::find`] checks
+    /// `owner` before reading the index, and finds nothing once it is revoked, which aborts
+    /// the iterator.
+    ///
+    /// This lifts 2. of [`TrieLookup::new`] once `owner` is revoked; until then the index
+    /// must stay valid.
+    pub fn with_owner(self, owner: AliveToken) -> Self {
+        Self {
+            owner: Some(owner),
+            ..self
+        }
     }
 }
 
@@ -579,8 +614,13 @@ macro_rules! impl_lookup {
     ($encoding:ident) => {
         impl TagLookup<$encoding> for TrieLookup {
             fn find(&self, tag: &[u8]) -> Option<&InvertedIndex<$encoding>> {
+                // The index may be freed once its owner revoked the token, so that is
+                // checked first.
+                if self.owner.as_ref().is_some_and(|owner| !owner.is_alive()) {
+                    return None;
+                }
                 // SAFETY: the owning pointer is live under the revalidation protocol.
-                match unsafe { self.0.as_ref() }.find_value(tag)? {
+                match unsafe { self.index.as_ref() }.find_value(tag)? {
                     PostingList::$encoding(ii) => Some(ii),
                     _ => None,
                 }
