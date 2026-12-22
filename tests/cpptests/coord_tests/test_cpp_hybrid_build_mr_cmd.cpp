@@ -615,6 +615,7 @@ protected:
         ParseHybridCommandCtx cmd = {};
         cmd.search = hreq->requests[0];
         cmd.vector = hreq->requests[1];
+        cmd.hreq = hreq;
         cmd.tailPlan = &hreq->tailPipeline->ap;
         cmd.hybridParams = &hybridParams;
         cmd.reqConfig = &hreq->base.reqConfig;
