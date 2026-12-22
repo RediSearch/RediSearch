@@ -104,6 +104,14 @@ float QueryMemory_ComputeOomThreshold(uint64_t ramLimit, uint64_t processMemLimi
                                       uint32_t headroomPct, uint32_t processMemPct);
 
 /**
+ * Whether Redis ignores maxmemory on this node: never on a master; on a replica, by
+ * slave-ignore-maxmemory-rl when Redis has it (`rlIgnore` 0 or 1), else by
+ * replica-ignore-maxmemory (`ossIgnore`). Pass a negative `rlIgnore` when the config is missing.
+ * Pure.
+ */
+bool QueryMemory_IgnoresMaxmemory(bool isMaster, int rlIgnore, bool ossIgnore);
+
+/**
  * Recomputes the cached OOM threshold from the current maxmemory, bigredis-max-ram and
  * max-process-mem, the deployment (Flex or not), the replication role and the two query OOM
  * configs. Main thread only; call whenever one of them changes.

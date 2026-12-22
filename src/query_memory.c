@@ -120,13 +120,28 @@ static uint64_t readLimit(const char* name) {
   return (uint64_t)value;
 }
 
-// Whether Redis ignores maxmemory on this node: a replica with replica-ignore-maxmemory.
-static bool ignoresMaxmemory(void) {
-  if (!RedisModule_GetContextFlags ||
-      (RedisModule_GetContextFlags(RSDummyContext) & REDISMODULE_CTX_FLAGS_MASTER)) {
+bool QueryMemory_IgnoresMaxmemory(bool isMaster, int rlIgnore, bool ossIgnore) {
+  if (isMaster) {
     return false;
   }
-  return getRedisConfigBool(RSDummyContext, "replica-ignore-maxmemory", true);
+  return rlIgnore >= 0 ? rlIgnore != 0 : ossIgnore;
+}
+
+// Whether Redis ignores maxmemory on this node. Redis Enterprise zeroes maxmemory on a replica by
+// slave-ignore-maxmemory-rl and leaves replica-ignore-maxmemory at its own default, so the
+// Enterprise config wins when it exists.
+static bool ignoresMaxmemory(void) {
+  if (!RedisModule_GetContextFlags) {
+    return false;
+  }
+  const bool isMaster = RedisModule_GetContextFlags(RSDummyContext) & REDISMODULE_CTX_FLAGS_MASTER;
+  int rlIgnore = -1;
+  if (RedisModule_ConfigGetBool(RSDummyContext, "slave-ignore-maxmemory-rl", &rlIgnore) !=
+      REDISMODULE_OK) {
+    rlIgnore = -1;
+  }
+  return QueryMemory_IgnoresMaxmemory(
+      isMaster, rlIgnore, getRedisConfigBool(RSDummyContext, "replica-ignore-maxmemory", true));
 }
 
 void QueryMemory_UpdateOomThreshold(void) {
@@ -135,9 +150,9 @@ void QueryMemory_UpdateOomThreshold(void) {
   }
   // Mirrors the denominator Redis picks for the used-memory ratio estimate: the RAM limit
   // (bigredis-max-ram on Flex, maxmemory otherwise) or max-process-mem, whichever is smaller and
-  // set. maxmemory counts as unset on a replica that ignores it, and Flex is unaffected by the
-  // role. Redis also raises maxmemory by 10% while loading; that is ignored here, so the guard is
-  // slightly stricter during a load.
+  // set. maxmemory counts as unset on a replica that ignores it (see ignoresMaxmemory), and Flex is
+  // unaffected by the role. Redis also raises maxmemory by 10% while loading; that is ignored here,
+  // so the guard is slightly stricter during a load.
   uint64_t ramLimit;
   if (SearchDisk_IsEnabled()) {
     ramLimit = readLimit("bigredis-max-ram");

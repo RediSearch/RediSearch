@@ -680,7 +680,8 @@ void ConfigChangedCallback(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t e
     queryOomLimitChanged |= !strcmp(conf, "maxmemory") || !strcmp(conf, "bigredis-max-ram") ||
                             !strcmp(conf, "max-process-mem") ||
                             !strcmp(conf, "replica-ignore-maxmemory") ||
-                            !strcmp(conf, "slave-ignore-maxmemory");
+                            !strcmp(conf, "slave-ignore-maxmemory") ||
+                            !strcmp(conf, "slave-ignore-maxmemory-rl");
     if (!strcmp(conf, HIDE_USER_DATA_FROM_LOGS)) {
       onUpdatedHideUserDataFromLogs(ctx);
     }

@@ -146,6 +146,18 @@ TEST(QueryMemoryOomThresholdTest, ComputesTheThreshold) {
   }
 }
 
+TEST(QueryMemoryOomThresholdTest, ReplicaIgnoresMaxmemory) {
+  // A master never ignores maxmemory, whatever the configs say.
+  EXPECT_FALSE(QueryMemory_IgnoresMaxmemory(true, 1, true));
+  EXPECT_FALSE(QueryMemory_IgnoresMaxmemory(true, -1, true));
+  // Redis Enterprise: slave-ignore-maxmemory-rl decides, even against replica-ignore-maxmemory.
+  EXPECT_TRUE(QueryMemory_IgnoresMaxmemory(false, 1, false));
+  EXPECT_FALSE(QueryMemory_IgnoresMaxmemory(false, 0, true));
+  // Without it: replica-ignore-maxmemory decides.
+  EXPECT_TRUE(QueryMemory_IgnoresMaxmemory(false, -1, true));
+  EXPECT_FALSE(QueryMemory_IgnoresMaxmemory(false, -1, false));
+}
+
 TEST(QueryMemoryOomThresholdTest, RoundsOnce) {
   // A percent sum divided once is the float nearest to the decimal, for every headroom.
   for (uint32_t pct = 0; pct <= MAX_QUERY_OOM_HEADROOM_PCT; ++pct) {
