@@ -5,7 +5,7 @@
 # (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
 # GNU Affero General Public License v3 (AGPLv3).
 
-from common import getConnectionByEnv, index_info, to_dict, skip, waitForIndex
+from common import getConnectionByEnv, index_info, to_dict, skip, waitForIndex, toSortedFlatList
 
 
 
@@ -304,30 +304,54 @@ def test_geo_index_failures(env):
 )
 
 
-# TODO: Talk with Omer about this test
+VALID_POLYGON = 'POLYGON((1 1, 1 100, 100 100, 100 1, 1 1))'
+INVALID_POLYGON = 'POLIKON((1 1, 1 100, 100 100, 100 1, 1 1))'
+GEOSHAPE_ERROR = "Error indexing geoshape: Should start with 'POLYGON'"
 
-# def test_geoshape_index_failures(env):
-#   con = getConnectionByEnv(env)
-#   # Create a geoshape index.
+@skip(asan=True)
+def test_geoshape_index_failures(env):
+  """A document whose GEOSHAPE value fails to index is removed from the index, both when it is
+  new and when it replaces an indexed version, and is indexed again once the value is fixed."""
+  con = getConnectionByEnv(env)
+  env.expect('FT.CREATE', 'idx', 'SCHEMA', 'geom', 'GEOSHAPE', 'FLAT').ok()
 
-#   env.expect('FT.CREATE', 'idx', 'SCHEMA', 'geom', 'GEOSHAPE', 'FLAT').ok()
+  con.execute_command('HSET', 'doc{1}', 'geom', INVALID_POLYGON)
+  con.execute_command('HSET', 'doc{2}', 'geom', VALID_POLYGON)
+  con.execute_command('HSET', 'doc{3}', 'geom', VALID_POLYGON)
+  con.execute_command('HSET', 'doc{3}', 'geom', INVALID_POLYGON)
 
-#   con.execute_command('HSET', 'doc{1}', 'geom', 'POLIKON(()())')
-#   con.execute_command('HSET', 'doc{2}', 'geom', 'POLYGON((0 0, 1 1, 2 2, 0 0))')
+  for _ in env.reloadingIterator():
+    info = index_info(env)
+    env.assertEqual(info['num_docs'], 1)
+    env.expect('FT.SEARCH', 'idx', '*', 'NOCONTENT').equal([1, 'doc{2}'])
+    env.expect('FT.SEARCH', 'idx', '@geom:[WITHIN $poly]', 'PARAMS', 2, 'poly',
+               'POLYGON((0 0, 0 200, 200 200, 200 0, 0 0))', 'NOCONTENT', 'DIALECT', 2).equal([1, 'doc{2}'])
 
-#   for _ in env.reloadingIterator():
-#     info = index_info(env)
-#     env.assertEqual(info['num_docs'], 2)
+    error_dict = to_dict(get_field_stats_dict(info)[index_errors_str])
+    env.assertEqual(error_dict[indexing_failures_str], 2)
+    # A reload re-scans the keyspace, so either failing key can be the last one.
+    env.assertContains(error_dict[last_indexing_error_key_str], ['doc{1}', 'doc{3}'])
+    env.assertContains(GEOSHAPE_ERROR, error_dict[last_indexing_error_str])
 
-#     field_spec_dict = get_field_stats_dict(info)
+  con.execute_command('HSET', 'doc{3}', 'geom', VALID_POLYGON)
+  res = con.execute_command('FT.SEARCH', 'idx', '*', 'NOCONTENT')
+  env.assertEqual(toSortedFlatList(res), toSortedFlatList([2, 'doc{2}', 'doc{3}']))
 
-#     env.assertEqual(field_spec_dict['indexing failures'], '1')
-#     env.assertEqual(field_spec_dict['last indexing error key'], 'doc{1}')
-#     env.assertEqual(field_spec_dict['last indexing error'], 'Invalid geoshape string')
+@skip(asan=True)
+def test_geoshape_index_failure_on_alter(env):
+  """Backfilling a GEOSHAPE field added by FT.ALTER removes documents whose value fails to index."""
+  con = getConnectionByEnv(env)
+  env.expect('FT.CREATE', 'idx', 'SCHEMA', 'title', 'TEXT').ok()
+  con.execute_command('HSET', 'doc{1}', 'title', 'hello', 'geom', INVALID_POLYGON)
+  con.execute_command('HSET', 'doc{2}', 'title', 'hello', 'geom', VALID_POLYGON)
+  res = con.execute_command('FT.SEARCH', 'idx', '@title:hello', 'NOCONTENT')
+  env.assertEqual(toSortedFlatList(res), toSortedFlatList([2, 'doc{1}', 'doc{2}']))
 
-#     env.assertEqual(info['indexing_failures'], '1')
-#     env.assertEqual(info['last indexing error key'], 'doc{1}')
-#     env.assertEqual(info['last indexing error'], 'Invalid geoshape string')
+  env.expect('FT.ALTER', 'idx', 'SCHEMA', 'ADD', 'geom', 'GEOSHAPE', 'FLAT').ok()
+  waitForIndex(env, 'idx')
+
+  env.expect('FT.SEARCH', 'idx', '@title:hello', 'NOCONTENT').equal([1, 'doc{2}'])
+  env.assertEqual(index_info(env)['num_docs'], 1)
 
 def test_partial_doc_index_failures(env):
   # Create an index with a text field as the first field and a numeric field as the second field.

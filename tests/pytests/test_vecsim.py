@@ -2209,6 +2209,9 @@ class TestIndexMultiValueJsonReload:
         element = create_np_array_typed([0]*dim, data_t)
         cmd_knn = ['FT.SEARCH', 'idx', '', 'PARAMS', '2', 'b', element.tobytes(), 'RETURN', '1', score_field_name, 'SORTBY', score_field_name]
 
+        # SVE can round the squared distance in FLOAT16. The four equal components
+        # are exact multiples of 1/8, so one rounding of the square suffices.
+        rtol = np.finfo(np.float16).eps / 2 if data_t == 'FLOAT16' else 1e-4
         expected_res_knn = []  # the expected ids are going to be unique
         for i in range(k):
             expected_res_knn.append(str(i))                                 # Expected id
@@ -2248,13 +2251,13 @@ class TestIndexMultiValueJsonReload:
                 scan[2] = f'(@cohort:{{all}})=>[KNN {n} @{field} $b HYBRID_POLICY ADHOC_BF AS dist]'
                 reply = conn.execute_command(*scan, 'LIMIT', 0, n)
                 assert_scored_page(env, reply, {str(i) for i in range(n)}, n,
-                                   distance=lambda key: int(key) ** 2 * dim / scale ** 2)
+                                   distance=lambda key: int(key) ** 2 * dim / scale ** 2, rtol=rtol)
             knn_res = conn.execute_command(*cmd_knn)
             if algo == 'FLAT':
                 env.assertEqual(knn_res[1:], expected_res_knn)
             else:
                 assert_scored_page(env, knn_res, {str(i) for i in range(n)}, k,
-                                   distance=lambda key: int(key) ** 2 * dim / scale ** 2)
+                                   distance=lambda key: int(key) ** 2 * dim / scale ** 2, rtol=rtol)
 
             cmd_range[2] = f'@{field}:[VECTOR_RANGE {radius} $b]=>{{$yield_distance_as:{score_field_name}}}'
             range_res = conn.execute_command(*cmd_range)
@@ -3063,6 +3066,36 @@ def test_knn_k_exceeds_max_results():
             'FT.AGGREGATE', 'idx', f'*=>[KNN {k} @{vec_fieldname} $BLOB]',
             'PARAMS', 2, 'BLOB', create_np_array_typed([0] * dim).tobytes(),
             'LIMIT', 0, 20)
+
+def test_knn_k_exceeds_max_results_no_limit():
+    env = Env(moduleArgs='DEFAULT_DIALECT 2')
+    conn = getConnectionByEnv(env)
+
+    dim = 2
+    vec_fieldname = 'VEC'
+    conn.execute_command(
+        'FT.CREATE', 'idx',
+        'SCHEMA', 'price', 'NUMERIC', vec_fieldname, 'VECTOR', 'FLAT', '6',
+            'TYPE', 'FLOAT32', 'DIM', dim, 'DISTANCE_METRIC', 'L2')
+    num_docs = 3
+    for i in range(num_docs):
+        conn.execute_command('HSET', f'doc{i}', 'price', i, vec_fieldname,
+                             create_np_array_typed([i] * dim).tobytes())
+    waitForIndex(env, 'idx')
+
+    # Without LIMIT, a K above MAXSEARCHRESULTS is not rejected, whether the maximum is below or
+    # above the default page size.
+    k = 30
+    for max_search_results in (3, 20):
+        verify_command_OK_on_all_shards(
+            env, config_cmd(), 'SET', 'MAXSEARCHRESULTS', max_search_results)
+        for sortby in ([], ['SORTBY', 'price', 'ASC']):
+            res = env.cmd(
+                'FT.SEARCH', 'idx', f'*=>[KNN {k} @{vec_fieldname} $BLOB]',
+                'PARAMS', 2, 'BLOB', create_np_array_typed([0] * dim).tobytes(),
+                'NOCONTENT', *sortby)
+            env.assertEqual(res, [num_docs] + [f'doc{i}' for i in range(num_docs)],
+                            message=f'MAXSEARCHRESULTS {max_search_results} {sortby}')
 
 def test_vector_index_ptr_valid(env):
     conn = getConnectionByEnv(env)
