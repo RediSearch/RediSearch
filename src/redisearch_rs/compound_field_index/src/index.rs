@@ -89,11 +89,17 @@ impl CompoundFieldIndex {
         self.num_records
     }
 
+    /// Checks every element of a document without writing anything, as
+    /// [`TerminalKind::check_elements`] does for this index's terminal kind.
+    pub fn check_document(&self, elements: &[Element<'_>]) -> Result<(), IndexError> {
+        self.terminal_kind.check_elements(elements)
+    }
+
     /// Indexes every element of the document `doc_id`.
     ///
     /// Everything is checked first: `doc_id` must be greater than every doc id indexed before, as
-    /// for any posting list, and each element's value must have the terminal's type and not be
-    /// NaN. Only then is anything written, so an error leaves the index unchanged.
+    /// for any posting list, and the elements must pass [`CompoundFieldIndex::check_document`]. Only then
+    /// is anything written, so an error leaves the index unchanged.
     ///
     /// Several elements of one document may share a path; their values all land in the same
     /// terminal.
@@ -115,16 +121,8 @@ impl CompoundFieldIndex {
                 last: self.last_doc_id,
             });
         }
-        for (position, element) in elements.iter().enumerate() {
-            if !self.terminal_kind.accepts(&element.value) {
-                return Err(IndexError::ValueMismatch { element: position });
-            }
-            if let TerminalValue::Numeric(value) = element.value
-                && value.is_nan()
-            {
-                return Err(IndexError::NotANumber { element: position });
-            }
-        }
+        self.check_document(elements)?;
+
         let kind = self.terminal_kind;
         let mut delta = IndexDelta::default();
         for element in elements {

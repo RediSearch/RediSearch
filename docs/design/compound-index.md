@@ -114,7 +114,7 @@ Errors start with `Bad NESTED definition:` and name the rule broken.
 | The last sub-field is NUMERIC (range tree) or TAG (posting list per value) | These are the two terminal kinds |
 | A sub-field's source is a path starting with `$`, relative to the element, or `KEY` | Sub-paths are compiled once and evaluated per element |
 | At most one `KEY` sub-field. It must be TAG and may sit at any level | A member has one name |
-| The only sub-field option is `CASESENSITIVE` on TAG. Any other option (`SEPARATOR`, `SORTABLE`, `NOINDEX`, `INDEXMISSING`, `INDEXEMPTY`, `WITHSUFFIXTRIE`, ...) is not part of the grammar and fails as an unknown argument | A separator splits one string into several tags, which gives an element several values on one level: the cross product of §3, "Limits and costs". The other options keep ingest and GC simple |
+| The only sub-field option is `CASESENSITIVE` on TAG, and the field itself takes none. An option of another field type after a sub-field (`SEPARATOR`, `SORTABLE`, `NOINDEX`, `INDEXMISSING`, `INDEXEMPTY`, `WITHSUFFIXTRIE`, ...) is rejected by name; any other word there reads as the next sub-field or field and fails as one | A separator splits one string into several tags, which gives an element several values on one level: the cross product of §3, "Limits and costs". The other options keep ingest and GC simple |
 | A NESTED field counts as **one** field toward the schema's field limit | Many attributes per entity is the reason the feature exists |
 | Not supported `ON HASH` | A hash field is a single flat value, with no arrays or objects to hold elements |
 
@@ -153,16 +153,21 @@ Ways to support a second numeric attribute later:
   so 0x80 is its last free bit: the next field type after this one has to widen it.
   ```c
   struct {
-    arrayof(NestedSubField) subFields; // name, source (compiled path or KEY), type, tag flags;
-                                         // listed order is routing order, terminal last
-    struct CompoundIndex *index;         // Rust-owned, opaque to C
+    struct NestedDef *def;                    // up to 4 NestedSubFields, each a name, a
+                                                // source (a compiled path, or KEY), a type and
+                                                // CASESENSITIVE; listed order is routing order,
+                                                // the terminal last
+    struct CompoundFieldIndex *compoundIndex;   // Rust-owned, opaque to C
   } nestedOpts;
   ```
+  The definition lives behind a pointer so `FieldSpec` does not grow for other field types.
   Sub-fields are **not** `FieldSpec`s. They get no field bit, no field index and no top-level
   name. They are only reachable inside `@items:( ... )` and the bracket shorthand (§5).
 - `src/spec.c`: `parseFieldSpec` gets an `AC_AdvanceIfMatch(ac, SPEC_NESTED_STR)` branch that
-  reads `<n>` sub-field definitions on a sub-cursor. Paths are compiled once with
-  `japi->pathParse`.
+  reads the `<n>` sub-fields. Paths are compiled once with `japi->pathParse`. `NESTED` also
+  ends the options of the field before it, as every other type keyword does.
+- The FFI crate `c_entrypoint/compound_field_index_ffi` builds the index from the number of
+  routing levels and the terminal kind, and takes a document's elements as `NestedRows`.
 - `FT.INFO` lists the field with `type: NESTED`, its `sub_fields` (`identifier`, `attribute`,
   `type`, `case_sensitive`) in routing order, and `terminals`, the number of distinct routing
   paths on the shard. `num_records` counts elements. Obfuscated output hides sub-field names.
@@ -245,14 +250,19 @@ A bad element rejects the whole document, so it is never half indexed. Every che
 all of the document's elements before the index is touched, and inserting a checked row cannot
 fail.
 
-1. **Load** (`document_basic.c`): `JSON_GetWithCompiledPath(root, path)` returns the elements.
-   For an array, each item is an element; for a `KEY` field, each member of the object is one,
-   with the member's name as the `KEY` value. For each element, evaluate every compiled sub-path
-   with `japi->getWithPath(element, subPath)`. That produces a row of `(value₁ ... valueₙ)` per
-   element. Store the rows in the `DocumentField` (a new `FLD_VAR_T_NESTED` variant).
-2. **Preprocess** (`document.c`, `preprocessorMap[IXFLDPOS_NESTED]`): validate the types and
-   normalise TAG values (case folding unless `CASESENSITIVE`; no separator split, see §2). The
-   rules, as in the requirements:
+1. **Load** (`json.c`, before the spec lock): the field's path returns the elements. For an
+   array, each item is an element; for a `KEY` field, each member of the object is one, with the
+   member's name as the `KEY` value. For each element, evaluate every compiled sub-path with
+   `japi->getWithPath(element, subPath)`, check its type and normalise TAG values (case folding
+   unless `CASESENSITIVE`; no separator split, see §2). That produces a row of
+   `(value₁ ... valueₙ)` per element, kept in the `DocumentField` as `NestedRows` (a new
+   `FLD_VAR_T_NESTED` variant). JSON values follow a top-level JSON field, as the rules
+   below say.
+2. **Preprocess** (`document.c`, `preprocessorMap[IXFLDPOS_NESTED]`): check the whole document
+   with `NestedRows_Check`. A preprocessor failure drops the document before any
+   of its fields is written, while by the time the indexer runs the fields before it are already
+   written. The check reads only the rows and the definition, never the index, so it needs
+   no lock. The rules, as in the requirements:
 
    | Input | Result |
    |---|---|
@@ -266,10 +276,13 @@ fail.
    a message naming the sub-field, such as ``NESTED NUMERIC sub-field `price` must hold a
    number``. There is no cap on elements per document or on distinct values per level, as for
    multi-value fields today.
-3. **Bulk add** (`IndexerBulkAdd`, new `case IXFLDPOS_NESTED`): under the spec write lock, for
-   each row, call `get_or_insert_with` on the routing values and insert into the terminal:
+3. **Bulk add** (`IndexerBulkAdd`, new `case IXFLDPOS_NESTED`): under the spec write lock,
+   `CompoundFieldIndex_IndexDocument` repeats the check and, for each row, calls
+   `get_or_insert_with` on the routing values and inserts into the terminal. Its deltas feed
+   `invertedSize`, `numRecords` and the block count, as a top-level field's do:
    - NUMERIC terminal: `NumericRangeTree::add(doc_id, value, is_multivalued = true, ...)`.
-   - TAG terminal: append `doc_id` to that value's posting list.
+   - TAG terminal: append `doc_id` to that value's posting list, created with the
+     `RAW_DOCID_ENCODING` setting a TAG field uses.
    - Rows are inserted in element order. A doc's rows can hit the same terminal several times
      (C3 above). That's the multi-value case the numeric tree already handles
      ([insert.rs](../../src/redisearch_rs/numeric_range_tree/src/tree/insert.rs)): the leaf gets
@@ -314,7 +327,8 @@ rescan (`IndexSpec_ScanAndReindex`, [indexes.c](../../src/indexes.c)). The compo
 the same rule: only its definition is saved, and the tree is rebuilt by the rescan.
 
 An index with a NESTED field saves at a new encoding version, `INDEX_NESTED_VERSION`: the
-next free version on master when the write side lands. Older versions refuse to load it. An index
+next free version on master when the write side lands, 34 (master is at 33, and no release has
+shipped past 29). Older versions refuse to load it. An index
 without a NESTED field keeps saving at the version it uses today, so nothing changes for it.
 The block below is read only when `encver >= INDEX_NESTED_VERSION`. The field's `types` already
 round-trips as an unsigned, so older loaders never see `INDEXFLD_T_NESTED`.
@@ -324,11 +338,15 @@ FieldSpec (existing header: name, path, types, options, sortIdx)
 if types & NESTED:
   u64  nested_format        = 1
   u64  num_sub_fields                         (in routing order, terminal last)
-  repeat: string name, string source (relative path, or "KEY"), u64 type, u64 tag_flags
+  repeat: string name, u64 source (0 path, 1 KEY), [string path, if source is 0],
+          u64 type, u64 case_sensitive
 ```
 
-On load, re-run the §2 validation on the decoded definition (level types, the terminal kind,
-at most one `KEY`) and fail `IndexSpec_RdbLoad` with `REDISMODULE_ERR` on any mismatch.
+The block starts with its own format number, so its layout can change later without another
+index-wide bump. On load, re-run the §2 validation on the decoded definition (level types, the
+terminal kind, at most one `KEY`), reject strings with an embedded NUL and a NESTED type bit
+combined with another type or with `Dynamic` (they share the options union), and fail
+`IndexSpec_RdbLoad` with `REDISMODULE_ERR` on any mismatch.
 
 ### Flex (later)
 
@@ -559,11 +577,11 @@ There is no feature gate, so PRs 3 to 5 land together, with no release branch cu
    - `FT.CREATE` and `FT.ALTER` parsing and validation (`NESTED`, sub-fields in routing order,
      `KEY`, `CASESENSITIVE`), and `FT.INFO`.
    - The spec RDB block with `INDEX_NESTED_VERSION`.
-   - Ingest: element rows (array items or object members) in `document_basic.c`, the
-     preprocessor that checks the whole document, then bulk add and apply. Error cases: the
-     §3 table.
-   - Python tests: create and reject cases, indexing documents and checking `FT.INFO`, and a
-     `DEBUG RELOAD` round-trip.
+   - Ingest: element rows (array items or object members) in `json.c`, the preprocessor that
+     checks the whole document, then bulk add and apply. Error cases: the §3 table.
+   - Python tests: create and reject cases, indexing documents and checking `FT.INFO`, a reload,
+     `FT.ALTER`, corrupt RDB payloads and query safety.
+   - Deferred: NESTED fields are not counted in `INFO MODULES` field statistics yet.
 4. **Read side: parser, planner and eval**:
    - The `NESTED_MODIFIER` token, sub-field lookup scoped to the group, and `QN_NESTED`. A
      group on a non-NESTED field must keep today's text meaning.
@@ -591,3 +609,5 @@ There is no feature gate, so PRs 3 to 5 land together, with no release branch cu
 | Reading tag terminals is the first production use of the Rust `TagIndex` reader and iterator, `open_reader` and `TrieLookup`. Budget test coverage for it | Read side (4) |
 | A suspended query holds iterators on terminals, and GC can free a whole terminal while it is suspended, a use-after-free. Revalidation must detect it, for example with a revision counter on the compound index that GC bumps when it drops a terminal, checked before an iterator touches its terminal | Read side (4), with GC (5) bumping the counter |
 | Whether to support a second numeric attribute (§2, "Numeric attributes: only the terminal"): an adaptive numeric routing level or a filter attribute | Driven by workloads with two numeric attributes |
+| Only postings are reported (in `inverted_sz_mb`); the routing layer's tries and the terminals' own overhead are not in `FT.INFO` or the index memory total yet | Read side (4), with `FT.PROFILE` and memory reporting |
+| `CompoundFieldIndex::num_records` must be decremented when GC removes postings | GC (5) |

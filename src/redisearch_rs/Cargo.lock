@@ -490,6 +490,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "compound_field_index_ffi"
+version = "0.0.1"
+dependencies = [
+ "cheadergen",
+ "compound_field_index",
+ "ffi",
+ "inverted_index",
+ "redis_mock",
+ "redisearch_rs",
+ "tag_index",
+ "workspace_hack",
+]
+
+[[package]]
 name = "compound_index"
 version = "0.0.1"
 dependencies = [
@@ -2523,6 +2537,7 @@ dependencies = [
  "buffer",
  "byte_offsets_ffi",
  "cndict_loader_ffi",
+ "compound_field_index_ffi",
  "deleted_docs_ffi",
  "doc_key_map_ffi",
  "fnv_ffi",
@@ -2918,6 +2933,7 @@ dependencies = [
  "build_utils",
  "byte_offsets_ffi",
  "cndict_loader_ffi",
+ "compound_field_index_ffi",
  "criterion",
  "deleted_docs_ffi",
  "doc_key_map_ffi",
