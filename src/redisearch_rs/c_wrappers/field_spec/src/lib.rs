@@ -169,6 +169,13 @@ impl FieldSpecBuilder {
         self
     }
 
+    /// Marks this field's JSON path as one that can match several values.
+    #[cfg_attr(miri, allow(unused))]
+    pub const fn with_multi_value(mut self) -> Self {
+        self.result.multiValue = true;
+        self
+    }
+
     /// If this field is sortable, the sortable index. Otherwise -1
     #[cfg_attr(miri, allow(unused))]
     pub fn with_sort_idx(mut self, sort_idx: i16) -> Self {

@@ -474,3 +474,175 @@ fn borrow_falls_back_to_open_by_name() {
         assert_eq!(row.get(key).unwrap().as_str_bytes(), Some(&b"alice"[..]));
     });
 }
+
+// ===== All-values keys =====
+
+/// A lookup over a JSON index with a multi-value field `tags` on
+/// `$[*]` and a single-valued field `name` on `$.name`.
+fn rlookup_with_multi_value_field() -> RLookup<'static> {
+    redis_mock::init_redis_module_mock();
+    let mut rlookup = RLookup::new();
+    rlookup.set_cache(Some(IndexSpecCache::from_fields([
+        FieldSpecBuilder::new(c"$[*]")
+            .with_field_name(c"tags")
+            .with_types(FieldSpecType::Tag.into())
+            .with_options(FieldSpecOption::Sortable.into())
+            .with_multi_value()
+            .finish(),
+        FieldSpecBuilder::new(c"$.name")
+            .with_field_name(c"name")
+            .with_types(FieldSpecType::Tag.into())
+            .finish(),
+    ])));
+    rlookup
+}
+
+/// Whether `rlookup` hands out an all-values key for `field_name`.
+fn has_all_values_key(rlookup: &mut RLookup<'static>, field_name: &CStr) -> bool {
+    rlookup.get_key_all_values(field_name).is_some()
+}
+
+/// The value the all-values key of `tags` loads from `doc`.
+fn load_all_values(doc: serde_json::Value) -> Option<SharedValue> {
+    redis_mock::init_redis_module_mock();
+    with_json_api(Some(doc), |japi, ctx| {
+        let mut rlookup = rlookup_with_multi_value_field();
+        let (key, _) = rlookup.get_key_all_values(c"tags").unwrap();
+        // SAFETY: the path is static and outlives the cache.
+        let cache = unsafe { JsonPathCache::new(&japi, [Some(c"$[*]")].into_iter()) };
+        let format = JsonDocumentFormat::new(ctx, &japi, PRE_MULTI, &cache);
+        let key_name = make_redis_string(c"doc:1");
+        let mut row = RLookupRow::new();
+        format
+            .open(&key_name)
+            .unwrap()
+            .load_field_at(0, key, &mut row)
+            .unwrap();
+        row.get(key).cloned()
+    })
+}
+
+fn strings(value: &SharedValue) -> Vec<String> {
+    let Value::Array(elements) = &**value else {
+        panic!("expected an array, got {:?}", **value);
+    };
+    elements
+        .iter()
+        .map(|element| String::from_utf8(element.as_str_bytes().unwrap().to_vec()).unwrap())
+        .collect()
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn all_values_key_loads_every_non_null_value() {
+    let value = load_all_values(json!(["cat", null, "fox", "cat"])).unwrap();
+    assert_eq!(strings(&value), ["cat", "fox", "cat"]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn all_values_key_takes_the_elements_of_a_match_that_is_an_array() {
+    let value = load_all_values(json!(["cat", ["fox", null, "bat"]])).unwrap();
+    assert_eq!(strings(&value), ["cat", "fox", "bat"]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn all_values_key_of_a_document_holding_only_nulls_is_empty() {
+    // Present but empty, unlike a key whose path matches nothing: a coordinator
+    // falls back to the field's ordinary value only for a missing key.
+    assert!(strings(&load_all_values(json!([null])).unwrap()).is_empty());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn all_values_key_is_created_once() {
+    let mut rlookup = rlookup_with_multi_value_field();
+    assert!(rlookup.get_key_all_values(c"tags").unwrap().1);
+    assert!(!rlookup.get_key_all_values(c"tags").unwrap().1);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn all_values_key_of_a_normalized_sortable_field_is_not_read_from_the_sorting_vector() {
+    let mut rlookup = rlookup_with_multi_value_field();
+    let (key, _) = rlookup.get_key_all_values(c"tags").unwrap();
+    assert!(
+        key.flags
+            .contains(RLookupKeyFlag::AllValues | RLookupKeyFlag::Hidden)
+    );
+    assert!(
+        !key.flags
+            .intersects(RLookupKeyFlag::SvSrc | RLookupKeyFlag::ValAvailable)
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn all_values_key_is_read_from_a_sorting_vector_that_holds_values_as_stored() {
+    // A JSON index makes every SORTABLE field UNF.
+    redis_mock::init_redis_module_mock();
+    let multi_value = |path, name, types, options| {
+        FieldSpecBuilder::new(path)
+            .with_field_name(name)
+            .with_types(types)
+            .with_options(options)
+            .with_multi_value()
+            .finish()
+    };
+    let mut rlookup = RLookup::new();
+    rlookup.set_cache(Some(IndexSpecCache::from_fields([
+        multi_value(
+            c"$.n[*]",
+            c"nums",
+            FieldSpecType::Numeric.into(),
+            FieldSpecOption::Sortable | FieldSpecOption::Unf,
+        ),
+        multi_value(
+            c"$.t[*]",
+            c"tags",
+            FieldSpecType::Tag.into(),
+            FieldSpecOption::Sortable | FieldSpecOption::Unf,
+        ),
+    ])));
+    for field in [c"nums", c"tags"] {
+        let (key, _) = rlookup.get_key_all_values(field).unwrap();
+        assert!(key.flags.contains(RLookupKeyFlag::SvSrc), "{field:?}");
+        // Its entry is not the array the key holds, so it is still loaded.
+        assert!(
+            !key.flags.contains(RLookupKeyFlag::ValAvailable),
+            "{field:?}"
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn single_valued_field_has_no_all_values_key() {
+    assert!(!has_all_values_key(
+        &mut rlookup_with_multi_value_field(),
+        c"name"
+    ));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn load_alias_named_like_the_field_shadows_its_all_values_key() {
+    // `LOAD 3 @name AS tags`: the alias, not the field, is what `tags` means.
+    let mut rlookup = rlookup_with_multi_value_field();
+    rlookup
+        .get_key_load(c"tags", c"name", RLookupKeyFlags::empty())
+        .unwrap();
+    assert!(!has_all_values_key(&mut rlookup, c"tags"));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn loading_the_field_itself_keeps_its_all_values_key() {
+    // `LOAD 1 @tags` loads the field's own key, which is no alias.
+    let mut rlookup = rlookup_with_multi_value_field();
+    rlookup
+        .get_key_load(c"tags", c"tags", RLookupKeyFlags::empty())
+        .unwrap();
+    assert!(has_all_values_key(&mut rlookup, c"tags"));
+}

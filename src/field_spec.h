@@ -161,6 +161,10 @@ typedef struct FieldSpec {
 
   // Owned indexing path; NULL for HASH, invalid paths, and snapshots.
   JSONPath compiledPath;
+
+  // Whether `compiledPath` can match several values. Runtime only, derived with
+  // `compiledPath` and kept by the spec cache's copy, which drops the path.
+  bool multiValue;
 } FieldSpec;
 
 #define FIELD_IS(f, t) (((f)->types) & (t))

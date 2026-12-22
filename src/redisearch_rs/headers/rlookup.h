@@ -90,6 +90,11 @@ enum RLookup_F
    * This key type is numeric
    */
   RLOOKUP_F_NUMERIC = 0x1000,
+  /**
+   * This key holds every value of a multi-value JSON field as an array (see
+   * [`super::RLookup::get_key_all_values`]).
+   */
+  RLOOKUP_F_ALLVALUES = 0x2000,
 };
 #ifndef __cplusplus
 typedef uint32_t RLookup_F;
