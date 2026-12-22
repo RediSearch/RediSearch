@@ -43,6 +43,7 @@ mod disk;
 mod expansion;
 mod index_load;
 mod nodes;
+pub mod numeric_predicate;
 mod optimizer;
 
 pub use config::Config;
