@@ -14,6 +14,7 @@ mod constant_bound;
 mod contract_checker;
 mod deferred;
 mod empty;
+mod enterprise_defaults;
 #[cfg(not(miri))]
 mod format_g;
 mod index_load;
