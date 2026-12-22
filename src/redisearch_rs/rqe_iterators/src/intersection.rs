@@ -78,6 +78,27 @@ pub struct RawIntersection<'query, Rf: Ref, I> {
     /// Each child's [`child_threshold`](Intersection::child_threshold) for the thresholded call
     /// running, from [`take_residuals`](Intersection::take_residuals).
     residuals: Vec<Option<MinCompetitiveScore>>,
+    /// What thresholded calls worked out about the children's bounds, kept between calls; see
+    /// [`ThresholdWork`].
+    threshold_work: ThresholdWork,
+}
+
+/// What a thresholded call of an [`Intersection`] works out about its children's bounds, kept for
+/// the next calls: the threshold only changes between calls, and the bounds behind these values
+/// never rise during a query.
+///
+/// Cleared by a rewind and a resume, which may change the children.
+#[derive(Debug, Clone, Copy, Default)]
+struct ThresholdWork {
+    /// Whether every child's bound is a constant, as
+    /// [`bound_is_constant`](RQEIterator::bound_is_constant) reports it; `None` until a
+    /// thresholded call asks.
+    constant_bound: Option<bool>,
+    /// The threshold [`residuals`](RawIntersection::residuals) were taken for, with the
+    /// intersection's [`max_score`](RQEIterator::max_score) then. A child's list bound only
+    /// falls, so both stay safe while the threshold is the same: the list bound at or above the
+    /// current one, the residuals at or below.
+    residuals_for: Option<(MinCompetitiveScore, f64)>,
 }
 
 /// Alias for an [`Active`] [`RawIntersection`] — the only instantiation
@@ -106,6 +127,7 @@ const _: () = {
     assert!(offset_of!(A, others) == offset_of!(S, others));
     assert!(offset_of!(A, residuals) == offset_of!(S, residuals));
     assert!(offset_of!(A, bound_composition) == offset_of!(S, bound_composition));
+    assert!(offset_of!(A, threshold_work) == offset_of!(S, threshold_work));
     assert!(size_of::<A>() == size_of::<S>());
     assert!(align_of::<A>() == align_of::<S>());
 };
@@ -268,6 +290,7 @@ where
                 bound_composition: BoundComposition::Conservative,
                 others: Vec::new(),
                 residuals: Vec::new(),
+                threshold_work: ThresholdWork::default(),
             };
         };
         let num_children = children.len();
@@ -284,6 +307,7 @@ where
             bound_composition: BoundComposition::Conservative,
             others: Vec::new(),
             residuals: Vec::new(),
+            threshold_work: ThresholdWork::default(),
         }
     }
 
@@ -355,6 +379,35 @@ where
                 Ok(None)
             }
         }
+    }
+
+    /// Readies a thresholded call under `min_competitive_score`: `false` when the
+    /// intersection's [`max_score`](RQEIterator::max_score) cannot reach it, else the
+    /// [residuals](Self::take_residuals) are taken. Both are reused from the last call when its
+    /// threshold was the same.
+    fn prepare_threshold(&mut self, min_competitive_score: MinCompetitiveScore) -> bool {
+        let list_bound = match self.threshold_work.residuals_for {
+            Some((threshold, list_bound)) if threshold == min_competitive_score => list_bound,
+            _ => {
+                let list_bound = self.max_score();
+                if !score_bound::can_drop(list_bound, min_competitive_score) {
+                    self.take_residuals(min_competitive_score);
+                    self.threshold_work.residuals_for = Some((min_competitive_score, list_bound));
+                }
+                list_bound
+            }
+        };
+        !score_bound::can_drop(list_bound, min_competitive_score)
+    }
+
+    /// Whether every child's bound is a constant, worked out on the first thresholded call.
+    fn constant_bound(&mut self) -> bool {
+        if let Some(constant) = self.threshold_work.constant_bound {
+            return constant;
+        }
+        let constant = self.children.iter().all(|child| child.bound_is_constant());
+        self.threshold_work.constant_bound = Some(constant);
+        constant
     }
 
     /// Works out, once per thresholded call, the threshold each child moves with for the
@@ -528,11 +581,10 @@ where
         min_competitive_score: MinCompetitiveScore,
     ) -> Result<Option<DocId>, RQEIteratorError> {
         // Checked once per call: the threshold only changes between calls.
-        if score_bound::can_drop(self.max_score(), min_competitive_score) {
+        if !self.prepare_threshold(min_competitive_score) {
             self.is_eof = true;
             return Ok(None);
         }
-        self.take_residuals(min_competitive_score);
         let Some(target) = self.move_first_child(None, min_competitive_score)? else {
             return Ok(None);
         };
@@ -546,11 +598,10 @@ where
         doc_id: DocId,
         min_competitive_score: MinCompetitiveScore,
     ) -> Result<Option<DocId>, RQEIteratorError> {
-        if score_bound::can_drop(self.max_score(), min_competitive_score) {
+        if !self.prepare_threshold(min_competitive_score) {
             self.is_eof = true;
             return Ok(None);
         }
-        self.take_residuals(min_competitive_score);
         self.align_above_threshold(doc_id, min_competitive_score)
     }
 
@@ -874,6 +925,7 @@ where
     fn rewind(&mut self) {
         self.last_doc_id = 0;
         self.result.doc_id = 0;
+        self.threshold_work = ThresholdWork::default();
         self.is_eof = self.children.is_empty();
         if let Some(agg) = self.result.as_aggregate_mut() {
             agg.reset();
@@ -948,7 +1000,7 @@ where
         if self.is_eof {
             return Ok(None);
         }
-        if self.bound_is_constant() {
+        if self.constant_bound() {
             // Every bound below is this sum of constants, which the check here clears.
             if score_bound::can_drop(self.max_score(), min_competitive_score) {
                 self.is_eof = true;
@@ -969,7 +1021,7 @@ where
         if self.is_eof {
             return Ok(None);
         }
-        if self.bound_is_constant() {
+        if self.constant_bound() {
             if score_bound::can_drop(self.max_score(), min_competitive_score) {
                 self.is_eof = true;
                 return Ok(None);
@@ -1217,6 +1269,8 @@ where
         // allocation keeps the FFI's cached `header.current` and any parent's
         // pointer into `result` valid.
         let mut active = unsafe { Box::from_raw(raw.cast::<Intersection<'a, S::Resumed<'a>>>()) };
+        // A child may have changed while suspended.
+        active.threshold_work = ThresholdWork::default();
 
         match verdict {
             SettleVerdict::Idle | SettleVerdict::Refreshed => Ok(ResumeOutcome::Ok(active)),
@@ -1263,6 +1317,7 @@ impl<'index> crate::interop::ProfileChildren<'index>
             bound_composition: self.bound_composition,
             others: Vec::new(),
             residuals: Vec::new(),
+            threshold_work: ThresholdWork::default(),
         }
     }
 }
