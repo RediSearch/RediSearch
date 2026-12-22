@@ -118,6 +118,11 @@ public:
         }
         return getDistanceFromInternal(label, vector_data);
     }
+    // Caller holds the data guard. A marked-deleted node has no live label.
+    idType numericSlot(labelType label) const {
+        auto it = labelLookup.find(label);
+        return it == labelLookup.end() ? INVALID_ID : it->second;
+    }
     int removeLabel(labelType label) override { return labelLookup.erase(label); }
     // Single-value has at most one id per label, so the "last" id is its only one.
     idType popLastIdFromLabel(labelType label) override {

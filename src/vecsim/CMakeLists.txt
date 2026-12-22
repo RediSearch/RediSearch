@@ -138,11 +138,17 @@ add_library(VectorSimilarity ${VECSIM_LIBTYPE}
     ${HEADER_LIST}
 )
 
+# The standalone VecSim build also uses the shared numeric store.
+if(NOT TARGET rs_dense_numeric)
+    add_subdirectory(${SEARCH_ROOT}/src/dense_numeric ${binroot}/dense_numeric)
+    install(TARGETS rs_dense_numeric DESTINATION ${CMAKE_INSTALL_PREFIX})
+endif()
+
 if(NOT TARGET fast_float_strtod)
     add_subdirectory(${SEARCH_ROOT}/deps/fast_float ${binroot}/fast_float)
 endif()
 target_include_directories(VectorSimilarity PRIVATE ${SEARCH_ROOT}/deps)
-target_link_libraries(VectorSimilarity VectorSimilaritySpaces fast_float_strtod)
+target_link_libraries(VectorSimilarity VectorSimilaritySpaces fast_float_strtod rs_dense_numeric)
 
 if (TARGET svs::svs)
     target_link_libraries(VectorSimilarity svs::svs)

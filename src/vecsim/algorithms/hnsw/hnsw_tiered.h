@@ -21,6 +21,7 @@
 #include "vecsim/quantization/sq8_training_state.h"
 #include "vecsim/vec_sim_tiered_index.h"
 #include "hnsw.h"
+#include "hnsw_single.h"
 
 /**
  * Definition of a job that inserts a new vector from flat into HNSW Index.
@@ -232,6 +233,60 @@ protected:
     }
 
 public:
+    bool supportsNumericSlots() const {
+        return !this->isQuantized && !this->frontendIndex->isMultiValue();
+    }
+
+    // The indexer's write lock excludes concurrent user writes. The flat and
+    // label guards exclude migration and swaps while we update both live copies.
+    void setNumeric(labelType label, size_t field, double value, bool (*reserve)(size_t),
+                    void (*release)(size_t)) {
+        if (!supportsNumericSlots()) {
+            return;
+        }
+        std::unique_lock flatLock(this->flatIndexGuard);
+        std::unique_lock labelLock(labelGuard);
+        auto *front =
+            static_cast<BruteForceIndex_Single<DataType, DistType> *>(this->frontendIndex);
+        auto *back = static_cast<HNSWIndex_Single<DataType, DistType> *>(getHNSWIndex());
+        auto data = back->acquireNumericWriteGuard();
+        const bool buffered = this->frontendIndex->isLabelExists(label);
+        const auto id = back->numericSlot(label);
+        if (!buffered && id == INVALID_ID) {
+            return;
+        }
+        auto &a = front->numericColumns;
+        auto &b = back->numericColumns;
+        if (!a) {
+            auto buffer = makeNumericColumns(*front->getAllocator(), reserve, release);
+            auto graph = makeNumericColumns(*back->getAllocator(), reserve, release);
+            if (!buffer || !graph) {
+                return;
+            }
+            a = std::move(buffer);
+            b = std::move(graph);
+        }
+        // Check for a late field only on first registration. Losing one tier's columns
+        // must not stop writes to an existing column in the other tier.
+        if (!DenseNumericColumns_Find(a.get(), field) &&
+            !DenseNumericColumns_Find(b.get(), field)) {
+            if (front->indexSize() != size_t(buffered) ||
+                back->indexSize() != size_t(id != INVALID_ID)) {
+                return;
+            }
+            // Each failed registration disables its own store independently.
+            DenseNumericColumns_Register(a.get(), field);
+            DenseNumericColumns_Register(b.get(), field);
+        }
+        if (buffered) {
+            DenseNumericColumns_Write(a.get(), field, front->getIdOfLabel(label),
+                                      front->indexSize(), value);
+        }
+        if (id != INVALID_ID) {
+            DenseNumericColumns_Write(b.get(), field, id, back->indexSize(), value);
+        }
+    }
+
     class TieredHNSW_BatchIterator : public TieredIndex_BatchIterator {
     private:
         const TieredHNSWIndex<DataType, DistType> *index;
@@ -592,6 +647,13 @@ void TieredHNSWIndex<DataType, DistType>::insertVectorToHNSW(
         // we hold the main index lock for exclusive access.
         auto state = hnsw_index->storeNewElement(label, processed_storage_blob);
         if constexpr (releaseFlatGuard) {
+            if (hnsw_index->numericColumns) {
+                auto *front =
+                    static_cast<BruteForceIndex_Single<DataType, DistType> *>(this->frontendIndex);
+                DenseNumericColumns_CopyRow(hnsw_index->numericColumns.get(), state.newElementId,
+                                            front->numericColumns.get(),
+                                            front->getIdOfLabel(label));
+            }
             this->flatIndexGuard.unlock_shared();
         }
 
@@ -618,6 +680,13 @@ void TieredHNSWIndex<DataType, DistType>::insertVectorToHNSW(
         // this call will not resize the index.
         auto state = hnsw_index->storeNewElement(label, processed_storage_blob);
         if constexpr (releaseFlatGuard) {
+            if (hnsw_index->numericColumns) {
+                auto *front =
+                    static_cast<BruteForceIndex_Single<DataType, DistType> *>(this->frontendIndex);
+                DenseNumericColumns_CopyRow(hnsw_index->numericColumns.get(), state.newElementId,
+                                            front->numericColumns.get(),
+                                            front->getIdOfLabel(label));
+            }
             this->flatIndexGuard.unlock_shared();
         }
 
@@ -931,7 +1000,13 @@ HNSWInsertJob *TieredHNSWIndex<DataType, DistType>::addVectorToFlat(const void *
         // increase index capacity.
     }
     // If this label already exists, this will do overwrite.
-    this->frontendIndex->addVector(blob, label);
+    if (this->frontendIndex->addVector(blob, label) && supportsNumericSlots()) {
+        auto *front =
+            static_cast<BruteForceIndex_Single<DataType, DistType> *>(this->frontendIndex);
+        if (front->numericColumns) {
+            DenseNumericColumns_AppendMissing(front->numericColumns.get(), new_flat_id);
+        }
+    }
 
     auto new_insert_job = new (this->allocator)
         HNSWInsertJob(this->allocator, label, new_flat_id, executeInsertJobWrapper, this);

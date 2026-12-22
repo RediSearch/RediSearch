@@ -8151,3 +8151,106 @@ TYPED_TEST(HNSWTieredIndexTestSQ8, CosineDeleteAndReinsertAfterTransition) {
     VecSimQueryReply_IteratorFree(it);
     VecSimQueryReply_Free(results);
 }
+
+using HNSWNumericSlotTest = HNSWTieredIndexTest<IndexType<VecSimType_FLOAT32, float>>;
+
+TEST_F(HNSWNumericSlotTest, GraphUpdatesSurviveBufferReservationFailure) {
+    auto pool = tieredIndexMock();
+    auto *index = this->CreateIngestedAsyncIndex(pool, 1, 4);
+    auto *graph = static_cast<HNSWIndex_Single<float, float> *>(this->CastToHNSW(index));
+    constexpr size_t label = 0;
+    constexpr size_t field = 7;
+    static size_t reservations;
+    reservations = 0;
+    // Allow only the graph's first block. The next buffer insertion must fail its reservation.
+    auto reserve = [](size_t) { return ++reservations == 1; };
+    auto release = [](size_t) {};
+    auto writeAndCheck = [&](double value) {
+        VecSimIndex_SetSlotNumeric(index, label, field, value, reserve, release);
+        const auto *column = DenseNumericColumns_Find(graph->numericColumns.get(), field);
+        ASSERT_NE(column, nullptr);
+        const auto slot = graph->numericSlot(label);
+        ASSERT_LT(slot, column->size);
+        EXPECT_EQ(*DenseNumericColumn_At(column, slot), value);
+    };
+    writeAndCheck(5);
+
+    constexpr size_t pending = 1;
+    float vector[4] = {1, 0, 0, 0};
+    VecSimIndex_AddVector(index, vector, pending);
+    VecSimIndex_SetSlotNumeric(index, pending, field, 3, reserve, release);
+    ASSERT_EQ(reservations, 2u);
+    ASSERT_EQ(this->GetFlatIndex(index)->indexSize(), 1u);
+    writeAndCheck(7);
+
+    // Delete before the queued job can migrate the row. The disabled buffer is now empty.
+    ASSERT_EQ(VecSimIndex_DeleteVector(index, pending), 1);
+    while (!pool.jobQ.empty()) {
+        pool.thread_iteration();
+    }
+    ASSERT_EQ(this->GetFlatIndex(index)->indexSize(), 0u);
+    ASSERT_EQ(graph->indexSize(), 1u);
+    writeAndCheck(9);
+}
+
+TEST_F(HNSWNumericSlotTest, NumericSlotsFollowBufferedAndCompactedLabels) {
+    HNSWParams params = {.type = VecSimType_FLOAT32, .dim = 4, .metric = VecSimMetric_L2};
+    auto cfg = CreateParams(params);
+    auto pool = tieredIndexMock();
+    VecSim_SetWriteMode(VecSim_WriteAsync);
+    auto *index = this->CreateTieredHNSWIndex(cfg, pool);
+    static size_t bytes;
+    bytes = 0;
+    auto reserve = [](size_t n) {
+        bytes += n;
+        return true;
+    };
+    auto release = [](size_t n) { bytes -= n; };
+    const size_t labels[] = {90000000, 37, 80000001, 4000000000U};
+    for (int i = 0; i < 4; ++i) {
+        float v[] = {1, float(i), 0, 1};
+        VecSimIndex_AddVector(index, v, labels[i]);
+        VecSimIndex_SetSlotNumeric(index, labels[i], 7, i, reserve, release);
+    }
+    float query[] = {1, 0, 0, 1};
+    while (!pool.jobQ.empty()) {
+        pool.thread_iteration();
+    }
+
+    auto *graph = static_cast<HNSWIndex_Single<float, float> *>(this->CastToHNSW(index));
+    ASSERT_NE(graph->numericColumns, nullptr);
+    auto check = [&](size_t i) {
+        const auto *column = DenseNumericColumns_Find(graph->numericColumns.get(), 7);
+        ASSERT_NE(column, nullptr);
+        const auto slot = graph->numericSlot(labels[i]);
+        ASSERT_LT(slot, column->size);
+        EXPECT_EQ(*DenseNumericColumn_At(column, slot), double(i));
+    };
+    for (size_t i = 0; i < 4; ++i) {
+        check(i);
+    }
+    EXPECT_EQ(bytes, DENSE_NUMERIC_BLOCK_BYTES);
+    VecSim_SetWriteMode(VecSim_WriteInPlace);
+    VecSimIndex_DeleteVector(index, labels[1]);
+    check(0);
+    check(2);
+    check(3);
+    const size_t remaining[] = {labels[3], labels[2], labels[0]};
+    for (size_t label : remaining) {
+        VecSimIndex_DeleteVector(index, label);
+    }
+    EXPECT_EQ(bytes, 0);
+
+    constexpr size_t width = DENSE_NUMERIC_BLOCK_SIZE;
+    for (size_t i = 0; i <= width; ++i) {
+        VecSimIndex_AddVector(index, query, i);
+        VecSimIndex_SetSlotNumeric(index, i, 7, i, reserve, release);
+    }
+    EXPECT_EQ(bytes, 2 * DENSE_NUMERIC_BLOCK_BYTES);
+    VecSimIndex_DeleteVector(index, width);
+    EXPECT_EQ(bytes, DENSE_NUMERIC_BLOCK_BYTES);
+    for (size_t i = 0; i < width; ++i) {
+        VecSimIndex_DeleteVector(index, i);
+    }
+    EXPECT_EQ(bytes, 0);
+}

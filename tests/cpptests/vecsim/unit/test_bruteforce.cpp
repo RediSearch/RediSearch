@@ -2032,3 +2032,61 @@ TYPED_TEST(BruteForceTest, updateVectorsRejectsSeveralVectorsInSingle) {
 
     VecSimIndex_Free(index);
 }
+
+TEST(FlatNumericTest, slotsFollowMovesAndRespectVisibility) {
+    VecSimParams params{};
+    params.algo = VecSimAlgo_BF;
+    params.algoParams.bfParams = {
+        .type = VecSimType_FLOAT32, .dim = 4, .metric = VecSimMetric_L2, .blockSize = 2};
+    auto *index = VecSimIndex_New(&params);
+    ASSERT_NE(index, nullptr);
+    static size_t charged;
+    static bool refuse;
+    charged = 0;
+    refuse = false;
+    auto reserve = [](size_t bytes) {
+        if (refuse) {
+            return false;
+        }
+        charged += bytes;
+        return true;
+    };
+    auto release = [](size_t bytes) { charged -= bytes; };
+    float v[4] = {};
+    constexpr size_t large = 90000000;
+    auto add = [&](size_t label, double value) {
+        EXPECT_TRUE(VecSimIndex_VectorNeedsNumericRow(index, label));
+        VecSimIndex_AddVector(index, v, label);
+        EXPECT_FALSE(VecSimIndex_VectorNeedsNumericRow(index, label));
+        VecSimIndex_SetSlotNumeric(index, label, 1, value, reserve, release);
+    };
+    add(large, NAN);
+    add(large + 5, 5);
+    for (size_t i = 2; i < DENSE_NUMERIC_BLOCK_SIZE; ++i) {
+        add(large + 100 + i, NAN);
+    }
+    EXPECT_EQ(charged, DENSE_NUMERIC_BLOCK_BYTES);
+    // The next match moves into slot zero when the first vector is removed.
+    add(large + 2, 5);
+    EXPECT_EQ(charged, 2 * DENSE_NUMERIC_BLOCK_BYTES);
+
+    VecSimIndex_DeleteVector(index, large);
+    EXPECT_EQ(charged, DENSE_NUMERIC_BLOCK_BYTES);
+
+    auto *flat = dynamic_cast<BruteForceIndex_Single<float, float> *>(index);
+    ASSERT_NE(flat, nullptr);
+    ASSERT_NE(flat->numericColumns, nullptr);
+    const auto *column = DenseNumericColumns_Find(flat->numericColumns.get(), 1);
+    ASSERT_NE(column, nullptr);
+    EXPECT_EQ(flat->getIdOfLabel(large + 2), 0);
+    EXPECT_EQ(*DenseNumericColumn_At(column, 0), 5);
+    EXPECT_TRUE(std::isnan(*DenseNumericColumn_At(column, 2)));
+
+    // Refusing the next block also releases the preceding block.
+    VecSimIndex_AddVector(index, v, large + 10);
+    refuse = true;
+    VecSimIndex_SetSlotNumeric(index, large + 10, 1, 5, reserve, release);
+    EXPECT_EQ(charged, 0);
+    VecSimIndex_Free(index);
+    EXPECT_EQ(charged, 0);
+}

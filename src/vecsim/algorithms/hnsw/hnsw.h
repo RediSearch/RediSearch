@@ -9,6 +9,7 @@
 #pragma once
 
 #include "graph_data.h"
+#include "vecsim/containers/numeric_columns.h"
 #include "visited_nodes_handler.h"
 #include "vecsim/memory/vecsim_malloc.h"
 #include "vecsim/utils/vecsim_stl.h"
@@ -280,6 +281,12 @@ public:
     size_t getEf() const;
     void setEpsilon(double epsilon);
     double getEpsilon() const;
+    NumericColumnsPtr numericColumns;
+
+    std::unique_lock<std::shared_mutex> acquireNumericWriteGuard() {
+        return std::unique_lock<std::shared_mutex>(indexDataGuard);
+    }
+
     size_t indexSize() const override;
     size_t indexCapacity() const override;
     /**
@@ -1974,6 +1981,9 @@ void HNSWIndex<DataType, DistType>::swapWithLast(idType removedId) {
 
     // If we need to free a complete block and there is at least one block between the
     // capacity and the size.
+    if (numericColumns) {
+        DenseNumericColumns_Erase(numericColumns.get(), removedId, curElementCount);
+    }
     this->vectors->removeElement(curElementCount);
     shrinkByBlock();
 }
@@ -2130,6 +2140,9 @@ HNSWAddVectorState HNSWIndex<DataType, DistType>::storeNewElement(labelType labe
     // Access and update the index global data structures with the new element meta-data.
     // Allocate a fresh id only if the caller didn't provide one.
     state.newElementId = reuseSlot ? elementId : curElementCount++;
+    if (!reuseSlot && numericColumns) {
+        DenseNumericColumns_AppendMissing(numericColumns.get(), state.newElementId);
+    }
 
     // Create the new element's graph metadata.
     // We must assign manually enough memory on the stack and not just declare an `ElementGraphData`

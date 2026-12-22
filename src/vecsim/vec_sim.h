@@ -19,6 +19,14 @@ extern "C" {
 
 typedef struct VecSimIndexInterface VecSimIndex;
 
+// Vector-only hash updates can overwrite an existing slot, but a new row needs its numeric fields.
+bool VecSimIndex_VectorNeedsNumericRow(VecSimIndex *index, size_t label);
+
+// Called once per opted-in field after the row's vector and numeric postings are committed.
+// The first write binds the budget callbacks for the lifetime of the columns.
+void VecSimIndex_SetSlotNumeric(VecSimIndex *index, size_t label, size_t field, double value,
+                                bool (*reserve)(size_t), void (*release)(size_t));
+
 /**
  * @brief Create a new VecSim index based on the given params.
  * @param params index configurations (initial size, data type, dimension, metric, algorithm and the
