@@ -28,9 +28,11 @@ int RSIndexResult_HasOffsets(const RSIndexResult *res) {
       const RSAggregateResult *agg = IndexResult_AggregateRefUnchecked(res);
 
       const uint8_t mask = AggregateResult_KindMask(agg);
-      // Terms of frequency 0 (disk tag hits that also yield their value) have no positions, as
-      // `Virtual` results don't, so an aggregate of only those has none either. Its frequency is
-      // the sum of its children's.
+      // A term's frequency counts its occurrences and its offsets are their positions, so a term
+      // of frequency 0 (a disk tag hit that also yields its value) has no positions, as a
+      // `Virtual` result has none. An aggregate's frequency is the sum of its children's, so at 0
+      // none of its terms has positions either. The converse does not hold: a term of non-zero
+      // frequency can still lack positions (an in-memory tag value, a NOOFFSETS index).
       if (mask == RSResultData_Term && res->freq == 0) {
         return 0;
       }
