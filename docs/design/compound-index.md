@@ -693,7 +693,11 @@ There is no feature gate, so PRs 3 to 5 land together, with no release branch cu
    distractor elements matching part of it), through `FT.AGGREGATE`, `FT.SEARCH RETURN` and
    `SORTBY`, on a group that matches nothing, after updates and deletes, in `FT.EXPLAIN`, and the
    rejections: a TAG terminal, a clause inside the group, a negated group.
-7. **Bracket shorthand** (§5).
+7. **Bracket shorthand** (§5). The grammar only: `parser.y` turns the brackets into the same
+   `QN_NESTED` node a group builds.
+   Tests: flow tests that each shorthand answers what its group answers (ranges, case, numbers as
+   tag values, negation, unions, `$params`), on a `KEY` sub-field, that `FT.EXPLAIN` prints the
+   same plan, `$as` on a shorthand, and the rejections listed in §5.
 
 ### Follow-ups tracked from review
 
