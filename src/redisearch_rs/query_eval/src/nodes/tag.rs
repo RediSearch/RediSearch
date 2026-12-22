@@ -315,17 +315,14 @@ fn eval_child<'index>(
 fn eval_token<'index>(
     ctx: &'index mut QueryEvalContext,
     index: TagIndexRef,
-    mut child: QueryNodeMut<'_>,
+    child: QueryNodeMut<'_>,
     effective_weight: f64,
     field: &ffi::FieldSpec,
 ) -> Option<Evaluated<'index>> {
-    // SAFETY: invariant (5) of `QueryNodeMut::new` extends the token
-    // string requirements to a tag's token children.
-    let tok = unsafe { child.token_node_mut() }.expect("a tag token child must carry a token");
-    let value = tok
-        .as_ref()
-        .as_bytes()
-        .expect("a tag token must carry a string");
+    let QueryNode::Token { tok } = child.as_enum() else {
+        unreachable!("token evaluation requires a token node")
+    };
+    let value = tok.as_bytes().expect("a tag token must carry a string");
     open_reader(
         ctx,
         index,
@@ -341,26 +338,20 @@ fn eval_token<'index>(
 fn eval_phrase<'index>(
     ctx: &'index mut QueryEvalContext,
     index: TagIndexRef,
-    mut child: QueryNodeMut<'_>,
+    child: QueryNodeMut<'_>,
     effective_weight: f64,
     field: &ffi::FieldSpec,
 ) -> Option<Evaluated<'index>> {
     let mut value = Vec::new();
-    for i in 0..child.num_children() {
-        let mut term = child.child_mut(i);
-        debug_assert_eq!(
-            term.node_type(),
-            QueryNodeType::Token,
-            "tag phrase children must be tokens"
-        );
-        // SAFETY: invariant (5) of `QueryNodeMut::new` extends the token
-        // string requirements to the terms of a tag's phrase children.
-        let tok = unsafe { term.token_node_mut() }.expect("a tag phrase term must carry a token");
+    for (i, term) in child.children().enumerate() {
+        let QueryNode::Token { tok } = term.as_enum() else {
+            unreachable!("tag phrase children must be tokens")
+        };
         if i != 0 {
             value.push(b' ');
         }
         // Join by length: a term may embed a NUL.
-        value.extend_from_slice(tok.as_ref().as_bytes().unwrap_or_default());
+        value.extend_from_slice(tok.as_bytes().unwrap_or_default());
     }
     // Keep the value NUL-terminated past its length, like the parser's
     // own token strings, for readers that forward it as a token.
@@ -382,21 +373,16 @@ fn eval_phrase<'index>(
 fn eval_prefix<'index>(
     ctx: &'index mut QueryEvalContext,
     index: TagIndexRef,
-    mut child: QueryNodeMut<'_>,
+    child: QueryNodeMut<'_>,
     effective_weight: f64,
     field: &ffi::FieldSpec,
     min_term_prefix: usize,
     max_prefix_expansions: usize,
     config: Config,
 ) -> Option<Evaluated<'index>> {
-    let mode = match child.as_enum() {
-        QueryNode::Prefix { mode, .. } => mode,
-        _ => unreachable!("prefix evaluation requires a prefix node"),
+    let QueryNode::Prefix { tok: tok_ref, mode } = child.as_enum() else {
+        unreachable!("prefix evaluation requires a prefix node")
     };
-    let tok = child
-        .token_mut()
-        .expect("a tag prefix child must carry a token");
-    let tok_ref = tok.as_ref();
     if tok_ref.len() < min_term_prefix {
         return None;
     }
@@ -581,17 +567,16 @@ fn collect_range_readers(
 fn eval_wildcard<'index>(
     ctx: &'index mut QueryEvalContext,
     index: TagIndexRef,
-    mut child: QueryNodeMut<'_>,
+    child: QueryNodeMut<'_>,
     effective_weight: f64,
     field: &ffi::FieldSpec,
     min_term_prefix: usize,
     max_prefix_expansions: usize,
     config: Config,
 ) -> Option<Evaluated<'index>> {
-    let tok = child
-        .token_mut()
-        .expect("a tag wildcard child must carry a token");
-    let tok_ref = tok.as_ref();
+    let QueryNode::WildcardQuery { tok: tok_ref } = child.as_enum() else {
+        unreachable!("wildcard evaluation requires a wildcard query node")
+    };
     let pattern = tok_ref
         .as_bytes()
         .expect("a tag wildcard token must carry a string");

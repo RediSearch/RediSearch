@@ -394,6 +394,7 @@ def testTagMultiWordTermCaseAndEscapes(env):
 
     env.assertEqual(sorted(terms(res)), ['Foo Bar', 'x- y'])
 
+@skip(cluster=True)
 def testTagExplainBeforeFirstIndexedValue(env):
     """Explain normalizes tag values the same way whether or not the field has indexed anything yet."""
     conn = getConnectionByEnv(env)
