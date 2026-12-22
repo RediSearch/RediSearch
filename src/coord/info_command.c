@@ -76,6 +76,8 @@ static InfoFieldSpec docTableSpecs[] = {
     {.name = "memtable_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
     {.name = "deleted_ids_count", .type = InfoField_WholeSum},
+    {.name = "resident_metadata_bytes", .type = InfoField_WholeSum},
+    {.name = "resident_documents", .type = InfoField_WholeSum},
 };
 
 static InfoFieldSpec textResourceSpecs[] = {
