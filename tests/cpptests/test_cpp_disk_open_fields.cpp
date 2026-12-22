@@ -1383,6 +1383,17 @@ TEST_F(DiskTagPersistenceTest, SstTagIndexWithoutDictionariesFailsTheSpecLoad) {
   expectLoadError(INDEX_SST_TAG_VALUES_VERSION - 1, "SST RDB is missing the TAG dictionary");
 }
 
+TEST_F(DiskTagPersistenceTest, PrePlacementSstKeepsDiskWithSlimSupport) {
+  Restore support{api.docTable.supportedModes};
+  api.docTable.supportedModes = Index_DiskDocTableRamSlim;
+  ASSERT_NE(saveSource(), nullptr);
+  discardSource();
+  load(INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION - 1);
+  ASSERT_NE(loaded, nullptr);
+  EXPECT_FALSE(loaded->flags & Index_DiskDocTableRamSlim);
+  EXPECT_TRUE(IndexSpec_SSTRdbOpenAndApply(RSDummyContext, loaded));
+}
+
 TEST_F(DiskTagPersistenceTest, LegacySstWithoutTagFieldsCanLoad) {
   QueryError err = QueryError_Default();
   IndexSpec *sp = create("legacy_sst_without_tag", {"number", "NUMERIC"}, &err);

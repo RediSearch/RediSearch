@@ -2,7 +2,12 @@
 
 ### Requirement: Per-index doc-table layout
 
-New Flex indexes SHALL default to `RAM_SLIM` on a compatible backend and `DISK` otherwise. A caller MAY select either layout explicitly. Restore SHALL preserve the saved layout, including `DISK` for encodings that predate placement flags.
+New Flex indexes SHALL default to `RAM_SLIM` on a compatible backend and `DISK` otherwise. A caller MAY select either layout explicitly. Restore SHALL preserve an explicit layout, including `DISK`.
+
+#### Scenario: Definition predates placement flags
+
+- **WHEN** Search restores a definition that could not record the placement
+- **THEN** attaching its SSTs preserves `DISK` and rebuilding from the keyspace uses the compatible creation default
 
 #### Scenario: Compatible Flex backend
 
