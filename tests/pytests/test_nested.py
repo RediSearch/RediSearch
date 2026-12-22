@@ -702,7 +702,11 @@ def testInvalidGroupsAreRejected(env):
         ('@items:( @color:[0 1] )', 'Expected a NUMERIC field'),
         ('@items:( @color:hello )', 'not supported on a sub-field of a NESTED group'),
         ('@items:( hello )', 'not supported on a sub-field of a NESTED group'),
-        ('@items:( @color:{*ed} )', 'supported inside a NESTED group'),
+        # Only values and prefixes: a suffix, an infix or a wildcard pattern is refused by the
+        # parser, as any other clause a group does not answer.
+        ('@items:( @color:{*ed} )', 'not supported on a sub-field of a NESTED group'),
+        ('@items:( @color:{*e*} )', 'not supported on a sub-field of a NESTED group'),
+        ("@items:( @color:{w'r?d'} )", 'not supported on a sub-field of a NESTED group'),
         ('@items:( -@color:{re*} )', 'prefix cannot be negated'),
         ('@items:( @items:( @color:{red} ) )', 'cannot be nested'),
         # Five ORs of two: 32 alternatives.
@@ -711,6 +715,9 @@ def testInvalidGroupsAreRejected(env):
     ]
     for query, error in cases:
         env.expect('FT.SEARCH', 'idx', query, 'DIALECT', 2).error().contains(error)
+    # FT.EXPLAIN refuses what FT.SEARCH refuses, rather than printing a plan for it.
+    env.expect('FT.EXPLAIN', 'idx', '@items:( @color:{*ed} )', 'DIALECT', 2).error() \
+        .contains('not supported on a sub-field of a NESTED group')
     # A NESTED field outside a group keeps the type error of any non-TAG field.
     env.expect('FT.SEARCH', 'idx', '@items:{red}', 'DIALECT', 2).error() \
         .contains('Expected a TAG field')
