@@ -855,7 +855,7 @@ void RPQueryIterator_EnableResidentCount(ResultProcessor *rp) {
   RS_ASSERT(rp->type == RP_INDEX);
   RPQueryIterator *self = (RPQueryIterator *)rp;
   const IndexSpec *spec = self->sctx->spec;
-  self->residentCount = spec->diskSpec && (spec->flags & Index_DiskDocTableRamSlim);
+  self->residentCount = spec->diskSpec && (spec->flags & INDEX_RESIDENT_DOC_TABLE);
 }
 
 void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp) {
@@ -863,8 +863,8 @@ void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp) {
   RPQueryIterator *self = (RPQueryIterator *)rp;
   RS_ASSERT(!self->async.asyncPool);
   RedisSearchCtx *sctx = self->sctx;
-  if (!sctx->spec->diskSpec || !SearchDisk_IsAsyncIOSupported() ||
-      !SearchDisk_GetAsyncIOEnabled()) {
+  if (!sctx->spec->diskSpec || (sctx->spec->flags & Index_DiskDocTableRamFull) ||
+      !SearchDisk_IsAsyncIOSupported() || !SearchDisk_GetAsyncIOEnabled()) {
     return;
   }
 
@@ -1097,7 +1097,7 @@ static bool requiresDocumentKey(const ResultProcessor *rp) {
 void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearchCtx *sctx,
                                            bool needsKeyAtOutput, bool countOnly, bool allowDeferredKeys) {
   if (!qctx->rootProc || qctx->rootProc->type != RP_INDEX ||
-      !sctx->spec || !sctx->spec->diskSpec || !(sctx->spec->flags & Index_DiskDocTableRamSlim)) {
+      !sctx->spec || !sctx->spec->diskSpec || !(sctx->spec->flags & INDEX_RESIDENT_DOC_TABLE)) {
     return;
   }
   if (countOnly) {
@@ -1117,9 +1117,10 @@ void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearch
     return;
   }
 
-  // Inline execution and strict timeout drains must not run the deferred disk reader.
-  // Cursor pauses must not retain the key view.
-  if (!allowDeferredKeys || qctx->timeoutPolicy == TimeoutPolicy_ReturnStrict) {
+  // Full RAM joins at admission. Inline execution and strict timeout drains
+  // must not run the deferred disk reader. Cursors must not retain the key view.
+  if (!allowDeferredKeys || qctx->timeoutPolicy == TimeoutPolicy_ReturnStrict ||
+      (sctx->spec->flags & Index_DiskDocTableRamFull)) {
     return;
   }
 

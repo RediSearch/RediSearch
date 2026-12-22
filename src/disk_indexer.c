@@ -89,7 +89,7 @@ void DiskIndexer_StageDocument(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx) {
 
   // Resident allocation can fail before commit. The batch abort leaves the
   // previously published document intact.
-  if (docId == 0 && aCtx->disk.batch && (spec->flags & Index_DiskDocTableRamSlim)) {
+  if (docId == 0 && aCtx->disk.batch && (spec->flags & INDEX_RESIDENT_DOC_TABLE)) {
     QueryError_SetError(&aCtx->status, QUERY_ERROR_CODE_GENERIC,
                         "Could not stage document metadata");
     IndexError_AddQueryError(&spec->stats.indexError, &aCtx->status, aCtx->doc->docKey);

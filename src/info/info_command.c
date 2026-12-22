@@ -130,6 +130,9 @@ static void renderIndexDefinitions(RedisModule_Reply *reply, const IndexSpec *sp
 
   if (sp->diskSpec) {
     const char *mode = (sp->flags & Index_DiskDocTableRamSlim) ? "RAM_SLIM" : "DISK";
+    if (sp->flags & Index_DiskDocTableRamFull) {
+      mode = "RAM_FULL";
+    }
     REPLY_KVSTR("doc_table_storage", mode);
   }
   RedisModule_Reply_MapEnd(reply); // index_definition
@@ -362,7 +365,7 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     REPLY_KVINT("memtable_bytes", resources.doc_table.memtable_bytes);
     REPLY_KVINT("storage_bytes", resources.doc_table.storage_bytes);
     REPLY_KVINT("deleted_ids_count", resources.doc_table.deleted_ids_count);
-    if (sp->flags & Index_DiskDocTableRamSlim) {
+    if (sp->flags & INDEX_RESIDENT_DOC_TABLE) {
       REPLY_KVINT("resident_metadata_bytes", resources.doc_table.resident_metadata_bytes);
       REPLY_KVINT("resident_documents", resources.doc_table.resident_documents);
     }

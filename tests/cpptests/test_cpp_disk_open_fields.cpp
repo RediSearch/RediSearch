@@ -279,11 +279,11 @@ TEST_F(DiskSchemaOpenTest, OnlyCompatibleFlexDefaultsToRamSlim) {
 
 TEST_F(DiskSchemaOpenTest, ReplicationMakesOnlyImplicitRamSlimExplicit) {
   Restore support{api.docTable.supportedModes};
-  api.docTable.supportedModes = Index_DiskDocTableRamSlim;
+  api.docTable.supportedModes = INDEX_RESIDENT_DOC_TABLE;
   auto &commands = RMCK_GetPropagatedCommands(RSDummyContext);
   Restore restoreCommands{commands};
   commands.clear();
-  for (const auto *mode : {"", "DISK", "ram_slim"}) {
+  for (const auto *mode : {"", "DISK", "ram_slim", "ram_full"}) {
     SCOPED_TRACE(mode);
     const char *name = *mode ? mode : "implicit";
     std::vector<const char *> argv{"FT.CREATE", name, "SKIPINITIALSCAN"};
@@ -322,6 +322,34 @@ TEST_F(DiskSchemaOpenTest, ReplayUsesTheSameDefaultAndHonorsExplicitDisk) {
   RedisModule_GetClientId = [](RedisModuleCtx *) { return 1ULL; };
   ASSERT_NE(create("aof_client", {"title", "TEXT"}, &err), nullptr);
   EXPECT_TRUE(flagsAtOpen.back() & Index_DiskDocTableRamSlim);
+}
+
+TEST_F(DiskSchemaOpenTest, FullRamRequiresOnlyBackendSupport) {
+  Restore support{api.docTable.supportedModes};
+  Restore flags{RedisModule_GetContextFlags};
+  Restore clientId{RedisModule_GetClientId};
+  api.docTable.supportedModes = INDEX_RESIDENT_DOC_TABLE;
+  QueryError err = QueryError_Default();
+  auto createFull = [&](const char *name) {
+    return create(name, {"title", "TEXT"}, &err, {"DOCTABLE-MODE", "ram_full"});
+  };
+  ASSERT_NE(createFull("full"), nullptr);
+  EXPECT_EQ(flagsAtOpen.back() & INDEX_RESIDENT_DOC_TABLE, Index_DiskDocTableRamFull);
+  ASSERT_NE(create("still_slim", {"title", "TEXT"}, &err), nullptr);
+  EXPECT_EQ(flagsAtOpen.back() & INDEX_RESIDENT_DOC_TABLE, Index_DiskDocTableRamSlim);
+
+  RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
+  ASSERT_NE(createFull("replicated_full"), nullptr);
+  EXPECT_EQ(flagsAtOpen.back() & INDEX_RESIDENT_DOC_TABLE, Index_DiskDocTableRamFull);
+  RedisModule_GetContextFlags = [](RedisModuleCtx *) { return 0; };
+  RedisModule_GetClientId = [](RedisModuleCtx *) -> unsigned long long { return UINT64_MAX; };
+  ASSERT_NE(createFull("aof_full"), nullptr);
+  EXPECT_EQ(flagsAtOpen.back() & INDEX_RESIDENT_DOC_TABLE, Index_DiskDocTableRamFull);
+  api.docTable.supportedModes = Index_DiskDocTableRamSlim;
+  ASSERT_EQ(createFull("aof_incompatible"), nullptr);
+  ASSERT_TRUE(QueryError_HasError(&err));
+  EXPECT_NE(strstr(QueryError_GetUserError(&err), "compatible Flex backend"), nullptr);
+  QueryError_ClearError(&err);
 }
 
 // `SCORE_SKIPPING YES` sets the index's score-skipping flag; `NO` or omitting it leaves it off.
@@ -535,9 +563,8 @@ class DiskSchemaOpenLoadTest : public DiskSchemaOpenTest {
   RedisModuleIO *io = nullptr;
   IndexSpec *loaded = nullptr;
 
-  // Saves a disk index created from `schema` and loads it back without opening its disk index.
-  void saveAndLoad(const char *name, std::vector<const char *> schema,
-                   std::vector<const char *> options = {}, int version = INDEX_CURRENT_VERSION) {
+  void saveAndDrop(const char *name, const std::vector<const char *> &schema,
+                   const std::vector<const char *> &options) {
     QueryError err = QueryError_Default();
     IndexSpec *sp = create(name, schema, &err, options);
     ASSERT_NE(sp, nullptr) << QueryError_GetUserError(&err);
@@ -547,7 +574,11 @@ class DiskSchemaOpenLoadTest : public DiskSchemaOpenTest {
     Indexes_RemoveSpecFromGlobals(created.back(), false);
     created.pop_back();
     io->read_pos = 0;
+  }
 
+  // Load the saved spec without opening its disk index.
+  void load(int version = INDEX_CURRENT_VERSION) {
+    QueryError err = QueryError_Default();
     loaded = IndexSpec_RdbLoad(io, version, false, &err);
     ASSERT_NE(loaded, nullptr) << QueryError_GetUserError(&err);
     events.clear();
@@ -555,6 +586,12 @@ class DiskSchemaOpenLoadTest : public DiskSchemaOpenTest {
     flagsAtOpen.clear();
     specIdsAtOpen.clear();
     closeOnMainThreadCalls = closeIndexSpecCalls = 0;
+  }
+
+  void saveAndLoad(const char *name, std::vector<const char *> schema,
+                   std::vector<const char *> options = {}, int version = INDEX_CURRENT_VERSION) {
+    ASSERT_NO_FATAL_FAILURE(saveAndDrop(name, schema, options));
+    load(version);
   }
 
   void TearDown() override {
@@ -616,6 +653,13 @@ TEST_F(DiskSchemaOpenLoadTest, RdbLoadFailsWhenOpeningFieldsFails) {
 
   EXPECT_EQ(openCalls.size(), 1u);
   EXPECT_EQ(closeOnMainThreadCalls, 0);
+}
+
+TEST_F(DiskSchemaOpenLoadTest, SavedFullRamModeOverridesNewDefault) {
+  Restore support{api.docTable.supportedModes};
+  api.docTable.supportedModes = INDEX_RESIDENT_DOC_TABLE;
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad("full_mode", {"title", "TEXT"}, {"DOCTABLE-MODE", "RAM_FULL"}));
+  EXPECT_EQ(loaded->flags & INDEX_RESIDENT_DOC_TABLE, Index_DiskDocTableRamFull);
 }
 
 TEST_F(DiskSchemaOpenLoadTest, SavedDiskModeOverridesNewDefault) {
