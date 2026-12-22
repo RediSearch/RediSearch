@@ -462,34 +462,40 @@ bool hasQuerySortby(const AGGPlan *pln) {
   return arng && array_len(arng->sortKeys);
 }
 
-// A LOAD/RETURN alias of a field the query computes (a score, a vector distance, an APPLY
-// result) takes that field's value: there is no document field of that name to load.
+// A LOAD/RETURN alias of a field the query computes takes that field's value: there is no
+// document field of that name to load.
 typedef struct {
   arrayof(const RLookupKey *) src;
   arrayof(const RLookupKey *) dst;
 } ComputedFieldAliases;
 
-static bool openComputedFieldAlias(RLookup *lookup, const char *path, const char *name,
-                                   size_t nameLen, uint32_t flags, ComputedFieldAliases *aliases) {
+// Returns false, leaving `name` to the regular load, unless `path` is one of the first
+// `numComputedKeys` keys of `lookup` and `name` is not in it yet: an existing key keeps its
+// value, as it does for a repeated LOAD.
+static bool openComputedFieldAlias(RLookup *lookup, size_t numComputedKeys, const char *path,
+                                   const char *name, size_t nameLen, uint32_t flags,
+                                   ComputedFieldAliases *aliases) {
   if (!strcmp(path, name)) {
     return false;
   }
   const RLookupKey *src = NULL;
+  size_t slot = 0;
   RLOOKUP_FOREACH(kk, lookup, {
-    if ((RLookupKey_GetFlags(kk) & RLOOKUP_F_QUERYSRC) && !strcmp(RLookupKey_GetName(kk), path)) {
+    if (!strcmp(RLookupKey_GetName(kk), name)) {
+      return false;
+    }
+    if (slot++ < numComputedKeys && (RLookupKey_GetFlags(kk) & RLOOKUP_F_QUERYSRC) &&
+        !strcmp(RLookupKey_GetName(kk), path)) {
       src = kk;
-      break;
     }
   });
   if (!src) {
     return false;
   }
-  // NULL when `name` is already in the lookup: like a repeated LOAD, the earlier key wins.
   const RLookupKey *dst = RLookup_GetKey_WriteEx(lookup, name, nameLen, flags);
-  if (dst) {
-    array_ensure_append_1(aliases->src, src);
-    array_ensure_append_1(aliases->dst, dst);
-  }
+  RS_ASSERT(dst);
+  array_ensure_append_1(aliases->src, src);
+  array_ensure_append_1(aliases->dst, dst);
   return true;
 }
 
@@ -500,8 +506,9 @@ static ResultProcessor *computedFieldAliasesRP(ComputedFieldAliases *aliases) {
   return RPKeyCopier_New(aliases->src, aliases->dst);
 }
 
-static int processLoadStepArgs(PLN_LoadStep *loadStep, RLookup *lookup, uint32_t loadFlags,
-                               ComputedFieldAliases *aliases, QueryError *status) {
+static int processLoadStepArgs(PLN_LoadStep *loadStep, RLookup *lookup, size_t numComputedKeys,
+                               uint32_t loadFlags, ComputedFieldAliases *aliases,
+                               QueryError *status) {
   if (!loadStep || !lookup) {
     return REDISMODULE_ERR;
   }
@@ -514,7 +521,7 @@ static int processLoadStepArgs(PLN_LoadStep *loadStep, RLookup *lookup, uint32_t
         REDISMODULE_OK) {
       return REDISMODULE_ERR;
     }
-    if (openComputedFieldAlias(lookup, path, name, name_len, loadFlags, aliases)) {
+    if (openComputedFieldAlias(lookup, numComputedKeys, path, name, name_len, loadFlags, aliases)) {
       continue;
     }
 
@@ -532,16 +539,18 @@ static int processLoadStepArgs(PLN_LoadStep *loadStep, RLookup *lookup, uint32_t
 // Returns the loader RP, or NULL when there is nothing to load. `*copier` receives the RP that
 // fills aliases of computed fields, or NULL; the caller pushes it after the loader.
 static ResultProcessor *processLoadStep(PLN_LoadStep *loadStep, RLookup *lookup,
-                                        RedisSearchCtx *sctx, uint32_t reqflags, uint32_t loadFlags,
-                                        bool forceLoad, uint32_t *outStateFlags,
-                                        ResultProcessor **copier, QueryError *status) {
+                                        size_t numComputedKeys, RedisSearchCtx *sctx,
+                                        uint32_t reqflags, uint32_t loadFlags, bool forceLoad,
+                                        uint32_t *outStateFlags, ResultProcessor **copier,
+                                        QueryError *status) {
   *copier = NULL;
   if (!loadStep || !lookup || !sctx) {
     return NULL;
   }
 
   ComputedFieldAliases aliases = {0};
-  if (processLoadStepArgs(loadStep, lookup, loadFlags, &aliases, status) != REDISMODULE_OK) {
+  if (processLoadStepArgs(loadStep, lookup, numComputedKeys, loadFlags, &aliases, status) !=
+      REDISMODULE_OK) {
     array_free(aliases.src);
     array_free(aliases.dst);
     return NULL;
@@ -660,6 +669,7 @@ void Pipeline_BuildQueryPart(Pipeline *pipeline, QueryPipelineParams *params, Qu
       PUSH_RP();
     }
   }
+  pipeline->numComputedKeys = RLookup_Iter(first).remaining;
 }
 
 /**
@@ -679,8 +689,8 @@ int buildOutputPipeline(Pipeline *pipeline, const AggregationPipelineParams* par
     loadFlags |= RLOOKUP_F_EXPLICITRETURN;
     for (size_t ii = 0; ii < params->outFields->numFields; ++ii) {
       const ReturnedField *rf = params->outFields->fields + ii;
-      if (openComputedFieldAlias(lookup, rf->path, rf->name, strlen(rf->name), loadFlags,
-                                 &aliases)) {
+      if (openComputedFieldAlias(lookup, pipeline->numComputedKeys, rf->path, rf->name,
+                                 strlen(rf->name), loadFlags, &aliases)) {
         continue;
       }
       RLookupKey *lk = RLookup_GetKey_Load(lookup, rf->name, rf->path, loadFlags);
@@ -855,8 +865,9 @@ int Pipeline_BuildAggregationPart(Pipeline *pipeline, const AggregationPipelineP
 
         // Process the complete LOAD step
         ResultProcessor *copier;
-        rp = processLoadStep(lstp, curLookup, params->common.sctx, params->common.reqflags,
-                             loadFlags, forceLoad, outStateFlags, &copier, status);
+        rp = processLoadStep(lstp, curLookup, pipeline->numComputedKeys, params->common.sctx,
+                             params->common.reqflags, loadFlags, forceLoad, outStateFlags, &copier,
+                             status);
         if (QueryError_HasError(status)) {
           return REDISMODULE_ERR;
         }

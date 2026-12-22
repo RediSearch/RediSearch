@@ -308,6 +308,24 @@ class testHybridSearch:
                                     {'my_score': '0.2', 'yielded': '0.2'}], message=res)
 
 
+    def test_knn_load_score_alias_keeps_taken_names(self):
+        """An `@__score` alias whose name is already taken keeps that field's value, as a
+        repeated LOAD does, rather than taking the merged score."""
+        def results(*args):
+            res = self.env.cmd('FT.HYBRID', self.index_name, *args,
+                               'PARAMS', 2, 'BLOB', self.vector_blob)
+            return res[res.index('results') + 1]
+
+        vsim = ['VSIM', '@vector', '$BLOB']
+        # A name the search subquery yields.
+        self.env.assertEqual(
+            results('SEARCH', 'text', 'YIELD_SCORE_AS', 's', *vsim, 'LOAD', 3, '@__score', 'AS', 's'),
+            results('SEARCH', 'text', 'YIELD_SCORE_AS', 's', *vsim, 'LOAD', 1, '@s'))
+        # A name an earlier LOAD entry takes.
+        self.env.assertEqual(
+            results('SEARCH', 'text', *vsim, 'LOAD', 4, '@text', '@__score', 'AS', 'text'),
+            results('SEARCH', 'text', *vsim, 'LOAD', 1, '@text'))
+
     def test_knn_load_fields(self):
         """Test hybrid search using LOAD to load fields"""
         hybrid_query = (

@@ -208,6 +208,9 @@ typedef struct Pipeline {
    *  with data flowing through the processor chain defined by the aggregation plan. */
   QueryProcessingCtx qctx;
 
+  /** How many keys the query part put in the first lookup: the fields the query computes (the
+   *  score, the yielded vector distances) rather than loads from the document. */
+  size_t numComputedKeys;
 } Pipeline;
 
 /**

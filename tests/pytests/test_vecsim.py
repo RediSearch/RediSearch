@@ -3200,14 +3200,17 @@ def test_return_and_load_alias_of_distance_field(env):
     """An alias of the KNN distance field in RETURN or LOAD carries the distance: the field is
     computed by the query, so there is no document field to load under that name."""
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'FLAT', '6', 'TYPE', 'FLOAT32',
-               'DIM', '2', 'DISTANCE_METRIC', 'L2').ok()
+               'DIM', '2', 'DISTANCE_METRIC', 'L2', 'n', 'NUMERIC', 'SORTABLE').ok()
     conn = getConnectionByEnv(env)
-    conn.execute_command('HSET', '{doc}:1', 'v', create_np_array_typed([1, 1]).tobytes())
-    conn.execute_command('HSET', '{doc}:2', 'v', create_np_array_typed([2, 2]).tobytes())
+    conn.execute_command('HSET', '{doc}:1', 'v', create_np_array_typed([1, 1]).tobytes(), 'n', 10)
+    conn.execute_command('HSET', '{doc}:2', 'v', create_np_array_typed([2, 2]).tobytes(), 'n', 20)
     query = ['*=>[KNN 2 @v $b]', 'PARAMS', 2, 'b', create_np_array_typed([1, 1]).tobytes()]
 
     env.expect('FT.SEARCH', 'idx', *query[:1], 'RETURN', 3, '__v_score', 'AS', 'd', *query[1:]).equal(
         [2, '{doc}:1', ['d', '0'], '{doc}:2', ['d', '2']])
+    # A name already in the reply keeps its document value.
+    env.expect('FT.SEARCH', 'idx', *query[:1], 'SORTBY', 'n', 'RETURN', 3, '__v_score', 'AS', 'n',
+               *query[1:]).equal([2, '{doc}:1', ['n', '10'], '{doc}:2', ['n', '20']])
     res = env.cmd('FT.AGGREGATE', 'idx', *query[:1], 'LOAD', 3, '@__v_score', 'AS', 'd',
                   'SORTBY', 2, '@d', 'ASC', *query[1:])
     rows = [dict(zip(row[::2], row[1::2])) for row in res[1:]]

@@ -871,6 +871,24 @@ def testLoadAliasOfScoreCopiesTheScore(env):
     # Without ADDSCORES there is no computed score, so the alias is as empty as `LOAD @__score`.
     env.expect('FT.AGGREGATE', 'idx', 'hello', 'LOAD', 3, '@__score', 'AS', 's').equal([ANY, [], []])
 
+    res = env.cmd('FT.PROFILE', 'idx', 'AGGREGATE', 'QUERY', 'hello', 'ADDSCORES',
+                  'LOAD', 3, '@__score', 'AS', 's')
+    env.assertContains('Key Copier', str(res))
+
+def testLoadAliasOfTakenNameOrDocumentFieldLoadsAsBefore(env):
+    """An alias keeps loading the document field when its name is already taken, or when its
+    source is a document field that an APPLY result shadows: only the score and the yielded
+    values count as computed fields."""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+    conn = env.getClusterConnectionIfNeeded()
+    conn.execute_command('HSET', '{doc}:1', 't', 'hello', 'x', 'stored')
+
+    env.expect('FT.AGGREGATE', 'idx', 'hello', 'ADDSCORES', 'LOAD', 4, '@t', '@__score', 'AS', 't').apply(
+        lambda res: [dict(zip(row[::2], row[1::2]))['t'] for row in res[1:]]).equal(['hello'])
+    env.expect('FT.AGGREGATE', 'idx', 'hello', 'LOAD', 1, '@t', 'APPLY', 'upper(@t)', 'AS', 'x',
+               'LOAD', 3, '@x', 'AS', 'orig').apply(
+        lambda res: [dict(zip(row[::2], row[1::2])).get('orig') for row in res[1:]]).equal(['stored'])
+
 def test_groupby_array(env: Env):
   env.expect('FT.CREATE', 'idx', 'SCHEMA', 't1', 'TEXT', 'SORTABLE', 't2', 'TEXT', 'SORTABLE').ok()
   with env.getClusterConnectionIfNeeded() as con:
