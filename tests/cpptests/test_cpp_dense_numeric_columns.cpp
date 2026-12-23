@@ -12,6 +12,7 @@
 #include "index_utils.h"
 #include "notifications.h"
 #include "redismock/redismock.h"
+#include "triemap_ffi.h"
 #include "gc/gc.h"
 #include "gc/index_gc.h"
 #include <gtest/gtest.h>
@@ -349,7 +350,8 @@ TEST(DenseIndexingTest, RebuildValuesAndMissingCellsAfterRdbLoad) {
   auto *io = RMCK_CreateRdbIO();
   IndexSpec_RdbSave(io, spec, 0);
   EXPECT_FALSE(RMCK_IsIOError(io));
-  StrongRef_Release(spec->own_ref);
+  IndexSpec_Unlink(owner, false);
+  EXPECT_EQ(TrieMap_Find(SchemaPrefixes_g, "reload:", 7), TRIEMAP_NOTFOUND);
   io->read_pos = 0;
   auto discard = [](IndexSpec *sp) { IndexSpec_RdbLoadDiscard(sp->own_ref); };
   std::unique_ptr<IndexSpec, decltype(discard)> loaded(
