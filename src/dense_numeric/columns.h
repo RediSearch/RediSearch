@@ -24,31 +24,23 @@ extern "C" {
 typedef struct DenseNumericColumns DenseNumericColumns;
 typedef struct DenseNumericColumn DenseNumericColumn;
 
-typedef struct {
-  void *ctx;
-  void *(*allocate)(void *ctx, size_t bytes);
-  void (*deallocate)(void *ctx, void *ptr);
-} DenseNumericAllocator;
-
-// Field IDs are schema ordinals in [0, fieldCount). Register all participating
-// fields before appending the first row.
-DenseNumericColumns *DenseNumericColumns_New(DenseNumericAllocator allocator, size_t fieldCount);
+// Field IDs are schema ordinals in [0, fieldCount). Register each participating
+// field once before the first append. At least one column is required to append.
+DenseNumericColumns *DenseNumericColumns_New(size_t fieldCount);
 void DenseNumericColumns_Free(DenseNumericColumns *columns);
-bool DenseNumericColumns_Register(DenseNumericColumns *columns, size_t field);
-// Extend an empty table after ALTER. Return true if new fields can be registered.
-// Existing columns keep their blocks until trim, regardless of the new schema size.
-bool DenseNumericColumns_ExtendSchema(DenseNumericColumns **columns, size_t fieldCount);
+void DenseNumericColumns_Register(DenseNumericColumns *columns, size_t field);
+size_t DenseNumericColumns_FieldCount(const DenseNumericColumns *columns);
 size_t DenseNumericColumns_Size(const DenseNumericColumns *columns);
 size_t DenseNumericColumns_MemoryUsage(const DenseNumericColumns *columns);
 
-// Grow on block boundaries. A failed append leaves all existing rows intact.
-bool DenseNumericColumns_AppendMissing(DenseNumericColumns *columns);
+// Append a missing value to each registered column, growing on block boundaries.
+void DenseNumericColumns_AppendMissing(DenseNumericColumns *columns);
 bool DenseNumericColumns_Write(DenseNumericColumns *columns, size_t field, size_t row,
                                double value);
 
-// Erase fills the hole from the last row. The owner updates the moved row's ID.
+// Erase a live row, filling the hole from the last row. The owner updates the moved row's ID.
 // Trim releases only whole unused blocks and returns the number of bytes freed.
-bool DenseNumericColumns_Erase(DenseNumericColumns *columns, size_t row);
+void DenseNumericColumns_Erase(DenseNumericColumns *columns, size_t row);
 bool DenseNumericColumns_HasEmptyBlocks(const DenseNumericColumns *columns);
 size_t DenseNumericColumns_Trim(DenseNumericColumns *columns);
 

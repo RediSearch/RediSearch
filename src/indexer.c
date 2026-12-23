@@ -14,7 +14,6 @@
 #include "forward_index.h"
 #include "inverted_index.h"
 #include "inverted_index_ffi.h"
-#include "numeric_range_tree_ffi.h"
 #include "sorting_vector_ffi.h"
 #include "vector_index.h"
 #include "vector_compare/vector_compare.h"
@@ -453,15 +452,15 @@ static void bulkIndexFields(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
   }
 
   const Document *doc = aCtx->doc;
-  DocTable *docs = &sctx->spec->docs;
-  const size_t row = docs->dense ? DocTable_DenseRow(docs, doc->docId) : SIZE_MAX;
+  const DocTable *docs = &sctx->spec->docs;
+  const size_t denseRow = docs->dense ? DocTable_DenseRow(docs, doc->docId) : SIZE_MAX;
   for (size_t ii = 0; ii < doc->numFields; ++ii) {
     const FieldSpec *fs = &aCtx->spec->fields[doc->fields[ii].schemaIndex];
     FieldIndexerData *fdata = aCtx->fdatas + ii;
     if (fs->types == INDEXFLD_T_FULLTEXT || !FieldSpec_IsIndexable(fs) || fdata->isNull) {
       continue;
     }
-    if (IndexerBulkAdd(aCtx, sctx, doc->fields + ii, fs, fdata, &aCtx->status) != 0) {
+    if (IndexerBulkAdd(aCtx, sctx, doc->fields + ii, fs, fdata, denseRow, &aCtx->status) != 0) {
       IndexError_AddQueryError(&aCtx->spec->stats.indexError, &aCtx->status, doc->docKey);
       FieldSpec_AddQueryError(&aCtx->spec->fields[fs->index], &aCtx->status, doc->docKey);
       QueryError_ClearError(&aCtx->status);
@@ -470,11 +469,6 @@ static void bulkIndexFields(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
       return;
     }
     IndexerBulkApply(aCtx, doc->fields + ii, fs, fdata);
-    // Rows start missing. Publish only values that reached the numeric posting list.
-    if (row != SIZE_MAX && FieldSpec_IsDense(fs) && !fdata->isMulti && fs->tree) {
-      DocTable_SetDense(docs, row, fs->index,
-                        NumericRangeTree_DenseStoredValue(fs->tree, fdata->numeric));
-    }
   }
 }
 

@@ -67,18 +67,6 @@ void NumericRangeTree_DebugDumpTree(struct RedisModuleCtx *ctx, const struct Num
 void NumericRangeTree_DebugSummary(struct RedisModuleCtx *ctx, const struct NumericRangeTree *t);
 
 /**
- * Get the numeric value visible to the postings reader.
- *
- * # Safety
- *
- * 1. `tree` must be non-null, aligned and point to an initialized [`NumericRangeTree`]
- *    [valid](https://doc.rust-lang.org/std/ptr/index.html#safety) for reads throughout this call.
- * 2. Hold the index lock for the call and exclude mutation and conflicting mutable
- *    references to the tree until the function returns.
- */
-double NumericRangeTree_DenseStoredValue(const struct NumericRangeTree *tree, double value);
-
-/**
  * Free a [`NumericRangeTree`] and all its contents.
  *
  * # Safety

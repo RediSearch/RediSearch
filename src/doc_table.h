@@ -97,7 +97,7 @@ typedef struct {
 
 // Register schema ordinals on an empty table, before inserting the first document.
 // Changes to values and row positions require the spec write lock.
-// Returns true when the caller needs to register the current schema.
+// Rebuild on schema growth. A true result requires registering all DENSE fields.
 bool DocTable_EnableDense(DocTable *t, size_t fieldCount);
 void DocTable_RegisterDense(DocTable *t, size_t field);
 void DocTable_SetDense(DocTable *t, size_t row, size_t field, double value);

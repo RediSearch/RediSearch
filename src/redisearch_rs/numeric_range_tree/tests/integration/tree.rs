@@ -17,11 +17,24 @@ use rstest::rstest;
 use numeric_range_tree::test_utils::{SPLIT_TRIGGER, build_tree, gc_all_ranges, walk_with_depth};
 
 #[rstest]
-fn dense_values_match_decoded_postings(#[values(false, true)] compress_floats: bool) {
+fn inserted_values_match_decoded_postings(#[values(false, true)] compress_floats: bool) {
     let mut tree = NumericRangeTree::new(compress_floats);
-    let inputs = [1.234567890123, -0.0, 0.0, f64::INFINITY, f64::NEG_INFINITY];
+    let inputs = [
+        1.234567890123,
+        -0.0,
+        0.0,
+        0.1,
+        f64::from_bits(1),
+        f64::MIN,
+        f64::MAX,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let mut stored = Vec::new();
     for (idx, value) in inputs.into_iter().enumerate() {
-        tree.add(idx as u64 + 1, value, false, false, 0);
+        let result = tree.add(idx as u64 + 1, value, false, false, 0);
+        assert!(result.inserted);
+        stored.push(result.stored_value);
     }
 
     let mut reader = tree.root().range().unwrap().reader();
@@ -30,7 +43,7 @@ fn dense_values_match_decoded_postings(#[values(false, true)] compress_floats: b
         assert!(reader.next_record(&mut result).unwrap());
         assert_eq!(result.doc_id, idx as u64 + 1);
         let decoded = result.as_numeric().unwrap();
-        assert_eq!(tree.dense_stored_value(input).to_bits(), decoded.to_bits());
+        assert_eq!(stored[idx].to_bits(), decoded.to_bits());
         if idx == 0 {
             assert_eq!(decoded != input, compress_floats);
         }
@@ -88,11 +101,13 @@ fn test_duplicate_doc_id_rejected() {
 
     // Duplicate should be rejected
     let result = tree.add(5, 20.0, false, false, 0);
+    assert!(!result.inserted);
     assert_eq!(result.size_delta, 0);
     assert_eq!(tree.num_entries(), 1);
 
     // Lower doc_id should also be rejected
     let result = tree.add(3, 15.0, false, false, 0);
+    assert!(!result.inserted);
     assert_eq!(result.size_delta, 0);
     assert_eq!(tree.num_entries(), 1);
 }
@@ -106,6 +121,8 @@ fn test_duplicate_doc_id_allowed_with_multi() {
 
     // Duplicate allowed with is_multi=true
     let result = tree.add(5, 20.0, false, true, 0);
+    assert!(result.inserted);
+    assert_eq!(result.stored_value, 20.0);
     assert!(result.size_delta > 0);
     assert_eq!(tree.num_entries(), 2);
 }

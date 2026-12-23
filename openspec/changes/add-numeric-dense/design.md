@@ -30,11 +30,13 @@ first row. Each row number follows the full document metadata allocation
 so compaction never writes into metadata borrowed by a loader. The reverse
 directory lets a deletion move the last row into the hole and repair its
 owner immediately. Each column allocates blocks of 512 doubles. A missing
-field reads as NaN. Indexing copies the value visible to posting readers
-only after applying the field. A field added to a populated table has no
-complete column until a rebuild or until the table empties and registers
-the current schema on its next insertion. Extending the field directory
-retains existing blocks for reuse. New columns grow from zero.
+field reads as NaN. Numeric insertion returns the value visible to posting
+readers. Indexing copies it into the row only if the tree accepted the insert.
+
+A field added to a populated table has no complete column until a rebuild
+or until the table empties. When the schema width changes, the next insert
+into the empty table frees the old store and registers all current DENSE
+fields. An unchanged schema reuses the existing store.
 
 Live writes and background scans use the same append path. The owner
 directory doubles when full. At each 512-row boundary, each column reuses
@@ -46,5 +48,6 @@ the spec read lock. Periodic trims try both locks without waiting and retry
 on the next cycle if either is busy. Forced cycles wait for the locks.
 Under the spec write lock it frees only blocks beyond the current row
 count. Directory capacity is retained. With GC off, empty blocks remain
-available until reuse or index teardown. FT.INFO includes allocated DENSE
-storage in document table memory. This stage leaves query execution unchanged.
+available until reuse, a schema rebuild or index teardown. FT.INFO includes
+allocated DENSE storage in document table memory. This stage leaves query
+execution unchanged.

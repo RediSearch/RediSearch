@@ -40,7 +40,7 @@ use crate::unique_id::TreeUniqueId;
 /// including memory growth and structural changes. The delta fields use
 /// signed types to support both growth (positive) and shrinkage (negative)
 /// during operations like trimming empty leaves.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[repr(C)]
 pub struct AddResult {
     /// The change in the tree's inverted index memory usage, in bytes.
@@ -55,6 +55,8 @@ pub struct AddResult {
     /// When true, the tree's `revision_id` should be incremented to
     /// invalidate any concurrent iterators.
     pub changed: bool,
+    /// False if the tree skipped an out-of-order or duplicate document ID.
+    pub inserted: bool,
     /// The net change in the number of ranges (nodes with inverted indexes).
     /// Splitting a leaf adds one or two new ranges. Trimming removes ranges.
     pub num_ranges_delta: i32,
@@ -66,6 +68,8 @@ pub struct AddResult {
     /// split) contributes positively; range removals during rebalancing (`remove_range`,
     /// rotations dropping an internal node's retained range) contribute negatively.
     pub block_count_delta: i32,
+    /// The value a posting reader will decode. Valid only when `inserted` is true.
+    pub stored_value: f64,
 }
 
 /// Result of trimming empty leaves from the tree.
@@ -171,13 +175,6 @@ pub struct NumericRangeTree {
 }
 
 impl NumericRangeTree {
-    /// Reproduce the numeric posting's value, including this tree's compression mode.
-    pub fn dense_stored_value(&self, value: f64) -> f64 {
-        crate::NumericIndex::prepare_for(self.compress_floats, value)
-            .stored_value()
-            .get()
-    }
-
     /// Minimum cardinality before considering splitting (at depth 0).
     ///
     /// At depth 0, we require at least this many distinct values before splitting.
