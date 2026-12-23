@@ -669,7 +669,11 @@ void Pipeline_BuildQueryPart(Pipeline *pipeline, QueryPipelineParams *params, Qu
       PUSH_RP();
     }
   }
-  pipeline->numComputedKeys = RLookup_Iter(first).remaining;
+  // A subquery alias would fill only that subquery's rows and could overwrite a name the merge
+  // relies on, such as `__key`; the hybrid tail aliases the merged score instead.
+  const bool isHybridSubquery =
+      IsHybridSearchSubquery(&params->common) || IsHybridVectorSubquery(&params->common);
+  pipeline->numComputedKeys = isHybridSubquery ? 0 : RLookup_Iter(first).remaining;
 }
 
 /**
@@ -681,6 +685,8 @@ int buildOutputPipeline(Pipeline *pipeline, const AggregationPipelineParams* par
   ResultProcessor *rp = NULL, *rpUpstream = pipeline->qctx.endProc;
 
   RLookup *lookup = AGPLN_GetLookup(pln, NULL, AGPLN_GETLOOKUP_LAST);
+  // `numComputedKeys` counts keys of the first lookup.
+  RS_ASSERT(lookup == AGPLN_GetLookup(pln, NULL, AGPLN_GETLOOKUP_FIRST));
   // Add a LOAD step...
   const RLookupKey **loadkeys = NULL;
   ComputedFieldAliases aliases = {0};

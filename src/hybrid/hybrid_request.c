@@ -266,6 +266,7 @@ int HybridRequest_BuildMergePipeline(HybridRequest *req, const RLookupKey *score
     if (params->scoreAliases && !scoreKey) {
       scoreKey = RLookup_GetKey_Write(tailLookup, UNDERSCORE_SCORE, RLOOKUP_F_HIDDEN);
     }
+    RS_ASSERT(!params->scoreAliases || scoreKey);
     HybridExplainContext *explainCtx = params->explainCtx;
     params->explainCtx = NULL; // ownership transferred to merger (built in parseHybridCommand)
     ResultProcessor *merger = RPHybridMerger_New(params->aggregationParams.common.sctx,

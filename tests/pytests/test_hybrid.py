@@ -314,17 +314,52 @@ class testHybridSearch:
         def results(*args):
             res = self.env.cmd('FT.HYBRID', self.index_name, *args,
                                'PARAMS', 2, 'BLOB', self.vector_blob)
-            return res[res.index('results') + 1]
+            # Rows with equal scores come back in any order across shards.
+            return sorted((dict(zip(row[::2], row[1::2])) for row in res[res.index('results') + 1]),
+                          key=lambda row: row['__key'])
 
         vsim = ['VSIM', '@vector', '$BLOB']
         # A name the search subquery yields.
         self.env.assertEqual(
-            results('SEARCH', 'text', 'YIELD_SCORE_AS', 's', *vsim, 'LOAD', 3, '@__score', 'AS', 's'),
-            results('SEARCH', 'text', 'YIELD_SCORE_AS', 's', *vsim, 'LOAD', 1, '@s'))
+            results('SEARCH', 'text', 'YIELD_SCORE_AS', 's', *vsim,
+                    'LOAD', 4, '@__key', '@__score', 'AS', 's'),
+            results('SEARCH', 'text', 'YIELD_SCORE_AS', 's', *vsim, 'LOAD', 2, '@__key', '@s'))
         # A name an earlier LOAD entry takes.
-        self.env.assertEqual(
-            results('SEARCH', 'text', *vsim, 'LOAD', 4, '@text', '@__score', 'AS', 'text'),
-            results('SEARCH', 'text', *vsim, 'LOAD', 1, '@text'))
+        rows = results('SEARCH', 'text', *vsim, 'LOAD', 5, '@__key', '@text', '@__score', 'AS', 'text')
+        self.env.assertEqual(rows, results('SEARCH', 'text', *vsim, 'LOAD', 2, '@__key', '@text'))
+        conn = getConnectionByEnv(self.env)
+        for row in rows:
+            self.env.assertEqual(row.get('text'), conn.hget(row['__key'], 'text'), message=row)
+
+    def test_knn_load_alias_of_subquery_yield_is_not_filled(self):
+        """Only the tail fills `@__score` aliases. A subquery alias would fill only that
+        subquery's rows and could overwrite a name the merge relies on, such as `__key`."""
+        for alias in ('d', '__key'):
+            res = self.env.cmd('FT.HYBRID', self.index_name, 'SEARCH', 'text',
+                               'VSIM', '@vector', '$BLOB', 'LOAD', 3, '@__vector_score', 'AS', alias,
+                               'PARAMS', 2, 'BLOB', self.vector_blob)
+            rows = res[res.index('results') + 1]
+            self.env.assertTrue(all(alias not in row for row in rows), message=res)
+
+    def test_knn_load_score_alias_with_load_all(self):
+        conn = self.env.getConnection()
+
+        def scores(name, *load):
+            # LOAD * returns the binary vectors, so the reply cannot be decoded as a whole.
+            res = conn.execute_command('FT.HYBRID', self.index_name, 'SEARCH', 'text',
+                                       'VSIM', '@vector', '$BLOB', *load,
+                                       'PARAMS', 2, 'BLOB', self.vector_blob, NEVER_DECODE=True)
+            rows = [dict(zip(row[::2], row[1::2])) for row in res[res.index(b'results') + 1]]
+            return sorted(row.get(name, b'') for row in rows)
+
+        self.env.assertEqual(scores(b's', 'LOAD', '*', 'LOAD', 3, '@__score', 'AS', 's'),
+                             scores(b'__score', 'LOAD', 1, '@__score'))
+
+    def test_knn_load_score_alias_profile(self):
+        res = self.env.cmd('FT.PROFILE', self.index_name, 'HYBRID', 'QUERY', 'SEARCH', 'text',
+                           'VSIM', '@vector', '$BLOB', 'LOAD', 3, '@__score', 'AS', 's',
+                           'PARAMS', 2, 'BLOB', self.vector_blob)
+        self.env.assertContains('Key Copier', str(res))
 
     def test_knn_load_fields(self):
         """Test hybrid search using LOAD to load fields"""

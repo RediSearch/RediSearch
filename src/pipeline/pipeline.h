@@ -209,7 +209,8 @@ typedef struct Pipeline {
   QueryProcessingCtx qctx;
 
   /** How many keys the query part put in the first lookup: the fields the query computes (the
-   *  score, the yielded vector distances) rather than loads from the document. */
+   *  score, the yielded vector distances) rather than loads from the document. Zero in a hybrid
+   *  subquery, which never aliases them. */
   size_t numComputedKeys;
 } Pipeline;
 
