@@ -1335,6 +1335,40 @@ def testForcedGCReportsWhenItCannotFork():
                        message=f'expected an error, got {forced}')
 
 
+# Fork-only: the thread GC policy never takes the fork slot.
+@skip(cluster=True)
+def testForcedFailedForkKeepsTheRunIntervalTimer():
+    """A forced GC that cannot fork leaves the index on its run interval. Only a scheduled fork
+    that fails moves it to the retry interval; a forced run's failure is reported to its caller
+    instead. The forced run disarms the timer and its tail re-arms it, so GC_TIMER_INFO shows the
+    plan the failure left."""
+    env = gcPolicyEnv('FORK')
+    skipIfNoEnableAssert(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+    # Live keys keep the slowed bgsave below holding the fork slot.
+    for i in range(100):
+        env.expect('HSET', f'doc{i}', 't', 'hello').equal(1)
+    for i in range(50):
+        env.expect('DEL', f'doc{i}').equal(1)
+    waitForRdbSaveToFinish(env)
+    assertArmedWith(env, 'idx', 1000)
+    env.cmd(debug_cmd(), 'SYNC_POINT', 'CLEAR')
+    env.expect(debug_cmd(), 'SYNC_POINT', 'ARM', SYNC_POINT_GC_BEFORE_FORK, 10000).ok()
+
+    thread, forced = parkedForcedGC(env, timeout=2000)
+    try:
+        holdForkSlot(env, 40000)
+        env.cmd(debug_cmd(), 'SYNC_POINT', 'SIGNAL', SYNC_POINT_GC_BEFORE_FORK)
+    finally:
+        thread.join(timeout=60)
+        env.cmd('CONFIG', 'SET', 'rdb-key-save-delay', '0')
+        waitForRdbSaveToFinish(env)
+
+    env.assertContains('GC_NO_FORK', forced.get('error', ''),
+                       message=f'expected an error, got {forced}')
+    assertArmedWith(env, 'idx', 1000, message='the failed forced fork changed the schedule')
+
+
 @skip(cluster=True, redis_less_than='7.2')  # 7.2 added eventloop_cycles
 @env_spec(moduleArgs='GC_POLICY FORK FORK_GC_RUN_INTERVAL 2147484')  # the policy this interval sets
 def testLongGCIntervalKeepsTheEventLoopIdle(env):
