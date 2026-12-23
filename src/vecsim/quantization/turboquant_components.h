@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cassert>
+#include <concepts>
 #include <memory>
 #include <type_traits>
 
@@ -25,7 +26,10 @@ inline unsigned turboQuantBits(VecSimQuantType type) {
     return type == VecSimQuant_TQ2 ? 2 : 3;
 }
 
-// FP32 input only. The codec owns the stored-vector and prepared-query layouts.
+// The codec owns the stored-vector and prepared-query layouts. Stored vectors and prepared queries
+// share one layout whether the input is FP32 or FP64.
+template <typename DataType>
+    requires std::same_as<DataType, float> || std::same_as<DataType, double>
 class TurboQuantPreprocessor : public PreprocessorInterface {
     std::shared_ptr<TurboQuant> codec_;
 
@@ -45,50 +49,54 @@ public:
                               unsigned char alignment) const override {
         assert(!blob);
         blob = this->allocator->allocate_aligned(codec_->storageBytes(), alignment);
-        codec_->encode(original_blob, blob);
+        codec_->template encode<DataType>(original_blob, blob);
         input_blob_size = codec_->storageBytes();
     }
     void preprocessQuery(const void *original_blob, void *&blob, size_t &input_blob_size,
                          unsigned char alignment) const override {
         assert(!blob);
         blob = this->allocator->allocate_aligned(codec_->queryBytes(), alignment);
-        codec_->prepareQuery(original_blob, blob);
+        codec_->template prepareQuery<DataType>(original_blob, blob);
         input_blob_size = codec_->queryBytes();
     }
     void preprocessStorageInPlace(void *original_blob, size_t input_blob_size) const override {
         assert(input_blob_size >= codec_->storageBytes());
-        codec_->encode(original_blob, original_blob);
+        codec_->template encode<DataType>(original_blob, original_blob);
     }
 };
 
 // Shares the codec with the preprocessor. Dispatches capture the codec address, which stays
-// stable when the tiered index installs its fitted mean.
-class TurboQuantCalculator : public IndexCalculatorInterface<float> {
+// stable when the tiered index installs its fitted mean. The codec computes in FP32; the result is
+// widened for a double DistType.
+template <typename DistType>
+    requires std::same_as<DistType, float> || std::same_as<DistType, double>
+class TurboQuantCalculator : public IndexCalculatorInterface<DistType> {
     std::shared_ptr<TurboQuant> codec_;
 
-    static float stored(const void *codec, const void *a, const void *b, size_t) {
-        return static_cast<const TurboQuant *>(codec)->storedDistance(a, b);
+    static DistType stored(const void *codec, const void *a, const void *b, size_t) {
+        return static_cast<DistType>(static_cast<const TurboQuant *>(codec)->storedDistance(a, b));
     }
-    static float query(const void *codec, const void *stored, const void *query, size_t) {
-        return static_cast<const TurboQuant *>(codec)->queryDistance(stored, query);
+    static DistType query(const void *codec, const void *stored, const void *query, size_t) {
+        return static_cast<DistType>(
+            static_cast<const TurboQuant *>(codec)->queryDistance(stored, query));
     }
 
 public:
     TurboQuantCalculator(std::shared_ptr<VecSimAllocator> allocator,
                          std::shared_ptr<TurboQuant> codec)
-        : IndexCalculatorInterface<float>(allocator), codec_(std::move(codec)) {}
+        : IndexCalculatorInterface<DistType>(allocator), codec_(std::move(codec)) {}
 
     TurboQuant &codec() const { return *codec_; }
 
-    float calcDistance(const void *v1, const void *v2, size_t dim) const override {
+    DistType calcDistance(const void *v1, const void *v2, size_t dim) const override {
         return stored(codec_.get(), v1, v2, dim);
     }
-    float calcDistanceForQuery(const void *candidate, const void *query_blob,
-                               size_t dim) const override {
+    DistType calcDistanceForQuery(const void *candidate, const void *query_blob,
+                                  size_t dim) const override {
         return query(codec_.get(), candidate, query_blob, dim);
     }
-    DistanceDispatch<float> getDistanceDispatch(DistanceMode mode) const override {
-        return DistanceDispatch<float>::stateful(
+    DistanceDispatch<DistType> getDistanceDispatch(DistanceMode mode) const override {
+        return DistanceDispatch<DistType>::stateful(
             codec_.get(), mode == DistanceMode::StoredToStored ? stored : query);
     }
 };
@@ -96,8 +104,8 @@ public:
 // Returns the codec of a TQ2/TQ3 index, or nullptr for any other calculator.
 template <typename DistType>
 TurboQuant *GetTurboQuantCodec(const IndexCalculatorInterface<DistType> *calculator) {
-    if constexpr (std::is_same_v<DistType, float>) {
-        const auto *tq = dynamic_cast<const TurboQuantCalculator *>(calculator);
+    if constexpr (std::is_same_v<DistType, float> || std::is_same_v<DistType, double>) {
+        const auto *tq = dynamic_cast<const TurboQuantCalculator<DistType> *>(calculator);
         return tq ? &tq->codec() : nullptr;
     }
     return nullptr;
@@ -108,7 +116,10 @@ inline constexpr uint64_t kTurboQuantSeed = 42;
 
 // `mean` is optional float[dim], like SQ8's quantParams; NULL selects a zero mean. Throws on an
 // unsupported dim or a nonfinite mean; the index factory converts that into a NULL index.
-inline IndexComponents<float, float>
+template <typename DataType = float, typename DistType = float>
+    requires(std::same_as<DataType, float> && std::same_as<DistType, float>) ||
+            (std::same_as<DataType, double> && std::same_as<DistType, double>)
+IndexComponents<DataType, DistType>
 CreateTurboQuantIndexComponents(const std::shared_ptr<VecSimAllocator> &allocator, size_t dim,
                                 unsigned bits, const float *mean) {
     if (!TurboQuant::dimSupported(dim)) {
@@ -121,25 +132,30 @@ CreateTurboQuantIndexComponents(const std::shared_ptr<VecSimAllocator> &allocato
     auto codec = std::allocate_shared<TurboQuant>(
         VecsimSTLAllocator<TurboQuant>(allocator), allocator, dim, bits, kTurboQuantSeed,
         std::span<const float>(initial_mean.data(), initial_mean.size()));
-    auto *calculator = new (allocator) TurboQuantCalculator(allocator, codec);
-    // Natural allocation alignment suffices for float queries and preserves the header alignment.
+    auto *calculator = new (allocator) TurboQuantCalculator<DistType>(allocator, codec);
+    // Natural allocation alignment suffices for the prepared query and preserves the header
+    // alignment.
     auto *container =
-        new (allocator) MultiPreprocessorsContainer<float, 1>(allocator, /*alignment=*/0);
-    [[maybe_unused]] const int ret =
-        container->addPreprocessor(new (allocator) TurboQuantPreprocessor(allocator, codec));
+        new (allocator) MultiPreprocessorsContainer<DataType, 1>(allocator, /*alignment=*/0);
+    [[maybe_unused]] const int ret = container->addPreprocessor(
+        new (allocator) TurboQuantPreprocessor<DataType>(allocator, codec));
     assert(ret != -1 && "TurboQuant preprocessor was not added correctly");
     return {calculator, container};
 }
 
-inline size_t EstimateTurboQuantComponentsMemory(size_t dim, unsigned bits) {
+template <typename DataType = float, typename DistType = float>
+    requires(std::same_as<DataType, float> && std::same_as<DistType, float>) ||
+            (std::same_as<DataType, double> && std::same_as<DistType, double>)
+size_t EstimateTurboQuantComponentsMemory(size_t dim, unsigned bits) {
     if (!TurboQuant::dimSupported(dim)) {
         throw std::invalid_argument("Unsupported TurboQuant dimension");
     }
     const size_t overhead = VecSimAllocator::getAllocationOverheadSize();
     // Calculator, container and preprocessor objects; the shared codec block (object plus
     // control block); its two float buffers; and the rotation's two buffers.
-    return sizeof(TurboQuantCalculator) + sizeof(MultiPreprocessorsContainer<float, 1>) +
-           sizeof(TurboQuantPreprocessor) + sizeof(TurboQuant) +
+    return sizeof(TurboQuantCalculator<DistType>) +
+           sizeof(MultiPreprocessorsContainer<DataType, 1>) +
+           sizeof(TurboQuantPreprocessor<DataType>) + sizeof(TurboQuant) +
            sizeof(VecsimSTLAllocator<TurboQuant>) + 4 * sizeof(void *) + 8 * overhead +
            TurboQuant::sharedDataBytes(dim, bits);
 }

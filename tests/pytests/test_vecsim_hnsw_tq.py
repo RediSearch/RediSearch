@@ -48,9 +48,10 @@ def test_hnsw_tq_create_validation_and_info(env):
         env.assertEqual(vector_field_info(env, f'{compression}_no_training')['training_threshold'],
                         0)
 
-        for data_type in ('FLOAT16', 'FLOAT64'):
-            expect_create_error(env, data_type, tq_params(compression, data_type=data_type),
-                                'COMPRESSION TQ2 and TQ3 are only supported for FLOAT32 vectors')
+        create_hnsw(env, f'{compression}_fp64', tq_params(compression, data_type='FLOAT64'))
+        env.assertEqual(vector_field_info(env, f'{compression}_fp64')['compression'], compression)
+        expect_create_error(env, 'fp16', tq_params(compression, data_type='FLOAT16'),
+                            'COMPRESSION TQ2 and TQ3 are only supported for FLOAT32 and FLOAT64 vectors')
         expect_create_error(env, 'l2', tq_params(compression, metric='L2'),
                             'COMPRESSION TQ2 and TQ3 support only the IP and COSINE')
         for dim in (32, 96, 100):
@@ -101,48 +102,49 @@ def test_hnsw_tq_query_scores_across_training_and_reload():
     rng = np.random.default_rng(42)
     vectors = rng.standard_normal((count, dim)).astype(np.float32) + 0.5
     queries = rng.standard_normal((5, dim)).astype(np.float32) + 0.5
-    for compression in ('TQ2', 'TQ3'):
-        for metric in ('IP', 'COSINE'):
-            for threshold in (0, 100):
-                data = vectors.copy()
-                if metric == 'IP':
-                    # TQ estimates 1 - IP for unit vectors, as RediSearch's IP does.
-                    data /= np.linalg.norm(data, axis=1, keepdims=True)
-                params = tq_params(compression, 'TRAINING_THRESHOLD', threshold,
-                                   'EF_RUNTIME', count, dim=dim, metric=metric)
-                create_hnsw(env, 'idx', params)
-                for i, vector in enumerate(data):
-                    conn.execute_command('HSET', f'doc{i}', 'v', vector.tobytes())
-                unit = data / np.linalg.norm(data, axis=1, keepdims=True)
+    for data_type, dtype in (('FLOAT32', np.float32), ('FLOAT64', np.float64)):
+        for compression in ('TQ2', 'TQ3'):
+            for metric in ('IP', 'COSINE'):
+                for threshold in (0, 100):
+                    data = vectors.astype(dtype)
+                    if metric == 'IP':
+                        # TQ estimates 1 - IP for unit vectors, as RediSearch's IP does.
+                        data /= np.linalg.norm(data, axis=1, keepdims=True)
+                    params = tq_params(compression, 'TRAINING_THRESHOLD', threshold,
+                                       'EF_RUNTIME', count, data_type=data_type, dim=dim, metric=metric)
+                    create_hnsw(env, 'idx', params)
+                    for i, vector in enumerate(data):
+                        conn.execute_command('HSET', f'doc{i}', 'v', vector.tobytes())
+                    unit = data / np.linalg.norm(data, axis=1, keepdims=True)
 
-                def check_queries(stage):
-                    backend = to_dict(get_vecsim_debug_dict(env, 'idx', 'v')['BACKEND_INDEX'])
-                    env.assertEqual(backend['INDEX_SIZE'], count,
-                                    message=(compression, metric, threshold, stage, backend))
-                    for query in queries:
-                        q = query / np.linalg.norm(query) if metric == 'IP' else query
-                        exact = 1 - (unit @ (q / np.linalg.norm(q)) if metric == 'COSINE'
-                                     else data @ q)
-                        result = env.cmd('FT.SEARCH', 'idx', f'*=>[KNN {k} @v $q AS dist]',
-                                         'PARAMS', 2, 'q', q.astype(np.float32).tobytes(),
-                                         'SORTBY', 'dist', 'RETURN', 1, 'dist', 'TIMEOUT', 0, 'DIALECT', 2)
-                        context = (compression, metric, threshold, stage, result)
-                        env.assertEqual(result[0], k, message=context)
-                        ids = [int(key[3:]) for key in result[1::2]]
-                        env.assertEqual(len(set(ids)), k, message=context)
-                        env.assertTrue(all(0 <= doc < count for doc in ids), message=context)
-                        scores = [float(fields[1]) for fields in result[2::2]]
-                        env.assertEqual(scores, sorted(scores), message=context)
-                        # Loose bounds for 2/3-bit codes at dim 64; dim 768 errors are ~10x smaller.
-                        tolerance = 0.2 if compression == 'TQ2' else 0.12
-                        for doc, fields in zip(ids, result[2::2]):
-                            env.assertLess(abs(float(fields[1]) - exact[doc]), tolerance,
-                                           message=context)
+                    def check_queries(stage):
+                        backend = to_dict(get_vecsim_debug_dict(env, 'idx', 'v')['BACKEND_INDEX'])
+                        env.assertEqual(backend['INDEX_SIZE'], count,
+                                        message=(data_type, compression, metric, threshold, stage, backend))
+                        for query in queries:
+                            q = query / np.linalg.norm(query) if metric == 'IP' else query
+                            exact = 1 - (unit @ (q / np.linalg.norm(q)) if metric == 'COSINE'
+                                         else data @ q)
+                            result = env.cmd('FT.SEARCH', 'idx', f'*=>[KNN {k} @v $q AS dist]',
+                                             'PARAMS', 2, 'q', q.astype(dtype).tobytes(),
+                                             'SORTBY', 'dist', 'RETURN', 1, 'dist', 'TIMEOUT', 0, 'DIALECT', 2)
+                            context = (data_type, compression, metric, threshold, stage, result)
+                            env.assertEqual(result[0], k, message=context)
+                            ids = [int(key[3:]) for key in result[1::2]]
+                            env.assertEqual(len(set(ids)), k, message=context)
+                            env.assertTrue(all(0 <= doc < count for doc in ids), message=context)
+                            scores = [float(fields[1]) for fields in result[2::2]]
+                            env.assertEqual(scores, sorted(scores), message=context)
+                            # Loose bounds for 2/3-bit codes at dim 64; dim 768 errors are ~10x smaller.
+                            tolerance = 0.2 if compression == 'TQ2' else 0.12
+                            for doc, fields in zip(ids, result[2::2]):
+                                env.assertLess(abs(float(fields[1]) - exact[doc]), tolerance,
+                                               message=context)
 
-                env.expect(debug_cmd(), 'WORKERS', 'DRAIN').ok()
-                check_queries('live')
-                for _ in env.reloadingIterator():
-                    waitForIndex(env, 'idx')
                     env.expect(debug_cmd(), 'WORKERS', 'DRAIN').ok()
-                    check_queries('reload')
-                env.expect('FT.DROPINDEX', 'idx', 'DD').ok()
+                    check_queries('live')
+                    for _ in env.reloadingIterator():
+                        waitForIndex(env, 'idx')
+                        env.expect(debug_cmd(), 'WORKERS', 'DRAIN').ok()
+                        check_queries('reload')
+                    env.expect('FT.DROPINDEX', 'idx', 'DD').ok()

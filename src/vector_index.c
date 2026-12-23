@@ -534,7 +534,7 @@ static bool VecSimHnswQuantParams_AreValid(const HNSWParams *params, size_t trai
     return false;
   }
   if (VecSim_IsTurboQuant(params->quantType)) {
-    return params->type == VecSimType_FLOAT32 &&
+    return (params->type == VecSimType_FLOAT32 || params->type == VecSimType_FLOAT64) &&
            (params->metric == VecSimMetric_IP || params->metric == VecSimMetric_Cosine) &&
            params->dim % HNSW_TQ_DIM_MULTIPLE == 0;
   }

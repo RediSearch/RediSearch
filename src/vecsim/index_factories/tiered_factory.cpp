@@ -53,7 +53,9 @@ static inline bool IsQuantizationSupported(const TieredIndexParams *params) {
         return true;
     }
 
-    if constexpr (!QuantInput<DataType> || !std::is_same_v<DistType, float>) {
+    if constexpr (std::is_same_v<DataType, double> && std::is_same_v<DistType, double>) {
+        return isTurboQuant(hnsw_params.quantType);
+    } else if constexpr (!QuantInput<DataType> || !std::is_same_v<DistType, float>) {
         return false;
     } else if constexpr (std::is_same_v<DataType, float>) {
         return hnsw_params.quantType == VecSimQuant_SQ8 || isTurboQuant(hnsw_params.quantType);
