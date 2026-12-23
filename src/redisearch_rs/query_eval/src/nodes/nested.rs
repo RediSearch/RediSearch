@@ -12,7 +12,8 @@
 //! The group's inner expression is translated into a [`compound_field_index::query::Expr`], planned into
 //! branches, and each branch walks the field's routing levels. The conditions of every branch that
 //! reaches a terminal are gathered first, and the terminal is then opened once, over the union of
-//! those conditions. The group is the UNION of the iterators of all its terminals. A document matches when one of its elements matches the whole expression; see
+//! those conditions. The group is the UNION of the iterators of all its terminals. A document
+//! matches when one of its elements matches the whole expression; see
 //! `docs/design/compound-index.md`, §5.
 
 use std::collections::{HashMap, HashSet};
@@ -305,7 +306,7 @@ struct Pending<'a> {
     tags: Vec<(usize, &'a Constraint<'a>)>,
 }
 
-/// Whether a branch opened all its readers, or stopped for memory pressure.
+/// Whether a terminal opened all its readers, or stopped for memory pressure.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Opened {
     All,

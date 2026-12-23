@@ -543,6 +543,24 @@ fn ranges_leaving_a_value_out_stay_apart() {
 }
 
 #[test]
+fn a_negative_zero_bound_is_the_same_bound_as_zero() {
+    // Neither range holds 0, whichever zero spells the bound.
+    let apart = [(Unbounded, Excluded(0.0)), (Excluded(-0.0), Unbounded)];
+    assert_eq!(merged(&apart), apart);
+    let apart = [(Unbounded, Excluded(-0.0)), (Excluded(0.0), Unbounded)];
+    assert_eq!(merged(&apart), apart);
+    // `[.. -0]` holds 0, so `(0 ..` follows it without a gap.
+    assert_eq!(
+        merged(&[(Unbounded, Included(-0.0)), (Excluded(0.0), Unbounded)]),
+        [(Unbounded, Unbounded)]
+    );
+    assert_eq!(
+        merged(&[(Included(-0.0), Unbounded), (Unbounded, Excluded(0.0))]),
+        [(Unbounded, Unbounded)]
+    );
+}
+
+#[test]
 fn a_range_inside_another_is_absorbed_with_the_wider_end_kept() {
     assert_eq!(
         merged(&[

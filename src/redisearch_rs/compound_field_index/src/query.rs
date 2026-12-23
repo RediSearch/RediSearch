@@ -98,13 +98,25 @@ pub fn merge_ranges(ranges: &mut Vec<Range>) {
     *ranges = merged;
 }
 
+/// Maps `-0.0` to `0.0` and leaves every other value unchanged.
+///
+/// The numeric filters compare with IEEE semantics, where `-0` equals `0`, but
+/// [`f64::total_cmp`] orders `-0.0` first. The lexer accepts `-0`, so `(0` and `(-0` must compare
+/// as the same bound, or two ranges that both leave 0 out would be merged into one that holds it.
+/// A NaN bound cannot arrive here: the lexer has no NaN literal, and terminals reject NaN values.
+/// If one did, `total_cmp` still gives a total order, so sorting stays well defined.
+fn zero_sign_free(v: f64) -> f64 {
+    // Adding `+0.0` turns `-0.0` into `0.0` and changes nothing else.
+    v + 0.0
+}
+
 /// Orders lower ends by the first value they admit: unbounded, then by value with an included end
 /// before an excluded one.
 fn cmp_start(a: Bound<f64>, b: Bound<f64>) -> std::cmp::Ordering {
     let key = |bound: Bound<f64>| match bound {
         Bound::Unbounded => (f64::NEG_INFINITY, 0),
-        Bound::Included(v) => (v, 1),
-        Bound::Excluded(v) => (v, 2),
+        Bound::Included(v) => (zero_sign_free(v), 1),
+        Bound::Excluded(v) => (zero_sign_free(v), 2),
     };
     let ((va, ka), (vb, kb)) = (key(a), key(b));
     // An unbounded end sorts before even an included `-inf`.
@@ -120,8 +132,8 @@ fn cmp_start(a: Bound<f64>, b: Bound<f64>) -> std::cmp::Ordering {
 /// included one, then unbounded.
 fn cmp_end(a: Bound<f64>, b: Bound<f64>) -> std::cmp::Ordering {
     let key = |bound: Bound<f64>| match bound {
-        Bound::Excluded(v) => (v, 0),
-        Bound::Included(v) => (v, 1),
+        Bound::Excluded(v) => (zero_sign_free(v), 0),
+        Bound::Included(v) => (zero_sign_free(v), 1),
         Bound::Unbounded => (f64::INFINITY, 2),
     };
     let ((va, ka), (vb, kb)) = (key(a), key(b));
@@ -139,7 +151,7 @@ fn joins(end: Bound<f64>, start: Bound<f64>) -> bool {
     match (end, start) {
         (Bound::Unbounded, _) | (_, Bound::Unbounded) => true,
         (Bound::Included(e) | Bound::Excluded(e), Bound::Included(s) | Bound::Excluded(s)) => {
-            match s.total_cmp(&e) {
+            match zero_sign_free(s).total_cmp(&zero_sign_free(e)) {
                 std::cmp::Ordering::Less => true,
                 // At the same value, one of the two must hold it.
                 std::cmp::Ordering::Equal => {

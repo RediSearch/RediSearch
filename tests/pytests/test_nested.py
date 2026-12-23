@@ -783,6 +783,20 @@ def testBranchesThatRouteDifferentlyKeepTheirOwnRanges(env):
                     ['doc:1', 'doc:2', 'doc:5', 'doc:6'])
 
 
+@skip(no_json=True)
+def testNegativeZeroBoundIsTheSameBoundAsZero(env):
+    """Two branches that leave 0 out stay apart on a shared terminal, however each spells zero."""
+    conn = getConnectionByEnv(env)
+    create(env).ok()
+    for key, price in [('doc:1', -5), ('doc:2', 0), ('doc:3', 5)]:
+        put(conn, key, [{'color': 'red', 'size': 'M', 'price': price}])
+    # red/M opens over price < 0 and price > -0, which together hold every value but 0.
+    env.assertEqual(ids(env, '@items:( (@color:{red} @price:[-inf (0]) | (@size:{M} @price:[(-0 +inf]) )'),
+                    ['doc:1', 'doc:3'])
+    env.assertEqual(ids(env, '@items:( (@color:{red} @price:[-inf (-0]) | (@size:{M} @price:[(0 +inf]) )'),
+                    ['doc:1', 'doc:3'])
+
+
 @skip(no_json=True, cluster=True)
 def testProfileShowsOneChildPerTerminalWhenBranchesOverlap(env):
     """Branches of an OR that reach the same terminal open it once, so the profile lists it once."""
