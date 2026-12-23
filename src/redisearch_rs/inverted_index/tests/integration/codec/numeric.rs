@@ -16,20 +16,35 @@ use pretty_assertions::assert_eq;
 use std::io::Cursor;
 
 /// Encode `value` with `E` and decode it again, returning what a reader sees.
+///
+/// The record is decoded twice: once as the whole buffer, and once followed by 16 more
+/// bytes. The decoder picks its path by the bytes left after the record, so the two
+/// decodes cover both paths, and they must agree bit for bit.
 fn round_trip<E: Encoder<Delta = NumericDelta> + Decoder>(value: f64) -> f64 {
     let mut buf = Cursor::new(Vec::new());
     let record = RSIndexResult::build_numeric(value).doc_id(1).build();
     E::encode(&mut buf, NumericDelta::from_u64(0).unwrap(), &record).expect("to encode");
 
-    let buf = buf.into_inner();
-    let mut buf = Cursor::new(buf.as_ref());
-    let decoded = E::decode_new(&mut buf, 1).expect("to decode");
+    let exact = buf.into_inner();
+    let mut padded = exact.clone();
+    padded.resize(exact.len() + 16, 0xff);
 
-    decoded.as_numeric().expect("a numeric record")
+    let [from_exact, from_padded] = [&exact, &padded].map(|bytes| {
+        let mut cursor = Cursor::new(bytes.as_slice());
+        let decoded = E::decode_new(&mut cursor, 1).expect("to decode");
+        decoded.as_numeric().expect("a numeric record")
+    });
+    assert_eq!(
+        from_exact.to_bits(),
+        from_padded.to_bits(),
+        "{value} decodes to {from_exact} as the whole buffer but {from_padded} with bytes after it"
+    );
+
+    from_exact
 }
 
-/// `stored_value` must predict exactly what an encode/decode round trip produces, and
-/// the two are separate code paths — see `Value::to_f64`.
+/// `stored_value` must predict exactly what an encode/decode round trip produces, on
+/// either decode path, and the two are separate code paths — see `Value::to_f64`.
 fn assert_stored_value_matches_round_trip(value: f64) {
     for (name, predicted, actual) in [
         (
@@ -1191,6 +1206,8 @@ mod property_based {
             value in proptest::prop_oneof![
                 f64::MIN..f64::MAX,
                 (-1.0e18f64..1.0e18f64).prop_map(f64::trunc),
+                (of_any_width(1..=7, 1 << 56), proptest::bool::ANY)
+                    .prop_map(|(i, neg)| if neg { -(i as f64) } else { i as f64 }),
                 (0u8..8).prop_map(f64::from),
                 (-3.0e38f32..3.0e38f32).prop_map(f64::from),
                 proptest::strategy::Just(f64::INFINITY),
@@ -1274,8 +1291,8 @@ mod property_based {
             assert_stored_value_matches_round_trip(value);
         }
 
-        /// Keeps `Value::to_f64` (which backs `stored_value`) in agreement with
-        /// `decode`, which reconstructs values from the bytes independently.
+        /// Keeps `Value::to_f64` (which backs `stored_value`) in agreement with both
+        /// paths of `decode`, which reconstruct values from the bytes independently.
         #[test]
         fn numeric_stored_value_matches_encode_decode(value in f64::MIN..f64::MAX) {
             assert_stored_value_matches_round_trip(value);
