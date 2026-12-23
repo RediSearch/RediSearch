@@ -7,6 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
+use crate::utils::TimeoutContext;
 use std::ptr::NonNull;
 
 use ffi::RedisSearchCtx;
@@ -264,8 +265,9 @@ where
     fn read_with_threshold(
         &mut self,
         min_competitive_score: MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
-        self.it.read_with_threshold(min_competitive_score)
+        self.it.read_with_threshold(min_competitive_score, timeout)
     }
 }
 

@@ -18,6 +18,11 @@ use crate::RQEIterator;
 pub use inverted_index::score_bound::{BlockBound, MinCompetitiveScore, can_drop};
 use query_types::scorers::BuiltInScorer;
 
+/// Steps of a [`read_with_threshold`](RQEIterator::read_with_threshold) between two looks at
+/// the query's deadline. A step moves a child or passes over a block, which costs far more than
+/// the clock read.
+pub const THRESHOLDED_READ_TIMEOUT_GRANULARITY: u32 = 100;
+
 /// How a composite combines its children's bounds into its own, which follows how the query's
 /// scorer combines their scores (`ext/default.c`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

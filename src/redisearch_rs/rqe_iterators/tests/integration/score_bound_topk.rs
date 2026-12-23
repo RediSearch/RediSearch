@@ -16,6 +16,7 @@
 //! The trees are scored and bounded once for each [`BoundComposition`], as the scorer family it
 //! serves scores them.
 
+use rqe_iterators::utils::NoTimeoutChecker;
 use std::collections::BTreeMap;
 
 use proptest::prelude::*;
@@ -124,7 +125,7 @@ fn thresholded_run(
     loop {
         let threshold = heap.theta().and_then(min_competitive);
         let yielded = match threshold {
-            Some(min) => it.read_with_threshold(min),
+            Some(min) => it.read_with_threshold(min, &mut NoTimeoutChecker),
             None => it.read(),
         }
         .expect("read failed")
