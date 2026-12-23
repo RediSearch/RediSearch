@@ -11,16 +11,13 @@ load (`search-gc-policy`). THREAD, the default since
 indexes differ widely in size and update rate. A small index that is rewritten all day
 needs frequent cleanup. A large, mostly static index gains nothing from frequent cycles.
 Under FORK each cycle that cleans also forks and holds Redis's single fork slot, which
-can delay BGSAVE and replica sync
-([MOD-18645](https://redislabs.atlassian.net/browse/MOD-18645)). Under THREAD a cycle
-forks nothing, but it still costs CPU and time on the GC pool.
+can delay BGSAVE and replica sync (MOD_18645). Under THREAD a cycle forks nothing, but
+it still costs CPU and time on the GC pool.
 
 Today users work around this by rebuilding a hot index and switching an alias to the
-new copy just to drop its garbage
-([MOD-19545](https://redislabs.atlassian.net/browse/MOD-19545)). The same request asks
-for a threshold relative to index size. THREAD already has one, the clean ratio, and T5
-lets an index override it under either policy. Tracked as epic
-[MOD-19815](https://redislabs.atlassian.net/browse/MOD-19815).
+new copy just to drop its garbage (MOD_19545). Users also ask for a threshold relative
+to index size. THREAD already has one, the clean ratio, and T5 lets an index override it
+under either policy.
 
 ## What Changes
 
@@ -59,7 +56,7 @@ FT.ALTER <index> CONFIG SET <name> <value|DEFAULT> [<name> <value|DEFAULT> ...]
   ratio still applies on top, so on a large index it alone can't lower the bar below the
   ratio. Threshold 0 means what it means globally today: under FORK a cycle forks every
   interval, even when nothing was deleted; under THREAD the ratio still decides.
-- Pending Product sign-off (T5): a per-index clean ratio, in parts per million of the
+- Pending sign-off (T5): a per-index clean ratio, in parts per million of the
   live documents. A scheduled cycle runs only when the index's deletes reach both the
   clean threshold and that share of its live documents, the rule THREAD uses today, now
   under FORK too. Under THREAD the per-index ratio is `search-gc-clean-ratio-ppm`; under
@@ -106,14 +103,14 @@ FT.ALTER <index> CONFIG SET <name> <value|DEFAULT> [<name> <value|DEFAULT> ...]
 
 Designed here (`design.md`, Phase 2) and shipped after tasks 0–5:
 
-- Disk (Flex) indexes, task 6 ([MOD-21052](https://redislabs.atlassian.net/browse/MOD-21052)).
+- Disk (Flex) indexes, task 6 (MOD_21052).
   `FT.ALTER <index> CONFIG SET` works on Flex with the same names, ranges, inheritance and
   FT.INFO; disk GC reads `search-thread-gc-run-interval`,
   `search-thread-gc-clean-threshold` and `search-gc-clean-ratio-ppm`, so those apply. `SCHEMA ADD` stays rejected there.
   Disk GC compacts in-process instead of forking, and its threshold counts writes as well
   as deletes and updates, as the global setting does on disk today.
 - GC options in `FT.CREATE`, task 7
-  ([MOD-21053](https://redislabs.atlassian.net/browse/MOD-21053)): the same `CONFIG SET`
+  (MOD_21053): the same `CONFIG SET`
   clause before `SCHEMA`, for RAM indexes, and for Flex indexes once task 6 has shipped.
   Until task 7, running `FT.ALTER` right after `FT.CREATE` covers the rebuild and
   alias-swap pattern, because the new index has no deletes yet.
@@ -134,4 +131,4 @@ Release lines).
 - Freeing a dropped index's GC state before its timer fires. Existing behavior,
   unchanged.
 - Stopping or bounding a cycle that is already running
-  ([MOD-19577](https://redislabs.atlassian.net/browse/MOD-19577)).
+  (MOD_19577).

@@ -1,9 +1,7 @@
 # Design: per-index GC settings
 
-This file is the reviewable copy of the engineering part of the design. Task numbers
-T1–T5 match the Jira tasks under [MOD-19815](https://redislabs.atlassian.net/browse/MOD-19815).
-T5, the per-index clean ratio ([MOD-20691](https://redislabs.atlassian.net/browse/MOD-20691)),
-is pending Product sign-off (decision 13).
+Task numbers T1–T5 match the tasks in `tasks.md`. T5, the per-index clean ratio, is
+pending sign-off (task 0.5).
 
 ## Current behavior
 
@@ -11,11 +9,9 @@ is pending Product sign-off (decision 13).
   or the index is TEMPORARY. Disk indexes get disk GC (`disk_gc.c`). RAM indexes get
   `IndexGC` (`index_gc.c`), which runs one of two policies, fixed at load by
   `search-gc-policy`. THREAD, the default since
-  [#12199](https://github.com/RediSearch/RediSearch/pull/12199)
-  ([MOD-20668](https://redislabs.atlassian.net/browse/MOD-20668)), cleans on the GC
+  [#12199](https://github.com/RediSearch/RediSearch/pull/12199), cleans on the GC
   pool without forking (`ThreadCycle_Run`, added in
-  [#12035](https://github.com/RediSearch/RediSearch/pull/12035),
-  [MOD-20665](https://redislabs.atlassian.net/browse/MOD-20665)). FORK cleans in a forked
+  [#12035](https://github.com/RediSearch/RediSearch/pull/12035)). FORK cleans in a forked
   child (`ForkCycle_Run`). Both run through `IndexGC_RunCycle`, and all GC shares the
   scheduler in `gc.c`.
 - Each policy reads its own globals:
@@ -26,8 +22,7 @@ is pending Product sign-off (decision 13).
   | FORK | `search-fork-gc-run-interval` (30 s) | `search-fork-gc-clean-threshold` (100) | none | `search-fork-gc-retry-interval` (5 s) |
 
   `search-gc-clean-ratio-ppm` is a module config with no `FT.CONFIG` alias. Since
-  [#12344](https://github.com/RediSearch/RediSearch/pull/12344)
-  ([MOD-19279](https://redislabs.atlassian.net/browse/MOD-19279)), disk GC reads the THREAD
+  [#12344](https://github.com/RediSearch/RediSearch/pull/12344), disk GC reads the THREAD
   names, `search-thread-gc-run-interval`, `search-thread-gc-clean-threshold` and
   `search-gc-clean-ratio-ppm`, with Flex defaults. Before it, disk GC read the
   `search-fork-gc-*` interval and threshold and ignored the ratio.
@@ -35,8 +30,7 @@ is pending Product sign-off (decision 13).
   and sets `GC_SCHED_RUN_PENDING`; with `AvoidReplicaTraffic` it re-arms instead. When
   the run ends, the GC thread copies `getIntervalMs` into `pendingIntervalMs` and posts
   a one-shot that re-arms on the main thread. Intervals are carried in milliseconds
-  ([#12306](https://github.com/RediSearch/RediSearch/pull/12306),
-  [MOD-21201](https://redislabs.atlassian.net/browse/MOD-21201)), and
+  ([#12306](https://github.com/RediSearch/RediSearch/pull/12306)), and
   `GC_IntervalSecToMs` caps them at `GC_MAX_INTERVAL_SEC`. `GC_SCHED_PAUSED` (disk
   consistency window) and `enabled` also block arming.
 - `GCContext_NextPeriodMs` arms FORK timers for `interval + rand() % interval`, so the
@@ -69,7 +63,7 @@ Existing defects that T1 fixes, because per-index settings make them worse:
    the retry interval, and one that succeeds takes it off.
 2. One Redis module timer can wait at most `INT_MAX` ms (about 24.86 days), but the
    interval settings accept far more. A longer delay makes Redis's timer loop spin or
-   stop ([MOD-21060](https://redislabs.atlassian.net/browse/MOD-21060)).
+   stop (MOD_21060).
 3. The run's tail copies the interval into `pendingIntervalMs` on the GC thread before
    it posts the re-arm, so a change between that copy and the one-shot misses that arm.
 
@@ -164,12 +158,12 @@ it, so a later per-index setting is one more row:
 - Encodings below 30 load with every override unset.
 - Specs are module aux data, and Redis does not reject an aux encoding version above the
   module's own. An older binary fails to load an RDB whose encoding version is above its
-  own; T2 confirmed this on the bench VM, and it goes into the release notes.
+  own; T2 confirmed this by hand, and it goes into the release notes.
 - Slot migration needs nothing new. Overrides reach every shard through the
   coordinator's fan-out, and `_FT._RESTOREIFNX` keeps the target's own copy of an index
   that already exists. Only an index the target doesn't have yet is created from the
   serialized spec, overrides included. An older target creates that index without its
-  overrides, silently (confirmed on the bench VM). That is a mixed-version cluster,
+  overrides, silently (confirmed by hand). That is a mixed-version cluster,
   which is not supported for this command (see Edge cases).
 
 ## Release lines
@@ -186,9 +180,8 @@ it, so a later per-index setting is one more row:
 
 ## Scheduler (T1)
 
-Implemented in [#12234](https://github.com/RediSearch/RediSearch/pull/12234)
-([MOD-20260](https://redislabs.atlassian.net/browse/MOD-20260)), on top of
-[#12236](https://github.com/RediSearch/RediSearch/pull/12236) (MOD-21060).
+Implemented in [#12234](https://github.com/RediSearch/RediSearch/pull/12234), on top of
+[#12236](https://github.com/RediSearch/RediSearch/pull/12236).
 
 - Replace the dual use of `IndexGC.retryIntervalMs` with an explicit scheduling state,
   `IndexGCSchedState` (`OK` or `FORK_FAILED`). Only scheduled cycles change it; a forced
@@ -198,7 +191,7 @@ Implemented in [#12234](https://github.com/RediSearch/RediSearch/pull/12234)
   Without the skip case, raising the threshold after a failed fork would keep the index
   on the retry interval until enough changes accumulate. The design leaves room for a
   third state, "yielded, continue soon", needed by
-  [MOD-19577](https://redislabs.atlassian.net/browse/MOD-19577). This fixes defect 1.
+  MOD_19577. This fixes defect 1.
 - Compute the delay on the main thread when arming, instead of copying it on the GC
   thread. A `nextTimer` callback returns a plan, the timer kind (run interval or retry)
   and its interval, from the scheduling state and the effective interval. This fixes
@@ -280,8 +273,7 @@ Implemented in [#12234](https://github.com/RediSearch/RediSearch/pull/12234)
 
 ## Clean ratio (T5)
 
-Implemented in [#12620](https://github.com/RediSearch/RediSearch/pull/12620)
-([MOD-20691](https://redislabs.atlassian.net/browse/MOD-20691)), on top of
+Implemented in [#12620](https://github.com/RediSearch/RediSearch/pull/12620), on top of
 [#12526](https://github.com/RediSearch/RediSearch/pull/12526) (T3). There the queue-time
 copy is `IndexGCCleanBar` (threshold and ratio), replacing `IndexGC.cleanThreshold`.
 
@@ -474,7 +466,7 @@ Existing behavior that per-index settings do not depend on, left as it is:
 | Reject a name the node's policy doesn't read | A replica whose policy differs from its master's would fail the replicated command, and nodes would diverge. |
 | Reject the command where GC is off | Nodes diverge, as above. |
 | One clean ratio global for both policies (`search-gc-clean-ratio-ppm`) | Its default of 1000 would start gating every FORK index on 0.1% after an upgrade. A separate FORK global defaulting to 0 changes nothing until set. |
-| Abort a running cycle when the threshold is raised | Throws away work and adds exits to the riskiest GC code. Belongs to MOD-19577. |
+| Abort a running cycle when the threshold is raised | Throws away work and adds exits to the riskiest GC code. Belongs to MOD_19577. |
 | Re-check the threshold just before the fork | Costs a second check under the GIL, its own exit path and a sync-point test, for a window of milliseconds. |
 | Protect the values with the index lock | `FT.ALTER` would wait behind queries, and GC would wait for the lock while holding the GIL, stalling Redis. |
 | Apply a new interval from the next arm, like a threshold and like `CONFIG SET` | A lowered long interval would first wait out the old one, under FORK up to almost twice it. The restart costs one disarm and one arm for the one index the command names. |
@@ -563,7 +555,7 @@ The spec delta describes the recommended answer to each.
 ## Phase 2: Flex and FT.CREATE (tasks 6 and 7)
 
 Designed with the rest so nothing is missed, and shipped after tasks 0–5. A per-index
-GC policy and the self-service guardrail on the Confluence page stay unscheduled.
+GC policy and limits on which values users may set stay unscheduled.
 
 ### Flex: `FT.ALTER ... CONFIG` on disk indexes (task 6)
 

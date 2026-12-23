@@ -1,7 +1,7 @@
 # index-gc-settings (delta)
 
-Parts marked (T5) depend on Product sign-off on the per-index clean ratio (decision 13,
-MOD-20691). Until T5 ships, the ratio names are not on the allowlist,
+Parts marked (T5) depend on sign-off on the per-index clean ratio
+(task 0.5). Until T5 ships, the ratio names are not on the allowlist,
 `search-fork-gc-clean-ratio-ppm` does not exist, and under FORK there is no clean ratio.
 
 The GC policy is fixed at load (`search-gc-policy`); THREAD is the default. These are

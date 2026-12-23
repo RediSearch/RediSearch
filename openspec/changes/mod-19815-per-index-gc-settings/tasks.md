@@ -1,10 +1,9 @@
 # Tasks: per-index GC settings
 
-Each top-level task is one PR and matches a Jira task under
-[MOD-19815](https://redislabs.atlassian.net/browse/MOD-19815). Order: 0 and 1 can start
+Each top-level task is one PR. Order: 0 and 1 can start
 in parallel. 2 needs 0, for the fingerprint decision. Whichever of 1 and 2 merges second
 connects the arm-time interval read to the effective-value lookup (2.2). 3 needs 1 and
-2; 4 needs 3. 5 needs 3, and Product sign-off (0.5) before it merges; whichever of 4
+2; 4 needs 3. 5 needs 3, and sign-off (0.5) before it merges; whichever of 4
 and 5 merges second adds the ratio names to FT.INFO (5.4). 5 can be dropped or shipped
 in a later release without changing 1–4, because the RDB block (2.4) already takes new
 settings without a version bump. Phase 2: 6 needs 1–4 (and 5 for the ratio on disk); 7
@@ -12,16 +11,11 @@ needs 2 and 3, and its Flex path needs 6. 9 needs 1–5 merged on master.
 
 ## 0. Spec review ([MOD-20259](https://redislabs.atlassian.net/browse/MOD-20259))
 
-- [ ] 0.1 Product sign-off on the user-facing behavior (Confluence §3)
-- [ ] 0.2 Dev sign-off on this design and the open questions in `design.md`
-- [x] 0.4 Sync MOD-19815, T0–T5 and the Confluence page with the review decisions
-- [ ] 0.5 Product sign-off on T5 (decision 13)
-- [x] 0.6 Note on MOD-20523 that a per-index policy is postponed, with the RDB and
-      FT.INFO room this spec leaves for it
-- [x] 0.7 Sync MOD-19815, T0–T7 and the Confluence page with the `CONFIG SET` syntax,
-      the allowlist, the `INT_MAX` cap and the release-line decision
+- [ ] 0.1 Sign-off on the user-facing behavior (`proposal.md`)
+- [ ] 0.2 Sign-off on this design and the open questions in `design.md`
+- [ ] 0.5 Sign-off on T5, the per-index clean ratio
 
-## 1. Scheduler ([MOD-20260](https://redislabs.atlassian.net/browse/MOD-20260), [#12234](https://github.com/RediSearch/RediSearch/pull/12234) on [#12236](https://github.com/RediSearch/RediSearch/pull/12236))
+## 1. Scheduler ([#12234](https://github.com/RediSearch/RediSearch/pull/12234) on [#12236](https://github.com/RediSearch/RediSearch/pull/12236))
 
 - [x] 1.1 Replace the dual use of `IndexGC.retryIntervalMs` with `IndexGCSchedState`,
       changed only by scheduled cycles: a failed fork sets it; a successful fork, a
@@ -49,7 +43,7 @@ needs 2 and 3, and its Flex path needs 6. 9 needs 1–5 merged on master.
 - [x] 1.7 The existing `test_gc.py`, `test_gc_thread.py` scheduling tests and the disk GC
       tests pass unchanged
 
-## 2. Storage, queue-time threshold copy, RDB ([MOD-20261](https://redislabs.atlassian.net/browse/MOD-20261), [#12345](https://github.com/RediSearch/RediSearch/pull/12345))
+## 2. Storage, queue-time threshold copy, RDB ([#12345](https://github.com/RediSearch/RediSearch/pull/12345))
 
 - [x] 2.1 Add the allowlist table (name, range, RDB id, the global it falls back to,
       which GC reads it), `IndexSpec.gcSettings` (`IndexGCSettings`) with one override
@@ -75,7 +69,7 @@ needs 2 and 3, and its Flex path needs 6. 9 needs 1–5 merged on master.
 - [x] 2.5 Confirm what an old binary does with an RDB above its own encoding version
       (checked at 32, then with the GC block at 30 against an encoding-29 build): it
       fails to load it; an older shard that receives an index by slot migration drops
-      its overrides (both seen on the bench VM)
+      its overrides (both confirmed by hand)
 - [x] 2.6 C++ unit tests: the allowlist table and the name lookup; the threshold check
       with a per-index threshold under both policies, including 0, and an unset value
       following a changed global; the other policy's names having no effect; the ratio
@@ -91,7 +85,7 @@ needs 2 and 3, and its Flex path needs 6. 9 needs 1–5 merged on master.
       the threshold, and check that the parked run uses the old value and the next
       queued run uses the new one
 
-## 3. `FT.ALTER ... CONFIG SET` ([MOD-20263](https://redislabs.atlassian.net/browse/MOD-20263), [#12526](https://github.com/RediSearch/RediSearch/pull/12526))
+## 3. `FT.ALTER ... CONFIG SET` ([#12526](https://github.com/RediSearch/RediSearch/pull/12526))
 
 - [x] 3.1 Parse and validate `CONFIG SET <name> <value|DEFAULT> ...` in
       `AlterIndexInternalCommand`, all-or-nothing, with `IndexGCSettings_IsValid`:
@@ -123,7 +117,7 @@ needs 2 and 3, and its Flex path needs 6. 9 needs 1–5 merged on master.
 - [x] 3.8 Recovery flow tests: `DEBUG RELOAD`, full sync, failover, AOF,
       `BGREWRITEAOF`, slot migration of an index the target doesn't have
 
-## 4. FT.INFO and release notes ([MOD-20264](https://redislabs.atlassian.net/browse/MOD-20264), [#12648](https://github.com/RediSearch/RediSearch/pull/12648) on [#12526](https://github.com/RediSearch/RediSearch/pull/12526))
+## 4. FT.INFO and release notes ([#12648](https://github.com/RediSearch/RediSearch/pull/12648) on [#12526](https://github.com/RediSearch/RediSearch/pull/12526))
 
 - [x] 4.1 `gc_settings` in FT.INFO, RESP2 and RESP3, keyed by config name: the names the
       node's GC reads for the index, plus any other name the index has a value for, with
@@ -138,7 +132,7 @@ needs 2 and 3, and its Flex path needs 6. 9 needs 1–5 merged on master.
       ms cap on GC intervals
 - [x] 4.5 Update the delta spec to match what shipped
 
-## 5. Per-index clean ratio ([MOD-20691](https://redislabs.atlassian.net/browse/MOD-20691), [#12620](https://github.com/RediSearch/RediSearch/pull/12620), merge pending 0.5)
+## 5. Per-index clean ratio ([#12620](https://github.com/RediSearch/RediSearch/pull/12620), merge pending 0.5)
 
 - [x] 5.1 Global module config `search-fork-gc-clean-ratio-ppm`, 0 to 1,000,000,
       default 0, no `FT.CONFIG` alias, read only under FORK; `search-gc-clean-ratio-ppm`
@@ -162,7 +156,7 @@ needs 2 and 3, and its Flex path needs 6. 9 needs 1–5 merged on master.
       `search-gc-clean-ratio-ppm` on a disk index (a C++ test: OSS flow tests can't create a
       disk index)
 
-## 6. Flex: `FT.ALTER ... CONFIG` on disk indexes, phase 2 ([MOD-21052](https://redislabs.atlassian.net/browse/MOD-21052))
+## 6. Flex: `FT.ALTER ... CONFIG` on disk indexes, phase 2 (MOD_21052)
 
 - [ ] 6.1 Remove `DiskDisabledCmd` from `FT.ALTER` and `_FT._ALTERIFNX`, on the shards
       and on the coordinator; on Flex reject every action except `CONFIG` in the handler
@@ -181,7 +175,7 @@ needs 2 and 3, and its Flex path needs 6. 9 needs 1–5 merged on master.
 - [ ] 6.7 Update the delta spec: replace the Flex rejection of `FT.ALTER ... CONFIG` with
       the Flex behavior
 
-## 7. GC options in `FT.CREATE`, phase 2 ([MOD-21053](https://redislabs.atlassian.net/browse/MOD-21053))
+## 7. GC options in `FT.CREATE`, phase 2 (MOD_21053)
 
 - [ ] 7.1 Parse `CONFIG SET <name> <value> ...` before `SCHEMA` with the `FT.ALTER`
       parser, into the same stored fields; reject `DEFAULT`; on Flex, reject the clause
@@ -191,7 +185,7 @@ needs 2 and 3, and its Flex path needs 6. 9 needs 1–5 merged on master.
 - [ ] 7.3 Flow tests: each name and several, validation and `DEFAULT` rejection, FT.INFO,
       replication, RDB reload, cluster fan-out, Flex (rejected before 6, accepted after)
 
-## 8. Docs (DOC ticket, created after sign-off)
+## 8. Docs (after sign-off)
 
 - [ ] 8.1 Syntax, the allowlist, that each name replaces its own global and has no effect
       where the node's policy doesn't read it, aliases, when changes apply (a per-index
