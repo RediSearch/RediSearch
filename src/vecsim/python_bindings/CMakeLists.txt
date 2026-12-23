@@ -23,7 +23,7 @@ endif()
 
 add_subdirectory(${root} VectorSimilarity)
 
-include_directories(${root}/.. ${root}/../../tests/cpptests/vecsim/utils)
+include_directories(${root}/.. ${root}/../../deps/rmalloc ${root}/../../tests/cpptests/vecsim/utils)
 
 pybind11_add_module(VecSim ${root}/../../tests/cpptests/vecsim/utils/mock_thread_pool.cpp bindings.cpp)
 

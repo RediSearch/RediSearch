@@ -8,30 +8,57 @@
  */
 #pragma once
 #include "vecsim/vec_sim_common.h"
+// Redis allocation in the module build, libc in standalone builds that run without Redis.
+#include "rmalloc.h"
 #include <stddef.h>
 #include <memory>
 #include <atomic>
 #include <cstring>
 
-struct VecSimAllocator {
-    // Allow global vecsim memory functions to access this class.
-    friend inline void *vecsim_malloc(size_t n);
-    friend inline void *vecsim_calloc(size_t nelem, size_t elemsz);
-    friend inline void *vecsim_realloc(void *p, size_t n);
-    friend inline void vecsim_free(void *p);
+#ifdef VECSIM_ALLOCATION_TEST_HOOKS
+/**
+ * Allocation functions that replace the build-time backend. Only unit-test builds compile the
+ * override; production, benchmark and Python targets always use rmalloc.h.
+ */
+struct VecSimTestAllocationBackend {
+    void *(*allocate)(size_t n);
+    void *(*callocate)(size_t nelem, size_t elemsz);
+    void *(*reallocate)(void *p, size_t n);
+    void (*release)(void *p);
+};
 
+/**
+ * Replace the allocation backend, or restore the build-time backend when backend is null.
+ * Memory must be released through the backend that allocated it.
+ *
+ * @return The previous override, or null if the build-time backend was in use.
+ */
+const VecSimTestAllocationBackend *
+VecSim_SetTestAllocationBackend(const VecSimTestAllocationBackend *backend);
+
+namespace vecsim_detail {
+extern std::atomic<const VecSimTestAllocationBackend *> testAllocationBackend;
+} // namespace vecsim_detail
+#endif
+
+struct VecSimAllocator {
 private:
     std::atomic_uint64_t allocated;
 
     // Static member that indicates each allocation additional size.
     static size_t allocation_header_size;
-    static VecSimMemoryFunctions memFunctions;
 
     // Forward declaration of the deleter for the unique_ptr.
     struct Deleter;
-    VecSimAllocator() : allocated(std::atomic_uint64_t(sizeof(VecSimAllocator))) {}
+    // Lets std::allocate_shared construct while only newVecsimAllocator can name the key.
+    struct ConstructionKey {
+        explicit ConstructionKey() = default;
+    };
 
 public:
+    explicit VecSimAllocator(ConstructionKey)
+        : allocated(std::atomic_uint64_t(sizeof(VecSimAllocator))) {}
+
     static std::shared_ptr<VecSimAllocator> newVecsimAllocator();
     void *allocate(size_t size);
     void *allocate_aligned(size_t size, unsigned char alignment);
@@ -52,11 +79,6 @@ public:
     std::unique_ptr<void, Deleter> allocate_aligned_unique(size_t size, size_t alignment);
     std::unique_ptr<void, Deleter> allocate_unique(size_t size);
 
-    void *operator new(size_t size);
-    void *operator new[](size_t size);
-    void operator delete(void *p, size_t size);
-    void operator delete[](void *p, size_t size);
-
     uint64_t getAllocationSize() const;
     inline friend bool operator==(const VecSimAllocator &a, const VecSimAllocator &b) {
         return a.allocated == b.allocated;
@@ -65,8 +87,6 @@ public:
     inline friend bool operator!=(const VecSimAllocator &a, const VecSimAllocator &b) {
         return a.allocated != b.allocated;
     }
-
-    static void setMemoryFunctions(VecSimMemoryFunctions memFunctions);
 
     static size_t getAllocationOverheadSize() { return allocation_header_size; }
 
@@ -87,7 +107,14 @@ private:
  * @param n - Amount of bytes to allocate.
  * @return void* - Allocated buffer.
  */
-inline void *vecsim_malloc(size_t n) { return VecSimAllocator::memFunctions.allocFunction(n); }
+inline void *vecsim_malloc(size_t n) {
+#ifdef VECSIM_ALLOCATION_TEST_HOOKS
+    if (auto *backend = vecsim_detail::testAllocationBackend.load(std::memory_order_acquire)) {
+        return backend->allocate(n);
+    }
+#endif
+    return rm_malloc(n);
+}
 
 /**
  * @brief Global function to call for allocating memory buffer initiliazed to zero (calloc style).
@@ -97,7 +124,12 @@ inline void *vecsim_malloc(size_t n) { return VecSimAllocator::memFunctions.allo
  * @return void* - Allocated buffer.
  */
 inline void *vecsim_calloc(size_t nelem, size_t elemsz) {
-    return VecSimAllocator::memFunctions.callocFunction(nelem, elemsz);
+#ifdef VECSIM_ALLOCATION_TEST_HOOKS
+    if (auto *backend = vecsim_detail::testAllocationBackend.load(std::memory_order_acquire)) {
+        return backend->callocate(nelem, elemsz);
+    }
+#endif
+    return rm_calloc(nelem, elemsz);
 }
 
 /**
@@ -108,7 +140,12 @@ inline void *vecsim_calloc(size_t nelem, size_t elemsz) {
  * @return void* Allocated buffer with size >= n.
  */
 inline void *vecsim_realloc(void *p, size_t n) {
-    return VecSimAllocator::memFunctions.reallocFunction(p, n);
+#ifdef VECSIM_ALLOCATION_TEST_HOOKS
+    if (auto *backend = vecsim_detail::testAllocationBackend.load(std::memory_order_acquire)) {
+        return backend->reallocate(p, n);
+    }
+#endif
+    return rm_realloc(p, n);
 }
 
 /**
@@ -116,7 +153,15 @@ inline void *vecsim_realloc(void *p, size_t n) {
  *
  * @param p Allocated buffer.
  */
-inline void vecsim_free(void *p) { VecSimAllocator::memFunctions.freeFunction(p); }
+inline void vecsim_free(void *p) {
+#ifdef VECSIM_ALLOCATION_TEST_HOOKS
+    if (auto *backend = vecsim_detail::testAllocationBackend.load(std::memory_order_acquire)) {
+        backend->release(p);
+        return;
+    }
+#endif
+    rm_free(p);
+}
 
 template <typename T>
 struct VecsimSTLAllocator {

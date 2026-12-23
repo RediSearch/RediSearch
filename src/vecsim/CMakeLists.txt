@@ -59,12 +59,21 @@ if(TARGET fmt)
 	target_compile_options(fmt PRIVATE "-include" "cstdlib")
 endif()
 
-include_directories(${SEARCH_ROOT}/src)
+include_directories(${SEARCH_ROOT}/src ${SEARCH_ROOT}/deps/rmalloc)
 
 # Define BUILD_TESTS macro if test helpers OR tests are requested.
 # This enables test helper methods (fitMemory, serialization, etc.) in class definitions.
 if(VECSIM_BUILD_TEST_HELPERS OR VECSIM_BUILD_TESTS OR VECSIM_BUILD_BENCHMARKS)
 	ADD_DEFINITIONS(-DBUILD_TESTS)
+endif()
+
+# Unit tests may replace the allocation backend. Benchmarks and the Python extension also define
+# BUILD_TESTS, so this separate definition keeps the build-time backend in those targets.
+if(VECSIM_BUILD_TESTS)
+	if(VECSIM_BUILD_BENCHMARKS)
+		message(FATAL_ERROR "Build VecSim unit tests and benchmarks in separate trees: unit tests replace the allocation backend")
+	endif()
+	add_compile_definitions(VECSIM_ALLOCATION_TEST_HOOKS)
 endif()
 
 # Unit tests and benchmarks share GoogleTest, but ordinary module builds need neither.

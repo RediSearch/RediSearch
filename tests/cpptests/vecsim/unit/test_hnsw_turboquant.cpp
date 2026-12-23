@@ -17,6 +17,7 @@
 #include "vecsim/spaces/functions/AVX2_FMA.h"
 #include "vecsim/spaces/functions/AVX512F.h"
 #include "vecsim/vec_sim.h"
+#include "allocation_probe.h"
 #include "mock_thread_pool.h"
 #include "unit_test_utils.h"
 #include <algorithm>
@@ -548,21 +549,9 @@ TEST_P(TurboQuantTest, OversizedDimensionIsRejectedBeforeAllocation) {
         GTEST_SKIP() << "Requires a size_t that can represent dimensions above UINT32_MAX";
     }
 
-    static bool attempted_large_allocation;
-    struct RestoreMemoryFunctions {
-        ~RestoreMemoryFunctions() {
-            VecSim_SetMemoryFunctions({std::malloc, std::calloc, std::realloc, std::free});
-        }
-    } restore;
-    VecSim_SetMemoryFunctions({[](size_t size) -> void * {
-                                   // Record an attempt without actually allocating the mean.
-                                   if (size >= 1024 * 1024) {
-                                       attempted_large_allocation = true;
-                                       throw std::bad_alloc{};
-                                   }
-                                   return std::malloc(size);
-                               },
-                               std::calloc, std::realloc, std::free});
+    AllocationProbe probe;
+    // Reject instead of allocating a mean sized by the dimension.
+    probe.rejectBackendRequestsFrom(1024 * 1024);
 
     auto hnsw = CreateParams(parameters(GetParam(), static_cast<size_t>(oversized_dim)));
     VecSimParams tiered{};
@@ -571,10 +560,10 @@ TEST_P(TurboQuantTest, OversizedDimensionIsRejectedBeforeAllocation) {
     tiered.algoParams.tieredParams.specificParams.tieredHnswParams.QuantNormalizationSetSize = 64;
     for (auto *params : {&hnsw, &tiered}) {
         SCOPED_TRACE(params->algo);
-        attempted_large_allocation = false;
+        const auto rejected_before = probe.rejectedBackendRequests();
         IndexOwner index(VecSimIndex_New(params), VecSimIndex_Free);
         EXPECT_EQ(index, nullptr);
-        EXPECT_FALSE(attempted_large_allocation);
+        EXPECT_EQ(probe.rejectedBackendRequests(), rejected_before);
         EXPECT_EQ(VecSimIndex_EstimateInitialSize(params), SIZE_MAX);
         EXPECT_EQ(VecSimIndex_EstimateElementSize(params), SIZE_MAX);
     }

@@ -143,11 +143,6 @@ int RediSearch_Init(RedisModuleCtx *ctx) {
   // Handle deprecated MT configurations
   UpgradeDeprecatedMTConfigs();
 
-  // Register rm_malloc memory functions as vector similarity memory functions.
-  // Must be done before workersThreadPool_CreatePool, which calls VecSim_UpdateThreadPoolSize
-  // and may allocate VecSim internal structures (shared SVS thread pool).
-  VecSimMemoryFunctions vecsimMemoryFunctions = {.allocFunction = rm_malloc, .callocFunction = rm_calloc, .reallocFunction = rm_realloc, .freeFunction = rm_free};
-  VecSim_SetMemoryFunctions(vecsimMemoryFunctions);
   VecSim_SetStopCallbackFunction(RS_VecSimShouldStop);
   VecSim_SetLogCallbackFunction(VecSimLogCallback);
 
