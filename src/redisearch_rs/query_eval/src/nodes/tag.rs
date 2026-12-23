@@ -113,6 +113,13 @@ pub(crate) fn eval<'index>(
         field.types() & ffi::FieldType_INDEXFLD_T_TAG != 0,
         "a tag node must reference a tag field"
     );
+    // SAFETY: `tagOpts` is active for a tag field (asserted above).
+    let case_sensitive = unsafe { field.__bindgen_anon_1.tagOpts.tagFlags() }
+        & ffi::TagFieldFlags_TagField_CaseSensitive
+        != 0;
+    // `FT.EXPLAIN` prints the AST as evaluation left it, so the values are
+    // normalized before any path that returns without reaching the index.
+    normalize_children(&mut node, case_sensitive);
 
     let load = index_load::reserve_alias_request(ctx, &node)?;
     let yield_request_idx = load.map(index_load::yield_request_idx);
@@ -141,6 +148,7 @@ pub(crate) fn eval<'index>(
             node.child_mut(0),
             weight,
             field,
+            case_sensitive,
             min_term_prefix,
             max_prefix_expansions,
             config,
@@ -166,6 +174,7 @@ pub(crate) fn eval<'index>(
                 child,
                 weight,
                 field,
+                case_sensitive,
                 min_term_prefix,
                 max_prefix_expansions,
                 config,
@@ -184,7 +193,67 @@ pub(crate) fn eval<'index>(
     Some(Evaluated::RustCompound(iter))
 }
 
-/// Evaluate one child of a `QN_TAG` node, dispatching on its node type.
+/// Rewrite every child's value into the form tag indexing stored it in:
+/// [`RSTokenMut::normalize_tag`], plus wildcard escape removal for a wildcard
+/// pattern.
+///
+/// Neither rewrite is idempotent, so this runs once per node, and the
+/// per-child evaluators read the values as left here.
+///
+/// [`RSTokenMut::normalize_tag`]: rs_token::RSTokenMut::normalize_tag
+fn normalize_children(node: &mut QueryNodeMut<'_>, case_sensitive: bool) {
+    for i in 0..node.num_children() {
+        let mut child = node.child_mut(i);
+        match child.node_type() {
+            QueryNodeType::Token => {
+                // SAFETY: invariant (5) of `QueryNodeMut::new` extends the token
+                // string requirements to a tag's token children.
+                let mut tok = unsafe { child.token_node_mut() }
+                    .expect("a tag token child must carry a token");
+                // SAFETY: invariant (5) of `QueryNodeMut::new` puts this token in the
+                // module allocator whenever the field is case-insensitive.
+                unsafe { tok.normalize_tag(case_sensitive) };
+            }
+            QueryNodeType::Phrase => {
+                for j in 0..child.num_children() {
+                    let mut term = child.child_mut(j);
+                    // SAFETY: invariant (5) of `QueryNodeMut::new` extends the token
+                    // string requirements to the terms of a tag's phrase children.
+                    let mut tok = unsafe { term.token_node_mut() }
+                        .expect("a tag phrase term must carry a token");
+                    // SAFETY: invariant (5) of `QueryNodeMut::new` puts this token in
+                    // the module allocator whenever the field is case-insensitive.
+                    unsafe { tok.normalize_tag(case_sensitive) };
+                }
+            }
+            QueryNodeType::Prefix => {
+                let mut tok = child
+                    .token_mut()
+                    .expect("a tag prefix child must carry a token");
+                // SAFETY: invariant (5) of `QueryNodeMut::new` puts this token in the
+                // module allocator whenever the field is case-insensitive.
+                unsafe { tok.normalize_tag(case_sensitive) };
+            }
+            QueryNodeType::WildcardQuery => {
+                let mut tok = child
+                    .token_mut()
+                    .expect("a tag wildcard child must carry a token");
+                // SAFETY: invariant (5) of `QueryNodeMut::new` puts this token in the
+                // module allocator whenever the field is case-insensitive.
+                unsafe { tok.normalize_tag(case_sensitive) };
+                tok.remove_wildcard_escapes();
+            }
+            // A bound is compared through a normalized copy; see `normalize_bound`.
+            QueryNodeType::LexRange => {}
+            _ => unreachable!(
+                "tag child grammar admits only token, prefix, wildcard, phrase and lex range nodes"
+            ),
+        }
+    }
+}
+
+/// Evaluate one child of a `QN_TAG` node, already rewritten by
+/// [`normalize_children`], dispatching on its node type.
 #[expect(clippy::too_many_arguments)]
 fn eval_child<'index>(
     ctx: &'index mut QueryEvalContext,
@@ -192,14 +261,11 @@ fn eval_child<'index>(
     child: QueryNodeMut<'_>,
     weight: f64,
     field: &ffi::FieldSpec,
+    case_sensitive: bool,
     min_term_prefix: usize,
     max_prefix_expansions: usize,
     config: Config,
 ) -> Option<Evaluated<'index>> {
-    // SAFETY: `tagOpts` is active for the tag field referenced by the parent.
-    let case_sensitive = unsafe { field.__bindgen_anon_1.tagOpts.tagFlags() }
-        & ffi::TagFieldFlags_TagField_CaseSensitive
-        != 0;
     let hybrid = ctx
         .req_flags()
         .intersects(QEFlag::IsHybridSearchSubquery | QEFlag::IsHybridVectorAggregateSubquery);
@@ -207,16 +273,13 @@ fn eval_child<'index>(
     let effective_weight = if hybrid { 0.0 } else { weight };
 
     match child.node_type() {
-        QueryNodeType::Token => {
-            eval_token(ctx, index, child, effective_weight, field, case_sensitive)
-        }
+        QueryNodeType::Token => eval_token(ctx, index, child, effective_weight, field),
         QueryNodeType::Prefix => eval_prefix(
             ctx,
             index,
             child,
             effective_weight,
             field,
-            case_sensitive,
             min_term_prefix,
             max_prefix_expansions,
             config,
@@ -227,14 +290,11 @@ fn eval_child<'index>(
             child,
             effective_weight,
             field,
-            case_sensitive,
             min_term_prefix,
             max_prefix_expansions,
             config,
         ),
-        QueryNodeType::Phrase => {
-            eval_phrase(ctx, index, child, effective_weight, field, case_sensitive)
-        }
+        QueryNodeType::Phrase => eval_phrase(ctx, index, child, effective_weight, field),
         QueryNodeType::LexRange => eval_lex_range(
             ctx,
             index,
@@ -255,21 +315,14 @@ fn eval_child<'index>(
 fn eval_token<'index>(
     ctx: &'index mut QueryEvalContext,
     index: TagIndexRef,
-    mut child: QueryNodeMut<'_>,
+    child: QueryNodeMut<'_>,
     effective_weight: f64,
     field: &ffi::FieldSpec,
-    case_sensitive: bool,
 ) -> Option<Evaluated<'index>> {
-    // SAFETY: invariant (5) of `QueryNodeMut::new` extends the token
-    // string requirements to a tag's token children.
-    let mut tok = unsafe { child.token_node_mut() }.expect("a tag token child must carry a token");
-    // SAFETY: invariant (5) of `QueryNodeMut::new` puts this token in the
-    // module allocator whenever the field is case-insensitive.
-    unsafe { tok.normalize_tag(case_sensitive) };
-    let value = tok
-        .as_ref()
-        .as_bytes()
-        .expect("a tag token must carry a string");
+    let QueryNode::Token { tok } = child.as_enum() else {
+        unreachable!("token evaluation requires a token node")
+    };
+    let value = tok.as_bytes().expect("a tag token must carry a string");
     open_reader(
         ctx,
         index,
@@ -285,31 +338,20 @@ fn eval_token<'index>(
 fn eval_phrase<'index>(
     ctx: &'index mut QueryEvalContext,
     index: TagIndexRef,
-    mut child: QueryNodeMut<'_>,
+    child: QueryNodeMut<'_>,
     effective_weight: f64,
     field: &ffi::FieldSpec,
-    case_sensitive: bool,
 ) -> Option<Evaluated<'index>> {
     let mut value = Vec::new();
-    for i in 0..child.num_children() {
-        let mut term = child.child_mut(i);
-        debug_assert_eq!(
-            term.node_type(),
-            QueryNodeType::Token,
-            "tag phrase children must be tokens"
-        );
-        // SAFETY: invariant (5) of `QueryNodeMut::new` extends the token
-        // string requirements to the terms of a tag's phrase children.
-        let mut tok =
-            unsafe { term.token_node_mut() }.expect("a tag phrase term must carry a token");
-        // SAFETY: invariant (5) of `QueryNodeMut::new` puts this token in the
-        // module allocator whenever the field is case-insensitive.
-        unsafe { tok.normalize_tag(case_sensitive) };
+    for (i, term) in child.children().enumerate() {
+        let QueryNode::Token { tok } = term.as_enum() else {
+            unreachable!("tag phrase children must be tokens")
+        };
         if i != 0 {
             value.push(b' ');
         }
         // Join by length: a term may embed a NUL.
-        value.extend_from_slice(tok.as_ref().as_bytes().unwrap_or_default());
+        value.extend_from_slice(tok.as_bytes().unwrap_or_default());
     }
     // Keep the value NUL-terminated past its length, like the parser's
     // own token strings, for readers that forward it as a token.
@@ -331,25 +373,16 @@ fn eval_phrase<'index>(
 fn eval_prefix<'index>(
     ctx: &'index mut QueryEvalContext,
     index: TagIndexRef,
-    mut child: QueryNodeMut<'_>,
+    child: QueryNodeMut<'_>,
     effective_weight: f64,
     field: &ffi::FieldSpec,
-    case_sensitive: bool,
     min_term_prefix: usize,
     max_prefix_expansions: usize,
     config: Config,
 ) -> Option<Evaluated<'index>> {
-    let mode = match child.as_enum() {
-        QueryNode::Prefix { mode, .. } => mode,
-        _ => unreachable!("prefix evaluation requires a prefix node"),
+    let QueryNode::Prefix { tok: tok_ref, mode } = child.as_enum() else {
+        unreachable!("prefix evaluation requires a prefix node")
     };
-    let mut tok = child
-        .token_mut()
-        .expect("a tag prefix child must carry a token");
-    // SAFETY: invariant (5) of `QueryNodeMut::new` puts this token in the
-    // module allocator whenever the field is case-insensitive.
-    unsafe { tok.normalize_tag(case_sensitive) };
-    let tok_ref = tok.as_ref();
     if tok_ref.len() < min_term_prefix {
         return None;
     }
@@ -534,22 +567,16 @@ fn collect_range_readers(
 fn eval_wildcard<'index>(
     ctx: &'index mut QueryEvalContext,
     index: TagIndexRef,
-    mut child: QueryNodeMut<'_>,
+    child: QueryNodeMut<'_>,
     effective_weight: f64,
     field: &ffi::FieldSpec,
-    case_sensitive: bool,
     min_term_prefix: usize,
     max_prefix_expansions: usize,
     config: Config,
 ) -> Option<Evaluated<'index>> {
-    let mut tok = child
-        .token_mut()
-        .expect("a tag wildcard child must carry a token");
-    // SAFETY: invariant (5) of `QueryNodeMut::new` puts this token in the
-    // module allocator whenever the field is case-insensitive.
-    unsafe { tok.normalize_tag(case_sensitive) };
-    tok.remove_wildcard_escapes();
-    let tok_ref = tok.as_ref();
+    let QueryNode::WildcardQuery { tok: tok_ref } = child.as_enum() else {
+        unreachable!("wildcard evaluation requires a wildcard query node")
+    };
     let pattern = tok_ref
         .as_bytes()
         .expect("a tag wildcard token must carry a string");

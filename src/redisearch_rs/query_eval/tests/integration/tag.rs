@@ -193,6 +193,56 @@ fn eval_tag_without_a_tag_index_yields_nothing() {
 }
 
 #[test]
+fn eval_tag_without_a_tag_index_still_normalizes_its_values() {
+    let mut fixture = TagFixture::new(TagOptions {
+        field: TagField::NoIndex,
+        children: vec![
+            Child::Token(b"Apple\\!"),
+            Child::Phrase(&[b"Red", b"Ap\\-ple"]),
+            Child::Prefix {
+                pattern: b"Ap\\-p",
+                prefix: true,
+                suffix: false,
+            },
+            Child::WildcardQuery(b"A\\-p\\\\*"),
+        ],
+        ..TagOptions::default()
+    });
+    fixture.eval_yielding_nothing();
+    assert_eq!(
+        fixture.child_values(),
+        [
+            b"apple!".to_vec(),
+            b"red ap-ple".to_vec(),
+            b"ap-p".to_vec(),
+            b"a-p*".to_vec(),
+        ]
+    );
+}
+
+#[test]
+fn eval_tag_without_a_tag_index_keeps_case_on_a_case_sensitive_field() {
+    let mut fixture = TagFixture::new(TagOptions {
+        field: TagField::NoIndex,
+        case_sensitive: true,
+        children: vec![Child::Token(b"Apple\\!")],
+        ..TagOptions::default()
+    });
+    fixture.eval_yielding_nothing();
+    assert_eq!(fixture.child_values(), [b"Apple!".to_vec()]);
+}
+
+#[test]
+fn eval_tag_removes_one_level_of_escapes() {
+    let mut fixture = TagFixture::new(TagOptions {
+        children: vec![Child::Token(b"a\\\\\\\\b")],
+        ..TagOptions::default()
+    });
+    drop(fixture.eval());
+    assert_eq!(fixture.child_values(), [b"a\\\\b".to_vec()]);
+}
+
+#[test]
 fn eval_tag_with_one_child_returns_its_reader_unwrapped() {
     let mut fixture = TagFixture::new(TagOptions {
         children: vec![Child::Token(TAG_APPLE)],
