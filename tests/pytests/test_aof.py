@@ -161,3 +161,31 @@ def testAofReplayKeepsNulNamedIndexAndAlias():
     env.expect('FT.ALIASDEL', alias).ok()
     env.expect('FT.DROPINDEX', name).ok()
     env.expect('FT._LIST').equal(['plain'])
+
+
+@skip(cluster=True)
+def testAofReplayKeepsIndexWithHnswMOutOfRange():
+    """An AOF written by a version that accepted HNSW M 1 must still recreate the index on
+    replay, even though clients can no longer create it, so its other fields keep working."""
+    env = Env(useAof=True)
+    if env.env == 'existing-env':
+        env.skip()
+    env.expect('CONFIG', 'SET', 'appendfsync', 'always').ok()
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SCHEMA', 't', 'TEXT',
+               'v', 'VECTOR', 'HNSW', '8', 'TYPE', 'FLOAT32', 'DIM', '4', 'DISTANCE_METRIC', 'L2',
+               'M', '61').ok()
+    env.expect('FT.CREATE', 'rejected', 'SCHEMA', 'v', 'VECTOR', 'HNSW', '8', 'TYPE', 'FLOAT32',
+               'DIM', '4', 'DISTANCE_METRIC', 'L2', 'M', '1').error().contains('`M`')
+
+    path = _incr_aof_path(env)
+    with open(path, 'rb') as f:
+        logged = f.read()
+    env.assertEqual(logged.count(b'$2\r\n61\r\n'), 1)
+    with open(path, 'r+b') as f:
+        f.truncate()
+        f.write(logged.replace(b'$2\r\n61\r\n', b'$1\r\n1\r\n'))
+
+    env.expect('DEBUG', 'LOADAOF').ok()
+    env.expect('FT._LIST').equal(['idx'])
+    env.expect('HSET', 'doc', 't', 'hello').equal(1)
+    env.expect('FT.SEARCH', 'idx', 'hello', 'NOCONTENT').equal([1, 'doc'])
