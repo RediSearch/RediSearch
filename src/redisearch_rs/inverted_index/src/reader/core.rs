@@ -434,8 +434,12 @@ impl<'index, E: DecodedBy<Decoder = D> + 'index, D: Decoder> IndexReader<'index>
             .and_then(|next| D::peek_delta(next, UPCOMING_RECORD_DISTANCE));
         match ahead.zip(ii.blocks.get(self.current_block_idx)) {
             Some((delta, block)) => D::base_id(block, self.last_doc_id) + delta,
-            // Too close to the end of this block, or the codec cannot peek: the following block
-            // is where the reader will be by then.
+            // Fewer than `UPCOMING_RECORD_DISTANCE + 1` records are left in this block, so the
+            // reader moves to the following block within that many reads, and that block's
+            // first doc id is the first record it reads there. It is fewer reads ahead than the
+            // other arm aims for, but still a document the reader yields next unless a skip
+            // passes it, which a hint allows. With no following block there is nothing to hint.
+            // A codec that cannot peek also lands here, but its iterator never installs the hint.
             None => ii
                 .blocks
                 .get(self.current_block_idx + 1)
