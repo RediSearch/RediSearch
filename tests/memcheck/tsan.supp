@@ -4,16 +4,10 @@
 # an artifact of what TSan cannot see. Keep entries by function name, and remove each one
 # when its cause is fixed. Real races must stay visible.
 
-# Thread-pool start handshake: the creator polls a stack flag that the new thread sets once.
-# `num_threads_alive` is atomic, so the ordering holds on the supported platforms.
-race:redisearch_thpool_verify_init
-
-# redis-server and the shutdown path, not the module's data:
+# redis-server, not the module's data:
 # RedisModule_GetContextFlags reads client flags that the Redis main thread updates, and it is
 # reached from reply code on worker threads.
 race:RM_GetContextFlags
-# Worker threads are still unwinding their last queue unlock while shutdown destroys the queue.
-race:priority_queue_destroy
 
 # Temporary: VecSim writes the debug-only `lastMode` field from every concurrent top-k query, under
 # a read lock and without atomics (brute_force.h, hnsw.h and svs.h all do). VecSim was not under
