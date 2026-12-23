@@ -21,6 +21,7 @@ def _index_profile(count):
 INHERITED_GC_SETTINGS = {
     'search-thread-gc-run-interval': {'override': None, 'effective': ANY},
     'search-thread-gc-clean-threshold': {'override': None, 'effective': ANY},
+    'search-gc-clean-ratio-ppm': {'override': None, 'effective': ANY},
 }
 
 

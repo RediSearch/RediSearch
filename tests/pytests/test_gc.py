@@ -950,12 +950,15 @@ def testGCContinueScheduleDuringRun_MOD_17309():
     env.expect('PING').equal(True)
 
 
-def queuedRunKeepsItsCleanThreshold(env, raiseThreshold):
-    """A run checks the clean threshold the index had when the run was queued. Raising it while
-    the run waits reaches only the runs queued after the change. `env` runs the GC every second
-    with a threshold of 0; `raiseThreshold` raises it to 1000."""
+def queuedRunKeepsItsCleanThreshold(env, raiseThreshold, live_docs=0):
+    """A run checks the clean threshold and ratio the index had when the run was queued. Raising
+    either while the run waits reaches only the runs queued after the change. `env` runs the GC
+    every second with a threshold of 0; `raiseThreshold` raises the threshold, or the ratio of
+    the `live_docs` the index holds, above what is deleted."""
     skipIfNoEnableAssert(env)
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+    for i in range(live_docs):
+        env.cmd('HSET', f'doc{i}', 't', 'hello')
 
     def oneShotArms():
         return int(env.cmd(debug_cmd(), 'GC_TIMER_ARMS', 'FROM_ONESHOT'))
@@ -966,7 +969,7 @@ def queuedRunKeepsItsCleanThreshold(env, raiseThreshold):
     arms = oneShotArms()
     env.cmd(debug_cmd(), 'SYNC_POINT', 'SIGNAL', SYNC_POINT_GC_TASK_START)
 
-    # Nothing was deleted, so only a threshold of 0 lets the parked run collect.
+    # Nothing was deleted, so only the bar of 0 it was queued with lets the parked run collect.
     collected = waitForGCCycles(env, 'idx', before, timeout=30)
     env.assertEqual(collected, before + 1)
 
@@ -991,6 +994,21 @@ def testGCQueuedRunKeepsItsCleanThresholdThread():
               redisConfigFile=thread_gc_conf(run_interval=1, clean_threshold=0))
     queuedRunKeepsItsCleanThreshold(
         env, lambda: env.expect('CONFIG', 'SET', 'search-thread-gc-clean-threshold', 1000).ok())
+
+
+@skip(cluster=True)
+def testGCQueuedRunKeepsItsCleanRatioFork():
+    env = Env(moduleArgs='GC_POLICY FORK FORK_GC_RUN_INTERVAL 1 FORK_GC_CLEAN_THRESHOLD 0')
+    queuedRunKeepsItsCleanThreshold(
+        env, lambda: alterConfig(env, 'idx', FORK_CR, 1_000_000).ok(), live_docs=5)
+
+
+@skip(cluster=True)
+def testGCQueuedRunKeepsItsCleanRatioThread():
+    env = Env(moduleArgs='GC_POLICY THREAD',
+              redisConfigFile=thread_gc_conf(run_interval=1, clean_threshold=0))
+    queuedRunKeepsItsCleanThreshold(
+        env, lambda: alterConfig(env, 'idx', THREAD_CR, 1_000_000).ok(), live_docs=5)
 
 
 @skip(cluster=True)
@@ -1405,6 +1423,11 @@ GC_GLOBAL_CONFIGS = {
     'FORK': ('search-fork-gc-run-interval', 'search-fork-gc-clean-threshold'),
     'THREAD': ('search-thread-gc-run-interval', 'search-thread-gc-clean-threshold'),
 }
+# THREAD's clean ratio predates the per-policy names.
+GC_RATIO_CONFIGS = {
+    'FORK': 'search-fork-gc-clean-ratio-ppm',
+    'THREAD': 'search-gc-clean-ratio-ppm',
+}
 
 
 def gcPolicyEnv(policy, run_interval=1000, clean_threshold=1000, **kwargs):
@@ -1416,11 +1439,18 @@ def gcPolicyEnv(policy, run_interval=1000, clean_threshold=1000, **kwargs):
                redisConfigFile=thread_gc_conf(run_interval, clean_threshold), **kwargs)
 
 
-def setGlobalGC(env, policy, run_interval=None, clean_threshold=None):
+def setGlobalGC(env, policy, run_interval=None, clean_threshold=None, clean_ratio_ppm=None):
     interval_name, threshold_name = GC_GLOBAL_CONFIGS[policy]
-    for name, value in ((interval_name, run_interval), (threshold_name, clean_threshold)):
+    for name, value in ((interval_name, run_interval), (threshold_name, clean_threshold),
+                        (GC_RATIO_CONFIGS[policy], clean_ratio_ppm)):
         if value is not None:
             verify_command_OK_on_all_shards(env, 'CONFIG', 'SET', name, value)
+
+
+def restoreGlobalRatios(env):
+    """Put both policies' clean ratios back to their defaults, for a test that changed them."""
+    setGlobalGC(env, 'THREAD', clean_ratio_ppm=1000)
+    setGlobalGC(env, 'FORK', clean_ratio_ppm=0)
 
 
 def otherPolicy(policy):
@@ -1464,6 +1494,7 @@ def runScheduledCycle(env, idx):
 
 FORK_RI, FORK_CT = GC_GLOBAL_CONFIGS['FORK']
 THREAD_RI, THREAD_CT = GC_GLOBAL_CONFIGS['THREAD']
+FORK_CR, THREAD_CR = GC_RATIO_CONFIGS['FORK'], GC_RATIO_CONFIGS['THREAD']
 LLONG_MAX = 2**63 - 1
 RS_MAX_TIMER_DELAY_MS = 2**31 - 1  # src/util/module_timer.h
 
@@ -1494,6 +1525,10 @@ def testGCAlterSyntax():
     env.assertLessEqual(timer['remaining_ms'], RS_MAX_TIMER_DELAY_MS)
     env.assertGreaterEqual(timer['remaining_ms'], RS_MAX_TIMER_DELAY_MS - 60000)
     alterConfig(env, 'idx', FORK_RI, 30, FORK_CT, 5).ok()
+    # Both policies' ratios take 0 to 1,000,000, and DEFAULT.
+    for name in (FORK_CR, THREAD_CR.upper()):
+        for ratio in (0, 1_000_000, 'default'):
+            alterConfig(env, 'idx', name, ratio).ok()
 
     # Shorter than six words: Redis's arity check, before the handler.
     for short in (['CONFIG', 'SET'], ['CONFIG', 'SET', FORK_RI], ['CONFIG', FORK_RI, 10]):
@@ -1514,8 +1549,9 @@ def testGCAlterSyntax():
         (['CONFIG', 'SET', 'FORK_GC_CLEAN_THRESHOLD', 10], notPerIndex('FORK_GC_CLEAN_THRESHOLD')),
         (['CONFIG', 'SET', 'search-fork-gc-retry-interval', 10],
          notPerIndex('search-fork-gc-retry-interval')),
-        (['CONFIG', 'SET', 'search-gc-clean-ratio-ppm', 10],
-         notPerIndex('search-gc-clean-ratio-ppm')),
+        (['CONFIG', 'SET', 'search-fork-gc-sleep-before-exit', 10],
+         notPerIndex('search-fork-gc-sleep-before-exit')),
+        (['CONFIG', 'SET', 'GC_CLEAN_RATIO_PPM', 10], notPerIndex('GC_CLEAN_RATIO_PPM')),
         # Each name's range is the one CONFIG SET takes for it; the error names it as listed.
         (['CONFIG', 'SET', FORK_RI.upper(), 0], f'Invalid value for config {FORK_RI}'),
         (['CONFIG', 'SET', FORK_RI, LLONG_MAX + 1], str(LLONG_MAX)),
@@ -1526,9 +1562,16 @@ def testGCAlterSyntax():
         (['CONFIG', 'SET', FORK_CT, -1], FORK_CT),
         (['CONFIG', 'SET', FORK_CT, 2**63], FORK_CT),
         (['CONFIG', 'SET', THREAD_CT, '1e3'], THREAD_CT),
+        (['CONFIG', 'SET', FORK_CR, 1_000_001], f'{FORK_CR}: expected an integer from 0 to 1000000'),
+        (['CONFIG', 'SET', THREAD_CR, 1_000_001],
+         f'{THREAD_CR}: expected an integer from 0 to 1000000'),
+        (['CONFIG', 'SET', FORK_CR, -1], FORK_CR),
+        (['CONFIG', 'SET', THREAD_CR, '0.5'], THREAD_CR),
+        (['CONFIG', 'SET', FORK_CR, 5, FORK_CR, 'DEFAULT'], f'{FORK_CR} given more than once'),
         # Every pair is checked before any is applied, so the valid ones are not applied.
         (['CONFIG', 'SET', FORK_RI, 100, FORK_CT, -1], FORK_CT),
         (['CONFIG', 'SET', FORK_CT, 0, FORK_RI, 0], FORK_RI),
+        (['CONFIG', 'SET', FORK_CT, 0, FORK_CR, 1_000_001], FORK_CR),
         (['CONFIG', 'SET', FORK_RI, 100, 'FOO', 1], notPerIndex('FOO')),
         (['SKIPINITIALSCAN', 'CONFIG', 'SET', FORK_RI, 100],
          'SKIPINITIALSCAN does not apply to CONFIG'),
@@ -1563,6 +1606,8 @@ PER_INDEX_GC_RANGES = [
     (FORK_CT, 0, LLONG_MAX),
     (THREAD_RI, 1, GC_MAX_INTERVAL_SEC),
     (THREAD_CT, 0, LLONG_MAX),
+    (FORK_CR, 0, 1_000_000),
+    (THREAD_CR, 0, 1_000_000),
 ]
 
 
@@ -1647,8 +1692,10 @@ def alterRestartsTheTimer(policy):
     # The armed value again, however often, leaves it alone, so it cannot postpone GC.
     for _ in range(3):
         expectRestart(False, 10, ri, 10)
-    # A threshold change never touches the timer.
+    # A threshold or ratio change never touches the timer, whichever policy's name it is.
     expectRestart(False, 10, ct, 5)
+    expectRestart(False, 10, GC_RATIO_CONFIGS[policy], 5)
+    expectRestart(False, 10, GC_RATIO_CONFIGS[otherPolicy(policy)], 'DEFAULT')
     # DEFAULT restarts only when the global value differs from the armed one.
     expectRestart(True, 1000, ri, 'DEFAULT')
     expectRestart(False, 1000, ri, 1000)
@@ -1771,6 +1818,110 @@ def testGCThreadRatioAppliesOverTheIndexThreshold():
         env.expect('DEL', f'doc{i}').equal(1)
     runScheduledCycle(env, 'idx')
     env.assertEqual(gcCycles(env, 'idx'), 1, message='5 deleted of 5 did not pass a ratio of half')
+    restoreGlobalRatios(env)
+
+
+def indexWithDeletes(env, idx, docs=10, deleted=2):
+    """`idx` over its own prefix with `docs` documents, `deleted` of them deleted. The documents
+    are written once the index's initial scan is done: one the scan also indexed would count as
+    updated and move the index toward its clean bar."""
+    env.expect('FT.CREATE', idx, 'PREFIX', 1, f'{idx}:', 'SCHEMA', 't', 'TEXT').ok()
+    waitForIndex(env, idx)
+    for i in range(docs):
+        env.cmd('HSET', f'{idx}:{i}', 't', 'hello')
+    for i in range(deleted):
+        env.expect('DEL', f'{idx}:{i}').equal(1)
+
+
+def assertScheduledCycleCollects(env, idx, collects, message=''):
+    before = gcCycles(env, idx)
+    runScheduledCycle(env, idx)
+    env.assertEqual(gcCycles(env, idx), before + int(collects), message=message or idx)
+
+
+def ratioOverridesAndInheritance(policy):
+    """With 2 of 10 documents deleted, 8 remain: a ratio of half waits for 4 deletions, one of a
+    fifth for 1. The active policy's ratio, the index's or else the global one, applies on top
+    of the threshold; the other policy's never does, and a later CONFIG SET reaches the next
+    queued run."""
+    env = gcPolicyEnv(policy, clean_threshold=1)
+    ratio, other_ratio = GC_RATIO_CONFIGS[policy], GC_RATIO_CONFIGS[otherPolicy(policy)]
+    setGlobalGC(env, policy, clean_ratio_ppm=500_000)
+    setGlobalGC(env, otherPolicy(policy), clean_ratio_ppm=0)
+    for idx in ('inherit', 'lower', 'zero', 'reset', 'other'):
+        indexWithDeletes(env, idx)
+    alterConfig(env, 'lower', ratio, 200_000).ok()
+    alterConfig(env, 'zero', ratio, 0).ok()  # the threshold of 1 alone decides
+    alterConfig(env, 'reset', ratio, 0).ok()
+    alterConfig(env, 'reset', ratio, 'DEFAULT').ok()
+    alterConfig(env, 'other', ratio, 0, other_ratio, 1_000_000).ok()
+
+    for idx, collects in (('inherit', False), ('lower', True), ('zero', True), ('reset', False),
+                          ('other', True)):
+        assertScheduledCycleCollects(env, idx, collects)
+
+    # An override of the threshold leaves the ratio on top of it.
+    alterConfig(env, 'inherit', GC_GLOBAL_CONFIGS[policy][1], 0).ok()
+    assertScheduledCycleCollects(env, 'inherit', False, 'a threshold override dropped the ratio')
+
+    setGlobalGC(env, policy, clean_ratio_ppm=0)
+    setGlobalGC(env, otherPolicy(policy), clean_ratio_ppm=1_000_000)
+    for idx in ('inherit', 'reset'):
+        assertScheduledCycleCollects(env, idx, True, f'{idx} after CONFIG SET')
+    restoreGlobalRatios(env)
+
+
+@skip(cluster=True)
+def testGCRatioOverridesAndInheritanceFork():
+    ratioOverridesAndInheritance('FORK')
+
+
+@skip(cluster=True)
+def testGCRatioOverridesAndInheritanceThread():
+    ratioOverridesAndInheritance('THREAD')
+
+
+@skip(cluster=True)
+def testGCRatioSurvivesDebugReload():
+    """The ratio is saved with the index, and DEFAULT clears it in the saved index too. A reload
+    rebuilds the index without its deleted documents, so the deletions come after it."""
+    env = gcPolicyEnv('FORK', clean_threshold=1)
+    for idx in ('kept', 'cleared'):
+        indexWithDeletes(env, idx, deleted=0)
+        alterConfig(env, idx, FORK_CR, 1_000_000).ok()
+    env.expect('DEBUG', 'RELOAD').ok()
+    alterConfig(env, 'cleared', FORK_CR, 'DEFAULT').ok()
+    env.expect('DEBUG', 'RELOAD').ok()
+    for idx in ('kept', 'cleared'):
+        waitForIndex(env, idx)
+
+    for idx, collects in (('kept', False), ('cleared', True)):
+        for i in range(2):
+            env.expect('DEL', f'{idx}:{i}').equal(1)
+        assertScheduledCycleCollects(env, idx, collects)
+
+
+def emptyIndexCleansOnItsThreshold(policy):
+    """With no live documents the ratio's share is zero, so the threshold alone decides, however
+    large the ratio. The index has 100 documents and a threshold of 100: 99 deletions leave one
+    live document and stay under the threshold; the 100th empties the index and collects."""
+    env = gcPolicyEnv(policy)
+    indexWithDeletes(env, 'idx', docs=100, deleted=99)
+    alterConfig(env, 'idx', GC_GLOBAL_CONFIGS[policy][1], 100,
+                GC_RATIO_CONFIGS[policy], 1_000_000).ok()
+    assertScheduledCycleCollects(env, 'idx', False, '99 deletions passed a threshold of 100')
+    env.expect('DEL', 'idx:99').equal(1)
+    assertScheduledCycleCollects(env, 'idx', True, 'an empty index waited for its ratio')
+
+
+@skip(cluster=True)
+def testGCEmptyIndexCleansOnItsThresholdFork():
+    emptyIndexCleansOnItsThreshold('FORK')
+
+
+@skip(cluster=True)
+def testGCEmptyIndexCleansOnItsThresholdThread():
+    emptyIndexCleansOnItsThreshold('THREAD')
 
 
 def alterWhileARunIsInFlight(policy, point):
@@ -1944,11 +2095,12 @@ def gcSettingsInfo(env, idx):
     return {name: to_dict(value) for name, value in to_dict(section).items()}
 
 
-def gcInfo(policy, run_interval, clean_threshold, **others):
+def gcInfo(policy, run_interval, clean_threshold, clean_ratio=(None, ANY), **others):
     """The gc_settings of FT.INFO for these (override, effective) pairs of `policy`'s names,
     plus `others`, by config name, for names of the other policy the index has a value for."""
     interval_name, threshold_name = GC_GLOBAL_CONFIGS[policy]
-    pairs = {interval_name: run_interval, threshold_name: clean_threshold, **others}
+    pairs = {interval_name: run_interval, threshold_name: clean_threshold,
+             GC_RATIO_CONFIGS[policy]: clean_ratio, **others}
     return {name: {'override': override, 'effective': effective}
             for name, (override, effective) in pairs.items()}
 
@@ -2013,6 +2165,56 @@ def testGCInfoReportsSettingsThreadResp3():
     infoReportsGCSettings('THREAD', 3)
 
 
+def infoReportsGCRatio(policy, protocol):
+    """FT.INFO reports the policy's clean ratio with the index's override, or null, and the value
+    the index uses: the override, or the global as it is now. The other policy's ratio appears
+    only while the index has a value for it, with a null effective."""
+    env = gcPolicyEnv(policy, protocol=protocol)
+    ratio, other_ratio = GC_RATIO_CONFIGS[policy], GC_RATIO_CONFIGS[otherPolicy(policy)]
+    try:
+        setGlobalGC(env, policy, clean_ratio_ppm=40)
+        setGlobalGC(env, otherPolicy(policy), clean_ratio_ppm=50)
+        env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+        info = gcSettingsInfo(env, 'idx')
+        env.assertEqual(info[ratio], {'override': None, 'effective': 40}, message=info)
+        env.assertFalse(other_ratio in info, message=info)
+
+        alterConfig(env, 'idx', ratio, 250_000).ok()
+        setGlobalGC(env, policy, clean_ratio_ppm=41)
+        info = gcSettingsInfo(env, 'idx')
+        env.assertEqual(info[ratio], {'override': 250_000, 'effective': 250_000}, message=info)
+
+        alterConfig(env, 'idx', other_ratio, 0).ok()
+        info = gcSettingsInfo(env, 'idx')
+        env.assertEqual(info[other_ratio], {'override': 0, 'effective': None}, message=info)
+
+        alterConfig(env, 'idx', ratio, 'DEFAULT').ok()
+        info = gcSettingsInfo(env, 'idx')
+        env.assertEqual(info[ratio], {'override': None, 'effective': 41}, message=info)
+    finally:
+        restoreGlobalRatios(env)
+
+
+@skip(cluster=True)
+def testGCInfoReportsRatioForkResp2():
+    infoReportsGCRatio('FORK', 2)
+
+
+@skip(cluster=True, redis_less_than='7.0.0')
+def testGCInfoReportsRatioForkResp3():
+    infoReportsGCRatio('FORK', 3)
+
+
+@skip(cluster=True)
+def testGCInfoReportsRatioThreadResp2():
+    infoReportsGCRatio('THREAD', 2)
+
+
+@skip(cluster=True, redis_less_than='7.0.0')
+def testGCInfoReportsRatioThreadResp3():
+    infoReportsGCRatio('THREAD', 3)
+
+
 def testGCInfoReportsTheIntervalAsSet():
     """An interval above GC_MAX_INTERVAL_SEC is reported as set, though the timer caps it."""
     env = gcPolicyEnv('FORK')
@@ -2050,6 +2252,13 @@ def overridesKept(env, idx, interval, message):
     env.assertEqual(gcCycles(env, idx), before + 1, message=f'{message}: threshold lost')
 
 
+def ratioKept(env, idx, message):
+    """`idx`, with documents, a threshold of 0 and a ratio of 1000000, does not collect with
+    nothing deleted; without its ratio, the threshold of 0 alone would let it."""
+    waitForIndex(env, idx)
+    assertScheduledCycleCollects(env, idx, False, f'{message}: ratio lost')
+
+
 @skip(cluster=True)
 def testGCOverridesSurviveDebugReload():
     env = gcPolicyEnv('FORK')
@@ -2076,18 +2285,22 @@ def testGCOverridesSurviveAofReplay():
         env.skip()
     env.expect('CONFIG', 'SET', 'aof-use-rdb-preamble', 'yes').ok()
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+    indexWithDeletes(env, 'ratio', deleted=0)
     env.cmd('BGREWRITEAOF')
     waitForAofRewrite(env)
 
     alterConfig(env, 'idx', FORK_RI, 77, FORK_CT, 0).ok()
+    alterConfig(env, 'ratio', FORK_CT, 0, FORK_CR, 1_000_000).ok()
     env.expect('DEBUG', 'LOADAOF').ok()
     overridesKept(env, 'idx', 77, 'AOF replay')
+    ratioKept(env, 'ratio', 'AOF replay')
 
     alterConfig(env, 'idx', FORK_RI, 88).ok()
     env.cmd('BGREWRITEAOF')
     waitForAofRewrite(env)
     env.restartAndReload()
     overridesKept(env, 'idx', 88, 'BGREWRITEAOF and restart')
+    ratioKept(env, 'ratio', 'BGREWRITEAOF and restart')
 
 
 @skip(cluster=False)
@@ -2105,3 +2318,10 @@ def testGCAlterFansOutToEveryShard(env):
             env.assertContains(THREAD_RI, str(e))
         for i, shard in enumerate(shards):
             assertArmedWith(env, 'idx', 77, conn=shard, message=f'shard {i} after a rejected value')
+        env.assertEqual(
+            conn.execute_command('FT.ALTER', 'idx', 'CONFIG', 'SET', THREAD_CR, 1_000_000), 'OK')
+        try:
+            conn.execute_command('FT.ALTER', 'idx', 'CONFIG', 'SET', FORK_CR, 1_000_001)
+            env.assertTrue(False, message='an out-of-range ratio was accepted')
+        except redis_exceptions.ResponseError as e:
+            env.assertContains(FORK_CR, str(e))
