@@ -204,6 +204,7 @@ extern bool isCrdt;
 // A complete trim can start and finish while a worker reads a resident row.
 // The low bit marks an active trim. Compare the full value across the read.
 uint64_t IndexSpec_TrimState(void);
+// Publish both edges of a slot trim so a reader can detect a completed trim too.
 void IndexSpec_SetTrimming(bool active);
 extern bool isFlex;
 
@@ -641,7 +642,7 @@ typedef struct {
   SchemaRuleArgs rule;
   ArgsCursor prefixes;
   ArgsCursor stopwords;
-  bool hasDocTableMode;
+  bool hasDocTableMode;  // Explicit DISK and an omitted mode both leave the resident bits clear.
   bool unsupportedOption;  // The stopping token is a known option unsupported by Flex.
 } IndexSpecOptions;
 

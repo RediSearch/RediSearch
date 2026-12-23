@@ -129,10 +129,10 @@ typedef struct {
 
   // Async disk I/O state (only used when async disk I/O is enabled)
   IndexResultAsyncReadState async;
-  bool residentCount;
-  bool residentRows;
-  bool residentKeyBinding;
-  bool retryResidentRow;
+  bool residentCount;       // Visibility suffices, even when async reads complete out of order.
+  bool residentRows;        // Admit keyless rows while the query view remains usable.
+  bool residentKeyBinding;  // A later processor needs the key, so pin a fallback before admission.
+  bool retryResidentRow;    // Retry after one ordered read before switching to batched disk reads.
 #ifdef ENABLE_ASSERT
   bool firstRead;  // Debug only: tracks if this is the first read for sync point testing
 #endif
@@ -283,6 +283,7 @@ static inline __attribute__((always_inline)) bool getDocumentMetadata(
   return true;
 }
 
+// A changed keyspace can put a candidate outside the slots assigned to this query.
 static bool querySlotsNeedValidation(const RPQueryIterator *self) {
   return self->querySlots &&
          __atomic_load_n(&key_space_version, __ATOMIC_RELAXED) != self->keySpaceVersion;
@@ -293,11 +294,13 @@ enum KeySlotValidation {
   ValidateQuerySlots = 1 << 1,
 };
 
+// Identify which ownership checks require the actual key at admission.
 static unsigned keySlotValidation(const RPQueryIterator *self, uint64_t trim) {
   return ((trim & 1) && RedisModule_ShardingGetKeySlot ? ValidateShardingRange : 0) |
          (querySlotsNeedValidation(self) ? ValidateQuerySlots : 0);
 }
 
+// False requests a key-aware read. On success, visible decides whether to count the ID.
 static bool tryResidentCount(const RPQueryIterator *self, t_docId docId, bool *visible) {
   const uint64_t trim = IndexSpec_TrimState();
   if (keySlotValidation(self, trim) ||
@@ -308,6 +311,7 @@ static bool tryResidentCount(const RPQueryIterator *self, t_docId docId, bool *v
   return trim == IndexSpec_TrimState() && !querySlotsNeedValidation(self);
 }
 
+// False requests a key-aware read. On success, a null row means the candidate was filtered.
 static bool tryResidentRow(RPQueryIterator *self, t_docId docId, const RSDocumentMetadata **dmd) {
   RSDocumentMetadata row = { .id = docId, .ref_count = 1, .sortVector = RSSortingVector_Empty() };
   bool visible;
@@ -334,10 +338,11 @@ static bool tryResidentRow(RPQueryIterator *self, t_docId docId, const RSDocumen
 }
 
 typedef struct {
-  t_docId id;
-  const RSDocumentMetadata *dmd;
+  t_docId id;                     // Zero when the refill produced no resident result.
+  const RSDocumentMetadata *dmd;  // Owned by the result, absent for visibility-only counts.
 } ResidentRow;
 
+// Count without materializing metadata while preserving the result ID for downstream steps.
 static void countResidentDocument(ResultProcessor *base, SearchResult *res, t_docId docId) {
   base->parent->totalResults++;
   SearchResult_SetDocId(res, docId);
@@ -1020,13 +1025,14 @@ enum { DOCUMENT_KEY_BATCH_SIZE = 32 };
 
 typedef struct {
   ResultProcessor base;
-  RedisSearchCtx *sctx;
-  SearchResult *rows;
-  size_t read;
-  size_t len;
-  int upstreamStatus;
+  RedisSearchCtx *sctx;  // Borrows the query view used at admission.
+  SearchResult *rows;    // Buffered in upstream order, including already resolved rows.
+  size_t read;           // First row still owned by the resolver.
+  size_t len;            // End of the populated range.
+  int upstreamStatus;    // Deferred until all preceding rows have been delivered.
 } RPDocumentKeyResolver;
 
+// Returns a writable row only when the query owns it exclusively and its key is absent.
 static RSDocumentMetadata *missingDocumentKey(SearchResult *result) {
   const RSDocumentMetadata *dmd = SearchResult_GetDocumentMetadata(result);
   if (!dmd || dmd->keyPtr) {
@@ -1038,6 +1044,7 @@ static RSDocumentMetadata *missingDocumentKey(SearchResult *result) {
   return (RSDocumentMetadata *)dmd;
 }
 
+// Batch the selected keys without reordering rows or exposing a partially resolved batch.
 static int resolveDocumentKeyNext(ResultProcessor *base, SearchResult *result) {
   RPDocumentKeyResolver *self = (RPDocumentKeyResolver *)base;
   if (self->read == self->len) {
@@ -1095,6 +1102,7 @@ static int resolveDocumentKeyNext(ResultProcessor *base, SearchResult *result) {
   return RS_RESULT_OK;
 }
 
+// A timeout or early stop can leave prefetched rows that never reached the consumer.
 static void freeDocumentKeyResolver(ResultProcessor *base) {
   RPDocumentKeyResolver *self = (RPDocumentKeyResolver *)base;
   for (size_t i = self->read; i < self->len; ++i) {
@@ -1104,6 +1112,7 @@ static void freeDocumentKeyResolver(ResultProcessor *base) {
   rm_free(self);
 }
 
+// A processor that reads a key must receive the output of the resolver.
 static bool requiresDocumentKey(const ResultProcessor *rp) {
   switch (rp->type) {
     case RP_LOADER:
