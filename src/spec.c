@@ -664,8 +664,9 @@ static int parseVectorField_validate_hnsw(VecSimParams *params, QueryError *stat
   }
   // BLOCK_SIZE is deprecated and not respected when set by user as of INDEX_VECSIM_SVS_VAMANA_VERSION.
   size_t elementSize = VecSimIndex_EstimateElementSize(estimateParams);
-  // Calculating max block size (in # of vectors), according to memory limits
-  size_t maxBlockSize = BLOCK_MEMORY_LIMIT / elementSize;
+  // Calculating max block size (in # of vectors), according to memory limits. A huge M wraps
+  // the estimate, possibly to 0, which must fail the limit check below.
+  size_t maxBlockSize = elementSize ? BLOCK_MEMORY_LIMIT / elementSize : 0;
   hnswParams->blockSize = MIN(DEFAULT_BLOCK_SIZE, maxBlockSize);
   if (hnswParams->blockSize == 0) {
     QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_LIMIT, "Vector index element size",
@@ -1970,6 +1971,37 @@ static int validateDiskVectorAdmission(RedisModuleCtx *ctx, const FieldSpec *fs,
   return 0;
 }
 
+static HNSWParams *fieldHnswParams(FieldSpec *fs) {
+  VecSimParams *params = &fs->vectorOpts.vecSimParams;
+  if (!FIELD_IS(fs, INDEXFLD_T_VECTOR) || params->algo != VecSimAlgo_TIERED ||
+      params->algoParams.tieredParams.primaryIndexParams->algo != VecSimAlgo_HNSWLIB) {
+    return NULL;
+  }
+  return &params->algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams;
+}
+
+// A disk HNSW index cannot be built from M outside [HNSW_MIN_M, HNSW_MAX_M], which older
+// versions accepted and which still arrives through replay and RDB load, so clamp it there.
+static void clampDiskHnswM(const FieldSpec *fs, HNSWParams *params) {
+  if (!SearchDisk_IsEnabled() || !params->M) return;  // 0 means the default
+  const size_t m = MIN(MAX(params->M, HNSW_MIN_M), HNSW_MAX_M);
+  if (m == params->M) return;
+  RedisModule_Log(RSDummyContext, "warning", "Vector field %u: clamping HNSW M from %zu to %zu", fs->index, params->M, m);
+  params->M = m;
+}
+
+// Gates new client requests only, as validateDiskSq4Admission does.
+static int validateHnswM(RedisModuleCtx *ctx, FieldSpec *fs, QueryError *status) {
+  HNSWParams *params = fieldHnswParams(fs);
+  if (!params || (params->M >= HNSW_MIN_M && params->M <= HNSW_MAX_M)) return 1;
+  if (ctx && IsReplayedCommand(ctx)) {
+    clampDiskHnswM(fs, params);
+    return 1;
+  }
+  QERR_MKBADARGS_AC(status, VECSIM_ALGO_PARAM_MSG(VECSIM_ALGORITHM_HNSW, VECSIM_M), AC_ERR_ELIMIT);
+  return 0;
+}
+
 // Gates new client requests only: FT.CREATE is re-run on replicas and during AOF replay, which
 // must accept an index the primary already admitted.
 static int validateDiskSq4Admission(RedisModuleCtx *ctx, const FieldSpec *fs,
@@ -2056,6 +2088,9 @@ static int IndexSpec_AddFieldsInternal(IndexSpec *sp, StrongRef spec_ref, RedisM
       goto reset;
     }
     if (!parseFieldSpec(ac, sp, spec_ref, fs, status)) {
+      goto reset;
+    }
+    if (!validateHnswM(ctx, fs, status)) {
       goto reset;
     }
 
@@ -3505,6 +3540,7 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
         params->alpha = LoadDouble_IOError(rdb, goto fail);
         if (!isfinite(params->alpha) || params->alpha <= 0) goto fail;
       }
+      clampDiskHnswM(f, params);
     }
     // Disk-backed vector field's in-memory state rides inline with the
     // field's RDB encoding. We deserialize directly into a freshly-created

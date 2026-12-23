@@ -553,6 +553,15 @@ def test_create_errors():
         .error().contains('Bad arguments for vector similarity HNSW index `INITIAL_CAP`')
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'HNSW', '12', 'TYPE', 'FLOAT32', 'DIM', '1024', 'DISTANCE_METRIC', 'IP', 'INITIAL_CAP', '100', 'M', 'str', 'EF_CONSTRUCTION', '200') \
         .error().contains('Bad arguments for vector similarity HNSW index `M`')
+    for m in ('1', '32768'):
+        env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'HNSW', '8', 'TYPE', 'FLOAT32', 'DIM', '4', 'DISTANCE_METRIC', 'L2', 'M', m) \
+            .error().contains('Bad arguments for vector similarity HNSW index `M`')
+    # An M this large wraps the element-size estimate to 0.
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'HNSW', '8', 'TYPE', 'FLOAT32', 'DIM', '1', 'DISTANCE_METRIC', 'L2', 'M', '2305843009213693945') \
+        .error().contains('Vector index element size')
+    for m in ('2', '32767'):
+        env.expect('FT.CREATE', f'idx_m{m}', 'SCHEMA', 'v', 'VECTOR', 'HNSW', '8', 'TYPE', 'FLOAT32', 'DIM', '4', 'DISTANCE_METRIC', 'L2', 'M', m).ok()
+        env.expect('FT.DROPINDEX', f'idx_m{m}').ok()
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'HNSW', '12', 'TYPE', 'FLOAT32', 'DIM', '1024', 'DISTANCE_METRIC', 'IP', 'INITIAL_CAP', '100', 'M', '16', 'EF_CONSTRUCTION', 'str') \
         .error().contains('Bad arguments for vector similarity HNSW index `EF_CONSTRUCTION`')
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'HNSW', '12', 'TYPE', 'FLOAT32', 'DIM', '1024', 'DISTANCE_METRIC', 'IP', 'INITIAL_CAP', '100', 'M', '16', 'EF_RUNTIME', 'str') \
@@ -3097,19 +3106,15 @@ def test_knn_k_exceeds_max_results_no_limit():
             env.assertEqual(res, [num_docs] + [f'doc{i}' for i in range(num_docs)],
                             message=f'MAXSEARCHRESULTS {max_search_results} {sortby}')
 
+@skip(cluster=True)
 def test_vector_index_ptr_valid(env):
     conn = getConnectionByEnv(env)
     # Scenerio1: Vecsim Index scheme with numeric (or non-vector type) and vector type with invalid parameter
     #            Insert partial doc - only numeric
     #            Update Doc
-
-    # HNSW parameters the causes an execution throw (M > UINT16_MAX)
-    UINT16_MAX = 2**16
-    M = UINT16_MAX + 1
     dim = 4
-
-    env.expect('FT.CREATE', 'idx','SCHEMA', 'n', 'NUMERIC',
-                    'v', 'VECTOR', 'HNSW', '8', 'TYPE', 'FLOAT16', 'DIM', dim, 'DISTANCE_METRIC', 'L2', 'M', M).ok()
+    restore_index_with_hnsw_m_1(env, 'idx', 'n', 'NUMERIC',
+                                'v', 'VECTOR', 'HNSW', '8', 'TYPE', 'FLOAT16', 'DIM', dim, 'DISTANCE_METRIC', 'L2', 'M', 61)
 
     res = conn.execute_command('HSET', 'doc', 'n', 0)
     env.assertEqual(res, 1)
