@@ -1714,6 +1714,7 @@ REDISMODULE_API int (*RedisModule_ClusterPropagateForSlotMigration)(RedisModuleC
 REDISMODULE_API int (*RedisModule_ClusterAcquireImportGate)(RedisModuleCtx *ctx, const char *task_id) REDISMODULE_ATTR;
 REDISMODULE_API int (*RedisModule_ClusterReleaseImportGate)(RedisModuleCtx *ctx, const char *task_id) REDISMODULE_ATTR;
 REDISMODULE_API int (*RedisModule_ClusterAbortSlotMigration)(RedisModuleCtx *ctx, const char *task_id, const char *reason) REDISMODULE_ATTR;
+REDISMODULE_API int (*RedisModule_ReplicaRequestFullSync)(RedisModuleCtx *ctx, const char *reason) REDISMODULE_ATTR;
 REDISMODULE_API RedisModuleSlotRangeArray *(*RedisModule_ClusterGetLocalSlotRanges)(RedisModuleCtx *ctx) REDISMODULE_ATTR;
 REDISMODULE_API void (*RedisModule_ClusterFreeSlotRanges)(RedisModuleCtx *ctx, RedisModuleSlotRangeArray *slots) REDISMODULE_ATTR;
 REDISMODULE_API int (*RedisModule_ExportSharedAPI)(RedisModuleCtx *ctx, const char *apiname, void *func) REDISMODULE_ATTR;
@@ -2198,6 +2199,7 @@ static int RedisModule_Init(RedisModuleCtx *ctx, const char *name, int ver, int 
     REDISMODULE_GET_API(ClusterAcquireImportGate);
     REDISMODULE_GET_API(ClusterReleaseImportGate);
     REDISMODULE_GET_API(ClusterAbortSlotMigration);
+    REDISMODULE_GET_API(ReplicaRequestFullSync);
     REDISMODULE_GET_API(ClusterGetLocalSlotRanges);
     REDISMODULE_GET_API(ClusterFreeSlotRanges);
     REDISMODULE_GET_API(ExportSharedAPI);
