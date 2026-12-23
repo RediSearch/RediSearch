@@ -545,23 +545,6 @@ ResultProcessor *processLoadStep(PLN_LoadStep *loadStep, RLookup *lookup,
   rpUpstream = pushRP(&pipeline->qctx, rp, rpUpstream); \
   rp = NULL;
 
-static bool isGlobalCount(const AGGPlan *plan) {
-  const PLN_GroupStep *group = NULL;
-  for (const DLLIST_node *node = plan->steps.next; node != &plan->steps; node = node->next) {
-    const PLN_BaseStep *step = DLLIST_ITEM(node, PLN_BaseStep, llnodePln);
-    if (step->type == PLN_T_ROOT) {
-      continue;
-    }
-    if (step->type != PLN_T_GROUP || group) {
-      return false;
-    }
-    group = (const PLN_GroupStep *)step;
-  }
-  return group && array_len(PLNGroupStep_GetProperties(group)) == 0 &&
-         array_len(group->reducers) == 1 && !strcasecmp(group->reducers[0].name, "COUNT") &&
-         AC_NumRemaining(&group->reducers[0].args) == 0;
-}
-
 /**
  * Builds the document search and scoring pipeline that executes queries against the index.
  * This creates the initial pipeline components that find matching documents and calculate
@@ -911,24 +894,25 @@ int Pipeline_BuildAggregationPart(Pipeline *pipeline, const AggregationPipelineP
     }
   }
 
-  {
+  // Classify the finished chain before profile wrappers hide its consumers.
+  // Only a direct counter or global COUNT can discard all fields at admission.
+  if (sctx) {
     ResultProcessor *root = pipeline->qctx.rootProc;
     ResultProcessor *terminal = pipeline->qctx.endProc;
     const bool countOnly = root && terminal && terminal->upstream == root &&
-        (terminal->type == RP_COUNTER || (terminal->type == RP_GROUP && isGlobalCount(pln)));
+        (terminal->type == RP_COUNTER || (terminal->type == RP_GROUP && AGPLN_IsGlobalCount(pln)));
     const bool hybridSubquery = IsHybridSearchSubquery(&params->common) ||
                                 IsHybridVectorSubquery(&params->common);
     const bool sendsKeys = (IsSearch(&params->common) && !IsCount(&params->common)) || hybridSubquery;
-    if (sctx) {
-      // HybridRequest_StartCursors releases the key view before parking a fully depleted
-      // shard pipeline. Profiling and partial replies can retain the upstream processors.
-      const bool releasesBeforePause = hybridSubquery && IsInternal(&params->common) &&
-          !IsProfile(&params->common) && pipeline->qctx.timeoutPolicy == TimeoutPolicy_Fail &&
-          pipeline->qctx.oomPolicy == OomPolicy_Fail;
-      const bool allowDeferredKeys = (requestFlags & QEXEC_F_RUN_IN_BACKGROUND) &&
-                                     (!IsCursor(&params->common) || releasesBeforePause);
-      RPQueryIterator_ConfigureResidentRows(&pipeline->qctx, sctx, sendsKeys, countOnly, allowDeferredKeys);
-    }
+
+    // HybridRequest_StartCursors releases the key view before parking a fully depleted
+    // shard pipeline. Profiling and partial replies can retain the upstream processors.
+    const bool releasesBeforePause = hybridSubquery && IsInternal(&params->common) &&
+        !IsProfile(&params->common) && pipeline->qctx.timeoutPolicy == TimeoutPolicy_Fail &&
+        pipeline->qctx.oomPolicy == OomPolicy_Fail;
+    const bool allowDeferredKeys = (requestFlags & QEXEC_F_RUN_IN_BACKGROUND) &&
+                                   (!IsCursor(&params->common) || releasesBeforePause);
+    RPQueryIterator_ConfigureResidentRows(&pipeline->qctx, sctx, sendsKeys, countOnly, allowDeferredKeys);
   }
 
   // In profile mode, we need to add RP_Profile before each RP
