@@ -556,6 +556,9 @@ def test_create_errors():
     for m in ('1', '32768'):
         env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'HNSW', '8', 'TYPE', 'FLOAT32', 'DIM', '4', 'DISTANCE_METRIC', 'L2', 'M', m) \
             .error().contains('Bad arguments for vector similarity HNSW index `M`')
+    # An M this large wraps the element-size estimate to 0.
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'HNSW', '8', 'TYPE', 'FLOAT32', 'DIM', '1', 'DISTANCE_METRIC', 'L2', 'M', '2305843009213693945') \
+        .error().contains('Vector index element size')
     for m in ('2', '32767'):
         env.expect('FT.CREATE', f'idx_m{m}', 'SCHEMA', 'v', 'VECTOR', 'HNSW', '8', 'TYPE', 'FLOAT32', 'DIM', '4', 'DISTANCE_METRIC', 'L2', 'M', m).ok()
         env.expect('FT.DROPINDEX', f'idx_m{m}').ok()

@@ -664,8 +664,9 @@ static int parseVectorField_validate_hnsw(VecSimParams *params, QueryError *stat
   }
   // BLOCK_SIZE is deprecated and not respected when set by user as of INDEX_VECSIM_SVS_VAMANA_VERSION.
   size_t elementSize = VecSimIndex_EstimateElementSize(estimateParams);
-  // Calculating max block size (in # of vectors), according to memory limits
-  size_t maxBlockSize = BLOCK_MEMORY_LIMIT / elementSize;
+  // Calculating max block size (in # of vectors), according to memory limits. A huge M wraps
+  // the estimate, possibly to 0, which must fail the limit check below.
+  size_t maxBlockSize = elementSize ? BLOCK_MEMORY_LIMIT / elementSize : 0;
   hnswParams->blockSize = MIN(DEFAULT_BLOCK_SIZE, maxBlockSize);
   if (hnswParams->blockSize == 0) {
     QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_LIMIT, "Vector index element size",
