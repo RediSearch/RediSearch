@@ -35,6 +35,7 @@ typedef struct {
 DenseNumericColumns *DenseNumericColumns_New(DenseNumericAllocator allocator, size_t fieldCount);
 void DenseNumericColumns_Free(DenseNumericColumns *columns);
 bool DenseNumericColumns_Register(DenseNumericColumns *columns, size_t field);
+size_t DenseNumericColumns_FieldCount(const DenseNumericColumns *columns);
 size_t DenseNumericColumns_Size(const DenseNumericColumns *columns);
 size_t DenseNumericColumns_MemoryUsage(const DenseNumericColumns *columns);
 

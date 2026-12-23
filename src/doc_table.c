@@ -102,20 +102,20 @@ struct DenseRows {
   size_t capacity;
 };
 
-// Keep the optional payload slot and the size of ordinary documents unchanged.
-// The row number is a trailer on opted-in allocations only. Payload slot
-// presence is fixed for the allocation's lifetime, even if payload data changes.
-static size_t metadataSize(RSDocumentFlags flags) {
+// Loaders can borrow the entire metadata struct after releasing the spec lock.
+// Keep the mutable row outside that borrow, including for documents without a payload.
+static size_t metadataSize(const DocTable *t, RSDocumentFlags flags) {
+  if (t->dense) return sizeof(RSDocumentMetadata) + sizeof(size_t);
   return sizeof(RSDocumentMetadata) - ((flags & Document_HasPayloadSlot) ? 0 : sizeof(RSPayload *));
 }
 
 static void setDenseRow(RSDocumentMetadata *md, size_t row) {
-  memcpy((char *)md + metadataSize(md->flags), &row, sizeof(row));
+  memcpy(md + 1, &row, sizeof(row));
 }
 
 static size_t getDenseRow(const RSDocumentMetadata *md) {
   size_t row;
-  memcpy(&row, (const char *)md + metadataSize(md->flags), sizeof(row));
+  memcpy(&row, md + 1, sizeof(row));
   return row;
 }
 
@@ -127,11 +127,22 @@ static void denseFree(void *ctx, void *p) {
   rm_free(p);
 }
 
-void DocTable_EnableDense(DocTable *t, size_t fieldCount) {
-  RS_ASSERT(!t->dense && DocTable_IsEmpty(t));
-  t->dense = rm_calloc(1, sizeof(*t->dense));
+bool DocTable_EnableDense(DocTable *t, size_t fieldCount) {
+  RS_ASSERT(DocTable_IsEmpty(t));
+  if (t->dense) {
+    if (t->dense->columns && DenseNumericColumns_FieldCount(t->dense->columns) == fieldCount) {
+      return false;
+    }
+    // ALTER can extend the schema after the last document leaves. At zero
+    // rows every field can start complete again. Keep the owner directory.
+    DenseNumericColumns_Free(t->dense->columns);
+    __atomic_store_n(&t->denseTrimPending, false, __ATOMIC_RELAXED);
+  } else {
+    t->dense = rm_calloc(1, sizeof(*t->dense));
+  }
   t->dense->columns = DenseNumericColumns_New(
       (DenseNumericAllocator){.allocate = denseAlloc, .deallocate = denseFree}, fieldCount);
+  return t->dense->columns != NULL;
 }
 
 // Keep the disabled table marker so a later write cannot silently re-enable a
@@ -149,7 +160,7 @@ void DocTable_RegisterDense(DocTable *t, size_t field) {
   }
 }
 
-bool DocTable_ReserveDense(DocTable *t, size_t rows) {
+static bool reserveDenseRows(DocTable *t, size_t rows) {
   struct DenseRows *d = t->dense;
   if (!d || !d->columns || rows > SIZE_MAX / sizeof(*d->owners)) {
     return false;
@@ -165,10 +176,19 @@ bool DocTable_ReserveDense(DocTable *t, size_t rows) {
   return DenseNumericColumns_Reserve(d->columns, rows);
 }
 
+bool DocTable_ReserveDense(DocTable *t, size_t rows) {
+  if (!reserveDenseRows(t, rows)) return false;
+  // A bulk load can stop before filling its reservation, even without any deletion.
+  if (rows > DenseNumericColumns_Size(t->dense->columns)) {
+    __atomic_store_n(&t->denseTrimPending, true, __ATOMIC_RELAXED);
+  }
+  return true;
+}
+
 static void appendDenseRow(DocTable *t, RSDocumentMetadata *md) {
   struct DenseRows *d = t->dense;
   const size_t row = DenseNumericColumns_Size(d->columns);
-  if ((row == d->capacity && !DocTable_ReserveDense(t, row + 1)) ||
+  if ((row == d->capacity && !reserveDenseRows(t, row + 1)) ||
       !DenseNumericColumns_AppendMissing(d->columns)) {
     dropDenseColumns(t);
     return;
@@ -524,7 +544,7 @@ RSDocumentMetadata *DocTable_Put(DocTable *t, const char *s, size_t n, double sc
   if (payload && payloadSize) {
     flags |= Document_HasPayload | Document_HasPayloadSlot;
   }
-  size_t bytes = metadataSize(flags) + (t->dense ? sizeof(size_t) : 0);
+  size_t bytes = metadataSize(t, flags);
   RSDocumentMetadata *dmd = rm_calloc(1, bytes);
   t->memsize += bytes;
 
@@ -671,7 +691,7 @@ RSDocumentMetadata *DocTable_DeleteById(DocTable *t, t_docId docId) {
   md->flags |= Document_Deleted;
 
   t->memsize -= sdsAllocSize(md->keyPtr);
-  t->memsize -= metadataSize(md->flags) + (t->dense ? sizeof(size_t) : 0);
+  t->memsize -= metadataSize(t, md->flags);
   if (hasPayload(md->flags)) {
     t->memsize -= md->payload->len + sizeof(RSPayload);
   }

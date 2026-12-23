@@ -111,17 +111,20 @@ def _check_dense_gc(policy):
         waitForIndex(env, name)
         env.assertEqual(int(index_info(env, name)["num_docs"]), width + 1)
         env.expect(debug_cmd(), "GC_STOP_SCHEDULE", name).ok()
+    env.expect(debug_cmd(), "GC_WAIT_FOR_JOBS").equal("DONE")
 
     def extra_bytes():
-        def memory(name):
-            return float(index_info(env, name)["doc_table_size_mb"]) * 1024 * 1024
-        return round(memory("dense") - memory("plain"))
+        dense, plain = (index_info(env, name) for name in ("dense", "plain"))
+        return {field: round((float(dense[field]) - float(plain[field])) * 1024 * 1024)
+                for field in ("doc_table_size_mb", "total_index_memory_sz_mb")}
 
     conn.delete("product:1")
     before = extra_bytes()
     for name in ("dense", "plain"):
         forceInvokeGC(env, name)
-    env.assertEqual(before - extra_bytes(), 2 * width * 8)
+    after = extra_bytes()
+    for field in before:
+        env.assertEqual(before[field] - after[field], 2 * width * 8, message=field)
     conn.hset("product:new", mapping={"price": 7})
     env.expect("FT.SEARCH", "dense", "@price:[7 7] @rating:[5 5]", "NOCONTENT",
                "DIALECT", 2).equal([1, "product:7"])

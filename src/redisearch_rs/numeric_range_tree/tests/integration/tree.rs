@@ -9,10 +9,34 @@
 
 //! Tests for NumericRangeTree.
 
+use index_result::RSIndexResult;
+use inverted_index::IndexReader as _;
 use numeric_range_tree::NumericRangeTree;
 use rstest::rstest;
 
 use numeric_range_tree::test_utils::{SPLIT_TRIGGER, build_tree, gc_all_ranges, walk_with_depth};
+
+#[rstest]
+fn dense_values_match_decoded_postings(#[values(false, true)] compress_floats: bool) {
+    let mut tree = NumericRangeTree::new(compress_floats);
+    let inputs = [1.234567890123, -0.0, 0.0, f64::INFINITY, f64::NEG_INFINITY];
+    for (idx, value) in inputs.into_iter().enumerate() {
+        tree.add(idx as u64 + 1, value, false, false, 0);
+    }
+
+    let mut reader = tree.root().range().unwrap().reader();
+    let mut result = RSIndexResult::build_numeric(0.0).build();
+    for (idx, input) in inputs.into_iter().enumerate() {
+        assert!(reader.next_record(&mut result).unwrap());
+        assert_eq!(result.doc_id, idx as u64 + 1);
+        let decoded = result.as_numeric().unwrap();
+        assert_eq!(tree.dense_stored_value(input).to_bits(), decoded.to_bits());
+        if idx == 0 {
+            assert_eq!(decoded != input, compress_floats);
+        }
+    }
+    assert!(!reader.next_record(&mut result).unwrap());
+}
 
 #[test]
 fn test_new_tree() {

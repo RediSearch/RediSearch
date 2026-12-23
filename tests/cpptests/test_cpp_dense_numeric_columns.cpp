@@ -11,6 +11,8 @@
 #include "common.h"
 #include "index_utils.h"
 #include "notifications.h"
+#include "gc/gc.h"
+#include "gc/index_gc.h"
 #include <gtest/gtest.h>
 #include <cmath>
 #include <memory>
@@ -160,6 +162,40 @@ TEST_F(DenseDocTableTest, ReserveOwnersAndValuesWithoutPublishingRows) {
   EXPECT_EQ(DocTable_TrimDense(&docs), 0u);
 }
 
+TEST_F(DenseDocTableTest, ReclaimUnusedReservationWithoutDeletes) {
+  ASSERT_TRUE(DocTable_ReserveDense(&docs, 2 * width + 1));
+  const auto id = put();
+  DocTable_SetDense(&docs, DocTable_DenseRow(&docs, id), 1, 12.5);
+  ASSERT_TRUE(DocTable_DenseTrimPending(&docs));
+  EXPECT_EQ(DocTable_TrimDense(&docs), 4 * DENSE_NUMERIC_BLOCK_BYTES);
+  EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(DocTable_DenseColumn(&docs, 1), 0), 12.5);
+  EXPECT_FALSE(DocTable_DenseTrimPending(&docs));
+}
+
+TEST_F(DenseDocTableTest, CompactOutsideBorrowedMetadata) {
+  const auto first = put();
+  const auto last = put();
+  const auto *borrowed = DocTable_Borrow(&docs, last);
+  ASSERT_NE(borrowed, nullptr);
+  EXPECT_EQ(borrowed->payload, nullptr);
+  EXPECT_EQ(DocTable_DenseRow(&docs, last), 1u);
+  erase(first);
+  EXPECT_EQ(borrowed->payload, nullptr);
+  EXPECT_EQ(DocTable_DenseRow(&docs, last), 0u);
+  DMD_Return(borrowed);
+
+  auto *md = DocTable_Put(&docs, "payload", 7, 1.0, Document_HasPayloadSlot, nullptr, 0,
+                          DocumentType_Hash);
+  ASSERT_NE(md, nullptr);
+  EXPECT_EQ(DocTable_SetPayload(&docs, md, "data", 4), 1);
+  erase(last);
+  EXPECT_EQ(DocTable_DenseRow(&docs, md->id), 0u);
+  EXPECT_EQ(md->payload->len, 4u);
+  DocTable_ClearPayload(&docs, md);
+  EXPECT_EQ(DocTable_DenseRow(&docs, md->id), 0u);
+  DMD_Return(md);
+}
+
 TEST_F(DenseDocTableTest, ReuseBeforeGcAndRepairMovedOwner) {
   const auto first = put();
   for (size_t i = 1; i < width; ++i) put();
@@ -239,6 +275,47 @@ TEST(DenseIndexingTest, IngestAndUpdateBySchemaOrdinal) {
   EXPECT_DOUBLE_EQ(read(price, other), 12);
   EXPECT_DOUBLE_EQ(read(price, docs->maxDocId), 7.25);
   EXPECT_DOUBLE_EQ(read(rating, docs->maxDocId), 4.5);
+}
+
+TEST(DenseIndexingTest, RegisterAddedFieldWhenEmptyAndTrimBelowPostingThreshold) {
+  RMCK::Context ctx;
+  Initialize_KeyspaceNotifications();
+  std::unique_ptr<RefManager, decltype(&freeSpec)> owner(createSpec(ctx), freeSpec);
+  ASSERT_NE(owner, nullptr);
+  auto *spec = get_spec(owner.get());
+  auto addDense = [&](const char *name) {
+    const auto field = RediSearch_CreateNumericField(owner.get(), name);
+    spec->fields[field].options = (FieldSpecOptions)(spec->fields[field].options | FieldSpec_Dense);
+    spec->hasDenseNumeric = true;
+    return field;
+  };
+  const auto a = addDense("a");
+  ASSERT_TRUE(RS::addDocument(ctx, owner.get(), "first", "a", "1"));
+  ASSERT_TRUE(RS::deleteDocument(ctx, owner.get(), "first"));
+  const auto b = addDense("b");
+  ASSERT_TRUE(RS::addDocument(ctx, owner.get(), "next", "a", "2", "b", "3"));
+  DocTable *docs = &spec->docs;
+  ASSERT_NE(DocTable_DenseColumn(docs, a), nullptr);
+  ASSERT_NE(DocTable_DenseColumn(docs, b), nullptr);
+  EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(DocTable_DenseColumn(docs, a), 0), 2);
+  EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(DocTable_DenseColumn(docs, b), 0), 3);
+  ASSERT_TRUE(RS::deleteDocument(ctx, owner.get(), "next"));
+  ASSERT_TRUE(DocTable_DenseTrimPending(docs));
+
+  auto *gc = static_cast<IndexGC *>(spec->gc->gcCtx);
+  const auto cycles = gc->stats.numCycles;
+  const auto collected = gc->stats.totalCollected;
+  const auto bytes = DocTable_DenseMemoryUsage(docs);
+  auto &settings = RSGlobalConfig.gcConfigParams.gcSettings;
+  const auto saved = settings;
+  settings.forkGcCleanThreshold = settings.threadGcCleanThreshold = 100;
+  const bool alive = IndexGC_RunCycle(gc, nullptr, nullptr);
+  settings = saved;
+  ASSERT_TRUE(alive);
+  EXPECT_EQ(gc->stats.numCycles, cycles);
+  EXPECT_EQ(gc->stats.totalCollected - collected, 2 * DENSE_NUMERIC_BLOCK_BYTES);
+  EXPECT_EQ(bytes - DocTable_DenseMemoryUsage(docs), 2 * DENSE_NUMERIC_BLOCK_BYTES);
+  EXPECT_FALSE(DocTable_DenseTrimPending(docs));
 }
 
 }  // namespace

@@ -63,6 +63,10 @@ void DenseNumericColumns_Free(DenseNumericColumns *columns) {
   a->deallocate(a->ctx, columns);
 }
 
+size_t DenseNumericColumns_FieldCount(const DenseNumericColumns *columns) {
+  return columns->fieldCount;
+}
+
 size_t DenseNumericColumns_Size(const DenseNumericColumns *columns) {
   return columns->size;
 }

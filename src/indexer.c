@@ -333,8 +333,8 @@ static RSDocumentMetadata *newDocumentId(RedisSearchCtx *sctx, RSAddDocumentCtx 
     // Reserve capacity now: adding a payload later must not require moving the DMD.
     flags |= Document_HasPayloadSlot;
   }
-  if (spec->hasDenseNumeric && !table->dense && DocTable_IsEmpty(table)) {
-    DocTable_EnableDense(table, spec->numFields);
+  if (spec->hasDenseNumeric && DocTable_IsEmpty(table) &&
+      DocTable_EnableDense(table, spec->numFields)) {
     for (size_t i = 0; i < spec->numFields; ++i) {
       if (FieldSpec_IsDense(&spec->fields[i])) {
         DocTable_RegisterDense(table, i);

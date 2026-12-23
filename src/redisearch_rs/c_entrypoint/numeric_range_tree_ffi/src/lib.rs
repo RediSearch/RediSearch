@@ -76,18 +76,30 @@ pub unsafe extern "C" fn _NumericRangeTree_Add(
     )
 }
 
+#[track_caller]
+fn debug_assert_tree_pointer(tree: *const NumericRangeTree) {
+    debug_assert!(!tree.is_null());
+    debug_assert!(tree.is_aligned());
+}
+
 /// Get the numeric value visible to the postings reader.
 ///
 /// # Safety
-/// 1. `tree` must refer to a live numeric tree under the index lock.
+///
+/// 1. `tree` must be non-null, aligned and point to an initialized [`NumericRangeTree`]
+///    [valid](https://doc.rust-lang.org/std/ptr/index.html#safety) for reads throughout this call.
+/// 2. Hold the index lock for the call and exclude mutation and conflicting mutable
+///    references to the tree until the function returns.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn NumericRangeTree_DenseStoredValue(
     tree: *const NumericRangeTree,
     value: f64,
 ) -> f64 {
-    debug_assert!(!tree.is_null());
-    // SAFETY: guaranteed by 1.
-    unsafe { &*tree }.dense_stored_value(value)
+    debug_assert_tree_pointer(tree);
+    // SAFETY: (1) the initialized tree is readable for the borrow. (2) the index
+    // lock and absence of mutable aliases keep the shared reference valid.
+    let tree = unsafe { tree.as_ref() }.expect("the numeric tree must be present");
+    tree.dense_stored_value(value)
 }
 
 /// Free a [`NumericRangeTree`] and all its contents.

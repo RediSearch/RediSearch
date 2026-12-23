@@ -99,7 +99,8 @@ typedef struct {
 
 // Register schema ordinals on an empty table, before inserting the first document.
 // Changes to values and row positions require the spec write lock.
-void DocTable_EnableDense(DocTable *t, size_t fieldCount);
+// Returns true when the caller needs to register the current schema.
+bool DocTable_EnableDense(DocTable *t, size_t fieldCount);
 void DocTable_RegisterDense(DocTable *t, size_t field);
 // Optional bulk hint for a known total number of rows. The database key count
 // alone is insufficient because index rules can exclude keys.

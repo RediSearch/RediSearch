@@ -26,15 +26,18 @@ index or vector pointer escapes into the expression.
 ## Document storage
 
 An in-memory HASH index registers its selected columns before adding its
-first row. The document metadata stores a compact row number. The reverse
+first row. Each row number follows the full document metadata allocation
+so compaction never writes into metadata borrowed by a loader. The reverse
 directory lets a deletion move the last row into the hole and repair its
 owner immediately. Each column allocates blocks of 512 doubles. A missing
 field reads as NaN. Indexing copies the value visible to posting readers
 only after applying the field. A field added to a populated table has no
-complete column until a rebuild.
+complete column until a rebuild or until the table empties and registers
+the current schema on its next insertion.
 
 A caller that knows the number of rows can reserve the owner directory and
-all value blocks together. Background scans see a database key count that
+all value blocks together. GC may reclaim unused reservations after the
+caller releases its write lock. Background scans see a database key count that
 includes unrelated keys, so they grow on demand. A block boundary check
 is shared across the columns. There is no separate DENSE memory limit.
 
