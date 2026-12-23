@@ -100,9 +100,6 @@ typedef struct {
 // Returns true when the caller needs to register the current schema.
 bool DocTable_EnableDense(DocTable *t, size_t fieldCount);
 void DocTable_RegisterDense(DocTable *t, size_t field);
-// Optional bulk hint for a known total number of rows. The database key count
-// alone is insufficient because index rules can exclude keys.
-bool DocTable_ReserveDense(DocTable *t, size_t rows);
 void DocTable_SetDense(DocTable *t, size_t row, size_t field, double value);
 size_t DocTable_DenseMemoryUsage(const DocTable *t);
 

@@ -36,11 +36,9 @@ complete column until a rebuild or until the table empties and registers
 the current schema on its next insertion. Extending the field directory
 retains existing blocks for reuse. New columns grow from zero.
 
-A caller that knows the number of rows can reserve the owner directory and
-all value blocks together. GC may reclaim unused reservations after the
-caller releases its write lock. Background scans see a database key count that
-includes unrelated keys, so they grow on demand. A block boundary check
-is shared across the columns. There is no separate DENSE memory limit.
+Live writes and background scans use the same append path. The owner
+directory doubles when full. At each 512-row boundary, each column reuses
+its next block or allocates one. There is no separate DENSE memory limit.
 
 Empty value blocks remain available for reuse. Before either GC policy
 applies its posting threshold, the parent checks for empty blocks under

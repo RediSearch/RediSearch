@@ -31,7 +31,7 @@ typedef struct {
 } DenseNumericAllocator;
 
 // Field IDs are schema ordinals in [0, fieldCount). Register all participating
-// fields before reserving blocks or appending the first row.
+// fields before appending the first row.
 DenseNumericColumns *DenseNumericColumns_New(DenseNumericAllocator allocator, size_t fieldCount);
 void DenseNumericColumns_Free(DenseNumericColumns *columns);
 bool DenseNumericColumns_Register(DenseNumericColumns *columns, size_t field);
@@ -41,9 +41,7 @@ bool DenseNumericColumns_ExtendSchema(DenseNumericColumns **columns, size_t fiel
 size_t DenseNumericColumns_Size(const DenseNumericColumns *columns);
 size_t DenseNumericColumns_MemoryUsage(const DenseNumericColumns *columns);
 
-// Reserve capacity for the given total row count, leaving the logical size unchanged.
-// A failed allocation preserves existing values. Trim also reclaims unused reservations.
-bool DenseNumericColumns_Reserve(DenseNumericColumns *columns, size_t rows);
+// Grow on block boundaries. A failed append leaves all existing rows intact.
 bool DenseNumericColumns_AppendMissing(DenseNumericColumns *columns);
 bool DenseNumericColumns_Write(DenseNumericColumns *columns, size_t field, size_t row,
                                double value);

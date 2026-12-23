@@ -154,27 +154,20 @@ void DocTable_RegisterDense(DocTable *t, size_t field) {
   }
 }
 
-bool DocTable_ReserveDense(DocTable *t, size_t rows) {
-  struct DenseRows *d = t->dense;
-  if (!d || !d->columns || rows > SIZE_MAX / sizeof(*d->owners)) {
-    return false;
-  }
-  if (rows > d->capacity) {
-    size_t next = d->capacity ? d->capacity * 2 : DENSE_NUMERIC_BLOCK_SIZE;
-    if (next < rows || next > SIZE_MAX / sizeof(*d->owners)) next = rows;
-    RSDocumentMetadata **owners = rm_realloc(d->owners, next * sizeof(*owners));
-    if (!owners) return false;
-    d->owners = owners;
-    d->capacity = next;
-  }
-  return DenseNumericColumns_Reserve(d->columns, rows);
+static bool growDenseOwners(struct DenseRows *d) {
+  if (d->capacity > SIZE_MAX / sizeof(*d->owners) / 2) return false;
+  size_t next = d->capacity ? d->capacity * 2 : DENSE_NUMERIC_BLOCK_SIZE;
+  RSDocumentMetadata **owners = rm_realloc(d->owners, next * sizeof(*owners));
+  if (!owners) return false;
+  d->owners = owners;
+  d->capacity = next;
+  return true;
 }
 
 static void appendDenseRow(DocTable *t, RSDocumentMetadata *md) {
   struct DenseRows *d = t->dense;
   const size_t row = DenseNumericColumns_Size(d->columns);
-  if ((row == d->capacity && !DocTable_ReserveDense(t, row + 1)) ||
-      !DenseNumericColumns_AppendMissing(d->columns)) {
+  if ((row == d->capacity && !growDenseOwners(d)) || !DenseNumericColumns_AppendMissing(d->columns)) {
     dropDenseColumns(t);
     return;
   }

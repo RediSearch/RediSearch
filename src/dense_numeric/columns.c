@@ -22,7 +22,6 @@ struct DenseNumericColumn {
 struct DenseNumericColumns {
   DenseNumericAllocator allocator;
   size_t size;
-  size_t reservedBlocks;  // Capacity guaranteed across all registered columns.
   size_t fieldCount;
   // Walk only registered columns for row operations. Index directly by schema ID on writes.
   DenseNumericColumn *first;
@@ -100,7 +99,7 @@ const DenseNumericColumn *DenseNumericColumns_Find(const DenseNumericColumns *co
 bool DenseNumericColumns_Register(DenseNumericColumns *columns, size_t field) {
   if (field >= columns->fieldCount) return false;
   if (columns->byField[field]) return true;
-  if (columns->reservedBlocks) return false;
+  if (columns->size) return false;
   const DenseNumericAllocator *a = &columns->allocator;
   DenseNumericColumn *col = a->allocate(a->ctx, sizeof(*col));
   if (!col) return false;
@@ -114,11 +113,10 @@ static size_t blocksFor(size_t rows) {
   return rows / DENSE_NUMERIC_BLOCK_SIZE + (rows % DENSE_NUMERIC_BLOCK_SIZE != 0);
 }
 
-static bool reserveColumn(DenseNumericColumn *col, const DenseNumericAllocator *a, size_t count) {
-  if (count > col->capacity) {
-    size_t capacity = col->capacity * 2;
-    if (capacity < count) capacity = count;
-    if (capacity > SIZE_MAX / sizeof(*col->blocks)) return false;
+static bool appendBlock(DenseNumericColumn *col, const DenseNumericAllocator *a) {
+  if (col->allocated == col->capacity) {
+    if (col->capacity > SIZE_MAX / sizeof(*col->blocks) / 2) return false;
+    size_t capacity = col->capacity ? col->capacity * 2 : 1;
     double **blocks = a->allocate(a->ctx, capacity * sizeof(*blocks));
     if (!blocks) return false;
     if (col->blocks) {
@@ -128,28 +126,22 @@ static bool reserveColumn(DenseNumericColumn *col, const DenseNumericAllocator *
     col->blocks = blocks;
     col->capacity = capacity;
   }
-  while (col->allocated < count) {
-    double *block = a->allocate(a->ctx, DENSE_NUMERIC_BLOCK_BYTES);
-    if (!block) return false;
-    col->blocks[col->allocated++] = block;
-  }
+  double *block = a->allocate(a->ctx, DENSE_NUMERIC_BLOCK_BYTES);
+  if (!block) return false;
+  col->blocks[col->allocated++] = block;
   return true;
 }
 
-bool DenseNumericColumns_Reserve(DenseNumericColumns *columns, size_t rows) {
-  size_t count = blocksFor(rows);
-  if (count <= columns->reservedBlocks) return true;
-  if (!columns->first || count > SIZE_MAX / DENSE_NUMERIC_BLOCK_BYTES) return false;
+static bool ensureNextBlock(DenseNumericColumns *columns) {
+  const size_t block = columns->size / DENSE_NUMERIC_BLOCK_SIZE;
+  if (!columns->first || block >= SIZE_MAX / DENSE_NUMERIC_BLOCK_BYTES) return false;
   for (DenseNumericColumn *col = columns->first; col; col = col->next) {
-    if (!reserveColumn(col, &columns->allocator, count)) {
-      // Keep the previous reservation intact across every column.
-      for (DenseNumericColumn *p = columns->first; p; p = p->next) {
-        releaseBlocks(p, &columns->allocator, columns->reservedBlocks);
-      }
+    // After a schema change, older columns can already have this block.
+    if (col->allocated == block && !appendBlock(col, &columns->allocator)) {
+      DenseNumericColumns_Trim(columns);
       return false;
     }
   }
-  columns->reservedBlocks = count;
   return true;
 }
 
@@ -171,8 +163,7 @@ bool DenseNumericColumns_Write(DenseNumericColumns *columns, size_t field, size_
 
 bool DenseNumericColumns_AppendMissing(DenseNumericColumns *columns) {
   const size_t row = columns->size;
-  if (row == columns->reservedBlocks * DENSE_NUMERIC_BLOCK_SIZE &&
-      !DenseNumericColumns_Reserve(columns, row + 1)) {
+  if (row % DENSE_NUMERIC_BLOCK_SIZE == 0 && !ensureNextBlock(columns)) {
     return false;
   }
   for (DenseNumericColumn *col = columns->first; col; col = col->next) {
@@ -208,6 +199,5 @@ size_t DenseNumericColumns_Trim(DenseNumericColumns *columns) {
     freed += (col->allocated - keep) * DENSE_NUMERIC_BLOCK_BYTES;
     releaseBlocks(col, &columns->allocator, keep);
   }
-  columns->reservedBlocks = keep;
   return freed;
 }
