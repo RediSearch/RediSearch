@@ -100,13 +100,6 @@ static InfoFieldSpec storageResourceSpecs[] = {
 static InfoFieldSpec missingResourceSpecs[] = {
     {.name = "memtable_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
-    {.name = "active_memtable_bytes", .type = InfoField_WholeSum},
-    {.name = "immutable_memtable_count", .type = InfoField_WholeSum},
-    {.name = "immutable_memtable_entry_count", .type = InfoField_WholeSum},
-    {.name = "flush_pending_column_family_count", .type = InfoField_WholeSum},
-    {.name = "live_version_count", .type = InfoField_WholeSum},
-    {.name = "compaction_cycles_total", .type = InfoField_WholeSum},
-    {.name = "compaction_duration_ms_total", .type = InfoField_WholeSum},
 };
 
 static InfoFieldSpec vectorResourceSpecs[] = {

@@ -1193,21 +1193,7 @@ TEST_F(DiskSchemaOpenTest, IndexInfoReportsMissingDiagnostics) {
                                              "41",
                                              "storage_bytes",
                                              "42",
-                                             "active_memtable_bytes",
-                                             "43",
-                                             "immutable_memtable_count",
-                                             "44",
-                                             "immutable_memtable_entry_count",
-                                             "45",
-                                             "flush_pending_column_family_count",
-                                             "46",
-                                             "live_version_count",
-                                             "47",
-                                             "compaction_cycles_total",
-                                             "48",
-                                             "compaction_duration_ms_total",
-                                             "49",
-                                             "setmap:9"};
+                                             "setmap:2"};
   EXPECT_NE(std::search(reply.begin(), reply.end(), expected.begin(), expected.end()), reply.end())
       << ::testing::PrintToString(reply);
   reply.clear();
