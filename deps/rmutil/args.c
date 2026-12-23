@@ -281,6 +281,11 @@ static int parseSingleSpec(ArgsCursor *ac, ACArgSpec *spec) {
       return AC_GetUnsignedLongLong(ac, spec->target, spec->intflags);
     case AC_ARGTYPE_UINT:
       return AC_GetUnsigned(ac, spec->target, spec->intflags);
+    case AC_ARGTYPE_STRING_ONCE:
+      if (*(const char **)spec->target != NULL) {
+        return AC_ERR_ELIMIT;
+      }
+      return AC_GetString(ac, spec->target, spec->len, 0);
     case AC_ARGTYPE_STRING:
       return AC_GetString(ac, spec->target, spec->len, 0);
     case AC_ARGTYPE_RSTRING:
