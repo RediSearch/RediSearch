@@ -8151,3 +8151,160 @@ TYPED_TEST(HNSWTieredIndexTestSQ8, CosineDeleteAndReinsertAfterTransition) {
     VecSimQueryReply_IteratorFree(it);
     VecSimQueryReply_Free(results);
 }
+
+using TieredLabelPredicate = HNSWTieredIndexTest<IndexType<VecSimType_FLOAT32, float>>;
+
+TEST_F(TieredLabelPredicate, ExactScanFiltersAcrossMigrationAndDeletion) {
+    HNSWParams params = {.type = VecSimType_FLOAT32, .dim = 4, .metric = VecSimMetric_L2};
+    auto cfg = CreateParams(params);
+    auto pool = tieredIndexMock();
+    VecSim_SetWriteMode(VecSim_WriteAsync);
+    auto *index = this->CreateTieredHNSWIndex(cfg, pool);
+    const size_t labels[] = {90000000, 37, 80000001, 4000000000U};
+    for (int i = 0; i < 4; ++i) {
+        float v[] = {1, float(i), 0, 1};
+        VecSimIndex_AddVector(index, v, labels[i]);
+    }
+    float query[] = {1, 0, 0, 1};
+    auto scan = [&](std::initializer_list<size_t> expected) {
+        auto matches = [](void *, size_t label) { return label % 2 == 1; };
+        auto *reply = VecSimIndex_FilteredKnn(index, query, 4, matches, nullptr, SIZE_MAX, nullptr, false);
+        ASSERT_NE(reply, nullptr);
+        EXPECT_EQ(VecSimQueryReply_GetCode(reply), VecSim_QueryReply_OK);
+        ASSERT_EQ(VecSimQueryReply_Len(reply), expected.size());
+        auto *it = VecSimQueryReply_GetIterator(reply);
+        for (auto label : expected) {
+            auto *result = VecSimQueryReply_IteratorNext(it);
+            ASSERT_NE(result, nullptr);
+            EXPECT_EQ(VecSimQueryResult_GetId(result), label);
+            EXPECT_DOUBLE_EQ(VecSimQueryResult_GetScore(result), label == labels[1] ? 1.0 : 4.0);
+        }
+        VecSimQueryReply_IteratorFree(it);
+        VecSimQueryReply_Free(reply);
+    };
+    scan({labels[1], labels[2]});
+    // Both tiers contain the migrating vector until this hook returns.
+    size_t overlaps = 0;
+    index->setAfterBackendInsertBeforeFlatRemovalHook([&] {
+        ++overlaps;
+        scan({labels[1], labels[2]});
+    });
+    while (!pool.jobQ.empty()) {
+        pool.thread_iteration();
+        scan({labels[1], labels[2]});
+    }
+    EXPECT_EQ(overlaps, 4u);
+    index->setAfterBackendInsertBeforeFlatRemovalHook({});
+    // All four labels are now in the graph. Stop with a partial heap.
+    size_t polls = 0;
+    const auto previous = VecSimIndexInterface::stopCallback;
+    VecSim_SetStopCallbackFunction([](void *ctx) { return int(++*static_cast<size_t *>(ctx) == 2); });
+    auto accept = [](void *, size_t) { return true; };
+    auto *stopped = VecSimIndex_FilteredKnn(index, query, 4, accept, nullptr, SIZE_MAX, &polls, false);
+    VecSim_SetStopCallbackFunction(previous);
+    ASSERT_NE(stopped, nullptr);
+    EXPECT_EQ(VecSimQueryReply_GetCode(stopped), VecSim_QueryReply_Stopped);
+    EXPECT_EQ(VecSimQueryReply_Len(stopped), 0);
+    VecSimQueryReply_Free(stopped);
+
+    VecSimIndex_DeleteVector(index, labels[1]);
+    scan({labels[2]});
+    while (!pool.jobQ.empty()) {
+        pool.thread_iteration();
+    }
+    scan({labels[2]});
+}
+
+TEST_F(TieredLabelPredicate, TiedMigratingLabelIsFilteredOnceAcrossSmallBatches) {
+    HNSWParams params = {.type = VecSimType_FLOAT32, .dim = 4, .metric = VecSimMetric_L2};
+    auto cfg = CreateParams(params);
+    auto pool = tieredIndexMock();
+    VecSim_SetWriteMode(VecSim_WriteAsync);
+    auto *index = this->CreateTieredHNSWIndex(cfg, pool);
+    float query[4] = {};
+    for (size_t label = 1; label <= 2002; ++label) {
+        float v[] = {label == 1 ? 2.0f : 1.0f, 0, 0, 0};
+        VecSimIndex_AddVector(index, v, label);
+    }
+    // Removing label 1 swaps label 2002 into slot zero. With one-row batches,
+    // FLAT's heap must still pick label 2 first while it exists in both tiers.
+    pool.thread_iteration();
+    size_t calls = 0;
+    index->setAfterBackendInsertBeforeFlatRemovalHook([&] {
+        auto *batch = VecSimBatchIterator_New(index, query, nullptr);
+        auto matches = [](void *ctx, size_t label) {
+            if (label != 2) {
+                return false;
+            }
+            ++*static_cast<size_t *>(ctx);
+            return true;
+        };
+        for (int i = 0; i < 3; ++i) {
+            auto *reply = VecSimBatchIterator_NextFiltered(batch, 1, BY_ID, matches, &calls);
+            EXPECT_EQ(VecSimQueryReply_Len(reply), i == 0 ? 1u : 0u);
+            VecSimQueryReply_Free(reply);
+        }
+        VecSimBatchIterator_Free(batch);
+    });
+    pool.thread_iteration();
+    index->setAfterBackendInsertBeforeFlatRemovalHook({});
+    EXPECT_EQ(calls, 1u);
+}
+
+TEST_F(TieredLabelPredicate, UnsupportedExactScansDeclineBeforeCallingPredicate) {
+    VecSim_SetWriteMode(VecSim_WriteAsync);
+    for (bool multi : {false, true}) {
+        HNSWParams params = {.type = VecSimType_FLOAT32,
+                             .dim = 16,
+                             .metric = VecSimMetric_IP,
+                             .multi = multi};
+        if (!multi) {
+            params.quantType = VecSimQuant_SQ8;
+        }
+        auto cfg = CreateParams(params);
+        auto pool = tieredIndexMock();
+        auto *index = this->CreateTieredHNSWIndex(cfg, pool, 0, SIZE_MAX, multi ? 0 : 100);
+        float v[16] = {1};
+        VecSimIndex_AddVector(index, v, 1);
+        auto fail = [](void *, size_t) {
+            ADD_FAILURE() << "unsupported scan invoked predicate";
+            return true;
+        };
+        EXPECT_EQ(VecSimIndex_FilteredKnn(index, v, 1, fail, nullptr, 1, nullptr, false), nullptr);
+    }
+}
+
+TEST_F(TieredLabelPredicate, BothBatchPathsDiscardNaNDistancesInTheGraph) {
+    auto pool = tieredIndexMock();
+    auto *index = this->CreateIngestedAsyncIndex(pool, 1, 4);
+    float query[4] = {std::numeric_limits<float>::quiet_NaN()};
+    auto accept = [](void *, size_t) { return true; };
+    for (bool filtered : {false, true}) {
+        auto *batch = VecSimBatchIterator_New(index, query, nullptr);
+        auto *reply = filtered ? VecSimBatchIterator_NextFiltered(batch, 1, BY_ID, accept, nullptr)
+                               : VecSimBatchIterator_Next(batch, 1, BY_ID);
+        ASSERT_NE(reply, nullptr);
+        EXPECT_EQ(VecSimQueryReply_GetCode(reply), VecSim_QueryReply_OK);
+        EXPECT_EQ(VecSimQueryReply_Len(reply), 0);
+        EXPECT_FALSE(VecSimBatchIterator_HasNext(batch));
+        VecSimQueryReply_Free(reply);
+        VecSimBatchIterator_Free(batch);
+    }
+}
+
+TEST(HNSWBatchFrontier, NaNCannotHideACloserCandidateBehindTheCutoff) {
+    struct ExposeFrontier : HNSW_BatchIterator<float, float> {
+        using HNSW_BatchIterator<float, float>::Frontier;
+    };
+    ExposeFrontier::Frontier queue(VecSimAllocator::newVecsimAllocator());
+    queue.emplace(9.0f, 5);
+    queue.emplace(std::numeric_limits<float>::quiet_NaN(), 1);
+    queue.emplace(10.0f, 4);
+    queue.emplace(1.0f, 3);
+    queue.emplace(1.0f, 2);
+    // The search can stop as soon as the best frontier node exceeds the cutoff.
+    for (idType id : {2, 3, 5, 4, 1}) {
+        EXPECT_EQ(queue.top().second, id);
+        queue.pop();
+    }
+}

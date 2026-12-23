@@ -9,12 +9,14 @@
 
 #include "gtest/gtest.h"
 #include "vecsim/vec_sim.h"
+#include "vecsim/query_result_definitions.h"
 #include "unit_test_utils.h"
 #include "vecsim/algorithms/brute_force/brute_force.h"
 #include "vecsim/algorithms/brute_force/brute_force_single.h"
 #include "cpu_features_macros.h"
 #include <array>
 #include <cmath>
+#include <cstring>
 
 template <typename index_type_t>
 class BruteForceTest : public ::testing::Test {
@@ -1754,19 +1756,29 @@ TYPED_TEST(BruteForceTest, testTimeoutReturn_batch_iterator) {
 
     VecSimBatchIterator_Free(batchIterator);
 
-    // Fail on first batch (while calculating)
-    // Timeout callback function already set to always time out
-    batchIterator = VecSimBatchIterator_New(index, query, nullptr);
-
-    rep = VecSimBatchIterator_Next(batchIterator, 1, BY_ID);
-    ASSERT_EQ(VecSimQueryReply_GetCode(rep), VecSim_QueryReply_Stopped);
-    ASSERT_EQ(VecSimQueryReply_Len(rep), 0);
+    // Interrupt the first pass after scoring two labels. A retry without
+    // reset must score the complete index once, with no partial prefix.
+    size_t polls = 0;
+    VecSimQueryParams options{};
+    options.stopCtx = &polls;
+    VecSim_SetStopCallbackFunction([](void *ctx) { return int(++*static_cast<size_t *>(ctx) == 3); });
+    batchIterator = VecSimBatchIterator_New(index, query, &options);
+    rep = VecSimBatchIterator_Next(batchIterator, n, BY_ID);
+    VecSim_SetStopCallbackFunction([](void *) { return 0; });
+    EXPECT_EQ(VecSimQueryReply_GetCode(rep), VecSim_QueryReply_Stopped);
+    EXPECT_EQ(VecSimQueryReply_Len(rep), 0);
     VecSimQueryReply_Free(rep);
 
+    rep = VecSimBatchIterator_Next(batchIterator, n, BY_ID);
+    EXPECT_EQ(VecSimQueryReply_GetCode(rep), VecSim_QueryReply_OK);
+    ASSERT_EQ(VecSimQueryReply_Len(rep), n);
+    for (size_t i = 0; i < n; ++i) {
+        EXPECT_EQ(rep->results[i].id, i);
+    }
+    EXPECT_FALSE(VecSimBatchIterator_HasNext(batchIterator));
+    VecSimQueryReply_Free(rep);
     VecSimBatchIterator_Free(batchIterator);
-
     VecSimIndex_Free(index);
-    VecSim_SetStopCallbackFunction([](void *ctx) { return 0; }); // cleanup
 }
 
 TYPED_TEST(BruteForceTest, rangeQuery) {
@@ -2031,4 +2043,259 @@ TYPED_TEST(BruteForceTest, updateVectorsRejectsSeveralVectorsInSingle) {
     }
 
     VecSimIndex_Free(index);
+}
+
+TEST(FlatLabelPredicate, RejectsEntireBatchAndStopsDuringTheNextOne) {
+    VecSimParams params{};
+    params.algo = VecSimAlgo_BF;
+    params.algoParams.bfParams = {
+        .type = VecSimType_FLOAT32, .dim = 2, .metric = VecSimMetric_L2};
+    auto *index = VecSimIndex_New(&params);
+    float query[] = {0, 0};
+    for (size_t i = 1; i <= 5; ++i) {
+        float v[] = {float(i), 0};
+        VecSimIndex_AddVector(index, v, i);
+    }
+    bool cancel = false;
+    VecSimQueryParams options{};
+    options.stopCtx = &cancel;
+    auto *batch = VecSimBatchIterator_New(index, query, &options);
+    EXPECT_EQ(VecSimBatchIterator_NextFiltered(batch, 2, BY_ID, nullptr, nullptr), nullptr);
+    auto reject = [](void *, size_t) { return false; };
+    EXPECT_EQ(VecSimIndex_FilteredKnn(index, query, 0, reject, nullptr, SIZE_MAX, nullptr, false), nullptr);
+    EXPECT_EQ(VecSimIndex_FilteredKnn(index, query, 1, nullptr, nullptr, SIZE_MAX, nullptr, false), nullptr);
+    auto *rejected =
+        VecSimIndex_FilteredKnn(index, query, SIZE_MAX, reject, nullptr, SIZE_MAX, nullptr, false);
+    ASSERT_NE(rejected, nullptr);
+    EXPECT_EQ(rejected->results.capacity(), 0u);
+    VecSimQueryReply_Free(rejected);
+    auto *empty = VecSimBatchIterator_NextFiltered(batch, 2, BY_ID, reject, nullptr);
+    ASSERT_NE(empty, nullptr);
+    EXPECT_EQ(VecSimQueryReply_GetCode(empty), VecSim_QueryReply_OK);
+    EXPECT_EQ(VecSimQueryReply_Len(empty), 0);
+    VecSimQueryReply_Free(empty);
+    ASSERT_TRUE(VecSimBatchIterator_HasNext(batch));
+
+    auto cancelAfterOne = [](void *context, size_t label) {
+        EXPECT_EQ(label, 3u);
+        *static_cast<bool *>(context) = true;
+        return true;
+    };
+    const auto previous = VecSimIndexInterface::stopCallback;
+    VecSim_SetStopCallbackFunction([](void *ctx) { return int(*static_cast<bool *>(ctx)); });
+    auto *stopped =
+        VecSimBatchIterator_NextFiltered(batch, 3, BY_ID, cancelAfterOne, &cancel);
+    cancel = false;
+    VecSimBatchIterator_Reset(batch);
+    auto cancelLast = [](void *ctx, size_t) {
+        *static_cast<bool *>(ctx) = true;
+        return true;
+    };
+    auto *last = VecSimBatchIterator_NextFiltered(batch, 1, BY_SCORE, cancelLast, &cancel);
+    cancel = false;
+    auto cancelAtEnd = [](void *ctx, size_t label) {
+        *static_cast<bool *>(ctx) = label == 5;
+        return true;
+    };
+    auto *exact = VecSimIndex_FilteredKnn(index, query, 1, cancelAtEnd, &cancel, 5, &cancel, false);
+    // Five candidate checks, then two polls while draining the heap.
+    size_t polls = 0;
+    VecSim_SetStopCallbackFunction([](void *ctx) { return int(++*static_cast<size_t *>(ctx) == 7); });
+    auto accept = [](void *, size_t) { return true; };
+    auto *drain = VecSimIndex_FilteredKnn(index, query, 4, accept, nullptr, 5, &polls, false);
+    VecSim_SetStopCallbackFunction(previous);
+    ASSERT_NE(drain, nullptr);
+    EXPECT_EQ(VecSimQueryReply_GetCode(drain), VecSim_QueryReply_Stopped);
+    EXPECT_EQ(VecSimQueryReply_Len(drain), 0);
+    VecSimQueryReply_Free(drain);
+    ASSERT_NE(last, nullptr);
+    EXPECT_EQ(VecSimQueryReply_GetCode(last), VecSim_QueryReply_Stopped);
+    EXPECT_EQ(VecSimQueryReply_Len(last), 0);
+    VecSimQueryReply_Free(last);
+    ASSERT_NE(exact, nullptr);
+    EXPECT_EQ(VecSimQueryReply_GetCode(exact), VecSim_QueryReply_Stopped);
+    EXPECT_EQ(VecSimQueryReply_Len(exact), 0);
+    VecSimQueryReply_Free(exact);
+    ASSERT_NE(stopped, nullptr);
+    EXPECT_TRUE(cancel);
+    EXPECT_EQ(VecSimQueryReply_GetCode(stopped), VecSim_QueryReply_Stopped);
+    EXPECT_EQ(VecSimQueryReply_Len(stopped), 0);
+    VecSimQueryReply_Free(stopped);
+    VecSimBatchIterator_Free(batch);
+    VecSimIndex_Free(index);
+}
+
+TEST(FlatLabelPredicate, ExactScanBreaksTiesByLabelAndHonorsSnapshot) {
+    VecSimParams params{};
+    params.algo = VecSimAlgo_BF;
+    params.algoParams.bfParams = {
+        .type = VecSimType_FLOAT32, .dim = 2, .metric = VecSimMetric_L2};
+    auto *index = VecSimIndex_New(&params);
+    float query[] = {0, 0};
+    float v[] = {1, 0};
+    VecSimIndex_AddVector(index, query, 4);
+    VecSimIndex_AddVector(index, v, 3);
+    VecSimIndex_AddVector(index, query, 1);
+    VecSimIndex_AddVector(index, v, 2);
+    auto matches = [](void *, size_t label) {
+        EXPECT_LE(label, 3u);
+        return label != 1;
+    };
+    auto *reply = VecSimIndex_FilteredKnn(index, query, 1, matches, nullptr, 3, nullptr, false);
+    ASSERT_NE(reply, nullptr);
+    ASSERT_EQ(VecSimQueryReply_Len(reply), 1);
+    EXPECT_EQ(VecSimIndex_DebugInfo(index).commonInfo.lastMode, HYBRID_ADHOC_BF);
+    auto *it = VecSimQueryReply_GetIterator(reply);
+    auto *result = VecSimQueryReply_IteratorNext(it);
+    EXPECT_EQ(VecSimQueryResult_GetId(result), 2);
+    EXPECT_DOUBLE_EQ(VecSimQueryResult_GetScore(result), 1.0);
+    VecSimQueryReply_IteratorFree(it);
+    VecSimQueryReply_Free(reply);
+    VecSimIndex_Free(index);
+}
+
+TEST(FlatLabelPredicate, ZeroSizeDoesNotConsumeAnInfiniteScore) {
+    VecSimParams params{};
+    params.algo = VecSimAlgo_BF;
+    params.algoParams.bfParams = {
+        .type = VecSimType_FLOAT32, .dim = 1, .metric = VecSimMetric_IP};
+    auto *index = VecSimIndex_New(&params);
+    float query[] = {2};
+    float v[] = {std::numeric_limits<float>::max()};
+    // The heap branch is selected for a zero-size request at 1000 labels.
+    for (size_t i = 1; i <= 1000; ++i) {
+        VecSimIndex_AddVector(index, v, i);
+    }
+    auto *batch = VecSimBatchIterator_New(index, query, nullptr);
+    auto accept = [](void *, size_t) { return true; };
+    auto *empty = VecSimBatchIterator_NextFiltered(batch, 0, BY_ID, accept, nullptr);
+    ASSERT_NE(empty, nullptr);
+    EXPECT_EQ(VecSimQueryReply_GetCode(empty), VecSim_QueryReply_OK);
+    EXPECT_EQ(VecSimQueryReply_Len(empty), 0);
+    VecSimQueryReply_Free(empty);
+    auto *all = VecSimBatchIterator_NextFiltered(batch, 1000, BY_ID, accept, nullptr);
+    ASSERT_NE(all, nullptr);
+    EXPECT_EQ(VecSimQueryReply_Len(all), 1000);
+    VecSimQueryReply_Free(all);
+    VecSimBatchIterator_Free(batch);
+    VecSimIndex_Free(index);
+}
+
+TEST(FlatLabelPredicate, SkipsNaNScoresAndRanksInfinities) {
+    VecSimParams params{};
+    params.algo = VecSimAlgo_BF;
+    params.algoParams.bfParams = {
+        .type = VecSimType_FLOAT32, .dim = 1, .metric = VecSimMetric_IP};
+    auto *index = VecSimIndex_New(&params);
+    float query[] = {2};
+    float nan[] = {std::numeric_limits<float>::quiet_NaN()};
+    VecSimIndex_AddVector(index, nan, 1);
+    auto accept = [](void *, size_t) { return true; };
+    auto *batch = VecSimBatchIterator_New(index, query, nullptr);
+    auto *empty = VecSimBatchIterator_NextFiltered(batch, 1, BY_ID, accept, nullptr);
+    ASSERT_NE(empty, nullptr);
+    EXPECT_EQ(VecSimQueryReply_Len(empty), 0);
+    EXPECT_FALSE(VecSimBatchIterator_HasNext(batch));
+    VecSimQueryReply_Free(empty);
+    VecSimIndex_AddVector(index, query, 1);
+    // EOF is stable until reset, even if no score from the first pass was usable.
+    auto *eof = VecSimBatchIterator_Next(batch, 1, BY_ID);
+    EXPECT_EQ(VecSimQueryReply_Len(eof), 0);
+    VecSimQueryReply_Free(eof);
+    VecSimBatchIterator_Reset(batch);
+    EXPECT_TRUE(VecSimBatchIterator_HasNext(batch));
+    auto *fresh = VecSimBatchIterator_Next(batch, 1, BY_ID);
+    EXPECT_EQ(VecSimQueryReply_Len(fresh), 1);
+    VecSimQueryReply_Free(fresh);
+    VecSimBatchIterator_Free(batch);
+    VecSimIndex_AddVector(index, nan, 1);
+
+    float large[] = {std::numeric_limits<float>::max()};
+    float small[] = {-large[0]};
+    VecSimIndex_AddVector(index, small, 2);
+    VecSimIndex_AddVector(index, query, 3);
+    VecSimIndex_AddVector(index, large, 4);
+    auto *reply = VecSimIndex_FilteredKnn(index, query, 4, accept, nullptr, SIZE_MAX, nullptr, false);
+    ASSERT_NE(reply, nullptr);
+    ASSERT_EQ(VecSimQueryReply_Len(reply), 3);
+    EXPECT_EQ(reply->results[0].id, 4u);
+    EXPECT_EQ(reply->results[0].score, -std::numeric_limits<double>::infinity());
+    EXPECT_EQ(reply->results[1].id, 3u);
+    EXPECT_EQ(reply->results[1].score, -3.0);
+    EXPECT_EQ(reply->results[2].id, 2u);
+    EXPECT_EQ(reply->results[2].score, std::numeric_limits<double>::infinity());
+    VecSimQueryReply_Free(reply);
+    VecSimIndex_Free(index);
+}
+
+TEST(FlatLabelPredicate, RanksBeforeFilteringAndBreaksTiesInOrdinaryBatches) {
+    for (bool multi : {false, true}) {
+        VecSimParams params{};
+        params.algo = VecSimAlgo_BF;
+        params.algoParams.bfParams = {
+            .type = VecSimType_FLOAT32, .dim = 1, .metric = VecSimMetric_L2, .multi = multi};
+        auto *index = VecSimIndex_New(&params);
+        float query[] = {0};
+        float nan[] = {std::numeric_limits<float>::quiet_NaN()};
+        float two[] = {2};
+        float one[] = {1};
+        VecSimIndex_AddVector(index, nan, 1);
+        if (multi) {
+            VecSimIndex_AddVector(index, nan, 2);
+        }
+        VecSimIndex_AddVector(index, two, 2);
+        if (multi) {
+            VecSimIndex_AddVector(index, nan, 2);
+        }
+        EXPECT_TRUE(std::isnan(VecSimIndex_GetDistanceFrom_Unsafe(index, 1, query)));
+        EXPECT_EQ(VecSimIndex_GetDistanceFrom_Unsafe(index, 2, query), 4.0);
+        for (size_t id = 3; id <= 3001; ++id) {
+            VecSimIndex_AddVector(index, one, id);
+        }
+        auto accept = [](void *, size_t) { return true; };
+        auto *batch = VecSimBatchIterator_New(index, query, nullptr);
+        auto *first = VecSimBatchIterator_NextFiltered(batch, 2, BY_ID, accept, nullptr);
+        ASSERT_EQ(VecSimQueryReply_Len(first), 2u);
+        EXPECT_EQ(first->results[0].id, 3u);
+        EXPECT_EQ(first->results[1].id, 4u);
+        VecSimQueryReply_Free(first);
+        auto *tail = VecSimBatchIterator_Next(batch, 3000, BY_ID);
+        ASSERT_EQ(VecSimQueryReply_Len(tail), 2998u);
+        EXPECT_EQ(tail->results[0].id, 2u);
+        EXPECT_EQ(tail->results[0].score, 4.0);
+        EXPECT_FALSE(VecSimBatchIterator_HasNext(batch));
+        VecSimQueryReply_Free(tail);
+        VecSimBatchIterator_Free(batch);
+
+        // Swap deletion brings the highest label to the first physical slot.
+        VecSimIndex_DeleteVector(index, 1);
+        batch = VecSimBatchIterator_New(index, query, nullptr);
+        first = VecSimBatchIterator_Next(batch, 1, BY_ID);
+        ASSERT_EQ(VecSimQueryReply_Len(first), 1u);
+        EXPECT_EQ(first->results[0].id, 3u);
+        VecSimQueryReply_Free(first);
+        VecSimBatchIterator_Free(batch);
+        VecSimIndex_Free(index);
+    }
+}
+
+TEST(FlatLabelPredicate, UnalignedScalarQueryAndSwitchFromBatches) {
+    for (auto metric : {VecSimMetric_L2, VecSimMetric_IP}) {
+        VecSimParams params{};
+        params.algo = VecSimAlgo_BF;
+        params.algoParams.bfParams = {.type = VecSimType_FLOAT32, .dim = 1, .metric = metric};
+        auto *index = VecSimIndex_New(&params);
+        float v = 2, query = 3;
+        VecSimIndex_AddVector(index, &v, 1);
+        alignas(float) unsigned char bytes[sizeof(float) + 1];
+        std::memcpy(bytes + 1, &query, sizeof(query));
+        auto accept = [](void *, size_t) { return true; };
+        auto *reply = VecSimIndex_FilteredKnn(index, bytes + 1, 1, accept, nullptr, 1, nullptr, true);
+        ASSERT_NE(reply, nullptr);
+        ASSERT_EQ(VecSimQueryReply_Len(reply), 1);
+        EXPECT_EQ(reply->results[0].score, metric == VecSimMetric_L2 ? 1.0 : -5.0);
+        EXPECT_EQ(VecSimIndex_DebugInfo(index).commonInfo.lastMode, HYBRID_BATCHES_TO_ADHOC_BF);
+        VecSimQueryReply_Free(reply);
+        VecSimIndex_Free(index);
+    }
 }

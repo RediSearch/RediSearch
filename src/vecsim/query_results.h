@@ -123,6 +123,18 @@ typedef struct VecSimBatchIterator VecSimBatchIterator;
 VecSimQueryReply *VecSimBatchIterator_Next(VecSimBatchIterator *iterator, size_t n_results,
                                            VecSimQueryReply_Order order);
 
+// Called serially with an external label. The context is borrowed only for this call.
+// Do not reenter VecSim or unwind through the C boundary.
+typedef bool (*VecSimLabelPredicate)(void *context, size_t label);
+
+// Apply the predicate after the normal batch merge. Keep the original order and
+// consume all candidates even when the reply is empty. Cancellation discards partial results.
+// Skip NaN scores as in the exact scan. A null predicate returns null without
+// advancing the iterator.
+VecSimQueryReply *VecSimBatchIterator_NextFiltered(VecSimBatchIterator *iterator, size_t n_results,
+                                                   VecSimQueryReply_Order order,
+                                                   VecSimLabelPredicate matches, void *context);
+
 /**
  * @brief Return true while the iterator has new results to return, false if it is depleted
  * (using BatchIterator_HasNext method) .
