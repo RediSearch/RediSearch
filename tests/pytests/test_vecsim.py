@@ -1934,8 +1934,12 @@ def test_svs_graph_degree_bounds():
 
 
 @skip(cluster=True)
-def test_vector_index_memory_is_charged_to_redis():
-    env = Env(moduleArgs='DEFAULT_DIALECT 2')
+def test_vector_index_memory_is_charged_to_redis(env):
+    """
+    VecSim index memory comes from the Redis allocator, so Redis accounts for it: dropping a FLAT
+    index releases at least the memory VecSim reports for it from Redis used_memory. The libc
+    backend would leave that memory outside used_memory. Standalone only: one shard holds the index.
+    """
     conn = getConnectionByEnv(env)
     dim, n_vectors = 256, 2000
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'FLAT', '6', 'TYPE', 'FLOAT32',
@@ -1944,7 +1948,6 @@ def test_vector_index_memory_is_charged_to_redis():
     for i in range(n_vectors):
         pipe.hset(f'doc{i}', 'v', np.full(dim, i, dtype=np.float32).tobytes())
     pipe.execute()
-    waitForIndex(env, 'idx')
     vecsim_memory = get_vecsim_debug_dict(env, 'idx', 'v')['MEMORY']
     env.assertGreater(vecsim_memory, n_vectors * dim * 4)
 
@@ -1953,6 +1956,7 @@ def test_vector_index_memory_is_charged_to_redis():
 
     # Dropping the index keeps the documents, so the release that Redis observes must cover every
     # byte VecSim charged to the index.
+    keys_before_drop = conn.dbsize()
     used_before_drop = used_memory()
     env.expect('FT.DROPINDEX', 'idx').ok()
 
@@ -1961,7 +1965,7 @@ def test_vector_index_memory_is_charged_to_redis():
         return released >= vecsim_memory, {'released': released, 'vecsim_memory': vecsim_memory}
 
     wait_for_condition(released_vecsim_memory, 'Redis did not observe the release of VecSim memory')
-    env.assertEqual(conn.dbsize(), n_vectors)
+    env.assertEqual(conn.dbsize(), keys_before_drop)
 
 
 @skip(cluster=True)

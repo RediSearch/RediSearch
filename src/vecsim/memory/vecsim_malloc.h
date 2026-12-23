@@ -8,38 +8,10 @@
  */
 #pragma once
 #include "vecsim/vec_sim_common.h"
-// Redis allocation in the module build, libc in standalone builds that run without Redis.
-#include "rmalloc.h"
 #include <stddef.h>
 #include <memory>
 #include <atomic>
 #include <cstring>
-
-#ifdef VECSIM_ALLOCATION_TEST_HOOKS
-/**
- * Allocation functions that replace the build-time backend. Only unit-test builds compile the
- * override; production, benchmark and Python targets always use rmalloc.h.
- */
-struct VecSimTestAllocationBackend {
-    void *(*allocate)(size_t n);
-    void *(*callocate)(size_t nelem, size_t elemsz);
-    void *(*reallocate)(void *p, size_t n);
-    void (*release)(void *p);
-};
-
-/**
- * Replace the allocation backend, or restore the build-time backend when backend is null.
- * Memory must be released through the backend that allocated it.
- *
- * @return The previous override, or null if the build-time backend was in use.
- */
-const VecSimTestAllocationBackend *
-VecSim_SetTestAllocationBackend(const VecSimTestAllocationBackend *backend);
-
-namespace vecsim_detail {
-extern std::atomic<const VecSimTestAllocationBackend *> testAllocationBackend;
-} // namespace vecsim_detail
-#endif
 
 struct VecSimAllocator {
 private:
@@ -101,20 +73,17 @@ private:
     };
 };
 
+// The global allocation functions are defined by the allocation backend that each linked target
+// selects (see VECSIM_ALLOCATION_BACKEND in src/vecsim/CMakeLists.txt): Redis in the module, libc
+// in targets that run without Redis, and a replaceable backend in VecSim unit tests.
+
 /**
  * @brief Global function to call for allocating memory buffer (malloc style).
  *
  * @param n - Amount of bytes to allocate.
  * @return void* - Allocated buffer.
  */
-inline void *vecsim_malloc(size_t n) {
-#ifdef VECSIM_ALLOCATION_TEST_HOOKS
-    if (auto *backend = vecsim_detail::testAllocationBackend.load(std::memory_order_acquire)) {
-        return backend->allocate(n);
-    }
-#endif
-    return rm_malloc(n);
-}
+void *vecsim_malloc(size_t n);
 
 /**
  * @brief Global function to call for allocating memory buffer initiliazed to zero (calloc style).
@@ -123,14 +92,7 @@ inline void *vecsim_malloc(size_t n) {
  * @param elemsz Element size.
  * @return void* - Allocated buffer.
  */
-inline void *vecsim_calloc(size_t nelem, size_t elemsz) {
-#ifdef VECSIM_ALLOCATION_TEST_HOOKS
-    if (auto *backend = vecsim_detail::testAllocationBackend.load(std::memory_order_acquire)) {
-        return backend->callocate(nelem, elemsz);
-    }
-#endif
-    return rm_calloc(nelem, elemsz);
-}
+void *vecsim_calloc(size_t nelem, size_t elemsz);
 
 /**
  * @brief Global function to reallocate a buffer (realloc style).
@@ -139,29 +101,14 @@ inline void *vecsim_calloc(size_t nelem, size_t elemsz) {
  * @param n Number of bytes required to the new buffer.
  * @return void* Allocated buffer with size >= n.
  */
-inline void *vecsim_realloc(void *p, size_t n) {
-#ifdef VECSIM_ALLOCATION_TEST_HOOKS
-    if (auto *backend = vecsim_detail::testAllocationBackend.load(std::memory_order_acquire)) {
-        return backend->reallocate(p, n);
-    }
-#endif
-    return rm_realloc(p, n);
-}
+void *vecsim_realloc(void *p, size_t n);
 
 /**
  * @brief Global function to free an allocated buffer.
  *
  * @param p Allocated buffer.
  */
-inline void vecsim_free(void *p) {
-#ifdef VECSIM_ALLOCATION_TEST_HOOKS
-    if (auto *backend = vecsim_detail::testAllocationBackend.load(std::memory_order_acquire)) {
-        backend->release(p);
-        return;
-    }
-#endif
-    rm_free(p);
-}
+void vecsim_free(void *p);
 
 template <typename T>
 struct VecsimSTLAllocator {

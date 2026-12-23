@@ -59,21 +59,12 @@ if(TARGET fmt)
 	target_compile_options(fmt PRIVATE "-include" "cstdlib")
 endif()
 
-include_directories(${SEARCH_ROOT}/src ${SEARCH_ROOT}/deps/rmalloc)
+include_directories(${SEARCH_ROOT}/src)
 
 # Define BUILD_TESTS macro if test helpers OR tests are requested.
 # This enables test helper methods (fitMemory, serialization, etc.) in class definitions.
 if(VECSIM_BUILD_TEST_HELPERS OR VECSIM_BUILD_TESTS OR VECSIM_BUILD_BENCHMARKS)
 	ADD_DEFINITIONS(-DBUILD_TESTS)
-endif()
-
-# Unit tests may replace the allocation backend. Benchmarks and the Python extension also define
-# BUILD_TESTS, so this separate definition keeps the build-time backend in those targets.
-if(VECSIM_BUILD_TESTS)
-	if(VECSIM_BUILD_BENCHMARKS)
-		message(FATAL_ERROR "Build VecSim unit tests and benchmarks in separate trees: unit tests replace the allocation backend")
-	endif()
-	add_compile_definitions(VECSIM_ALLOCATION_TEST_HOOKS)
 endif()
 
 # Unit tests and benchmarks share GoogleTest, but ordinary module builds need neither.
@@ -153,6 +144,21 @@ endif()
 target_include_directories(VectorSimilarity PRIVATE ${SEARCH_ROOT}/deps)
 target_link_libraries(VectorSimilarity VectorSimilaritySpaces fast_float_strtod)
 
+# VectorSimilarity leaves vecsim_malloc and friends undefined. Each executable or module selects
+# the backend that defines them by setting its VECSIM_ALLOCATION_BACKEND property to one of these
+# libraries; targets that leave it unset get VECSIM_DEFAULT_ALLOCATION_BACKEND. A single build can
+# then produce both the Redis module and tools that run without Redis.
+add_library(VectorSimilarityRedisAllocation STATIC memory/allocation_backend_redis.cpp)
+target_compile_definitions(VectorSimilarityRedisAllocation PRIVATE REDIS_MODULE_TARGET)
+target_include_directories(VectorSimilarityRedisAllocation PRIVATE ${SEARCH_ROOT}/deps/rmalloc)
+# rmalloc.h defines static helpers this backend does not use.
+target_compile_options(VectorSimilarityRedisAllocation PRIVATE
+	$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-Wno-unused-function>)
+add_library(VectorSimilarityLibcAllocation STATIC memory/allocation_backend_libc.cpp)
+if(NOT DEFINED VECSIM_DEFAULT_ALLOCATION_BACKEND)
+	set(VECSIM_DEFAULT_ALLOCATION_BACKEND VectorSimilarityLibcAllocation)
+endif()
+
 if (TARGET svs::svs)
     target_link_libraries(VectorSimilarity svs::svs)
     if(TARGET svs::svs_static_library)
@@ -168,6 +174,10 @@ if(VECSIM_BUILD_TEST_HELPERS OR VECSIM_BUILD_TESTS OR VECSIM_BUILD_BENCHMARKS)
     )
     target_link_libraries(VectorSimilarity VectorSimilaritySerializer)
 endif()
+
+# Linked last so the backend follows every VecSim archive on the link line.
+target_link_libraries(VectorSimilarity
+	"$<IF:$<BOOL:$<TARGET_PROPERTY:VECSIM_ALLOCATION_BACKEND>>,$<TARGET_PROPERTY:VECSIM_ALLOCATION_BACKEND>,${VECSIM_DEFAULT_ALLOCATION_BACKEND}>")
 
 # Needed for build as ExternalProject (like RediSearch does)
 install(TARGETS VectorSimilarity DESTINATION ${CMAKE_INSTALL_PREFIX})

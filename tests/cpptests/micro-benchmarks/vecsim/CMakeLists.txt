@@ -44,3 +44,12 @@ foreach(data_type IN LISTS DATA_TYPE)
 	add_executable(bm_spaces_${data_type} spaces_benchmarks/bm_spaces_${data_type}.cpp)
 	target_link_libraries(bm_spaces_${data_type} VectorSimilarity benchmark::benchmark)
 endforeach()
+
+# Benchmarks run without Redis.
+get_property(benchmark_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(target IN LISTS benchmark_targets)
+	get_target_property(target_type ${target} TYPE)
+	if(target_type STREQUAL "EXECUTABLE")
+		set_target_properties(${target} PROPERTIES VECSIM_ALLOCATION_BACKEND VectorSimilarityLibcAllocation)
+	endif()
+endforeach()

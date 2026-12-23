@@ -7,7 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 #include "allocation_probe.h"
-#include "vecsim/memory/vecsim_malloc.h"
+#include "test_allocation_backend.h"
 
 #include <algorithm>
 #include <atomic>
@@ -25,49 +25,36 @@ AllocationProbe *AllocationProbe::current() {
 }
 
 struct AllocationProbeAccess {
-    static void checkRequest(AllocationProbe &probe, size_t bytes) {
-        if (bytes >= probe.reject_from_) {
-            ++probe.rejected_;
+    // Rejection applies on every thread, so a request made by a worker cannot slip past it.
+    static void checkRequest(size_t bytes) {
+        auto *probe = active_probe.load(std::memory_order_acquire);
+        if (probe && bytes >= probe->reject_from_.load(std::memory_order_relaxed)) {
+            probe->rejected_.fetch_add(1, std::memory_order_relaxed);
             throw std::bad_alloc();
         }
     }
 
-    // The probe forwards to the build-time backend, so memory allocated before the probe was
+    // The probe forwards to libc, the backend's default, so memory allocated before the probe was
     // installed can be released while it is active, and the other way around.
     static void *allocate(size_t n) {
-        auto *probe = AllocationProbe::current();
-        if (probe) {
-            checkRequest(*probe, n);
-        }
-        void *p = rm_malloc(n);
-        if (probe && p) {
-            ++probe->backend_allocations_;
-        }
+        checkRequest(n);
+        void *p = std::malloc(n);
+        countBackendAllocation(p);
         return p;
     }
 
     static void *callocate(size_t nelem, size_t elemsz) {
-        auto *probe = AllocationProbe::current();
-        if (probe) {
-            size_t bytes;
-            checkRequest(*probe, __builtin_mul_overflow(nelem, elemsz, &bytes) ? SIZE_MAX : bytes);
-        }
-        void *p = rm_calloc(nelem, elemsz);
-        if (probe && p) {
-            ++probe->backend_allocations_;
-        }
+        size_t bytes;
+        checkRequest(__builtin_mul_overflow(nelem, elemsz, &bytes) ? SIZE_MAX : bytes);
+        void *p = std::calloc(nelem, elemsz);
+        countBackendAllocation(p);
         return p;
     }
 
     static void *reallocate(void *p, size_t n) {
-        auto *probe = AllocationProbe::current();
-        if (probe) {
-            checkRequest(*probe, n);
-        }
-        void *resized = rm_realloc(p, n);
-        if (probe && resized) {
-            ++probe->backend_allocations_;
-        }
+        checkRequest(n);
+        void *resized = std::realloc(p, n);
+        countBackendAllocation(resized);
         return resized;
     }
 
@@ -76,7 +63,14 @@ struct AllocationProbeAccess {
         if (probe && p) {
             ++probe->backend_frees_;
         }
-        rm_free(p);
+        std::free(p);
+    }
+
+    static void countBackendAllocation(void *p) {
+        auto *probe = AllocationProbe::current();
+        if (probe && p) {
+            ++probe->backend_allocations_;
+        }
     }
 
     static void countDefaultAllocation() {

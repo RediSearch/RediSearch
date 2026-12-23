@@ -44,15 +44,6 @@ struct BackendAllocator {
 };
 } // namespace
 
-#ifdef VECSIM_ALLOCATION_TEST_HOOKS
-std::atomic<const VecSimTestAllocationBackend *> vecsim_detail::testAllocationBackend{nullptr};
-
-const VecSimTestAllocationBackend *
-VecSim_SetTestAllocationBackend(const VecSimTestAllocationBackend *backend) {
-    return vecsim_detail::testAllocationBackend.exchange(backend, std::memory_order_acq_rel);
-}
-#endif
-
 std::shared_ptr<VecSimAllocator> VecSimAllocator::newVecsimAllocator() {
     return std::allocate_shared<VecSimAllocator>(BackendAllocator<VecSimAllocator>(),
                                                  ConstructionKey());

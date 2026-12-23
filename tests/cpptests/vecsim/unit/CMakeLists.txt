@@ -106,3 +106,13 @@ if(PYTHON3_FOR_TESTS)
 else()
 	message(WARNING "python3 not found, skipping the tier_linkage test")
 endif()
+
+# Unit tests run without Redis, and the allocation probe replaces the backend's libc functions.
+add_library(VectorSimilarityTestAllocation STATIC ../utils/test_allocation_backend.cpp)
+get_property(unit_test_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(target IN LISTS unit_test_targets)
+	get_target_property(target_type ${target} TYPE)
+	if(target_type STREQUAL "EXECUTABLE")
+		set_target_properties(${target} PROPERTIES VECSIM_ALLOCATION_BACKEND VectorSimilarityTestAllocation)
+	endif()
+endforeach()

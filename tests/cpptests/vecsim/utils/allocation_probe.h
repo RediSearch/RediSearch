@@ -8,7 +8,9 @@
  */
 #pragma once
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <thread>
 
 /**
@@ -16,8 +18,9 @@
  * backend (vecsim_malloc and friends) and the default allocator (global operator new).
  *
  * Only the thread that created the probe is counted, so worker threads cannot disturb the
- * counters; their allocations pass through unchanged. At most one probe may exist at a time.
- * Linking this file replaces the global operator new and delete of the test executable.
+ * counters. Rejection applies on every thread. At most one probe may exist at a time.
+ * Requires the VectorSimilarityTestAllocation backend, and linking this file replaces the global
+ * operator new and delete of the test executable.
  */
 class AllocationProbe {
 public:
@@ -33,10 +36,13 @@ public:
     // Calls to any global operator new.
     size_t defaultAllocations() const { return default_allocations_; }
 
-    // Make later backend requests of at least `bytes` throw std::bad_alloc without allocating.
-    void rejectBackendRequestsFrom(size_t bytes) { reject_from_ = bytes; }
+    // Make later backend requests of at least `bytes`, on any thread, throw std::bad_alloc without
+    // allocating.
+    void rejectBackendRequestsFrom(size_t bytes) {
+        reject_from_.store(bytes, std::memory_order_relaxed);
+    }
     // Backend requests rejected by rejectBackendRequestsFrom.
-    size_t rejectedBackendRequests() const { return rejected_; }
+    size_t rejectedBackendRequests() const { return rejected_.load(std::memory_order_relaxed); }
 
     // The probe counting the calling thread, or null.
     static AllocationProbe *current();
@@ -48,6 +54,6 @@ private:
     size_t backend_allocations_ = 0;
     size_t backend_frees_ = 0;
     size_t default_allocations_ = 0;
-    size_t reject_from_ = SIZE_MAX;
-    size_t rejected_ = 0;
+    std::atomic<size_t> reject_from_{SIZE_MAX};
+    std::atomic<size_t> rejected_{0};
 };
