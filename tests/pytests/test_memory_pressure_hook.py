@@ -251,7 +251,7 @@ def _oom_threshold_follows_the_limits(env):
             env.assertEqual(_oom_threshold(conn)['threshold'], 1.0)
     finally:
         _config_all(env, HEADROOM, 50)
-        _config_all(env, PROCESS_MEM_PCT, 90)
+        _config_all(env, PROCESS_MEM_PCT, 100)
         for conn, original in zip(conns, originals):
             conn.execute_command('CONFIG', 'SET', 'maxmemory', original)
         memory_pressure(env, 'RESET')
@@ -303,6 +303,29 @@ def test_forced_ratio_at_the_threshold(env):
 def test_forced_ratio_at_the_coordinator_threshold(env):
     """The same through the coordinator's entry guard."""
     _forced_ratio_at_the_threshold(env)
+
+
+@skip(cluster=True)
+def test_oom_threshold_survives_a_failed_config_set(env):
+    """A CONFIG SET that fails rolls every config back and sends no config change event, so the
+    threshold stays on the limits Redis kept."""
+    if _has_process_mem_limit(env):
+        env.skip()
+    original = env.cmd('CONFIG', 'GET', 'maxmemory')[1]
+    gib = 2 ** 30
+    try:
+        env.expect('CONFIG', 'SET', 'maxmemory', '1gb', HEADROOM, 50).ok()
+        expected = {'threshold': 1.5, 'ram_limit': gib, 'process_mem_limit': 0}
+        env.assertEqual(_oom_threshold(env), expected)
+
+        # The invalid timeout fails the whole command after the headroom and maxmemory were set.
+        env.expect('CONFIG', 'SET', HEADROOM, 10, 'maxmemory', '512mb', 'timeout', -1).error()
+        env.assertEqual(env.cmd('CONFIG', 'GET', 'maxmemory')[1], str(gib))
+        env.assertEqual(env.cmd('CONFIG', 'GET', HEADROOM)[1], '50')
+        env.assertEqual(_oom_threshold(env), expected)
+    finally:
+        env.cmd('CONFIG', 'SET', HEADROOM, 50)
+        env.cmd('CONFIG', 'SET', 'maxmemory', original)
 
 
 @skip(cluster=True)

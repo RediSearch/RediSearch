@@ -1802,7 +1802,7 @@ configOnlyNumericConfigs = [
     ('search-gc-threads', 1, 1, 64, '_GC_THREADS'),
     ('search-gc-clean-ratio-ppm', 1000, 0, 1_000_000, 'GC_CLEAN_RATIO_PPM'),
     ('search-_query-oom-headroom-pct', 50, 0, 1000, '_QUERY_OOM_HEADROOM_PCT'),
-    ('search-_query-oom-process-mem-pct', 90, 1, 100, '_QUERY_OOM_PROCESS_MEM_PCT'),
+    ('search-_query-oom-process-mem-pct', 100, 1, 100, '_QUERY_OOM_PROCESS_MEM_PCT'),
     ('search-thread-gc-run-interval', 7, 1, LLONG_MAX // 4 // 1000 // 1000, 'THREAD_GC_RUN_INTERVAL'),
     ('search-thread-gc-clean-threshold', 100, 0, LLONG_MAX, 'THREAD_GC_CLEAN_THRESHOLD'),
 ]

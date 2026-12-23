@@ -196,8 +196,9 @@ static int set_query_oom_pct(const char *name, long long val, void *privdata,
   REDISMODULE_NOT_USED(err);
   // Atomic so a reader on another thread never sees a torn value.
   __atomic_store_n((uint32_t *)privdata, (uint32_t)val, __ATOMIC_RELAXED);
-  // The setters run on the main thread, which is where the Redis limits are read.
-  QueryMemory_UpdateOomThreshold();
+  // From the cached limits: the Redis limits may be mid CONFIG SET (see
+  // QueryMemory_RecomputeOomThreshold).
+  QueryMemory_RecomputeOomThreshold();
   return REDISMODULE_OK;
 }
 

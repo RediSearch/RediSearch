@@ -474,9 +474,9 @@ static_assert(MAX_GC_THREADS <= UINT8_MAX, "search-gc-threads is kept in a byte"
 #define DEFAULT_QUERY_OOM_HEADROOM_PCT 50
 // 11x the limit: far past it the process is gone before the guard matters, so this is "off".
 #define MAX_QUERY_OOM_HEADROOM_PCT 1000
-// The process memory cap is a safety limit that Redis Enterprise acts on (it kills at 1.1x), so
-// queries stop at a share of it, well before the cap.
-#define DEFAULT_QUERY_OOM_PROCESS_MEM_PCT 90
+// Redis Enterprise sets max-process-mem to what the node can give the shard while keeping its own
+// reserve back, so queries stop at the cap itself. Lower it to stop earlier.
+#define DEFAULT_QUERY_OOM_PROCESS_MEM_PCT 100
 #define DEFAULT_INDEXER_YIELD_EVERY_OPS 1000
 #define DEFAULT_BG_INDEX_SLEEP_DURATION_US 1
 #define DEFAULT_SHARD_WINDOW_RATIO 1.0

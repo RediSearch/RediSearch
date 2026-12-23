@@ -677,11 +677,11 @@ void ConfigChangedCallback(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t e
   for (unsigned int i = 0; i < ei->num_changes; i++) {
     const char *conf = ei->config_names[i];
     // The limits behind the query OOM threshold (see QueryMemory_UpdateOomThreshold).
-    queryOomLimitChanged |= !strcmp(conf, "maxmemory") || !strcmp(conf, "bigredis-max-ram") ||
-                            !strcmp(conf, "max-process-mem") ||
-                            !strcmp(conf, "replica-ignore-maxmemory") ||
-                            !strcmp(conf, "slave-ignore-maxmemory") ||
-                            !strcmp(conf, "slave-ignore-maxmemory-rl");
+    queryOomLimitChanged |=
+        !strcmp(conf, "maxmemory") || !strcmp(conf, "bigredis-max-ram") ||
+        !strcmp(conf, "max-process-mem") || !strcmp(conf, "replica-ignore-maxmemory") ||
+        !strcmp(conf, "slave-ignore-maxmemory") || !strcmp(conf, "slave-ignore-maxmemory-rl") ||
+        !strcmp(conf, "importing");
     if (!strcmp(conf, HIDE_USER_DATA_FROM_LOGS)) {
       onUpdatedHideUserDataFromLogs(ctx);
     }
@@ -878,6 +878,8 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     workersThreadPool_OnEventStart();
     RedisModule_Log(RSDummyContext, "notice", "LOAD start source=%s sst=%s disk=%s", source,
                     useSst ? "true" : "false", useSst ? "reuse-from-SST" : "rebuild-from-keyspace");
+    // Redis Enterprise gives maxmemory a loading grace (see QueryMemory_UpdateOomThreshold).
+    QueryMemory_UpdateOomThreshold();
     break;
   }
   case REDISMODULE_SUBEVENT_LOADING_SST_START:
@@ -899,6 +901,7 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     Indexes_EndLoading();
     RedisModule_Log(RSDummyContext, "notice", "LOAD end disk=%s ok=true",
                     finishSst ? "reuse-from-SST" : "rebuild-from-keyspace");
+    QueryMemory_UpdateOomThreshold();
     break;
   }
   case REDISMODULE_SUBEVENT_LOADING_FAILED:
@@ -906,6 +909,7 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     workersThreadPool_OnEventEnd(true);
     Indexes_EndLoading();
     RedisModule_Log(RSDummyContext, "notice", "LOAD end ok=false");
+    QueryMemory_UpdateOomThreshold();
     break;
   default:
     RS_LOG_ASSERT_FMT(0, "Unknown sub-event %llu", (unsigned long long)subevent);

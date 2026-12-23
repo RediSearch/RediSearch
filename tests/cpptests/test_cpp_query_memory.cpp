@@ -188,9 +188,10 @@ TEST_F(QueryMemoryTest, ThresholdFromLimitsTripsAtTheBoundary) {
       QueryMemory_ComputeOomThreshold(10 * kGB, 12 * kGB, DEFAULT_QUERY_OOM_HEADROOM_PCT,
                                       DEFAULT_QUERY_OOM_PROCESS_MEM_PCT);
   QueryMemory_SetOomThreshold(threshold);
-  EXPECT_EQ(QueryMemory_GetOomThreshold(), 1.08f);
-  EXPECT_TRUE(QueryMemory_RatioIsOom(1.08f));
-  EXPECT_FALSE(QueryMemory_RatioIsOom(1.0799999f));
+  // The cap binds at 100% of it: 12 / 10 = 1.2 < 1.5.
+  EXPECT_EQ(QueryMemory_GetOomThreshold(), 1.2f);
+  EXPECT_TRUE(QueryMemory_RatioIsOom(1.2f));
+  EXPECT_FALSE(QueryMemory_RatioIsOom(std::nextafterf(1.2f, 0.0f)));
 }
 
 TEST_F(QueryMemoryTest, ReadsMemoryOncePerInterval) {

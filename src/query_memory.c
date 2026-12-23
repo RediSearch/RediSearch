@@ -80,21 +80,19 @@ static bool isPressureAtThisCall(void) {
 
 float QueryMemory_ComputeOomThreshold(uint64_t ramLimit, uint64_t processMemLimit,
                                       uint32_t headroomPct, uint32_t processMemPct) {
-  // Everything is computed in doubles and rounded to float once, so 18% gives exactly 1.18f.
-  if (processMemLimit != 0 && (ramLimit == 0 || processMemLimit < ramLimit)) {
-    // Redis divides by the process cap.
-    return (float)(processMemPct / 100.0);
+  // Computed in doubles and rounded to float once, so 18% gives exactly 1.18f.
+  const double headroom = 1.0 + headroomPct / 100.0;
+  const double share = processMemPct / 100.0;
+  if (processMemLimit == 0) {
+    // Redis divides by ramLimit (or by nothing, and the estimate is 0).
+    return (float)headroom;
   }
-  // Redis divides by the RAM limit (or by nothing known, when both are 0, and never stops).
-  double threshold = 1.0 + headroomPct / 100.0;
-  if (processMemLimit != 0) {
-    // The headroom must not reach past the share of the process cap.
-    const double cap = (processMemPct / 100.0) * (double)processMemLimit / (double)ramLimit;
-    if (cap < threshold) {
-      threshold = cap;
-    }
+  if (ramLimit == 0 || processMemLimit < ramLimit) {
+    // Redis divides by processMemLimit. A set ramLimit is above it, so its headroom never binds.
+    return (float)share;
   }
-  return (float)threshold;
+  // Redis divides by ramLimit: the headroom, but never past the share of processMemLimit.
+  return (float)fmin(headroom, share * (double)processMemLimit / (double)ramLimit);
 }
 
 void QueryMemory_SetOomThreshold(float threshold) {
@@ -144,6 +142,29 @@ static bool ignoresMaxmemory(void) {
       isMaster, rlIgnore, getRedisConfigBool(RSDummyContext, "replica-ignore-maxmemory", true));
 }
 
+// Whether Redis is loading a dataset or has the Redis Enterprise importing config on.
+static bool loadingOrImporting(void) {
+  if (RedisModule_GetContextFlags &&
+      (RedisModule_GetContextFlags(RSDummyContext) & REDISMODULE_CTX_FLAGS_LOADING)) {
+    return true;
+  }
+  int importing = 0;
+  return RedisModule_ConfigGetBool(RSDummyContext, "importing", &importing) == REDISMODULE_OK &&
+         importing;
+}
+
+void QueryMemory_RecomputeOomThreshold(void) {
+  // Atomic because CONFIG SET on the main thread writes them while queries read the threshold.
+  const uint32_t headroomPct =
+      __atomic_load_n(&RSGlobalConfig.queryOomHeadroomPct, __ATOMIC_RELAXED);
+  const uint32_t processMemPct =
+      __atomic_load_n(&RSGlobalConfig.queryOomProcessMemPct, __ATOMIC_RELAXED);
+  uint64_t ramLimit, processMemLimit;
+  QueryMemory_GetOomLimits(&ramLimit, &processMemLimit);
+  QueryMemory_SetOomThreshold(
+      QueryMemory_ComputeOomThreshold(ramLimit, processMemLimit, headroomPct, processMemPct));
+}
+
 void QueryMemory_UpdateOomThreshold(void) {
   if (!RSDummyContext) {
     return;
@@ -151,24 +172,22 @@ void QueryMemory_UpdateOomThreshold(void) {
   // Mirrors the denominator Redis picks for the used-memory ratio estimate: the RAM limit
   // (bigredis-max-ram on Flex, maxmemory otherwise) or max-process-mem, whichever is smaller and
   // set. maxmemory counts as unset on a replica that ignores it (see ignoresMaxmemory), and Flex is
-  // unaffected by the role. Redis also raises maxmemory by 10% while loading; that is ignored here,
-  // so the guard is slightly stricter during a load.
+  // unaffected by the role. Redis Enterprise counts maxmemory 10% higher while loading or
+  // importing; bigredis-max-ram gets no such grace.
   uint64_t ramLimit;
   if (SearchDisk_IsEnabled()) {
     ramLimit = readLimit("bigredis-max-ram");
+  } else if (ignoresMaxmemory()) {
+    ramLimit = 0;
   } else {
-    ramLimit = ignoresMaxmemory() ? 0 : readLimit("maxmemory");
+    ramLimit = readLimit("maxmemory");
+    if (loadingOrImporting()) {
+      ramLimit = (uint64_t)(ramLimit * 1.1);  // Truncated, as Redis does.
+    }
   }
-  const uint64_t processMemLimit = readLimit("max-process-mem");
-  // Atomic because CONFIG SET on the main thread writes them while queries read the threshold.
-  const uint32_t headroomPct =
-      __atomic_load_n(&RSGlobalConfig.queryOomHeadroomPct, __ATOMIC_RELAXED);
-  const uint32_t processMemPct =
-      __atomic_load_n(&RSGlobalConfig.queryOomProcessMemPct, __ATOMIC_RELAXED);
   atomic_store_explicit(&cachedRamLimit, ramLimit, memory_order_relaxed);
-  atomic_store_explicit(&cachedProcessMemLimit, processMemLimit, memory_order_relaxed);
-  QueryMemory_SetOomThreshold(
-      QueryMemory_ComputeOomThreshold(ramLimit, processMemLimit, headroomPct, processMemPct));
+  atomic_store_explicit(&cachedProcessMemLimit, readLimit("max-process-mem"), memory_order_relaxed);
+  QueryMemory_RecomputeOomThreshold();
 }
 
 bool QueryMemory_RatioIsOom(float ratio) {

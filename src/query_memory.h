@@ -86,19 +86,12 @@ static inline bool QueryMemory_Checkpoint(QueryRequestLimits *limits) {
 bool QueryMemory_RatioIsOom(float ratio);
 
 /**
- * The ratio at which queries stop, over the denominator Redis uses for the used-memory ratio
- * estimate. `ramLimit` is maxmemory on a RAM database and bigredis-max-ram on Flex, and
- * `processMemLimit` is max-process-mem, the per-node safety cap of Redis Enterprise; 0 means not
- * set. Redis divides by the smaller of the two that is set.
- *
- * - Redis divides by `processMemLimit` (it is set and below `ramLimit`, or `ramLimit` is not set):
- *   the threshold is `processMemPct` / 100.
- * - Otherwise Redis divides by `ramLimit`, and the threshold is 1 + `headroomPct` / 100. If
- *   `processMemLimit` is set, it is capped at `processMemPct` / 100 of `processMemLimit`,
- *   expressed over `ramLimit`, so the headroom never reaches past the process cap.
- * - Both 0: 1 + `headroomPct` / 100, which is never reached as the estimate is 0.
- *
- * Computed in doubles and rounded to float once. Pure.
+ * The ratio at which queries stop. `ramLimit` is maxmemory, or bigredis-max-ram on Flex, and
+ * `processMemLimit` is max-process-mem, the per-node cap Redis Enterprise sets; 0 means not set.
+ * Queries stop at the smaller of `ramLimit` * (1 + `headroomPct` / 100) and `processMemLimit` *
+ * `processMemPct` / 100, expressed as a ratio over the denominator Redis uses for the used-memory
+ * ratio estimate: the smaller of the two that is set. With neither set the estimate is 0, and the
+ * result is 1 + `headroomPct` / 100. Pure.
  */
 float QueryMemory_ComputeOomThreshold(uint64_t ramLimit, uint64_t processMemLimit,
                                       uint32_t headroomPct, uint32_t processMemPct);
@@ -112,11 +105,20 @@ float QueryMemory_ComputeOomThreshold(uint64_t ramLimit, uint64_t processMemLimi
 bool QueryMemory_IgnoresMaxmemory(bool isMaster, int rlIgnore, bool ossIgnore);
 
 /**
- * Recomputes the cached OOM threshold from the current maxmemory, bigredis-max-ram and
- * max-process-mem, the deployment (Flex or not), the replication role and the two query OOM
- * configs. Main thread only; call whenever one of them changes.
+ * Reads the Redis limits (maxmemory with the Enterprise loading and importing grace,
+ * bigredis-max-ram, max-process-mem, and the replica role), caches them, and recomputes the OOM
+ * threshold. Main thread only; called on config, role and loading changes. Redis refreshes its own
+ * denominator for the role, loading and importing only on its next cron tick, so the two can
+ * disagree until then.
  */
 void QueryMemory_UpdateOomThreshold(void);
+
+/**
+ * Recomputes the OOM threshold from the cached limits, for the query OOM config setters: a
+ * CONFIG SET that fails rolls back with no config change event, so they must not read Redis.
+ * Main thread only.
+ */
+void QueryMemory_RecomputeOomThreshold(void);
 
 /** Overrides the cached OOM threshold until the next QueryMemory_UpdateOomThreshold. */
 void QueryMemory_SetOomThreshold(float threshold);
