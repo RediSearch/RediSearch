@@ -14,6 +14,8 @@
 #include "vecsim/query_result_definitions.h"
 #include "vecsim/utils/vec_utils.h"
 #include "vecsim/algorithms/hnsw/visited_nodes_handler.h"
+#include <cmath>
+#include <compare>
 #include <limits>
 
 using spaces::dist_func_t;
@@ -32,9 +34,24 @@ protected:
     template <typename Identifier>
     using candidatesMinHeap = vecsim_stl::min_priority_queue<DistType, Identifier>;
 
+    // The frontier can contain invalid distances even though result heaps
+    // cannot. Order those nodes last so a NaN cannot hide a nearer neighbor
+    // behind a farther one when the search checks its stopping condition.
+    using Node = std::pair<DistType, idType>;
+    struct Farther {
+        bool operator()(const Node &a, const Node &b) const {
+            const auto order = a <=> b;
+            if (order == std::partial_ordering::unordered) {
+                return std::isnan(a.first) && !std::isnan(b.first);
+            }
+            return order > 0;
+        }
+    };
+    using Frontier = std::priority_queue<Node, vecsim_stl::vector<Node>, Farther>;
+
     DistType lower_bound;
     candidatesMinHeap<labelType> top_candidates_extras;
-    candidatesMinHeap<idType> candidates;
+    Frontier candidates;
 
     VecSimQueryReply_Code scanGraphInternal(candidatesLabelsMaxHeap<DistType> *top_candidates);
     candidatesLabelsMaxHeap<DistType> *scanGraph(VecSimQueryReply_Code *rc);
@@ -109,8 +126,11 @@ VecSimQueryReply_Code HNSW_BatchIterator<DataType, DistType>::scanGraphInternal(
         }
         // Checks if we need to add the current id to the top_candidates heap,
         // and updates the extras heap accordingly.
-        if (!index->isMarkedDeleted(curr_node_id))
+        // Traverse through unrankable nodes, but never admit a NaN distance
+        // to a result heap, with or without a label predicate.
+        if (!index->isMarkedDeleted(curr_node_id) && !std::isnan(curr_node_dist)) {
             updateHeaps(top_candidates, curr_node_dist, curr_node_id);
+        }
 
         // Take the current node out of the candidates queue and go over his neighbours.
         candidates.pop();
@@ -237,7 +257,10 @@ HNSW_BatchIterator<DataType, DistType>::getNextResults(size_t n_res, VecSimQuery
     delete top_candidates;
 
     this->updateResultsCount(VecSimQueryReply_Len(batch));
-    if (this->getResultsCount() == this->index->indexLabelCount()) {
+    // Migration may grow the label map while the tier's shared lock is held.
+    // Pin the count only for the exhaustion check, after releasing node locks.
+    if (auto guard = this->index->acquireSharedIndexDataGuard();
+        this->getResultsCount() == this->index->indexLabelCount()) {
         this->depleted = true;
     }
     // By default, results are ordered by score.
@@ -262,6 +285,6 @@ void HNSW_BatchIterator<DataType, DistType>::reset() {
     this->visited_tag = this->visited_list->getFreshTag();
     this->lower_bound = std::numeric_limits<DistType>::infinity();
     // Clear the queues.
-    this->candidates = candidatesMinHeap<idType>(this->allocator);
+    this->candidates = Frontier(this->allocator);
     this->top_candidates_extras = candidatesMinHeap<labelType>(this->allocator);
 }

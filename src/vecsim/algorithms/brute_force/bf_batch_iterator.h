@@ -25,8 +25,8 @@ template <typename DataType, typename DistType>
 class BF_BatchIterator : public VecSimBatchIterator {
 protected:
     const BruteForceIndex<DataType, DistType> *index;
-    size_t index_label_count; // number of labels in the index when calculating the scores,
-                              // which is the only time we access the index.
+    size_t index_label_count; // Label count at the start of the most recent scan.
+    bool scores_ready = false; // A completed scan can have zero rankable labels.
     vecsim_stl::vector<pair<DistType, labelType>> scores; // vector of scores for every label.
     size_t scores_valid_start_pos; // the first index in the scores vector that contains a vector
                                    // that hasn't been returned already.
@@ -60,7 +60,7 @@ template <typename DataType, typename DistType>
 VecSimQueryReply *
 BF_BatchIterator<DataType, DistType>::searchByHeuristics(size_t n_res,
                                                          VecSimQueryReply_Order order) {
-    if ((this->index_label_count - this->getResultsCount()) / 1000 > n_res) {
+    if ((this->scores.size() - this->getResultsCount()) / 1000 > n_res) {
         // Heap based search always returns the results ordered by score
         return this->heapBasedSearch(n_res);
     }
@@ -107,13 +107,17 @@ void BF_BatchIterator<DataType, DistType>::swapScores(
 template <typename DataType, typename DistType>
 VecSimQueryReply *BF_BatchIterator<DataType, DistType>::heapBasedSearch(size_t n_res) {
     auto rep = new VecSimQueryReply(this->allocator);
-    DistType upperBound = std::numeric_limits<DistType>::lowest();
+    if (n_res == 0) {
+        return rep;
+    }
     vecsim_stl::max_priority_queue<DistType, labelType> TopCandidates(this->allocator);
     // map vector's label to its index in the scores vector.
     vecsim_stl::unordered_map<labelType, size_t> TopCandidatesIndices(n_res, this->allocator);
     for (size_t i = this->scores_valid_start_pos; i < this->scores.size(); i++) {
         if (TopCandidates.size() >= n_res) {
-            if (this->scores[i].first < upperBound) {
+            // Match nth_element and the tier merge on (score, label). A migrating
+            // label must not appear in HNSW before an equally ranked FLAT copy.
+            if (this->scores[i] < TopCandidates.top()) {
                 // remove the furthest vector from the candidates and from the label->index mappings
                 // we first remove the worst candidate so we wont exceed the allocated size
                 TopCandidatesIndices.erase(TopCandidates.top().second);
@@ -126,7 +130,6 @@ VecSimQueryReply *BF_BatchIterator<DataType, DistType>::heapBasedSearch(size_t n
         // or we popped the heap top since the the current score is closer
         TopCandidates.emplace(this->scores[i].first, this->scores[i].second);
         TopCandidatesIndices[this->scores[i].second] = i;
-        upperBound = TopCandidates.top().first;
     }
 
     // Save the top results to return.
@@ -177,15 +180,17 @@ template <typename DataType, typename DistType>
 VecSimQueryReply *
 BF_BatchIterator<DataType, DistType>::getNextResults(size_t n_res, VecSimQueryReply_Order order) {
     // Only in the first iteration we need to compute all the scores
-    if (this->scores.empty()) {
+    if (!this->scores_ready) {
         assert(getResultsCount() == 0);
 
         // The only time we access the index. This function also updates the iterator's label count.
         auto rc = calculateScores();
 
         if (VecSim_OK != rc) {
+            this->scores.clear();
             return new VecSimQueryReply(this->allocator, rc);
         }
+        this->scores_ready = true;
     }
     if (VECSIM_STOP(this->getStopCtx())) {
         return new VecSimQueryReply(this->allocator, VecSim_QueryReply_Stopped);
@@ -201,14 +206,15 @@ BF_BatchIterator<DataType, DistType>::getNextResults(size_t n_res, VecSimQueryRe
 
 template <typename DataType, typename DistType>
 bool BF_BatchIterator<DataType, DistType>::isDepleted() {
-    assert(this->getResultsCount() <= this->index_label_count);
-    bool depleted = this->getResultsCount() == this->index_label_count;
-    return depleted;
+    const size_t total = scores_ready ? scores.size() : index_label_count;
+    assert(this->getResultsCount() <= total);
+    return this->getResultsCount() == total;
 }
 
 template <typename DataType, typename DistType>
 void BF_BatchIterator<DataType, DistType>::reset() {
     this->scores.clear();
+    this->scores_ready = false;
     this->resetResultsCount();
     this->scores_valid_start_pos = 0;
 }

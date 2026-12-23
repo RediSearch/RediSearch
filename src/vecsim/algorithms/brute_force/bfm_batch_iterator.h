@@ -35,6 +35,11 @@ private:
                 return VecSim_QueryReply_Stopped;
             }
             auto score = this->index->calcDistance(vector, this->getQueryBlob());
+            // A valid vector for this label can still follow a NaN score.
+            if (std::isnan(score)) {
+                ++curr_id;
+                continue;
+            }
             labelType curr_label = this->index->getVectorLabel(curr_id);
             auto curr_pair = tmp_scores.find(curr_label);
             // For each score, emplace or update the score of the label.

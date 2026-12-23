@@ -8,6 +8,10 @@
  */
 #include "vecsim/vec_sim.h"
 #include "vecsim/query_results.h"
+#include "vecsim/algorithms/brute_force/brute_force_single.h"
+#include "vecsim/algorithms/hnsw/hnsw_tiered.h"
+#include <algorithm>
+#include <cmath>
 #include "vecsim/query_result_definitions.h"
 #include "vecsim/utils/vec_utils.h"
 #include "vecsim/spaces/spaces.h"
@@ -289,6 +293,87 @@ static VecSimResolveCode _ResolveParams_HybridPolicy(VecSimRawParam rparam,
                              VECSIM_POLICY_ADHOC_BF);
     }
     return VecSimParamResolver_OK;
+}
+
+extern "C" VecSimQueryReply *VecSimIndex_FilteredKnn(VecSimIndex *index, const void *query,
+                                                     size_t k, VecSimLabelPredicate matches,
+                                                     void *context, size_t maxLabel, void *stopCtx,
+                                                     bool afterBatches) {
+    if (!index || !query || !matches || !k) {
+        return nullptr;
+    }
+    auto scan = [&](BruteForceIndex<float, float> *flat, HNSWIndex<float, float> *graph) {
+        // Distinguish a real switch from an AUTO plan that never opened a batch.
+        index->setLastSearchMode(afterBatches ? HYBRID_BATCHES_TO_ADHOC_BF : HYBRID_ADHOC_BF);
+        // Scalar kernels still need float alignment when SIMD requires none.
+        const bool unaligned = reinterpret_cast<uintptr_t>(query) % alignof(float) != 0;
+        auto processed = flat->preprocessQuery(query, unaligned);
+        auto *reply = new VecSimQueryReply(index->getAllocator());
+        auto &heap = reply->results;
+        const size_t buffered = flat->indexSize();
+        const size_t indexed = graph ? graph->indexSize() : 0;
+        // Grow only for accepted candidates. A large k can match very few labels.
+        // Match the posting-driven top-k tie break even after swap deletion.
+        auto better = [](const VecSimQueryResult &a, const VecSimQueryResult &b) {
+            return a.score < b.score || (a.score == b.score && a.id < b.id);
+        };
+        auto consider = [&](const auto *tier, idType slot, labelType label) {
+            if (label > maxLabel || !matches(context, label)) {
+                return;
+            }
+            double distance =
+                tier->calcDistanceForQuery(tier->getDataByInternalId(slot), processed.get());
+            VecSimQueryResult candidate{label, distance};
+            if (std::isnan(distance) || (heap.size() == k && !better(candidate, heap.front()))) {
+                return;
+            }
+            if (heap.size() == k) {
+                std::pop_heap(heap.begin(), heap.end(), better);
+                heap.pop_back();
+            }
+            heap.push_back(candidate);
+            std::push_heap(heap.begin(), heap.end(), better);
+        };
+        auto stopped = [&]() {
+            heap.clear();
+            reply->code = VecSim_QueryReply_Stopped;
+            return reply;
+        };
+        for (size_t i = 0; i < buffered; ++i) {
+            if (VECSIM_STOP(stopCtx)) {
+                return stopped();
+            }
+            consider(flat, i, flat->getVectorLabel(i));
+        }
+        for (size_t i = 0; i < indexed; ++i) {
+            if (VECSIM_STOP(stopCtx)) {
+                return stopped();
+            }
+            if (graph->isMarkedDeleted(i)) {
+                continue;
+            }
+            auto label = graph->getExternalLabel(i);
+            // The buffer remains authoritative until a migration finishes.
+            if (!buffered || !flat->isLabelExists(label)) {
+                consider(graph, i, label);
+            }
+        }
+        for (size_t remaining = heap.size(); remaining > 1; --remaining) {
+            if (VECSIM_STOP(stopCtx)) {
+                return stopped();
+            }
+            std::pop_heap(heap.begin(), heap.begin() + remaining, better);
+        }
+        if (VECSIM_STOP(stopCtx)) {
+            return stopped();
+        }
+        return reply;
+    };
+    if (auto *flat = dynamic_cast<BruteForceIndex_Single<float, float> *>(index)) {
+        return scan(flat, nullptr);
+    }
+    auto *tiered = dynamic_cast<TieredHNSWIndex<float, float> *>(index);
+    return tiered ? tiered->scanSingleValueTiers(scan) : nullptr;
 }
 
 extern "C" VecSimIndex *VecSimIndex_New(const VecSimParams *params) {

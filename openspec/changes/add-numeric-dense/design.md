@@ -81,3 +81,24 @@ remaining work if either lock is busy. Forced GC waits for the locks.
 
 With GC off, empty blocks remain available until reuse or index teardown.
 FT.INFO counts blocks while they belong to the document table. This stage leaves query execution unchanged.
+
+## Synchronous label predicates
+
+VecSim accepts a borrowed label callback for one batch or exact scan. It never
+retains the callback or stores document values. A batch is filtered after the
+usual tier merge and duplicate handling. Rejected labels still consume batch
+positions, preserving graph traversal and continuation. Cancellation discards
+the partial reply.
+
+All FLAT batch queries, including those without a callback, discard NaN
+distances before ranking. Both heap and partition selection break score ties
+by label. This can change which tied result survives a batch boundary after
+swap deletion. It keeps both tiers ordered consistently during migration.
+A multi-value FLAT lookup uses the minimum valid distance. HNSW batches
+order unrankable nodes last in the traversal queue and exclude them from
+results, whether or not a predicate is present.
+
+Exact scans test each eligible external label before computing its distance.
+The tiered scan uses the ad-hoc lock order and gives the buffer precedence
+when a label is also present in the graph. Unsupported indexes can decline
+the scan before touching the posting child.

@@ -27,6 +27,16 @@ typedef struct VecSimIndexInterface VecSimIndex;
  */
 VecSimIndex *VecSimIndex_New(const VecSimParams *params);
 
+// Exact top-k for single-value RAM FLOAT32 FLAT and unquantized tiered HNSW.
+// Test external labels <= maxLabel before scoring. The query and predicate
+// context are borrowed synchronously. A null reply declines the optimization.
+// Call without holding tier guards. The caller protects the index and predicate.
+// stopCtx must remain valid for the registered stop callback throughout the scan.
+// afterBatches reports a strategy switch in the index's debug counters.
+VecSimQueryReply *VecSimIndex_FilteredKnn(VecSimIndex *index, const void *query, size_t k,
+                                         VecSimLabelPredicate matches, void *context,
+                                         size_t maxLabel, void *stopCtx, bool afterBatches);
+
 /**
  * @brief Estimates the size of an empty index according to the parameters.
  * @param params index configurations (initial size, data type, dimension, metric, algorithm and the
