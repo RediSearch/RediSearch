@@ -723,8 +723,9 @@ static int parseVectorField_validate_svs(VecSimParams *params, QueryError *statu
     return 0;
   }
   size_t elementSize = VecSimIndex_EstimateElementSize(params);
-  // Calculating max block size (in # of vectors), according to memory limits
-  size_t maxBlockSize = BLOCK_MEMORY_LIMIT / elementSize;
+  // Calculating max block size (in # of vectors), according to memory limits. A huge
+  // GRAPH_MAX_DEGREE wraps the estimate, possibly to 0, which must fail the limit check below.
+  size_t maxBlockSize = elementSize ? BLOCK_MEMORY_LIMIT / elementSize : 0;
   // Block size should be min(maxBlockSize, DEFAULT_BLOCK_SIZE)
   params->algoParams.svsParams.blockSize = MIN(DEFAULT_BLOCK_SIZE, maxBlockSize);
 
@@ -2002,6 +2003,24 @@ static int validateHnswM(RedisModuleCtx *ctx, FieldSpec *fs, QueryError *status)
   return 0;
 }
 
+// Gates new client requests only, as validateDiskSq4Admission does: older versions accepted any
+// degree, and such an index still serves queries from its flat buffer.
+static int validateSvsGraphDegree(RedisModuleCtx *ctx, const FieldSpec *fs, QueryError *status) {
+  const VecSimParams *params = &fs->vectorOpts.vecSimParams;
+  if (!FIELD_IS(fs, INDEXFLD_T_VECTOR) || params->algo != VecSimAlgo_TIERED ||
+      params->algoParams.tieredParams.primaryIndexParams->algo != VecSimAlgo_SVS) {
+    return 1;
+  }
+  const size_t degree =
+      params->algoParams.tieredParams.primaryIndexParams->algoParams.svsParams.graph_max_degree;
+  if ((degree >= SVS_MIN_GRAPH_DEGREE && degree <= SVS_MAX_GRAPH_DEGREE) ||
+      (ctx && IsReplayedCommand(ctx))) {
+    return 1;
+  }
+  QERR_MKBADARGS_AC(status, VECSIM_ALGO_PARAM_MSG(VECSIM_ALGORITHM_SVS, VECSIM_GRAPH_DEGREE), AC_ERR_ELIMIT);
+  return 0;
+}
+
 // Gates new client requests only: FT.CREATE is re-run on replicas and during AOF replay, which
 // must accept an index the primary already admitted.
 static int validateDiskSq4Admission(RedisModuleCtx *ctx, const FieldSpec *fs,
@@ -2091,6 +2110,9 @@ static int IndexSpec_AddFieldsInternal(IndexSpec *sp, StrongRef spec_ref, RedisM
       goto reset;
     }
     if (!validateHnswM(ctx, fs, status)) {
+      goto reset;
+    }
+    if (!validateSvsGraphDegree(ctx, fs, status)) {
       goto reset;
     }
 

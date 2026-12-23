@@ -76,6 +76,11 @@ bool VectorIndex_GetBlobSize(size_t dim, VecSimType type, size_t *size, QueryErr
 #define VECSIM_REDUCED_DIM "REDUCE"
 #define VECSIM_RERANK "RERANK"
 
+// Bounds under which SVS can build a graph: the default PRUNE_TO is GRAPH_MAX_DEGREE - 4, and SVS
+// stores the degree as uint32.
+#define SVS_MIN_GRAPH_DEGREE 4
+#define SVS_MAX_GRAPH_DEGREE UINT32_MAX
+
 #define HNSW_QUANT_DEFAULT_TRAINING_THRESHOLD (10 * DEFAULT_BLOCK_SIZE)
 #define HNSW_QUANT_MAX_TRAINING_THRESHOLD (100 * DEFAULT_BLOCK_SIZE)
 // Bounds the RAM and disk HNSW constructors enforce: level generation divides

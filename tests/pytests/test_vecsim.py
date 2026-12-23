@@ -6,6 +6,7 @@
 # GNU Affero General Public License v3 (AGPLv3).
 
 import math
+import re
 import random
 import time
 
@@ -1894,6 +1895,42 @@ def test_system_memory_limits():
         currIdx+=1
 
     conn.execute_command("FLUSHALL")
+
+
+@skip(cluster=True)
+def test_svs_graph_degree_bounds():
+    env = Env(moduleArgs='DEFAULT_DIALECT 2')
+    conn = getConnectionByEnv(env)
+    bad_degree = 'Bad arguments for vector similarity SVS-VAMANA index `GRAPH_MAX_DEGREE`'
+
+    def create_args(degree, dim=3, *extra):
+        return ['FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'SVS-VAMANA', 8 + len(extra),
+                'TYPE', 'FLOAT32', 'DIM', dim, 'DISTANCE_METRIC', 'L2', 'GRAPH_MAX_DEGREE', degree,
+                *extra]
+
+    env.expect(*create_args(3)).error().contains(bad_degree)
+    env.expect(*create_args(4)).ok()
+    env.expect('FT.DROPINDEX', 'idx').ok()
+    # (degree + 1) * 4 wraps to a small element size, which passes the memory limit check.
+    env.expect(*create_args(2**62)).error().contains(bad_degree)
+
+    # Read the element size that degree 2^62 - 1 wraps to: the graph term is then 0, and a limit of
+    # one byte makes FT.CREATE report the size. Lowering the degree by size / 4 wraps it to 0.
+    env.expect(config_cmd(), 'SET', 'VSS_MAX_RESIZE', 1).ok()
+    zero_size_args = None
+    for dim in range(1, 5):
+        try:
+            conn.execute_command(*create_args(2**62 - 1, dim, 'COMPRESSION', 'LVQ8'))
+            env.assertTrue(False, message='expected the element size limit error')
+        except ResponseError as e:
+            size = int(re.search(r'element size (\d+)', str(e)).group(1))
+        if size % 4 == 0:
+            zero_size_args = create_args(2**62 - 1 - size // 4, dim, 'COMPRESSION', 'LVQ8')
+            break
+    env.expect(config_cmd(), 'SET', 'VSS_MAX_RESIZE', 0).ok()
+    env.assertIsNotNone(zero_size_args)
+    env.expect(*zero_size_args).error().contains('Vector index element size')
+    env.expect('PING').equal(True)
 
 
 @skip(cluster=True)
