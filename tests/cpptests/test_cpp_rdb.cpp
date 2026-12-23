@@ -2293,6 +2293,36 @@ TEST_F(RdbMockTest, testGCSettingsRoundTripWithoutGCContext) {
   expectSame(sp->gcSettings, loaded->gcSettings);
 }
 
+// DEFAULT clears the override rather than storing the value it inherits, so the saved index
+// carries no ratio and, once loaded, follows the global as it is when read.
+TEST_F(RdbMockTest, testGCSettingsRatioClearedWithDefaultRoundTrip) {
+  GCSpecPtr sp = parseGCSpec("gc_settings_ratio_default");
+  const auto parse = [&](std::vector<const char *> args) {
+    ArgsCursor ac;
+    ArgsCursor_InitCString(&ac, args.data(), (int)args.size());
+    QueryError status = QueryError_Default();
+    bool setsRunInterval = false;
+    EXPECT_EQ(IndexGCSettings_ParseSet(&ac, &sp->gcSettings, &setsRunInterval, &status),
+              REDISMODULE_OK)
+        << QueryError_GetUserError(&status);
+    QueryError_ClearError(&status);
+  };
+  parse({"search-gc-clean-ratio-ppm", "300", "search-fork-gc-clean-ratio-ppm", "200"});
+  parse({"search-gc-clean-ratio-ppm", "DEFAULT"});
+  GCIOPtr io = saveGCSpec(sp.get());
+
+  GCSpecPtr loaded = loadGCSpec(io.get());
+  ASSERT_NE(loaded, nullptr);
+  expectSame(gcSettingsWith({{INDEX_GC_FORK_CLEAN_RATIO, 200}}), loaded->gcSettings);
+  size_t &global = RSGlobalConfig.gcConfigParams.gcSettings.gcCleanRatioPpm;
+  const size_t saved = global;
+  for (const size_t value : {saved, saved + 4321}) {
+    global = value;
+    EXPECT_EQ(IndexGCSettings_Effective(&loaded->gcSettings, INDEX_GC_THREAD_CLEAN_RATIO), value);
+  }
+  global = saved;
+}
+
 TEST_F(RdbMockTest, testGCSettingsAtTheirEncoding) {
   // A release branch that adopts the block skips every format added after it, so a record at the
   // block's encoding must load the block and none of those formats.
