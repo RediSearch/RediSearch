@@ -14,6 +14,7 @@ use std::{
 };
 
 use icu_casemap::CaseMapper;
+use std::borrow::Cow;
 use thin_vec::ThinVec;
 use value::SharedValue;
 use value::shared::SHARED_VALUE_CONTENT_SIZE;
@@ -26,16 +27,19 @@ mod legacy_rdb;
 /// Anything that must order strings like the sorting vector does, such as the coordinator
 /// merging rows that shards already ordered by the folded value, has to fold with this
 /// function so the two cannot drift apart.
-pub fn fold_string(str: &str) -> String {
-    CaseMapper::new().fold_string(str).into_owned()
+///
+/// The result borrows `str` when it is already folded, so callers that only need to know that
+/// can skip the allocation.
+pub fn fold_string(str: &str) -> Cow<'_, str> {
+    CaseMapper::new().fold_string(str)
 }
 
 /// Folds a sortable value read back from the document, over the extent the indexing path folded.
 ///
 /// Indexing hands the sorting vector a C string, so only the bytes before the first NUL are
 /// validated and folded; whatever follows is ignored. Returns [`None`] if that prefix is not
-/// valid UTF-8.
-pub fn fold_sort_value(bytes: &[u8]) -> Option<String> {
+/// valid UTF-8. As with [`fold_string`], the result borrows that prefix when it is already folded.
+pub fn fold_sort_value(bytes: &[u8]) -> Option<Cow<'_, str>> {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     let str = std::str::from_utf8(&bytes[..end]).ok()?;
     Some(fold_string(str))
@@ -162,7 +166,7 @@ impl RSSortingVector {
     ) -> Result<(), IndexOutOfBounds> {
         let normalized = fold_string(str.as_ref());
 
-        self.try_insert_string(idx, normalized.into_bytes())
+        self.try_insert_string(idx, normalized.into_owned().into_bytes())
     }
 
     /// Set a value at the given index

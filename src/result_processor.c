@@ -974,10 +974,15 @@ static int rpSortKeyFoldNext(ResultProcessor *base, SearchResult *res) {
     size_t len;
     const char *str = RSValue_StringPtrLen(v, &len);
     if (!str) continue;
-    // NULL on invalid UTF-8; the shards could not have indexed such a value as sortable either.
-    RSValue *folded = RSSortingVector_NewFoldedString(str, len);
-    if (!folded) continue;
-    RLookup_WriteOwnKey(self->dst[i], SearchResult_GetRowDataMut(res), folded);
+    bool unchanged;
+    RSValue *folded = RSSortingVector_NewFoldedString(str, len, &unchanged);
+    if (folded) {
+      RLookup_WriteOwnKey(self->dst[i], SearchResult_GetRowDataMut(res), folded);
+    } else if (unchanged) {
+      // Already folded (common for lowercase TAGs): share the source value instead of copying it.
+      RLookup_WriteKey(self->dst[i], SearchResult_GetRowDataMut(res), (RSValue *)v);
+    }
+    // Otherwise invalid UTF-8; the shards could not have indexed such a value as sortable either.
   }
   return RS_RESULT_OK;
 }
