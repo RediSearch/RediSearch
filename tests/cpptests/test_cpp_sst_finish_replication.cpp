@@ -12,7 +12,9 @@
 
 extern "C" {
 #include "indexes.h"
+#include "disk_spec.h"
 #include "search_disk.h"
+#include "search_disk_api.h"
 extern RedisSearchDiskAPI *disk;
 extern RedisSearchDisk *disk_db;
 extern bool isFlex;
@@ -120,7 +122,7 @@ TEST_F(SSTFinishReplicationTestBase, FailedOpenAbortsCompletion) {
   disk_db = reinterpret_cast<RedisSearchDisk *>(&api);
   isFlex = true;
 
-  EXPECT_DEATH(Indexes_FinishSSTReplication(RSDummyContext), "indexes\\.c: ok");
+  EXPECT_DEATH(Indexes_FinishSSTReplication(RSDummyContext), "disk_spec\\.c: ok");
 }
 
 // The registry is often still resizing when the load ends; the walk must still

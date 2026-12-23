@@ -20,6 +20,7 @@
 
 #include "aggregate.h"
 #include "query_eval_ffi.h"
+#include "iterators_ffi.h"
 #include "aggregate_debug.h"
 #include "hybrid/hybrid_request.h"
 #include "search_result_ffi.h"
@@ -27,6 +28,7 @@
 #include "profile/profile.h"
 #include "config.h"
 #include "query_optimizer.h"
+#include "index_loading.h"
 #include "obfuscation/hidden.h"
 #include "hybrid/vector_query_utils.h"
 #include "vector_index.h"
@@ -70,9 +72,9 @@
 #include "rqe_core.h"
 #include "rules.h"
 #include "search_ctx.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "search_options.h"
-#include "slot_ranges.h"
+#include "slots_tracker_ffi.h"
 #include "spec.h"
 #include "stopwords.h"
 #include "util/arr/arr.h"
@@ -708,15 +710,12 @@ static int parseQueryArgs(ArgsCursor *ac, AREQ *req, RSSearchOptions *searchOpts
       }
     } else if (AC_AdvanceIfMatch(ac, "WITHCOUNT")) {
       AREQ_RemoveRequestFlags(req, QEXEC_OPTIMIZE);
-      if (IsAggregate(req)) {
-        AREQ_AddRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
-      }
+      // Set for FT.SEARCH too: score skipping must not drop a match WITHCOUNT asks to count.
+      AREQ_AddRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
       optimization_specified = true;
     } else if (AC_AdvanceIfMatch(ac, "WITHOUTCOUNT")) {
       AREQ_AddRequestFlags(req, QEXEC_OPTIMIZE);
-      if (IsAggregate(req)) {
-        AREQ_RemoveRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
-      }
+      AREQ_RemoveRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
       optimization_specified = true;
     } else {
       ParseAggPlanContext papCtx = makeParseAggPlanContext(req);
@@ -1777,6 +1776,13 @@ int AREQ_ApplyContext(AREQ *req, RedisSearchCtx *sctx, QueryError *status) {
   if (QAST_EvalParams(ast, opts, dialectVersion, status) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
+
+  // The TAG loader reads its value off the filter's term records, which skipping rich results
+  // drops from a KNN top-k.
+  if (ast->root && IndexLoading_TreeLoadsTag(ast->root)) {
+    opts->flags &= ~Search_CanSkipRichResults;
+  }
+
   if (applyGlobalFilters(opts, ast, sctx, dialectVersion, status) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
@@ -1905,7 +1911,6 @@ AggregationPipelineParams AREQ_MakeAggregationPipelineParams(AREQ *req,
     .maxResultsLimit = IsSearch(req) ? req->maxSearchResults : req->maxAggregateResults,
     .groupByLimits = groupByLimits,
     .language = req->searchopts.language,
-    .diskScoreSkippingQuery = req->base.reqConfig.diskScoreSkippingQuery,
   };
 }
 
@@ -1950,6 +1955,19 @@ int AREQ_BuildPipelineWithAggregationParams(AREQ *req,
     }
   }
   return rc;
+}
+
+bool AREQ_EmptyTreeOnBuildTimeout(AREQ *req, QueryError *status) {
+  if (QueryError_GetCode(status) != QUERY_ERROR_CODE_TIMED_OUT) {
+    return false;
+  }
+  if (req->base.limits.timeout.config.timeoutPolicy == TimeoutPolicy_Fail && !IsProfile(req)) {
+    return false;
+  }
+  RS_ASSERT(req->iteratorTree);
+  QueryError_ClearError(status);
+  QueryIteratorTree_ReplaceWithEmpty(req->iteratorTree);
+  return true;
 }
 
 int AREQ_BuildPipeline(AREQ *req, QueryError *status) {

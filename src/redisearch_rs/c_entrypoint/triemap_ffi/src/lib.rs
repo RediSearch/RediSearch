@@ -294,6 +294,8 @@ pub unsafe extern "C" fn TrieMap_Free(t: *mut TrieMap, func: freeCB) {
         // and that `RedisModule_Free` does not get mutated while running this function.
         // In the latter case, the caller is responsible for ensuring that the provided function
         // is safe to call with the given data.
+        // Under Miri, `free` is `free_shim`: 1. The trie owns the live mock allocation
+        // transferred by the caller and releases it only here.
         unsafe { free(value) }
     }
 }

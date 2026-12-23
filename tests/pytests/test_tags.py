@@ -395,6 +395,19 @@ def testTagMultiWordTermCaseAndEscapes(env):
     env.assertEqual(sorted(terms(res)), ['Foo Bar', 'x- y'])
 
 @skip(cluster=True)
+def testTagExplainBeforeFirstIndexedValue(env):
+    """Explain normalizes tag values the same way whether or not the field has indexed anything yet."""
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TAG').ok()
+    query = r"@t:{Hello\!|Two\-Part Value|Pre\-Fix*|w'Wild\-Card*'}"
+
+    before = env.cmd('FT.EXPLAIN', 'idx', query, 'DIALECT', 2)
+    conn.execute_command('HSET', 'doc', 't', 'unrelated')
+    after = env.cmd('FT.EXPLAIN', 'idx', query, 'DIALECT', 2)
+    env.assertEqual(before, after)
+    env.assertEqual(before, 'TAG:@t {\n  hello!\n  two-part value\n  PREFIX{pre-fix*}\n  WILDCARD{wild-card*}\n}\n')
+
+@skip(cluster=True)
 def testTagGCClearEmpty(env):
 
     conn = getConnectionByEnv(env)
@@ -1392,3 +1405,19 @@ def testDialect1TagQueryOnANonTagFieldMatchesNothing(env):
         env.expect('FT.SEARCH', 'idx', f'@{field}:{{red}}', 'DIALECT', 1).equal([0])
         env.expect('FT.SEARCH', 'idx', f'@{field}:{{red}} @t:{{red}}', 'DIALECT', 1).equal([0])
     env.expect('FT.SEARCH', 'idx', '@t:{red}', 'NOCONTENT', 'DIALECT', 1).equal([1, 'doc:1'])
+
+def testTagPhraseManyTerms(env):
+    """Tests that a tag phrase with many terms matches the tag value made of
+    those terms joined by spaces."""
+    # Keep the joined value under the 4096-byte tag length limit.
+    n_terms = 800
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TAG').ok()
+
+    words = [f'w{i}' for i in range(n_terms)]
+    conn.execute_command('HSET', 'doc1', 't', ' '.join(words))
+    conn.execute_command('HSET', 'doc2', 't', ' '.join(words[:-1]))
+
+    # Upper-case query terms are lower-cased on a non case-sensitive field before joining.
+    query = '@t:{' + ' '.join(w.upper() for w in words) + '}'
+    env.expect('FT.SEARCH', 'idx', query, 'NOCONTENT').equal([1, 'doc1'])

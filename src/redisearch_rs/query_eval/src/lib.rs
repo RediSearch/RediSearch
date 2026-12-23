@@ -33,11 +33,13 @@ use rqe_iterators::{
 // the scorer/expander name modules in `query_types`; both are re-exported here
 // so `query_eval` (and its FFI crate) can refer to them through a single module.
 pub use query::{QueryEvalContext, QueryNode, QueryNodeMut, QueryNodeRef};
+
 pub use query_types::{expanders, scorers};
 
 use scorers::{BuiltInScorer, RequestedScorer};
 
 mod config;
+pub mod constant_leaf_bound;
 mod disk;
 mod expansion;
 mod index_load;
@@ -48,7 +50,7 @@ pub use config::Config;
 pub use optimizer::{IteratorOptimization, NumericSortBy, OptimizeError, Strategy};
 
 use nodes::{
-    fuzzy, geo, geometry, ids, missing, not, null, numeric, optional, phrase, prefix,
+    fuzzy, geo, geometry, ids, missing, nested, not, null, numeric, optional, phrase, prefix,
     sparse_vector, tag, token, union, vector, wildcard, wildcard_query,
 };
 
@@ -243,6 +245,14 @@ impl<'index> QueryIteratorTree<'index> {
         self.coverage
     }
 
+    /// Replace the whole tree with an iterator that matches nothing, freeing the built one.
+    ///
+    /// For a request that timed out while building the tree: a tree built in part could answer
+    /// a NOT with documents that do not match, so the request reads none.
+    pub fn replace_with_empty(&mut self) {
+        self.set_root(into_child_iterator(None));
+    }
+
     /// Replace the root iterator with `root`, freeing the previous one.
     fn set_root(&mut self, root: CRQEIterator) {
         self.coverage = DocIdCoverage::of(&root);
@@ -345,7 +355,7 @@ fn eval_node_with_offsets<'index>(
         QueryNode::Not => Some(not::eval(ctx, node, config)),
         QueryNode::Phrase { exact } => phrase::eval(ctx, node, exact, config, offsets),
         QueryNode::Union => Some(union::eval(ctx, node, config, offsets)),
-        QueryNode::Numeric { nf } => numeric::eval(ctx, &node, nf, config),
+        QueryNode::Numeric { nf, .. } => numeric::eval(ctx, &node, nf, config),
         QueryNode::Geo { gf } => geo::eval(ctx, gf, config),
         QueryNode::Token { tok } => token::eval(ctx, &node, tok, config, offsets),
         QueryNode::Geometry { geomq } => geometry::eval(ctx, geomq),
@@ -354,7 +364,8 @@ fn eval_node_with_offsets<'index>(
         QueryNode::Fuzzy { tok, max_dist } => {
             fuzzy::eval(ctx, &node, tok, max_dist, config, offsets)
         }
-        QueryNode::Tag { field_index } => tag::eval(ctx, node, field_index, config),
+        QueryNode::Tag { field_index, .. } => tag::eval(ctx, node, field_index, config),
+        QueryNode::Nested { field_index } => nested::eval(ctx, node, field_index, config),
         QueryNode::SparseVector { field_index, blob } => {
             // The blob borrows the request's PARAMS, not the node, so it is
             // detached from the node borrow before the node is passed on.
@@ -416,17 +427,31 @@ fn expansion_needs_offsets(
     if ctx.spec().flags & ffi::IndexFlags_Index_StoreTermOffsets == 0 {
         return false;
     }
-    // The query's own scorer wins; a query that sets none falls back to the
-    // configured default, while a custom (non built-in) scorer conservatively
-    // needs offsets since we can't resolve what it does.
-    let scorer = match ctx.scorer() {
+    // A custom (non built-in) scorer conservatively needs offsets since we
+    // can't resolve what it does.
+    offsets == OffsetRequirement::Required
+        || slop_forces_offsets(opts.max_slop, opts.in_order)
+        || effective_scorer(ctx, config).is_none_or(BuiltInScorer::needs_offsets)
+}
+
+/// How the query's composites combine their children's bounds: as the scorer ranking it,
+/// [`effective_scorer`], combines their scores.
+pub(crate) fn bound_composition(
+    ctx: &QueryEvalContext,
+    config: Config,
+) -> rqe_iterators::score_bound::BoundComposition {
+    rqe_iterators::score_bound::BoundComposition::for_scorer(effective_scorer(ctx, config))
+}
+
+/// The built-in scorer ranking the query's results, or [`None`] for a custom
+/// one: the query's own scorer wins, and a query that sets none falls back to
+/// the configured [`default_scorer`](Config::default_scorer).
+fn effective_scorer(ctx: &QueryEvalContext, config: Config) -> Option<BuiltInScorer> {
+    match ctx.scorer() {
         RequestedScorer::Unset => config.default_scorer,
         RequestedScorer::Custom(_) => None,
         RequestedScorer::BuiltIn(scorer) => Some(scorer),
-    };
-    offsets == OffsetRequirement::Required
-        || slop_forces_offsets(opts.max_slop, opts.in_order)
-        || scorer.is_none_or(BuiltInScorer::needs_offsets)
+    }
 }
 
 #[cfg(test)]

@@ -44,6 +44,10 @@ const char *Obfuscate_Prefix(const char *prefix) {
   return "Prefix";
 }
 
+const char *Obfuscate_Key(const char *key) {
+  return "Key";
+}
+
 const char *Obfuscate_Text(const char* text) {
   return "Text";
 }
@@ -106,6 +110,8 @@ const char *Obfuscate_QueryNode(struct RSQueryNode *node) {
       return "Missing";
     case QN_SPARSE_VECTOR:
       return "SparseVector";
+    case QN_NESTED:
+      return "Nested";
     case QN_WILDCARD_QUERY:
       return "WildcardQuery";
   }

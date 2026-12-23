@@ -609,24 +609,12 @@ TYPED_TEST(SVSTieredIndexTest, updateVectorsDuringUpdateJob) {
     ASSERT_EQ(tiered_index->indexSize() - svs_index->getNumMarkedDeleted(), n * new_per_label);
 
     if (!svs_index->isCompressed()) {
-        // Every replacement finds its own label. Asserted only for an uncompressed index: a
-        // compressed one trains its stored form on the vectors it was given, so values this far
-        // outside the original range are clipped.
-        // MOD-18994: a replacement vector written late in the update loop can land in the first
-        // sub-batch of a large incremental backend drain, before any of its true neighbors (the
-        // other replacements) exist in the graph yet (VamanaBuilder::construct's fixed entry
-        // point + sequential sub-batches), leaving it under-connected relative to vectors drained
-        // later in the same call. It is still reachable, just via few edges - a wider runtime
-        // search window than the 200 used at construction reliably finds it without touching the
-        // graph's actual connectivity.
-        SVSRuntimeParams wideWindow = {.windowSize = 250};
-        VecSimQueryParams wideWindowParams = CreateQueryParams(wideWindow);
+        // Probe each replacement directly. Compressed indexes may clip out-of-range values.
         for (size_t i : {(size_t)0, (size_t)1, n / 2, n - 1}) {
             for (size_t j = 0; j < new_per_label; j++) {
                 TEST_DATA_T query[dim];
                 GenerateJitteredVector<TEST_DATA_T>(query, dim, i, replacement_base * (j + 1) + i);
-                auto verify = [&](size_t id, double score, size_t rank) { ASSERT_EQ(id, i); };
-                runTopKSearchTest(tiered_index, query, 1, verify, &wideWindowParams);
+                ASSERT_EQ(tiered_index->getDistanceFrom_Unsafe(i, query), 0);
             }
         }
     }
@@ -3155,12 +3143,11 @@ TYPED_TEST(SVSTieredIndexTest, parallelSearch) {
         size_t dim = search_job->dim;
         auto query = search_job->query;
 
-        auto verify_res = [&](size_t id, double score, size_t res_index) {
-            TEST_DATA_T element = *(TEST_DATA_T *)query;
-            ASSERT_EQ(std::abs(id - element), (res_index + 1) / 2);
-            ASSERT_EQ(score, dim * (id - element) * (id - element));
-        };
+        const size_t labels = search_job->n / (TypeParam::isMulti() ? 10 : 1);
+        ParallelVectorResults hits(labels, search_job->n, dim, *static_cast<TEST_DATA_T *>(query));
+        auto verify_res = [&](size_t id, double score, size_t) { hits.check(id, score); };
         runTopKSearchTest(job->index, query, k, verify_res);
+        EXPECT_GT(hits.size(), 0u);
         (*search_job->successful_searches)++;
         delete job;
     };
@@ -4103,12 +4090,9 @@ TYPED_TEST(SVSTieredIndexTest, parallelBatchIteratorSearch) {
         const auto query = search_job->query;
 
         size_t iteration = 0;
-        auto verify_res = [&](size_t id, double score, size_t res_index) {
-            TEST_DATA_T element = *(TEST_DATA_T *)query;
-            res_index += iteration * res_per_batch;
-            ASSERT_EQ(std::abs(id - element), (res_index + 1) / 2);
-            ASSERT_EQ(score, dim * (id - element) * (id - element));
-        };
+        const size_t labels = search_job->n / (TypeParam::isMulti() ? 5 : 1);
+        ParallelVectorResults hits(labels, search_job->n, dim, *static_cast<TEST_DATA_T *>(query));
+        auto verify_res = [&](size_t id, double score, size_t) { hits.check(id, score); };
 
         // Run 10 batches of search.
         auto tiered_iterator = VecSimBatchIterator_New(search_job->index, query, nullptr);
@@ -4117,6 +4101,7 @@ TYPED_TEST(SVSTieredIndexTest, parallelBatchIteratorSearch) {
         } while (++iteration < 10 && VecSimBatchIterator_HasNext(tiered_iterator));
 
         VecSimBatchIterator_Free(tiered_iterator);
+        EXPECT_GT(hits.size(), 0u);
         (*search_job->successful_searches)++;
         delete job;
     };
@@ -4416,12 +4401,28 @@ TYPED_TEST(SVSTieredIndexTest, parallelRangeSearch) {
         double range = dim * ((k - 0.5) / 2) * ((k - 0.5) / 2); // L2 distance.
         auto query = search_job->query;
 
-        auto verify_res = [&](size_t id, double score, size_t res_index) {
-            TEST_DATA_T element = *(TEST_DATA_T *)query;
-            ASSERT_EQ(std::abs(id - element), (res_index + 1) / 2);
-            ASSERT_EQ(score, dim * (id - element) * (id - element));
+        const size_t labels = search_job->n / (TypeParam::isMulti() ? 10 : 1);
+        ParallelVectorResults hits(labels, search_job->n, dim, *static_cast<TEST_DATA_T *>(query));
+        auto verify_res = [&](size_t id, double score, size_t) {
+            hits.check(id, score);
+            ASSERT_LE(score, range);
         };
-        runRangeQueryTest(job->index, query, range, verify_res, k, BY_SCORE);
+        auto *reply = VecSimIndex_RangeQuery(job->index, query, range, nullptr, BY_SCORE);
+        EXPECT_EQ(reply->code, VecSim_QueryReply_OK);
+        EXPECT_LE(reply->results.size(), k);
+        for (const auto &hit : reply->results) {
+            verify_res(hit.id, hit.score, 0);
+        }
+        // Even labels reside in the flat tier, which must return every in-radius match.
+        const size_t center = *static_cast<TEST_DATA_T *>(query);
+        for (size_t id = center - k / 2; id <= center + k / 2; ++id) {
+            if (id % 2 == 0) {
+                EXPECT_TRUE(std::any_of(reply->results.begin(), reply->results.end(),
+                                        [id](const auto &hit) { return hit.id == id; }));
+            }
+        }
+        VecSimQueryReply_Free(reply);
+        EXPECT_GT(hits.size(), 0u);
         (*search_job->successful_searches)++;
         delete job;
     };

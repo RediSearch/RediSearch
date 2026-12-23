@@ -7,6 +7,9 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-fn main() {
-    build_utils::bind_foreign_c_symbols();
-}
+mod collect;
+mod insert;
+mod levels;
+mod paths;
+mod properties;
+mod util;

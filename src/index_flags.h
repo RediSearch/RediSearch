@@ -8,7 +8,7 @@
  */
 #pragma once
 
-// Split out of spec.h so headers spec.h itself includes (e.g. search_disk_api.h)
+// Split out of spec.h so headers spec.h itself includes (e.g. search_disk_types.h)
 // can name the type.
 typedef enum {
   Index_StoreTermOffsets = 0x01,
@@ -38,4 +38,9 @@ typedef enum {
   Index_HasNonEmpty = 0x80000,  // Index has at least one field that does not indexes empty values
 
   Index_HasSparseVec = 0x100000,  // Index has at least one sparse vector field
+
+  // A disk index whose term blocks keep score bounds. Set on every new disk index unless
+  // `FT.CREATE ... SCORE_SKIPPING NO`, and fixed for the index's lifetime, so AOF replay and
+  // replicas recreate it the same way.
+  Index_DiskScoreSkipping = 0x200000,
 } IndexFlags;

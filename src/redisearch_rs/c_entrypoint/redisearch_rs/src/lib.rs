@@ -23,6 +23,7 @@ static REDIS_MODULE_ALLOCATOR: over_aligned_alloc::OverAligned<redis_module::all
 
 pub use byte_offsets_ffi as byte_offsets;
 pub use cndict_loader_ffi as cndict_loader;
+pub use compound_field_index_ffi as compound_field_index;
 pub use deleted_docs_ffi as deleted_docs;
 pub use doc_key_map_ffi as doc_key_map;
 pub use fnv_ffi as fnv;
@@ -34,6 +35,7 @@ pub use language_ffi as language;
 pub use module_init_ffi as tracing_redismodule;
 pub use numeric_filter_ffi as numeric_filter;
 pub use numeric_range_tree_ffi as numeric_range_tree;
+pub use offset_vector_ffi as offset_vector;
 pub use phonetic_manager_ffi as phonetic_manager;
 pub use quantile_ffi as quantile;
 pub use query_error_ffi as query_error;

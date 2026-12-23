@@ -10,13 +10,16 @@
 // The QN_TAG fixture, textually included by `integration/tag.rs` and by
 // `tag_memory_pressure.rs`, a test binary of its own.
 
-use std::{ffi::CString, ptr};
+use std::{
+    ffi::{CStr, CString},
+    ptr,
+};
 
 use index_result::{RSIndexResult, RawAggregateResult};
 use query::mock::{MockQueryNode, TokenNodeType};
-use query_eval::{Config, EvalResult, QueryEvalContext, QueryNodeMut, eval_node};
+use query_eval::{Config, EvalResult, QueryEvalContext, QueryNode, QueryNodeMut, QueryNodeRef, eval_node};
 use query_flags::{QEFlag, QEFlags};
-use query_types::QueryNodeType;
+use query_types::{QueryNodeFlags, QueryNodeType};
 use rqe_core::DocId;
 use rqe_iterators::{IteratorsConfig, RQEIterator};
 use rqe_iterators_test_utils::{
@@ -243,6 +246,8 @@ struct TagOptions {
     /// node's real one, fails the same way whatever that real index turns
     /// out to be.
     field_expiration_docs: &'static [DocId],
+    /// The `$yield_value_as` alias the node loads its matched tag under, if any.
+    alias: Option<&'static CStr>,
 }
 
 // Hand-written, *not* derived: a derived `Default` would give `weight: 0.0` --
@@ -263,6 +268,7 @@ impl Default for TagOptions {
             min_term_prefix: None,
             timeout: Timeout::NoTimeout,
             field_expiration_docs: &[],
+            alias: None,
         }
     }
 }
@@ -679,6 +685,11 @@ impl TagFixture {
         let field_index = unsafe { field_spec.as_ref() }.index;
         node.set_tag_field_index(field_index);
         node.set_children(&child_ptrs);
+        if let Some(alias) = opts.alias {
+            // The evaluator only borrows the alias, which is `'static`.
+            node.opts_mut().dist_field = alias.as_ptr().cast_mut();
+            node.opts_mut().flags |= QueryNodeFlags::LoadsValueAs;
+        }
 
         Self {
             _guard,
@@ -731,6 +742,34 @@ impl TagFixture {
             self.eval().is_none(),
             "expected evaluation to yield no iterator at all"
         );
+    }
+
+    /// Each child's value as evaluation left it in the node, which is what
+    /// `FT.EXPLAIN` prints; a phrase's terms are joined by a space.
+    fn child_values(&mut self) -> Vec<Vec<u8>> {
+        fn token_value(node: &QueryNodeRef) -> Vec<u8> {
+            match node.as_enum() {
+                QueryNode::Token { tok } => tok.as_bytes().unwrap_or_default().to_vec(),
+                QueryNode::Prefix { tok, .. } | QueryNode::WildcardQuery { tok } => {
+                    tok.as_bytes().unwrap_or_default().to_vec()
+                }
+                _ => unreachable!("only token-carrying children are read"),
+            }
+        }
+
+        // SAFETY: as in `eval`, and no iterator from an earlier evaluation is
+        // live, since each borrows the fixture.
+        let node = unsafe { QueryNodeMut::new(self.node.as_non_null()) };
+        node.children()
+            .map(|child| match child.as_enum() {
+                QueryNode::Phrase { .. } => child
+                    .children()
+                    .map(|term| token_value(&term))
+                    .collect::<Vec<_>>()
+                    .join(&b' '),
+                _ => token_value(&child),
+            })
+            .collect()
     }
 
     /// Whether `QueryError_SetReachedMaxPrefixExpansionsWarning` fired during

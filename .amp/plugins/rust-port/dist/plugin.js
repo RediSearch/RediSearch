@@ -14911,6 +14911,7 @@ function runReport(state) {
         `- ${findings.length} findings: ${tally((f) => f.source, ['review', 'plan', 'comment', 'check', 'ci'])}. ` +
             `${reviewed.filter((f) => f.blocking).length} of ${reviewed.length} reviewer findings confirmed or citing a rule.`,
         `- Closed: ${tally((f) => f.closed?.resolution, ['fixed', 'no-change', 'passed', 'superseded', 'waived'])}.`,
+        ...job.floorWaivers.map((w) => `- \`${w.stage}\` at ${w.candidate.slice(0, 10)}: growth floor waived by ${w.by} on ${w.at}${w.reason ? `: ${w.reason}` : '.'}`),
         ...job.benchWaivers.map((w) => `- \`${w.stage}\` at ${w.candidate.slice(0, 10)}: benchmark regression waived by ${w.by} on ${w.at}: ${w.reason} The check \`${w.command}\` failed: ${w.problem}`),
         ...job.gateWaivers.map((w) => `- \`${w.stage}\` at ${w.candidate.slice(0, 10)}: gate waived by ${w.by} on ${w.at}: ${w.reason} The gate reported: ${w.problem}`),
         ...Object.entries(job.merged ?? {}).map(([s, m]) => `- \`${s}\` merged as #${m.number} in ${m.commit.slice(0, 10)}.`),
@@ -20264,6 +20265,16 @@ const RETRO_SCHEMA = Object.fromEntries(Object.entries(RETRO).map(([list, fields
         },
     },
 ]));
+/** A blocker as the worker hears of it: a floor's measurements stay private. */
+const toldWorker = (b) => b.kind === 'floor' ? `${b.stage} at ${b.candidate.slice(0, 10)}: the growth floor` : b.title;
+/** What tells a blocker from every other, its title aside. */
+const blockerKey = (b) => JSON.stringify([
+    b.kind,
+    b.stage,
+    b.candidate,
+    'problem' in b && b.problem,
+    'command' in b && b.command,
+]);
 function engine(o) {
     const { root, profile, host, vcs } = o;
     const stages = profile.stages.map((s) => s.name);
@@ -20670,7 +20681,7 @@ function engine(o) {
         await save(state);
         if (problems.length) {
             const waivable = gated
-                ? `\n\nFix these unless the plan's owner or a maintainer approved one as an exception; then report which, and who approved it, with ${tool('blocked')}. Only an operator can waive a gate, for this exact revision, with ${profile.name}: Waive claim gates.`
+                ? `\n\nFix these unless the plan's owner or a maintainer approved one as an exception; then report which, and who approved it, with ${tool('blocked')}. Only an operator can waive a gate, for this exact revision, with ${profile.name}: Waive a blocker.`
                 : '';
             throw new Error(`${stage} at ${candidate} cannot be admitted:\n- ${problems.join('\n- ')}${waivable}${pressure ? `\n\n${pressure}` : ''}`);
         }
@@ -20917,7 +20928,7 @@ function engine(o) {
         return Promise.all(evidence.checks.filter(fails).map(async (c) => {
             const tail = (await readLog(c.log)).trimEnd().split('\n').slice(-20).join('\n');
             const waivable = slowdown(c) &&
-                `Only an operator can accept this slowdown for this exact revision, with ${profile.name}: Waive a benchmark regression; if a maintainer accepted it, report that with ${tool('blocked')}.`;
+                `Only an operator can accept this slowdown for this exact revision, with ${profile.name}: Waive a blocker; if a maintainer accepted it, report that with ${tool('blocked')}.`;
             return {
                 ...{ key: checkKey(stage, c), source: 'check', stage },
                 ...{ revision: candidate, blocking: true, title: `${c.kind} check ${c.problem}` },
@@ -20955,11 +20966,17 @@ function engine(o) {
             .findLast((s) => job.prs[s] && !unchanged(job, s) && !job.merged?.[s]);
         const admission = job.admitted[stage];
         const evidence = admission && evidenceFor(state, stage, admission);
-        const gates = job.gateWaivers
-            .filter((w) => w.stage === stage && w.candidate === candidate)
-            .map((w) => `**Gate waived.** ${w.problem} ${w.by} waived it on ${w.at}: ${w.reason}`);
+        const here = (w) => w.stage === stage && w.candidate === candidate;
+        const waivers = [
+            ...job.floorWaivers
+                .filter(here)
+                .map((w) => `**Growth floor waived.** ${w.by} waived it on ${w.at}${w.reason ? `: ${w.reason}` : '.'}`),
+            ...job.gateWaivers
+                .filter(here)
+                .map((w) => `**Gate waived.** ${w.problem} ${w.by} waived it on ${w.at}: ${w.reason}`),
+        ];
         const reports = [
-            ...gates,
+            ...waivers,
             ...(evidence?.checks ?? []).flatMap((c) => [
                 c.waived &&
                     `**Benchmark regression waived.** \`${c.command}\` failed: ${c.problem} ${c.waived.by} waived it on ${c.waived.at}: ${c.waived.reason}`,
@@ -20983,6 +21000,53 @@ function engine(o) {
             .linkStack({ base: job.plan.baseBranch, prs: stages.flatMap((s) => job.prs[s] ?? []) })
             .catch((e) => debug(`registering the stage PRs as a stack failed: ${e}`));
         await postReplies(state);
+    }
+    // ## Waivers
+    //
+    // An operator may let one revision of a stage past a blocker an owner or maintainer accepted:
+    // a gate problem, the growth floor, or a benchmark slowdown. Each applies where its blocker
+    // fires, and only to that revision.
+    /**
+     * Every blocker an operator may waive: the problems of the last claim the gates refused, the
+     * last claim the floor refused, and the slowdowns of each stage's latest claim, when they are
+     * all that failed it. A later claim of the stage replaces each, whatever its outcome.
+     */
+    function blockers(state) {
+        const { job } = state;
+        const where = (stage, candidate) => `${stage} at ${candidate.slice(0, 10)}`;
+        const found = [];
+        const gates = job.gateRefusal;
+        // A gate may report the same problem twice, such as two cited tests in one missing file.
+        for (const problem of new Set(gates?.problems)) {
+            const { stage, candidate } = gates;
+            found.push({
+                kind: 'gate',
+                stage,
+                candidate,
+                problem,
+                title: `${where(stage, candidate)}: ${problem}`,
+            });
+        }
+        if (job.floorRefusal) {
+            const { stage, candidate, tokens, floor } = job.floorRefusal;
+            const title = `${where(stage, candidate)}: grows the reviewed stage to ${tokens} tokens, past its floor of ${floor}; once admitted, its size is the new floor`;
+            found.push({ kind: 'floor', stage, candidate, title });
+        }
+        const latest = stages
+            .map((s) => state.evidence.findLast((e) => e.stage === s))
+            .filter((e) => e !== undefined);
+        for (const { stage, candidate, checks } of latest) {
+            const failed = checks.filter(fails);
+            if (!failed.length || !failed.every(slowdown))
+                continue;
+            for (const { command, problem } of failed)
+                if (!job.benchWaivers.some((w) => w.stage === stage && w.candidate === candidate && w.command === command))
+                    found.push({
+                        ...{ kind: 'bench', stage, candidate, command, problem: problem },
+                        title: `${where(stage, candidate)}: \`${command}\` ${problem}`,
+                    });
+        }
+        return found;
     }
     // ## Disputed findings
     //
@@ -21259,115 +21323,54 @@ function engine(o) {
                 `Limits: quiet up to ${limits.quiet}, large up to ${limits.large}, over up to ${limits.over}, far beyond.`,
             ].join('\n');
         },
-        /** The last claim the growth floor refused, as an operator weighs waiving it. */
-        async floorRefusal() {
-            const refusal = (await loadQuietly())?.job.floorRefusal;
-            if (!refusal)
-                return;
-            const { stage, candidate, tokens, floor } = refusal;
-            return {
-                ...{ stage, candidate },
-                details: `${stage} at ${candidate} grows the stage to ${tokens} tokens; its floor is ${floor}. A waiver lets this exact revision past the floor once; every other gate, check and review still runs, and once it is admitted, its size becomes the new floor.`,
-            };
-        },
-        /** Waives the growth floor for one revision of `stage`, and tells the worker to claim it. */
-        waiveFloor: (stage, candidate, by) => enqueue(`waive the floor of ${stage} at ${candidate}`, async () => {
-            const state = await load();
-            if (!state)
-                throw new Error(`No ${profile.name} job`);
-            state.job.floorWaivers.push({ stage, candidate, at: new Date().toISOString(), by });
-            // Another refusal recorded while the operator decided stays to be waived on its own.
-            const refusal = state.job.floorRefusal;
-            if (refusal?.stage === stage && refusal.candidate === candidate)
-                delete state.job.floorRefusal;
-            await save(state);
-            await host
-                .sendMessage(state.job.owner, `${prefix} ${by} waived the growth floor for ${stage} at ${candidate}: claim it again.`)
-                .catch((e) => debug(`telling the worker of the floor waiver failed: ${e}`));
-        }),
-        /**
-         * The latest claim of a stage that failed only on benchmark slowdowns no operator waived, as an
-         * operator weighs waiving them; undefined when there is none. A later claim of the stage
-         * withdraws it, whatever its outcome.
-         */
-        async benchRefusal() {
+        /** What an operator may waive now, for one revision of a stage each; empty without a job. */
+        blockers: async () => {
             const state = await loadQuietly();
-            if (!state)
-                return;
-            const latest = stages
-                .map((s) => state.evidence.findLastIndex((e) => e.stage === s))
-                .filter((i) => i >= 0)
-                .sort((a, b) => b - a)
-                .map((i) => state.evidence[i]);
-            for (const { stage, candidate, checks } of latest) {
-                const failed = checks.filter(fails);
-                if (!failed.length || !failed.every(slowdown))
-                    continue;
-                const { command, problem } = failed[0];
-                const waived = state.job.benchWaivers.some((w) => w.stage === stage && w.candidate === candidate && w.command === command);
-                if (!waived)
-                    return { stage, candidate, command, problem: problem };
-            }
+            return state ? blockers(state) : [];
         },
         /**
-         * Records an operator's waiver of the benchmark slowdown of `command` at one revision of
-         * `stage`, and tells the worker to claim it again, when its every check runs again.
+         * Records an operator's waiver of `chosen`, each still a blocker, with one reason, and tells
+         * the worker to claim the revisions again. How each waiver applies depends on its kind.
          */
-        waiveBench: (o, reason, by) => enqueue(`waive the ${o.stage} benchmark regression at ${o.candidate}`, async () => {
+        waive: (chosen, reason, by) => enqueue(`waive ${chosen.map((b) => b.title).join('; ')}`, async () => {
+            chosen = [...new Map(chosen.map((b) => [blockerKey(b), b])).values()];
             const state = await load();
             if (!state)
                 throw new Error(`No ${profile.name} job`);
-            if (!reason.trim())
-                throw new Error('A benchmark waiver needs the reason it is accepted');
-            state.job.benchWaivers.push({
-                ...o,
-                reason: reason.trim(),
-                at: new Date().toISOString(),
-                by,
-            });
-            await save(state);
-            await host
-                .sendMessage(state.job.owner, `${prefix} ${by} waived the benchmark regression of ${o.stage} at ${o.candidate} (${reason.trim()}): claim it again. Every check and review still runs; the waiver covers only this revision's slowdown in \`${o.command}\`.`)
-                .catch((e) => debug(`telling the worker of the benchmark waiver failed: ${e}`));
-        }),
-        /**
-         * The gate problems of the last claim the gates refused, as an operator weighs waiving them;
-         * undefined when there is none. A later claim of the stage replaces it, whatever its outcome.
-         */
-        async gateRefusal() {
-            const refusal = (await loadQuietly())?.job.gateRefusal;
-            if (!refusal)
-                return;
-            return {
-                ...refusal,
-                details: `${refusal.stage} at ${refusal.candidate} was refused before assessment:\n- ${refusal.problems.join('\n- ')}\n\nA waiver lets this exact revision past the problems you choose, recorded with your reason on its PR and in the reviewers' brief. Claiming it again runs every other gate, check and review. A new revision, even a rebase, needs a new waiver.`,
-            };
-        },
-        /**
-         * Records an operator's waiver of `problems`, each exactly as the last gate refusal of one
-         * revision of `stage` reported it, and tells the worker to claim it again.
-         */
-        waiveGates: (stage, candidate, problems, reason, by) => enqueue(`waive ${problems.length} gates of ${stage} at ${candidate}`, async () => {
-            const state = await load();
-            if (!state)
-                throw new Error(`No ${profile.name} job`);
-            if (!reason.trim())
-                throw new Error('A gate waiver needs the reason it is accepted');
-            const refusal = state.job.gateRefusal;
-            const refused = refusal?.stage === stage && refusal.candidate === candidate;
-            const unknown = problems.filter((p) => !refused || !refusal.problems.includes(p));
-            if (!problems.length || unknown.length)
-                throw new Error(`Only a problem the last refusal of ${stage} at ${candidate} reported can be waived${unknown.length ? `, not: ${unknown.join('; ')}` : ''}`);
+            reason = reason.trim();
+            if (!reason)
+                throw new Error('A waiver needs the reason it is accepted');
+            const current = new Set(blockers(state).map(blockerKey));
+            const stale = chosen.filter((b) => !current.has(blockerKey(b)));
+            if (!chosen.length || stale.length)
+                throw new Error(`Only a current blocker can be waived${stale.length ? `, not: ${stale.map((b) => b.title).join('; ')}` : ''}`);
+            const { job } = state;
             const at = new Date().toISOString();
-            for (const problem of problems)
-                state.job.gateWaivers.push({ stage, candidate, problem, reason: reason.trim(), at, by });
-            refusal.problems = refusal.problems.filter((p) => !problems.includes(p));
-            if (!refusal.problems.length)
-                delete state.job.gateRefusal;
+            for (const b of chosen) {
+                const { stage, candidate } = b;
+                const same = (r) => r?.stage === stage && r.candidate === candidate;
+                if (b.kind === 'floor') {
+                    job.floorWaivers.push({ stage, candidate, reason, at, by });
+                    // Another refusal recorded while the operator decided stays to be waived on its own.
+                    if (same(job.floorRefusal))
+                        delete job.floorRefusal;
+                }
+                else if (b.kind === 'bench') {
+                    const { command, problem } = b;
+                    job.benchWaivers.push({ stage, candidate, command, problem, reason, at, by });
+                }
+                else {
+                    job.gateWaivers.push({ stage, candidate, problem: b.problem, reason, at, by });
+                    const refusal = job.gateRefusal;
+                    refusal.problems = refusal.problems.filter((p) => p !== b.problem);
+                    if (!refusal.problems.length)
+                        delete job.gateRefusal;
+                }
+            }
             await save(state);
             await host
-                .sendMessage(state.job.owner, `${prefix} ${by} waived these gates for ${stage} at ${candidate} (${reason.trim()}):\n- ${problems.join('\n- ')}\n\nClaim it again. Every other gate, check and review still runs; the waiver covers only this revision.`)
-                .catch((e) => debug(`telling the worker of the gate waiver failed: ${e}`));
+                .sendMessage(job.owner, `${prefix} ${by} waived (${reason}):\n- ${chosen.map(toldWorker).join('\n- ')}\n\nClaim each revision again. Every other gate, check and review still runs; each waiver covers only its revision.`)
+                .catch((e) => debug(`telling the worker of the waiver failed: ${e}`));
         }),
         /** Grants an operator's further size allowance, in tokens; false when there is no job. */
         grantSize: (tokens, by) => enqueue(`grant ${tokens} size tokens`, async () => {
@@ -22864,54 +22867,16 @@ async function plugin (amp) {
         if (Number.isInteger(tokens) && tokens > 0)
             await port.grantSize(tokens, amp.system.user?.email ?? 'unknown');
     });
-    command('waive-floor', 'Waive the growth floor', 'Operator-only: let one refused revision of a reviewed stage grow', async (ctx) => {
-        const refusal = await port.floorRefusal();
-        if (!refusal)
-            return ctx.ui.notify('No claim was refused by the growth floor');
-        const WAIVE = `Waive it for ${refusal.stage} at ${refusal.candidate.slice(0, 10)}`;
+    command('waive', 'Waive a blocker', 'Operator-only: let one revision past a gate, the growth floor or a benchmark slowdown an owner or maintainer accepted, with the reason', async (ctx) => {
+        const blockers = await port.blockers();
+        if (!blockers.length)
+            return ctx.ui.notify('No claim is held back by a blocker an operator may waive');
+        const ALL = `All ${blockers.length} blockers`;
+        const KEEP = 'Waive nothing';
         const choice = await ctx.ui.select({
-            title: 'Waive the growth floor?',
-            message: refusal.details,
-            options: [WAIVE, 'Keep the floor'],
-            requireHuman: true,
-        });
-        if (choice === WAIVE)
-            await port.waiveFloor(refusal.stage, refusal.candidate, amp.system.user?.email ?? 'unknown');
-    });
-    command('waive-bench', 'Waive a benchmark regression', "Operator-only: accept one revision's benchmark slowdown, with the reason, so its claim goes on", async (ctx) => {
-        const refusal = await port.benchRefusal();
-        if (!refusal)
-            return ctx.ui.notify('No claim is held back only by a benchmark slowdown');
-        const { stage, candidate, command, problem } = refusal;
-        const WAIVE = `Waive it for ${stage} at ${candidate.slice(0, 10)}`;
-        const choice = await ctx.ui.select({
-            title: 'Waive the benchmark regression?',
-            message: `${stage} at ${candidate}: \`${command}\` failed: ${problem}\n\nA waiver lets this exact revision's slowdown in this check through, recorded as a failure with your reason on its PR. Claiming it again runs every check, the cited tests, reproductions and reviewers; any other failure still holds it back. A new revision needs a new waiver.`,
-            options: [WAIVE, 'Keep the benchmark gate'],
-            requireHuman: true,
-        });
-        if (choice !== WAIVE)
-            return;
-        const reason = await ctx.ui.input({
-            title: 'Why is this regression accepted?',
-            helpText: 'Recorded with the waiver and shown on the stage PR.',
-            requireHuman: true,
-        });
-        if (!reason?.trim())
-            return ctx.ui.notify('No reason given, so nothing was waived');
-        await port.waiveBench(refusal, reason, amp.system.user?.email ?? 'unknown');
-    });
-    command('waive-gates', 'Waive claim gates', 'Operator-only: let one refused revision past gate problems an owner or maintainer accepted, with the reason', async (ctx) => {
-        const refusal = await port.gateRefusal();
-        if (!refusal)
-            return ctx.ui.notify('No claim was refused by a gate');
-        const { stage, candidate, problems, details } = refusal;
-        const ALL = `All ${problems.length} problems`;
-        const KEEP = 'Keep the gates';
-        const choice = await ctx.ui.select({
-            title: `Waive which gate of ${stage} at ${candidate.slice(0, 10)}?`,
-            message: details,
-            options: [...(problems.length > 1 ? [ALL] : []), ...problems, KEEP],
+            title: 'Waive which blocker?',
+            message: 'A waiver lets that exact revision past that one blocker, with your reason shown to reviewers and on its PR. Claiming it again runs every other gate, check and review. A new revision, even a rebase, needs a new waiver.',
+            options: [...(blockers.length > 1 ? [ALL] : []), ...blockers.map((b) => b.title), KEEP],
             requireHuman: true,
         });
         if (!choice || choice === KEEP)
@@ -22923,8 +22888,8 @@ async function plugin (amp) {
         });
         if (!reason?.trim())
             return ctx.ui.notify('No reason given, so nothing was waived');
-        const chosen = choice === ALL ? problems : [choice];
-        await port.waiveGates(stage, candidate, chosen, reason, amp.system.user?.email ?? 'unknown');
+        const chosen = choice === ALL ? blockers : blockers.filter((b) => b.title === choice);
+        await port.waive(chosen, reason, amp.system.user?.email ?? 'unknown');
     });
     command('settle', 'Settle a disputed finding', 'Operator-only ruling on a no-change a reviewer rejected or could not judge', async (ctx) => {
         const disputes = await port.disputes();
@@ -22983,9 +22948,7 @@ async function plugin (amp) {
             // What an operator may decide, so a stop names the command that unblocks it.
             const decisions = [
                 (await port.disputes()).length && 'Settle a disputed finding',
-                (await port.gateRefusal()) && 'Waive claim gates',
-                (await port.floorRefusal()) && 'Waive the growth floor',
-                (await port.benchRefusal()) && 'Waive a benchmark regression',
+                (await port.blockers()).length && 'Waive a blocker',
             ].filter(Boolean);
             const hint = decisions.length
                 ? ` Operator commands: ${decisions.map((d) => `${profile.name}: ${d}`).join(', ')}.`

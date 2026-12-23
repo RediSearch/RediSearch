@@ -470,6 +470,54 @@ dependencies = [
 ]
 
 [[package]]
+name = "compound_field_index"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "compound_field_index",
+ "compound_index",
+ "index_result",
+ "inverted_index",
+ "numeric_range_tree",
+ "proptest",
+ "redis_mock",
+ "redisearch_rs",
+ "rqe_core",
+ "rqe_iterators",
+ "tag_index",
+ "thiserror",
+ "timeout",
+ "tracing",
+ "workspace_hack",
+]
+
+[[package]]
+name = "compound_field_index_ffi"
+version = "0.0.1"
+dependencies = [
+ "cheadergen",
+ "compound_field_index",
+ "ffi",
+ "inverted_index",
+ "redis_mock",
+ "redisearch_rs",
+ "tag_index",
+ "workspace_hack",
+]
+
+[[package]]
+name = "compound_index"
+version = "0.0.1"
+dependencies = [
+ "lending-iterator",
+ "proptest",
+ "thiserror",
+ "timeout",
+ "trie_rs",
+ "workspace_hack",
+]
+
+[[package]]
 name = "console"
 version = "0.16.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -865,6 +913,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "foldhash"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
 name = "friso"
 version = "0.0.1"
 dependencies = [
@@ -875,6 +929,7 @@ dependencies = [
  "redis-module",
  "redis_mock",
  "redisearch_rs",
+ "tokenize_cn",
  "workspace_hack",
 ]
 
@@ -1196,6 +1251,7 @@ version = "0.0.1"
 dependencies = [
  "build_utils",
  "c_trie",
+ "compound_field_index",
  "criterion",
  "deleted_docs",
  "dict",
@@ -1224,6 +1280,7 @@ dependencies = [
  "serde_bytes",
  "sparse_vector_index",
  "string_utils",
+ "tag_index",
  "thiserror",
  "tracing",
  "trie_rs",
@@ -1834,13 +1891,19 @@ dependencies = [
 name = "offset_vector_bencher"
 version = "0.0.1"
 dependencies = [
- "build_utils",
  "criterion",
- "ffi",
  "index_result",
- "redis_mock",
- "redisearch_rs",
  "varint",
+ "workspace_hack",
+]
+
+[[package]]
+name = "offset_vector_ffi"
+version = "0.0.1"
+dependencies = [
+ "cheadergen",
+ "index_result",
+ "query_term",
  "workspace_hack",
 ]
 
@@ -2161,6 +2224,7 @@ version = "0.0.1"
 dependencies = [
  "build_utils",
  "c_trie",
+ "compound_field_index",
  "dict",
  "doc_key_map_ffi",
  "fat_array",
@@ -2174,6 +2238,7 @@ dependencies = [
  "lending-iterator",
  "numeric_range_tree",
  "numeric_score_source",
+ "proptest",
  "query",
  "query_error",
  "query_eval",
@@ -2191,6 +2256,7 @@ dependencies = [
  "search_disk",
  "sparse_vector_index",
  "string_utils",
+ "tag_index",
  "thiserror",
  "trie_rs",
  "vector_score_source",
@@ -2394,7 +2460,7 @@ dependencies = [
 [[package]]
 name = "redis-module"
 version = "2.0.8"
-source = "git+https://github.com/RedisLabsModules/redismodule-rs.git?rev=a808377ffde496d2cb8bcf26ee76a52080da9d89#a808377ffde496d2cb8bcf26ee76a52080da9d89"
+source = "git+https://github.com/RedisLabsModules/redismodule-rs.git?rev=8d5874d7d9ed33aafcc0aeee67fdcf659bff1a1d#8d5874d7d9ed33aafcc0aeee67fdcf659bff1a1d"
 dependencies = [
  "backtrace",
  "bindgen",
@@ -2417,7 +2483,7 @@ dependencies = [
 [[package]]
 name = "redis-module-common"
 version = "0.1.1"
-source = "git+https://github.com/RedisLabsModules/redismodule-rs.git?rev=a808377ffde496d2cb8bcf26ee76a52080da9d89#a808377ffde496d2cb8bcf26ee76a52080da9d89"
+source = "git+https://github.com/RedisLabsModules/redismodule-rs.git?rev=8d5874d7d9ed33aafcc0aeee67fdcf659bff1a1d#8d5874d7d9ed33aafcc0aeee67fdcf659bff1a1d"
 dependencies = [
  "serde",
 ]
@@ -2425,7 +2491,7 @@ dependencies = [
 [[package]]
 name = "redis-module-macros-internals"
 version = "2.0.8"
-source = "git+https://github.com/RedisLabsModules/redismodule-rs.git?rev=a808377ffde496d2cb8bcf26ee76a52080da9d89#a808377ffde496d2cb8bcf26ee76a52080da9d89"
+source = "git+https://github.com/RedisLabsModules/redismodule-rs.git?rev=8d5874d7d9ed33aafcc0aeee67fdcf659bff1a1d#8d5874d7d9ed33aafcc0aeee67fdcf659bff1a1d"
 dependencies = [
  "lazy_static",
  "proc-macro2",
@@ -2453,6 +2519,7 @@ dependencies = [
  "ffi",
  "global_config",
  "libc",
+ "over_aligned_alloc",
  "redis-module",
  "tracing",
  "workspace_hack",
@@ -2476,6 +2543,7 @@ dependencies = [
  "buffer",
  "byte_offsets_ffi",
  "cndict_loader_ffi",
+ "compound_field_index_ffi",
  "deleted_docs_ffi",
  "doc_key_map_ffi",
  "fnv_ffi",
@@ -2487,6 +2555,7 @@ dependencies = [
  "module_init_ffi",
  "numeric_filter_ffi",
  "numeric_range_tree_ffi",
+ "offset_vector_ffi",
  "over_aligned_alloc",
  "phonetic_manager_ffi",
  "quantile_ffi",
@@ -2870,6 +2939,7 @@ dependencies = [
  "build_utils",
  "byte_offsets_ffi",
  "cndict_loader_ffi",
+ "compound_field_index_ffi",
  "criterion",
  "deleted_docs_ffi",
  "doc_key_map_ffi",
@@ -2884,6 +2954,7 @@ dependencies = [
  "module_init_ffi",
  "numeric_filter_ffi",
  "numeric_range_tree_ffi",
+ "offset_vector_ffi",
  "phonetic_manager_ffi",
  "proptest",
  "quantile_ffi",
@@ -3176,10 +3247,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash",
  "indexmap",
  "itoa",
  "memchr",
@@ -3240,11 +3312,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 name = "slot_ranges_bencher"
 version = "0.0.1"
 dependencies = [
- "build_utils",
  "criterion",
- "ffi",
- "redis_mock",
- "redisearch_rs",
  "slots_tracker",
  "workspace_hack",
 ]
@@ -3263,8 +3331,11 @@ dependencies = [
 name = "slots_tracker_ffi"
 version = "0.0.1"
 dependencies = [
+ "cheadergen",
+ "redis_mock",
  "slots_tracker",
  "workspace_hack",
+ "zerocopy",
 ]
 
 [[package]]
@@ -3601,6 +3672,8 @@ dependencies = [
  "rqe_iterators",
  "rqe_iterators_test_utils",
  "rqe_wildcard",
+ "serde",
+ "serde_bytes",
  "string_utils",
  "tag_index",
  "thin_vec",
@@ -3775,6 +3848,29 @@ dependencies = [
  "stemmer",
  "stopwords",
  "tokenize",
+ "workspace_hack",
+]
+
+[[package]]
+name = "tokenize_cn"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "toksep",
+ "workspace_hack",
+]
+
+[[package]]
+name = "tokenize_cn_bencher"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "criterion",
+ "ffi",
+ "friso",
+ "redis_mock",
+ "redisearch_rs",
+ "tokenize_cn",
  "workspace_hack",
 ]
 

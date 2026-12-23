@@ -25,7 +25,7 @@
 #include "reply.h"
 #include "vector_index.h"
 #include "hybrid/vector_query_utils.h"
-#include "slot_ranges.h"
+#include "slots_tracker_ffi.h"
 #include "profile/profile.h"
 #include "rs_wall_clock.h"
 #include "info/global_stats.h" // QueryTimeoutStage (execution-phase marker + timeout breakdown)
@@ -326,6 +326,19 @@ int AREQ_BuildPipelineWithAggregationParams(AREQ *req,
                                             const AggregationPipelineParams *aggregationParams,
                                             QueryError *status);
 int AREQ_BuildPipeline(AREQ *req, QueryError *status);
+
+/**
+ * Answers a timeout raised while `req->iteratorTree` was built as the request's timeout policy
+ * answers any other timeout before the first read. Under FAIL, outside FT.PROFILE, it leaves
+ * `status` as it is, so the query fails. Under every other policy nothing has been read yet,
+ * so the partial result is empty: it clears `status` and replaces the whole tree with an empty
+ * iterator. A tree built in part could otherwise answer a NOT over the unfinished part with
+ * documents that do not match.
+ *
+ * Returns true when it replaced the tree. The caller then builds the pipeline and sets
+ * `QUERY_ERROR_CODE_TIMED_OUT` on `status` again, which the reply reports as a timeout warning.
+ */
+bool AREQ_EmptyTreeOnBuildTimeout(AREQ *req, QueryError *status);
 
 /**
  * Classify the request's (already-built) pipeline as yielding a valid partial

@@ -233,6 +233,24 @@ const RSAggregateResult *IndexResult_AggregateRefUnchecked(const RSIndexResult *
 void IndexResult_AggregateReset(RSIndexResult *result);
 
 /**
+ * Fill the `num_terms` entries of `terms` with the query terms under `result` that a
+ * `$yield_value_as` clause marked, each at its yield request index, leaving non-null entries
+ * alone. See
+ * [`RSIndexResult::collect_loaded_terms`].
+ *
+ * # Safety
+ *
+ * The following invariants must be upheld when calling this function:
+ * - `result` must point to a valid `RSIndexResult` and cannot be NULL.
+ * - `terms` must point to `num_terms` initialised, writable pointers, each NULL or pointing to a
+ *   valid `RSQueryTerm`, that nothing else reads or writes during the call and that do not
+ *   overlap any storage `result` reaches; it may be NULL only when `num_terms` is 0.
+ * - The terms written into `terms` are borrowed from `result`'s records, so they must not be
+ *   used after those records are freed or overwritten.
+ */
+void IndexResult_CollectLoadedTerms(const RSIndexResult *result, const struct RSQueryTerm * *terms, size_t num_terms);
+
+/**
  * Create a deep copy of the results that is totally thread safe. This is very slow so use it with
  * caution.
  *
@@ -390,21 +408,6 @@ bool NumericFilter_Match(const struct NumericFilter *filter, double value);
  * - `src` data should point to a valid array of `src.len` offsets.
  */
 void RSOffsetVector_CopyData(RSOffsetVector *dest, const RSOffsetSlice *src);
-
-/**
- * Retrieve the offsets array from an offset vector.
- *
- * Set the array length into the `len` pointer.
- * The returned array is borrowed and should not be modified.
- *
- * # Safety
- *
- * The following invariants must be upheld when calling this function:
- * - `offsets` must point to a valid offset vector (either [`RSOffsetSlice`] or [`RSOffsetVector`])
- *   and cannot be NULL.
- * - `len` cannot be NULL and must point to an allocated memory big enough to hold an u32.
- */
-const char *RSOffsetVector_GetData(const RSOffsetSlice *offsets, uint32_t *len);
 
 /**
  * Retrieve the number of offsets in an offset vector.

@@ -1014,6 +1014,7 @@ TYPED_TEST(HNSWTest, hnsw_override) {
     auto verify_res = [&](size_t id, double score, size_t index) {
         ASSERT_TRUE(id == n - 1 - index);
     };
+    ASSERT_NO_FATAL_FAILURE(assertReachableLabels(index));
     runTopKSearchTest(index, query, 300, verify_res);
 
     VecSimIndex_Free(index);
@@ -1713,6 +1714,12 @@ TYPED_TEST(HNSWTest, preferAdHocOptimization) {
     // Corner cases - subset size is greater than index size.
     ASSERT_EQ(VecSimIndex_PreferAdHocSearch(index, 42, 50, true),
               VecSimIndex_PreferAdHocSearch(index, 0, 50, true));
+
+    // An index that does not override the batch-aware question answers it as the plain one.
+    ASSERT_EQ(VecSimIndex_PreferAdHocSearchOverBatch(index, 42, 50, true, 1000, 0),
+              VecSimIndex_PreferAdHocSearch(index, 42, 50, true));
+    ASSERT_EQ(VecSimIndex_PreferAdHocSearchOverBatch(index, 42, 50, false, 1, 49),
+              VecSimIndex_PreferAdHocSearch(index, 42, 50, false));
 
     VecSimIndex_Free(index);
 }
