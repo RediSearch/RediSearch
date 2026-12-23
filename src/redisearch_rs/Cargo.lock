@@ -618,6 +618,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "dense_numeric"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "workspace_hack",
+]
+
+[[package]]
+name = "dense_numeric_ffi"
+version = "0.0.1"
+dependencies = [
+ "cheadergen",
+ "dense_numeric",
+ "workspace_hack",
+]
+
+[[package]]
 name = "dict"
 version = "0.0.1"
 dependencies = [
@@ -2492,6 +2509,7 @@ dependencies = [
  "byte_offsets_ffi",
  "cndict_loader_ffi",
  "deleted_docs_ffi",
+ "dense_numeric_ffi",
  "doc_key_map_ffi",
  "fnv_ffi",
  "geo_ffi",
@@ -2888,6 +2906,7 @@ dependencies = [
  "cndict_loader_ffi",
  "criterion",
  "deleted_docs_ffi",
+ "dense_numeric_ffi",
  "doc_key_map_ffi",
  "ffi",
  "fnv_ffi",

@@ -14,3 +14,29 @@ A predicate SHALL preserve grouping and range endpoints and reject unsupported l
 #### Scenario: Missing field under NOT
 - **WHEN** a numeric value is missing
 - **THEN** its range fails and the negated range matches
+
+### Requirement: Compact numeric columns
+The document table SHALL maintain a shared row across DENSE columns for every
+document indexed after the first column was registered. Earlier documents
+and absent fields SHALL read as missing until indexed.
+
+#### Scenario: Add a column to a populated index
+- **WHEN** FT.ALTER adds a DENSE field
+- **THEN** the new column starts missing for existing rows, existing columns retain their values and the normal scan fills the new field for matching documents
+
+#### Scenario: Skip the initial scan
+- **WHEN** FT.ALTER adds a DENSE field with SKIPINITIALSCAN
+- **THEN** the column is registered immediately and existing documents read as missing for that field until reindexed
+
+#### Scenario: Reuse before collection
+- **WHEN** a deletion empties owner and value blocks and an insertion reuses them before GC
+- **THEN** the moved document retains its values and GC keeps the reused blocks
+
+#### Scenario: Reclaim unused blocks
+- **WHEN** index GC runs after rows have been removed
+- **THEN** only fully unused owner and value blocks are freed and document table memory reflects the release
+
+#### Scenario: Reclaim a backlog across several batches
+- **WHEN** more than 64 empty blocks are eligible across owner and value columns combined
+- **THEN** GC detaches at most 64 blocks per acquisition of the spec write lock and releases that lock before freeing them
+- **AND** each subsequent batch preserves any blocks reused by intervening writes

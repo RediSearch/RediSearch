@@ -530,7 +530,8 @@ static int indexNumericOnDiskBatch(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx, 
 // Indexes both NUMERIC and GEO fields; `fieldType` says which, since a GEO
 // value is a geohash stored in a numeric range tree.
 static int numericIndexer(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx, const FieldSpec *fs,
-                          const FieldIndexerData *fdata, FieldType fieldType, QueryError *status) {
+                          const FieldIndexerData *fdata, FieldType fieldType, size_t denseRow,
+                          QueryError *status) {
   if (aCtx->disk.batch) {
     return indexNumericOnDiskBatch(aCtx, ctx, fs, fdata, fieldType, status);
   }
@@ -548,6 +549,9 @@ static int numericIndexer(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx, const Fie
   if (!fdata->isMulti) {
     AddResult rv =
         NumericRangeTree_Add(rt, aCtx->doc->docId, fdata->numeric, fieldHasExpiration, false);
+    if (FieldSpec_IsDense(fs) && denseRow != SIZE_MAX && rv.inserted) {
+      DocTable_SetDense(&ctx->spec->docs, denseRow, fs->index, rv.stored_value);
+    }
     ctx->spec->stats.invertedSize += rv.size_delta;
     ctx->spec->stats.numRecords += rv.num_records_delta;
     IndexStats_BlockCountAdd(&ctx->spec->stats, rv.block_count_delta);
@@ -850,7 +854,7 @@ static PreprocessorFunc preprocessorMap[] = {
 
 int IndexerBulkAdd(RSAddDocumentCtx *cur, RedisSearchCtx *sctx,
                    const DocumentField *field, const FieldSpec *fs, FieldIndexerData *fdata,
-                   QueryError *status) {
+                   size_t denseRow, QueryError *status) {
   int rc = 0;
   for (size_t ii = 0; ii < INDEXFLD_NUM_TYPES && rc == 0; ++ii) {
     // see which types are supported in the current field...
@@ -860,10 +864,10 @@ int IndexerBulkAdd(RSAddDocumentCtx *cur, RedisSearchCtx *sctx,
           rc = tagIndexer(cur, sctx, field, fs, fdata, status);
           break;
         case IXFLDPOS_NUMERIC:
-          rc = numericIndexer(cur, sctx, fs, fdata, INDEXFLD_T_NUMERIC, status);
+          rc = numericIndexer(cur, sctx, fs, fdata, INDEXFLD_T_NUMERIC, denseRow, status);
           break;
         case IXFLDPOS_GEO:
-          rc = numericIndexer(cur, sctx, fs, fdata, INDEXFLD_T_GEO, status);
+          rc = numericIndexer(cur, sctx, fs, fdata, INDEXFLD_T_GEO, denseRow, status);
           break;
         case IXFLDPOS_VECTOR:
           // Disk mode: defer the actual `VecSimIndex_AddVector` to

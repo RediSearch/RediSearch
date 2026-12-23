@@ -320,7 +320,8 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
   size_t offset_vecs_size = isDisk ? 0 : sp->stats.offsetVecsSize;
   // Legacy disk size fields are compatibility placeholders. The doc_table map
   // reports the actual memtable and storage usage separately.
-  size_t doc_table_size = isDisk ? 0 : sp->docs.memsize + DocTable_DeletedDocsMemoryUsage(&sp->docs);
+  size_t doc_table_size = isDisk ? 0 : sp->docs.memsize + DocTable_DeletedDocsMemoryUsage(&sp->docs) +
+      DocTable_DenseMemoryUsage(&sp->docs);
   size_t sortables_size = isDisk ? 0 : sp->docs.sortablesSize;
   size_t key_table_size = isDisk ? 0 : DocTable_KeyMapMemoryUsage(&sp->docs);
   size_t tags_overhead = IndexSpec_collect_tags_overhead(sp);

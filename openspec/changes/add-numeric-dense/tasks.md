@@ -2,5 +2,7 @@
 
 1. Add schema parsing, field persistence and query configuration.
 2. Extract an owned numeric predicate from a resolved query node.
-3. Account for vector-aligned column memory and maintain values across writes and tier changes.
-4. Connect the predicate to vector execution with postings fallback.
+3. Store scalar numeric values once per document table and report their memory.
+4. Compact rows on deletion and release empty owner and value blocks during index GC.
+5. Register columns on schema changes and backfill existing hashes through the ALTER scanner.
+6. Integrate a query consumer separately.

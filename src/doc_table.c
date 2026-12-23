@@ -18,6 +18,7 @@
 #include "redismodule.h"
 #include "sorting_vector_ffi.h"
 #include "rmalloc.h"
+#include "dense_numeric_ffi.h"
 #include "spec.h"
 #include "config.h"
 #include "rules.h"
@@ -91,6 +92,98 @@ static RSDocumentMetadata *DocTable_GetVisible(const DocTable *t, t_docId docId)
     return NULL;
   }
   return dmd;
+}
+
+// The table owns its metadata until unlink. The columns borrow one metadata
+// pointer per row so deletion can repair the moved document in constant time.
+struct DenseRows {
+  DenseNumericColumns *columns;
+  // Documents indexed before the first DENSE field have no trailing row number.
+  // Replacements, including ALTER backfill, always receive a fresh ID.
+  t_docId lastIdWithoutRow;
+};
+
+static bool hasDenseRow(const DocTable *t, t_docId id) {
+  return t->dense && id > t->dense->lastIdWithoutRow;
+}
+
+// Loaders can borrow the entire metadata struct after releasing the spec lock.
+// Keep the mutable row outside that borrow, including for documents without a payload.
+static size_t metadataSize(const DocTable *t, t_docId id, RSDocumentFlags flags) {
+  if (hasDenseRow(t, id)) return sizeof(RSDocumentMetadata) + sizeof(size_t);
+  return sizeof(RSDocumentMetadata) - ((flags & Document_HasPayloadSlot) ? 0 : sizeof(RSPayload *));
+}
+
+// For DENSE documents, metadataSize reserves a size_t immediately after the full
+// struct. md + 1 points to those bytes. Use memcpy so the slot needs no size_t
+// alignment. Only writers may assign or move a row.
+static void setDenseRow(RSDocumentMetadata *md, size_t row) {
+  memcpy(md + 1, &row, sizeof(row));
+}
+
+// Only call after hasDenseRow succeeds. Keep the spec lock while using the row
+// because deleting another document can move this one into the vacated row.
+static size_t getDenseRow(const RSDocumentMetadata *md) {
+  size_t row;
+  memcpy(&row, md + 1, sizeof(row));
+  return row;
+}
+
+static void freeDenseRows(struct DenseRows *d) {
+  DenseNumericColumns_Free(d->columns);
+  rm_free(d);
+}
+
+void DocTable_RegisterDense(DocTable *t, size_t field, size_t fieldCount) {
+  if (!t->dense) {
+    t->dense = rm_calloc(1, sizeof(*t->dense));
+    t->dense->columns = DenseNumericColumns_New();
+    t->dense->lastIdWithoutRow = t->maxDocId;
+  }
+  DenseNumericColumns_Register(t->dense->columns, field, fieldCount);
+}
+
+static void appendDenseRow(DocTable *t, RSDocumentMetadata *md) {
+  const size_t row = DenseNumericColumns_AppendMissing(t->dense->columns, md);
+  setDenseRow(md, row);
+}
+
+static void eraseDenseRow(DocTable *t, RSDocumentMetadata *md) {
+  const size_t row = getDenseRow(md);
+  RSDocumentMetadata *moved = DenseNumericColumns_Erase(t->dense->columns, row, md);
+  if (moved) {
+    setDenseRow(moved, row);
+  }
+}
+
+size_t DocTable_DenseEmptyBlocks(const DocTable *t) {
+  return t->dense ? DenseNumericColumns_EmptyBlockCount(t->dense->columns) : 0;
+}
+
+size_t DocTable_DetachDenseBlocks(DocTable *t, DenseNumericBatch *batch, size_t limit) {
+  return t->dense ? DenseNumericColumns_DetachEmptyBlocks(t->dense->columns, batch, limit) : 0;
+}
+
+void DocTable_SetDense(DocTable *t, size_t row, size_t field, double value) {
+  bool written = DenseNumericColumns_Write(t->dense->columns, field, row, value);
+  RS_ASSERT_ALWAYS(written);
+}
+
+const DenseNumericColumn *DocTable_DenseColumn(const DocTable *t, size_t field) {
+  const struct DenseRows *d = t->dense;
+  if (!d) return NULL;
+  return DenseNumericColumns_Find(d->columns, field);
+}
+
+size_t DocTable_DenseRow(const DocTable *t, t_docId id) {
+  if (!hasDenseRow(t, id)) return SIZE_MAX;
+  const RSDocumentMetadata *md = DocTable_GetVisible(t, id);
+  return md ? getDenseRow(md) : SIZE_MAX;
+}
+
+size_t DocTable_DenseMemoryUsage(const DocTable *t) {
+  const struct DenseRows *d = t->dense;
+  return d ? sizeof(*d) + DenseNumericColumns_MemoryUsage(d->columns) : 0;
 }
 
 bool DocTable_IsVisible(const DocTable *t, t_docId docId) {
@@ -383,15 +476,9 @@ RSDocumentMetadata *DocTable_Put(DocTable *t, const char *s, size_t n, double sc
   if (payload && payloadSize) {
     flags |= Document_HasPayload | Document_HasPayloadSlot;
   }
-  RSDocumentMetadata *dmd;
-  if (flags & Document_HasPayloadSlot) {
-    dmd = rm_calloc(1, sizeof(*dmd));
-    t->memsize += sizeof(RSDocumentMetadata);
-  } else {
-    size_t leanSize = sizeof(*dmd) - sizeof(RSPayload *);
-    dmd = rm_calloc(1, leanSize);
-    t->memsize += leanSize;
-  }
+  size_t bytes = metadataSize(t, docId, flags);
+  RSDocumentMetadata *dmd = rm_calloc(1, bytes);
+  t->memsize += bytes;
 
   sds keyPtr = sdsnewlen(s, n);
   dmd->keyPtr = keyPtr;
@@ -415,6 +502,9 @@ RSDocumentMetadata *DocTable_Put(DocTable *t, const char *s, size_t n, double sc
   }
 
   DocTable_Set(t, docId, dmd);
+  if (t->dense) {
+    appendDenseRow(t, dmd);
+  }
   ++t->size;
   t->memsize += sdsAllocSize(keyPtr);
   DMD_Incref(dmd); // Reference for the caller
@@ -469,6 +559,10 @@ void DocTable_StopTrackingDeleted(DocTable *t) {
 }
 
 void DocTable_Free(DocTable *t) {
+  if (t->dense) {
+    freeDenseRows(t->dense);
+    t->dense = NULL;
+  }
   DeletedDocs_Free(t->deletedDocs);
   for (int i = 0; i < t->cap; ++i) {
     DMDChain *chain = &t->buckets[i];
@@ -501,6 +595,9 @@ RSDocumentMetadata *DocTable_DeleteById(DocTable *t, t_docId docId) {
   if (!md) {
     return NULL;
   }
+  if (hasDenseRow(t, docId)) {
+    eraseDenseRow(t, md);
+  }
   if (t->deletedDocs) {
     DeletedDocs_Record(t->deletedDocs, docId);
   }
@@ -525,9 +622,7 @@ RSDocumentMetadata *DocTable_DeleteById(DocTable *t, t_docId docId) {
   md->flags |= Document_Deleted;
 
   t->memsize -= sdsAllocSize(md->keyPtr);
-  t->memsize -= (md->flags & Document_HasPayloadSlot)
-                    ? sizeof(RSDocumentMetadata)
-                    : sizeof(RSDocumentMetadata) - sizeof(RSPayload *);
+  t->memsize -= metadataSize(t, docId, md->flags);
   if (hasPayload(md->flags)) {
     t->memsize -= md->payload->len + sizeof(RSPayload);
   }

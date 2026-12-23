@@ -155,7 +155,7 @@ static void bulkStageFields(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
     if (fs->types == INDEXFLD_T_FULLTEXT || !FieldSpec_IsIndexable(fs) || fdata->isNull) {
       continue;
     }
-    if (IndexerBulkAdd(aCtx, sctx, doc->fields + ii, fs, fdata, &aCtx->status) != 0) {
+    if (IndexerBulkAdd(aCtx, sctx, doc->fields + ii, fs, fdata, SIZE_MAX, &aCtx->status) != 0) {
       IndexError_AddQueryError(&aCtx->spec->stats.indexError, &aCtx->status, doc->docKey);
       FieldSpec_AddQueryError(&aCtx->spec->fields[fs->index], &aCtx->status, doc->docKey);
       QueryError_ClearError(&aCtx->status);

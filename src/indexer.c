@@ -444,13 +444,15 @@ static void bulkIndexFields(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
   }
 
   const Document *doc = aCtx->doc;
+  const DocTable *docs = &sctx->spec->docs;
+  const size_t denseRow = docs->dense ? DocTable_DenseRow(docs, doc->docId) : SIZE_MAX;
   for (size_t ii = 0; ii < doc->numFields; ++ii) {
     const FieldSpec *fs = &aCtx->spec->fields[doc->fields[ii].schemaIndex];
     FieldIndexerData *fdata = aCtx->fdatas + ii;
     if (fs->types == INDEXFLD_T_FULLTEXT || !FieldSpec_IsIndexable(fs) || fdata->isNull) {
       continue;
     }
-    if (IndexerBulkAdd(aCtx, sctx, doc->fields + ii, fs, fdata, &aCtx->status) != 0) {
+    if (IndexerBulkAdd(aCtx, sctx, doc->fields + ii, fs, fdata, denseRow, &aCtx->status) != 0) {
       IndexError_AddQueryError(&aCtx->spec->stats.indexError, &aCtx->status, doc->docKey);
       FieldSpec_AddQueryError(&aCtx->spec->fields[fs->index], &aCtx->status, doc->docKey);
       QueryError_ClearError(&aCtx->status);

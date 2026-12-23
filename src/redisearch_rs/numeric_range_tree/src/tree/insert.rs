@@ -261,6 +261,8 @@ impl NumericRangeTree {
                     size_delta: outcome.mem_growth as i64,
                     num_records_delta: 1,
                     changed: false,
+                    inserted: true,
+                    stored_value: value.stored_value().get(),
                     num_ranges_delta: 0,
                     num_leaves_delta: 0,
                     block_count_delta: outcome.blocks_added as i32,

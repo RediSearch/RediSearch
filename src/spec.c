@@ -418,7 +418,7 @@ static size_t indexSpecTotalMemUsage(IndexSpec *sp, size_t tags_overhead, size_t
     res += info ? disk_memory : SearchDisk_CollectIndexMetrics(sp->diskSpec);
   }
 
-  res += sp->docs.memsize;
+  res += sp->docs.memsize + DocTable_DenseMemoryUsage(&sp->docs);
   res += DocTable_DeletedDocsMemoryUsage(&sp->docs);
   res += DocTable_KeyMapMemoryUsage(&sp->docs);
   res += sp->docs.sortablesSize;
@@ -1770,7 +1770,7 @@ static void IndexSpec_EnsureSuffixForField(IndexSpec *sp, const FieldSpec *fs) {
 // options are final and the field is guaranteed to stay in the schema.
 static void IndexSpec_TrackFieldOptions(IndexSpec *sp, const FieldSpec *fs) {
   if (FieldSpec_IsDense(fs)) {
-    sp->hasDenseNumeric = true;
+    DocTable_RegisterDense(&sp->docs, fs->index, sp->numFields);
   }
   if (FieldSpec_IndexesMissing(fs)) {
     array_append(sp->missing.fields, fs->index);
@@ -3515,7 +3515,7 @@ void IndexSpec_AddToInfo(RedisModuleInfoCtx *ctx, IndexSpec *sp, bool obfuscate,
     sp->docs.memsize;
   if (!isDisk && !skip_unsafe_ops) {
     // A crash can interrupt a change to the deleted set; inspecting it would reenter Rust.
-    doc_table_size += DocTable_DeletedDocsMemoryUsage(&sp->docs);
+    doc_table_size += DocTable_DeletedDocsMemoryUsage(&sp->docs) + DocTable_DenseMemoryUsage(&sp->docs);
   }
 
   RedisModule_InfoBeginDictField(ctx, "index_properties");
@@ -3840,7 +3840,7 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
     QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Failed to load schema rule");
     goto cleanup;
   }
-  if (sp->hasDenseNumeric && !isSpecHash(sp)) {
+  if (sp->docs.dense && !isSpecHash(sp)) {
     QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS,
                         "NUMERIC DENSE requires an ON HASH index");
     goto cleanup;
@@ -4777,6 +4777,16 @@ void IndexSpec_LockWrite(IndexSpec *sp) {
 #endif
   lock_state.spec = sp;
   lock_state.state = SPEC_LOCK_WRITE;
+}
+
+int IndexSpec_TryLockWrite(IndexSpec *sp) {
+  RS_ASSERT_ALWAYS(sp && lock_state.state == SPEC_LOCK_UNSET);
+  if (pthread_rwlock_trywrlock(&sp->rwlock) != 0) {
+    return REDISMODULE_ERR;
+  }
+  lock_state.spec = sp;
+  lock_state.state = SPEC_LOCK_WRITE;
+  return REDISMODULE_OK;
 }
 
 void IndexSpec_SuppressUnlock(IndexSpec *sp) {

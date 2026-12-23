@@ -8,6 +8,7 @@
 import time
 
 from RLTest import Env
+from common import getConnectionByEnv, get_internal_id, index_info, skip, waitForIndexFinishScan
 
 
 def test_dense_field_schema_and_reload():
@@ -89,3 +90,105 @@ def test_dense_field_schema_and_reload():
         env.assertContains("SORTABLE", flags["price"])
         env.expect("FT.SEARCH", "items", "@added:[7 7]", "SORTBY", "price",
                    "NOCONTENT", "DIALECT", 2).equal([1, "i:1"])
+
+
+@skip(cluster=True)
+def test_dense_alter_reindexes_only_documents_with_new_values(env):
+    """The first DENSE field uses selective backfill even when existing documents lack rows."""
+    env.expect("FT.CREATE", "idx", "ON", "HASH", "SCHEMA", "base", "NUMERIC").ok()
+    conn = getConnectionByEnv(env)
+    conn.hset("doc:1", mapping={"base": 1, "price": 11})
+    conn.hset("doc:2", mapping={"base": 2})
+    old, skipped = (get_internal_id(env, key) for key in ("doc:1", "doc:2"))
+    before = float(index_info(env)["doc_table_size_mb"])
+
+    env.expect("FT.ALTER", "idx", "SCHEMA", "ADD", "price", "NUMERIC", "DENSE").ok()
+    waitForIndexFinishScan(env)
+    env.assertGreater(get_internal_id(env, "doc:1"), old)
+    env.assertEqual(get_internal_id(env, "doc:2"), skipped)
+    # The query reads postings. Check the DENSE allocation separately.
+    env.assertGreater(float(index_info(env)["doc_table_size_mb"]) - before, 4096 / 2**20)
+    env.expect("FT.SEARCH", "idx", "@price:[11 11]", "NOCONTENT").equal([1, "doc:1"])
+    conn.hset("doc:2", "price", 12)
+    env.expect("FT.SEARCH", "idx", "@price:[12 12]", "NOCONTENT").equal([1, "doc:2"])
+
+
+@skip(cluster=True)
+def test_dense_alter_skipinitialscan_registers_column(env):
+    """An added column has storage immediately, while old hashes wait for a write."""
+    env.expect("FT.CREATE", "idx", "ON", "HASH", "SCHEMA", "a", "NUMERIC", "DENSE").ok()
+    conn = getConnectionByEnv(env)
+    conn.hset("doc:1", mapping={"a": 1, "b": 7})
+    conn.hset("doc:2", mapping={"a": 2})
+    old = get_internal_id(env, "doc:1")
+    before = float(index_info(env)["doc_table_size_mb"])
+    env.expect("FT.ALTER", "idx", "SKIPINITIALSCAN", "SCHEMA", "ADD", "b", "NUMERIC", "DENSE").ok()
+    env.assertGreater(float(index_info(env)["doc_table_size_mb"]) - before, 4096 / 2**20)
+    env.assertEqual(get_internal_id(env, "doc:1"), old)
+    env.expect("FT.SEARCH", "idx", "@b:[7 7]", "NOCONTENT").equal([0])
+    conn.hset("doc:1", "a", 3)
+    env.expect("FT.SEARCH", "idx", "@a:[3 3] @b:[7 7]", "NOCONTENT").equal([1, "doc:1"])
+
+
+def _check_dense_gc(policy):
+    """A forced cycle reclaims more than one batch of empty blocks and preserves live rows."""
+    from common import debug_cmd, forceInvokeGC, waitForIndex
+
+    env = Env(env="oss", decodeResponses=True, moduleArgs=f"GC_POLICY {policy}")
+    conn = env.getConnection()
+    width = 512  # DENSE_NUMERIC_BLOCK_SIZE
+    with conn.pipeline(transaction=False) as pipe:
+        for i in range(width + 1):
+            # Keep the numeric trees below the split threshold across scan orders.
+            pipe.hset(f"product:{i}", mapping={"price": 7 if i == 7 else 1, "rating": 5})
+            pipe.hset(f"other:{i}", mapping={"price": i})
+        pipe.execute()
+
+    # The 64 value blocks fill the first batch. Only the owner block remains
+    # for the second lock acquisition, even though most fields are missing.
+    fields = ["price", "rating"] + [f"extra{i}" for i in range(62)]
+    # Use an otherwise identical index to subtract GC changes to the deleted ID set.
+    for name, flags in (("dense", ["DENSE"]), ("plain", [])):
+        schema = [arg for field in fields for arg in (field, "NUMERIC", *flags)]
+        env.expect("FT.CREATE", name, "ON", "HASH", "PREFIX", 1, "product:", "SCHEMA", *schema).ok()
+        waitForIndex(env, name)
+        env.assertEqual(int(index_info(env, name)["num_docs"]), width + 1)
+
+    def extra_bytes():
+        dense, plain = (index_info(env, name) for name in ("dense", "plain"))
+        return {field: round((float(dense[field]) - float(plain[field])) * 1024 * 1024)
+                for field in ("doc_table_size_mb", "total_index_memory_sz_mb")}
+
+    # Two blocks per field, two blocks' worth of owner pointers and two metadata
+    # words per document on 64-bit systems. Directory overhead adds to this minimum.
+    storage = (2 * width * len(fields) + 2 * width + 2 * (width + 1)) * 8
+    initial = extra_bytes()["doc_table_size_mb"]
+    env.assertGreater(initial, storage)
+    env.dumpAndReload()
+    conn = env.getConnection()
+    for name in ("dense", "plain"):
+        waitForIndex(env, name)
+        env.expect(debug_cmd(), "GC_STOP_SCHEDULE", name).ok()
+    env.expect(debug_cmd(), "GC_WAIT_FOR_JOBS").equal("DONE")
+    env.assertEqual(extra_bytes()["doc_table_size_mb"], initial)
+
+    conn.delete("product:1")
+    before = extra_bytes()
+    for name in ("dense", "plain"):
+        forceInvokeGC(env, name)
+    after = extra_bytes()
+    for field in before:
+        env.assertEqual(before[field] - after[field], (len(fields) + 1) * width * 8, message=field)
+    conn.hset("product:new", mapping={"price": 7})
+    env.assertEqual(extra_bytes()["doc_table_size_mb"], initial)
+    env.expect("FT.SEARCH", "dense", "@price:[7 7] @rating:[5 5]", "NOCONTENT",
+               "DIALECT", 2).equal([1, "product:7"])
+    env.assertEqual(int(index_info(env, "dense")["num_docs"]), width + 1)
+
+
+def test_dense_gc_fork():
+    _check_dense_gc("FORK")
+
+
+def test_dense_gc_thread():
+    _check_dense_gc("THREAD")
