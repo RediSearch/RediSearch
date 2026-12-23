@@ -63,13 +63,18 @@ static bool belowCleanThreshold(IndexSpec *sp, size_t deleted) {
 // Limit each write lock to 256 KiB of detached value blocks across all columns.
 #define DENSE_TRIM_BATCH_SIZE 64u
 
+// Periodic GC skips the rest of the trim if it cannot acquire the spec lock
+// immediately for reading or writing. Empty blocks left attached are available
+// for reuse or a later GC pass. Forced GC waits for access at each step.
 static void trimDenseBlocks(IndexGC *gc, IndexSpec *sp, bool forced) {
   if (forced) {
     IndexSpec_LockRead(sp);
   } else if (IndexSpec_TryLockRead(sp) != REDISMODULE_OK) {
     return;
   }
-  // Bound this pass by the initial backlog so ongoing deletes cannot prolong it.
+  // Check under a shared lock so an idle pass never requests exclusive access.
+  // Only the count crosses the unlock. It bounds this pass even if more rows
+  // are deleted, but it cannot tell us which blocks are still safe to detach.
   size_t remaining = DocTable_DenseEmptyBlocks(&sp->docs);
   IndexSpec_Unlock(sp);
 
@@ -81,10 +86,14 @@ static void trimDenseBlocks(IndexGC *gc, IndexSpec *sp, bool forced) {
     } else if (IndexSpec_TryLockWrite(sp) != REDISMODULE_OK) {
       return;
     }
+    // Detach rechecks the live row count under this write lock. Account for
+    // the bytes as soon as the blocks leave the document table.
     const size_t count = DocTable_DetachDenseBlocks(&sp->docs, detached, limit);
     gc->stats.totalCollected += count * DENSE_NUMERIC_BLOCK_BYTES;
     IndexSpec_Unlock(sp);
 
+    // The worker now owns these blocks exclusively. Freeing them outside the
+    // lock lets readers and writers use the index between batches.
     DenseNumericColumns_FreeBlocks(detached, count);
     if (count < limit) return;  // A writer reused some of the empty blocks.
     remaining -= count;
@@ -111,7 +120,8 @@ bool IndexGC_RunCycle(IndexGC *gc, GCForcedRun *forced, const IndexGCHook *hook)
   IndexSpec *sp = StrongRef_Get(early_check);
   IndexGC_TakeDeferredDeletes(gc, sp);
 
-  // Both policies reclaim empty blocks in the parent even below the posting threshold.
+  // A single deletion can empty a DENSE block even below the posting threshold.
+  // Both policies trim in the parent before deciding whether to clean postings.
   trimDenseBlocks(gc, sp, forced != NULL);
 
   if (!forced && belowCleanThreshold(StrongRef_Get(early_check), gc->deletedOrUpdatedDocsFromLastRun)) {

@@ -149,6 +149,8 @@ void DenseNumericColumns_AppendMissing(DenseNumericColumns *columns) {
 
 void DenseNumericColumns_Erase(DenseNumericColumns *columns, size_t row) {
   RS_ASSERT(row < columns->size);
+  // Fill the hole immediately so live rows stay contiguous. GC can then find
+  // whole unused blocks at the tail without scanning values or moving rows.
   const size_t last = --columns->size;
   if (row != last) {
     for (DenseNumericColumn *col = columns->first; col; col = col->next) {
@@ -159,6 +161,8 @@ void DenseNumericColumns_Erase(DenseNumericColumns *columns, size_t row) {
 
 size_t DenseNumericColumns_EmptyBlockCount(const DenseNumericColumns *columns) {
   const size_t keep = blocksFor(columns->size);
+  // The oldest column has at least as many blocks as every other column.
+  // If it has no spare blocks, the entire store is already trimmed.
   if (columns->first->allocated == keep) return 0;
 
   size_t empty = 0;
@@ -170,6 +174,8 @@ size_t DenseNumericColumns_EmptyBlockCount(const DenseNumericColumns *columns) {
 
 static size_t detachBlocks(DenseNumericColumn *col, size_t keep, double **out, size_t limit) {
   size_t count = 0;
+  // Keep the pointer directory. Clearing each slot transfers its block to GC
+  // and lets a later append install a new block while GC frees the old one.
   while (col->allocated > keep && count < limit) {
     out[count++] = col->blocks[--col->allocated];
     col->blocks[col->allocated] = NULL;
@@ -179,11 +185,12 @@ static size_t detachBlocks(DenseNumericColumn *col, size_t keep, double **out, s
 
 size_t DenseNumericColumns_DetachEmptyBlocks(DenseNumericColumns *columns, double **out,
                                              size_t limit) {
-  // A writer may have reused blocks since the last batch.
+  // Recompute the boundary for every batch. For example, an insert that
+  // takes us from 512 to 513 rows makes the second block live again.
   const size_t keep = blocksFor(columns->size);
   size_t count = 0;
-  // Detach from the oldest column last so it still has the most blocks if we
-  // stop mid-batch. EmptyBlockCount relies on this even after an interrupted GC.
+  // Trim the oldest column last to preserve EmptyBlockCount's fast check
+  // even if we hit the batch limit and cannot reacquire the write lock.
   for (DenseNumericColumn *col = columns->first->next; col; col = col->next) {
     count += detachBlocks(col, keep, out + count, limit - count);
     if (count == limit) return count;
