@@ -841,6 +841,40 @@ TEST_F(DiskSlotAsyncVisibilityTest, ResidentTopKResolvesOnlyReturnedKeys) {
   EXPECT_EQ(pool.adds, 0);
 }
 
+TEST_F(DiskSlotAsyncVisibilityTest, SingleConflictResumesAfterOrderedRead) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  static std::vector<t_docId> resolved;
+  resolved.clear();
+  api.docTable.getResidentMetadata =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
+         const t_expirationTimePoint *, bool, RSDocumentMetadata *row, bool *visible) {
+        if (id == 2) return false;
+        row->id = id;
+        *visible = true;
+        return true;
+      };
+  api.docTable.resolveDocumentKeys =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *,
+         RSDocumentMetadata *const *rows, size_t count, AllocateKeyCallback allocate) {
+        for (size_t i = 0; i < count; ++i) {
+          resolved.push_back(rows[i]->id);
+          rows[i]->keyPtr = allocate("key", 3);
+        }
+        return true;
+      };
+
+  BufferedDiskQuery query(ctx, spec, view());
+  query.sortAndResolveKeys(6);
+  auto selected = query.remaining();
+  EXPECT_EQ(pool.adds, 1);
+  EXPECT_EQ(query.totalResults(), 6);
+  ASSERT_EQ(selected.size(), 6u);
+  auto eager = std::find(selected.begin(), selected.end(), 2);
+  ASSERT_NE(eager, selected.end());
+  selected.erase(eager);
+  EXPECT_EQ(resolved, selected);
+}
+
 TEST_F(DiskSlotAsyncVisibilityTest, ResidentKeyResolverKeepsKeysEagerWhenRequired) {
   spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
   api.docTable.getResidentMetadata =

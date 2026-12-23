@@ -132,6 +132,7 @@ typedef struct {
   bool residentCount;
   bool residentRows;
   bool residentKeyBinding;
+  bool retryResidentRow;
 #ifdef ENABLE_ASSERT
   bool firstRead;  // Debug only: tracks if this is the first read for sync point testing
 #endif
@@ -311,13 +312,18 @@ static bool tryResidentRow(RPQueryIterator *self, t_docId docId, const RSDocumen
   RSDocumentMetadata row = { .id = docId, .ref_count = 1, .sortVector = RSSortingVector_Empty() };
   bool visible;
   const uint64_t trim = IndexSpec_TrimState();
-  const bool admitted = !keySlotValidation(self, trim) &&
-      SearchDisk_GetResidentMetadata(self->sctx, docId, self->residentKeyBinding, &row, &visible);
-  if (!admitted || trim != IndexSpec_TrimState() || querySlotsNeedValidation(self)) {
-    // Preserve iterator order if subsequent rows have to enter the async read pool.
-    self->residentRows = false;
+  if (keySlotValidation(self, trim) ||
+      !SearchDisk_GetResidentMetadata(self->sctx, docId, self->residentKeyBinding, &row, &visible) ||
+      trim != IndexSpec_TrimState() || querySlotsNeedValidation(self)) {
+    // A single retiring ID only needs one ordered read. Persistent conflicts (e.g. a
+    // changed key view) should still use the full async pool.
+    if (self->retryResidentRow || keySlotValidation(self, trim) || trim != IndexSpec_TrimState()) {
+      self->residentRows = false;
+    }
+    self->retryResidentRow = true;
     return false;
   }
+  self->retryResidentRow = false;
   *dmd = NULL;
   if (visible) {
     RSDocumentMetadata *owned = rm_malloc(sizeof(*owned));
@@ -402,6 +408,9 @@ static inline __attribute__((always_inline)) int refillQueueUsingIterator(RPQuer
     node->result = copy;
     dllist_append(&self->async.iteratorResults, &node->node);
     self->async.iteratorResultCount++;
+    if (self->residentRows) {
+      break;
+    }
   }
 
   return RS_RESULT_OK;
@@ -642,7 +651,7 @@ static inline __attribute__((always_inline)) int rpQueryItNextImpl(ResultProcess
       return RS_RESULT_OK;
     }
 
-    if (!self->residentRows && !validateDmdSlot(self, dmd)) {
+    if ((!self->residentRows || self->retryResidentRow) && !validateDmdSlot(self, dmd)) {
       DMD_Return(dmd);
       continue;
     }
@@ -697,7 +706,10 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
     // Step 1: Refill the IndexResult queue if needed (cheap iterator reads)
     ResidentRow resident = {0};
     const bool hasReady = self->residentCount && IndexResultAsyncRead_HasReadyResults(&self->async);
-    if (!hasReady) {
+    // A resident row must never overtake the outstanding fallback read.
+    const bool draining = self->retryResidentRow && self->residentRows &&
+        (self->async.iteratorResultCount || !DLLIST_IS_EMPTY(&self->async.pendingResults));
+    if (!hasReady && !draining) {
       int refillResult = refillQueueUsingIterator(self, withThreshold, isProfiled, &resident);
       if (refillResult == RS_RESULT_STOPPED) {
         return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_STOPPED);
