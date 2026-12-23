@@ -618,6 +618,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dense_numeric"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "workspace_hack",
+]
+
+[[package]]
 name = "dict"
 version = "0.0.1"
 dependencies = [
