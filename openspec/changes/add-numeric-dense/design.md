@@ -81,3 +81,16 @@ remaining work if either lock is busy. Forced GC waits for the locks.
 
 With GC off, empty blocks remain available until reuse or index teardown.
 FT.INFO counts blocks while they belong to the document table. This stage leaves query execution unchanged.
+
+## Synchronous label predicates
+
+VecSim accepts a borrowed label callback for one batch or exact scan. It never
+retains the callback or stores document values. A batch is filtered after the
+usual tier merge and duplicate handling. Rejected labels still consume batch
+positions, preserving graph traversal and continuation. Cancellation discards
+the partial reply.
+
+Exact scans test each eligible external label before computing its distance.
+The tiered scan uses the ad-hoc lock order and gives the buffer precedence
+when a label is also present in the graph. Unsupported indexes can decline
+the scan before touching the posting child.

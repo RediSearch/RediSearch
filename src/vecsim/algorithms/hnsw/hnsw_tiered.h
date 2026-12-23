@@ -331,6 +331,21 @@ public:
                    "running asynchronous GC for tiered HNSW index");
         this->defrag();
     }
+    // Exact scans use the same lock order as ad-hoc distance lookups. Keep both
+    // tiers stable so the caller can skip a graph copy still present in the buffer.
+    template <typename Scan>
+    VecSimQueryReply *scanSingleValueTiers(Scan &&scan) {
+        if (isQuantized || this->frontendIndex->isMultiValue()) {
+            return nullptr;
+        }
+        std::shared_lock flatLock(this->flatIndexGuard);
+        std::shared_lock mainLock(this->mainIndexGuard);
+        std::shared_lock labelLock(labelGuard);
+        auto *graph = getHNSWIndex();
+        auto dataLock = graph->acquireSharedIndexDataGuard();
+        return scan(this->frontendIndex, graph);
+    }
+
     void acquireSharedLocks() override {
         this->flatIndexGuard.lock_shared();
         this->mainIndexGuard.lock_shared();

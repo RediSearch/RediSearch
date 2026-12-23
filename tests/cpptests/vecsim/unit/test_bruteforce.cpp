@@ -9,6 +9,7 @@
 
 #include "gtest/gtest.h"
 #include "vecsim/vec_sim.h"
+#include "vecsim/query_result_definitions.h"
 #include "unit_test_utils.h"
 #include "vecsim/algorithms/brute_force/brute_force.h"
 #include "vecsim/algorithms/brute_force/brute_force_single.h"
@@ -2030,5 +2031,97 @@ TYPED_TEST(BruteForceTest, updateVectorsRejectsSeveralVectorsInSingle) {
         ASSERT_EQ(VecSimIndex_GetDistanceFrom_Unsafe(index, i, expected), 0) << "label " << i;
     }
 
+    VecSimIndex_Free(index);
+}
+
+TEST(FlatLabelPredicate, RejectsEntireBatchAndStopsDuringTheNextOne) {
+    VecSimParams params{};
+    params.algo = VecSimAlgo_BF;
+    params.algoParams.bfParams = {
+        .type = VecSimType_FLOAT32, .dim = 2, .metric = VecSimMetric_L2};
+    auto *index = VecSimIndex_New(&params);
+    float query[] = {0, 0};
+    for (size_t i = 1; i <= 5; ++i) {
+        float v[] = {float(i), 0};
+        VecSimIndex_AddVector(index, v, i);
+    }
+    bool cancel = false;
+    VecSimQueryParams options{};
+    options.stopCtx = &cancel;
+    auto *batch = VecSimBatchIterator_New(index, query, &options);
+    EXPECT_EQ(VecSimBatchIterator_NextFiltered(batch, 2, BY_ID, nullptr, nullptr), nullptr);
+    auto reject = [](void *, size_t) { return false; };
+    auto *rejected = VecSimIndex_FilteredKnn(index, query, SIZE_MAX, reject, nullptr, SIZE_MAX, nullptr);
+    ASSERT_NE(rejected, nullptr);
+    EXPECT_EQ(rejected->results.capacity(), 0u);
+    VecSimQueryReply_Free(rejected);
+    auto *empty = VecSimBatchIterator_NextFiltered(batch, 2, BY_ID, reject, nullptr);
+    ASSERT_NE(empty, nullptr);
+    EXPECT_EQ(VecSimQueryReply_GetCode(empty), VecSim_QueryReply_OK);
+    EXPECT_EQ(VecSimQueryReply_Len(empty), 0);
+    VecSimQueryReply_Free(empty);
+    ASSERT_TRUE(VecSimBatchIterator_HasNext(batch));
+
+    auto cancelAfterOne = [](void *context, size_t label) {
+        EXPECT_EQ(label, 3u);
+        *static_cast<bool *>(context) = true;
+        return true;
+    };
+    const auto previous = VecSimIndexInterface::stopCallback;
+    VecSim_SetStopCallbackFunction([](void *ctx) { return int(*static_cast<bool *>(ctx)); });
+    auto *stopped =
+        VecSimBatchIterator_NextFiltered(batch, 3, BY_ID, cancelAfterOne, &cancel);
+    cancel = false;
+    VecSimBatchIterator_Reset(batch);
+    auto cancelLast = [](void *ctx, size_t) {
+        *static_cast<bool *>(ctx) = true;
+        return true;
+    };
+    auto *last = VecSimBatchIterator_NextFiltered(batch, 1, BY_SCORE, cancelLast, &cancel);
+    cancel = false;
+    auto *exact = VecSimIndex_FilteredKnn(index, query, 1, cancelLast, &cancel, 1, &cancel);
+    VecSim_SetStopCallbackFunction(previous);
+    ASSERT_NE(last, nullptr);
+    EXPECT_EQ(VecSimQueryReply_GetCode(last), VecSim_QueryReply_Stopped);
+    EXPECT_EQ(VecSimQueryReply_Len(last), 0);
+    VecSimQueryReply_Free(last);
+    ASSERT_NE(exact, nullptr);
+    EXPECT_EQ(VecSimQueryReply_GetCode(exact), VecSim_QueryReply_Stopped);
+    EXPECT_EQ(VecSimQueryReply_Len(exact), 0);
+    VecSimQueryReply_Free(exact);
+    ASSERT_NE(stopped, nullptr);
+    EXPECT_TRUE(cancel);
+    EXPECT_EQ(VecSimQueryReply_GetCode(stopped), VecSim_QueryReply_Stopped);
+    EXPECT_EQ(VecSimQueryReply_Len(stopped), 0);
+    VecSimQueryReply_Free(stopped);
+    VecSimBatchIterator_Free(batch);
+    VecSimIndex_Free(index);
+}
+
+TEST(FlatLabelPredicate, ExactScanBreaksTiesByLabelAndHonorsSnapshot) {
+    VecSimParams params{};
+    params.algo = VecSimAlgo_BF;
+    params.algoParams.bfParams = {
+        .type = VecSimType_FLOAT32, .dim = 2, .metric = VecSimMetric_L2};
+    auto *index = VecSimIndex_New(&params);
+    float query[] = {0, 0};
+    float v[] = {1, 0};
+    VecSimIndex_AddVector(index, query, 4);
+    VecSimIndex_AddVector(index, v, 3);
+    VecSimIndex_AddVector(index, query, 1);
+    VecSimIndex_AddVector(index, v, 2);
+    auto matches = [](void *, size_t label) {
+        EXPECT_LE(label, 3u);
+        return label != 1;
+    };
+    auto *reply = VecSimIndex_FilteredKnn(index, query, 1, matches, nullptr, 3, nullptr);
+    ASSERT_NE(reply, nullptr);
+    ASSERT_EQ(VecSimQueryReply_Len(reply), 1);
+    auto *it = VecSimQueryReply_GetIterator(reply);
+    auto *result = VecSimQueryReply_IteratorNext(it);
+    EXPECT_EQ(VecSimQueryResult_GetId(result), 2);
+    EXPECT_DOUBLE_EQ(VecSimQueryResult_GetScore(result), 1.0);
+    VecSimQueryReply_IteratorFree(it);
+    VecSimQueryReply_Free(reply);
     VecSimIndex_Free(index);
 }
