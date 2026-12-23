@@ -89,6 +89,39 @@ fn a_partial_batch_leaves_owner_blocks_reusable() {
     );
 }
 
+#[test]
+#[should_panic(expected = "batch limit exceeds reserved capacity")]
+fn detach_rejects_a_limit_that_would_allocate_under_the_lock() {
+    let mut store = DenseStore::<NonZeroUsize>::default();
+    store.detach(&mut Detached::new(0), 1);
+}
+
+fn detach_twice_without_clearing(owners_only: bool) {
+    let mut store = DenseStore::default();
+    store.register(0, 1);
+    let row = store.append(owner(1));
+    store.erase(row, owner(1));
+    let mut batch = Detached::new(1);
+    assert_eq!(store.detach(&mut batch, 1), 1);
+    if owners_only {
+        batch.clear();
+        assert_eq!(store.detach(&mut batch, 1), 1);
+    }
+    store.detach(&mut batch, 1);
+}
+
+#[test]
+#[should_panic(expected = "clear the previous GC batch")]
+fn detach_rejects_a_batch_still_holding_values() {
+    detach_twice_without_clearing(false);
+}
+
+#[test]
+#[should_panic(expected = "clear the previous GC batch")]
+fn detach_rejects_a_batch_still_holding_owners() {
+    detach_twice_without_clearing(true);
+}
+
 #[cfg(not(miri))]
 mod properties {
     use super::*;

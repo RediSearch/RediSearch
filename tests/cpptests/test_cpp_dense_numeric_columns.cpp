@@ -370,7 +370,7 @@ TEST(DenseIndexingTest, IngestAndUpdateBySchemaOrdinal) {
   EXPECT_DOUBLE_EQ(read(rating, docs->maxDocId), 4.5);
 }
 
-TEST(DenseIndexingTest, PeriodicGcFreesBlocksOutsideLockInBatches) {
+static void runPeriodicTrim(bool reuseBetweenBatches) {
   RMCK::Context ctx;
   std::unique_ptr<RefManager, decltype(&freeSpec)> owner(createSpec(ctx), freeSpec);
   ASSERT_NE(owner, nullptr);
@@ -384,8 +384,10 @@ TEST(DenseIndexingTest, PeriodicGcFreesBlocksOutsideLockInBatches) {
     IndexSpec *spec;
     std::unordered_set<void *> blocks;
     std::vector<size_t> remaining;
+    std::unordered_set<void *> batch;
+    bool reuse;
     bool locked = false;
-  } capture{spec, {}, {}};
+  } capture{spec, {}, {}, {}, reuseBetweenBatches};
   static thread_local Capture *active;
   static const auto alloc = RedisModule_Alloc;
   static const auto release = RedisModule_Free;
@@ -412,8 +414,20 @@ TEST(DenseIndexingTest, PeriodicGcFreesBlocksOutsideLockInBatches) {
   ASSERT_EQ(DocTable_DenseEmptyBlocks(docs), fields + 1);
   const auto collected = gc->stats.totalCollected;
 
+  // Track batch allocations until the first release, including the two
+  // directories. A short second batch must also release this storage.
+  RedisModule_Alloc = [](size_t size) {
+    auto *p = alloc(size);
+    if (active) {
+      active->locked |= IndexSpec_IsLocked(active->spec);
+      active->batch.insert(p);
+    }
+    return p;
+  };
   RedisModule_Free = [](void *p) {
+    if (active) active->batch.erase(p);
     if (active && active->blocks.erase(p)) {
+      RedisModule_Alloc = alloc;
       auto *sp = active->spec;
       if (IndexSpec_IsLocked(sp)) {
         active->locked = true;
@@ -423,16 +437,45 @@ TEST(DenseIndexingTest, PeriodicGcFreesBlocksOutsideLockInBatches) {
         IndexSpec_Unlock(sp);
         auto &remaining = active->remaining;
         if (remaining.empty() || remaining.back() != pending) remaining.push_back(pending);
+        if (active->reuse) {
+          // The next acquisition must recheck the live boundary and detach zero blocks.
+          active->reuse = false;
+          IndexSpec_LockWrite(sp);
+          auto *fresh = DocTable_Put(&sp->docs, "new", 3, 1.0, Document_DefaultFlags, nullptr, 0,
+                                     DocumentType_Hash);
+          const auto row = DocTable_DenseRow(&sp->docs, fresh->id);
+          for (size_t i = 0; i < fields; ++i) DocTable_SetDense(&sp->docs, row, i, i + 0.5);
+          DMD_Return(fresh);
+          IndexSpec_Unlock(sp);
+        }
       }
     }
     release(p);
   };
   EXPECT_TRUE(IndexGC_RunCycle(gc, nullptr, nullptr));
   EXPECT_FALSE(capture.locked);
-  EXPECT_TRUE(capture.blocks.empty());
-  EXPECT_EQ(capture.remaining, (std::vector<size_t>{65, 1, 0}));
-  EXPECT_EQ(gc->stats.totalCollected - collected, (fields + 1) * blockBytes);
+  EXPECT_TRUE(capture.batch.empty());
   EXPECT_EQ(DocTable_DenseEmptyBlocks(docs), 0u);
+  if (reuseBetweenBatches) {
+    EXPECT_EQ(capture.blocks.size(), 65u);
+    EXPECT_EQ(gc->stats.totalCollected - collected, 64 * blockBytes);
+    ASSERT_EQ(DocTable_DenseRow(docs, docs->maxDocId), 0u);
+    for (size_t i = 0; i < fields; ++i) {
+      EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(DocTable_DenseColumn(docs, i), 0), i + 0.5);
+    }
+  } else {
+    EXPECT_TRUE(capture.blocks.empty());
+    EXPECT_EQ(capture.remaining, (std::vector<size_t>{65, 1, 0}));
+    EXPECT_EQ(gc->stats.totalCollected - collected, (fields + 1) * blockBytes);
+  }
+}
+
+TEST(DenseIndexingTest, PeriodicGcFreesBlocksOutsideLockInBatches) {
+  runPeriodicTrim(false);
+}
+
+TEST(DenseIndexingTest, PeriodicGcStopsWhenWriterReusesRemainingBlocks) {
+  runPeriodicTrim(true);
 }
 
 TEST(DenseIndexingTest, PeriodicTrimDefersWhileSpecIsBusy) {

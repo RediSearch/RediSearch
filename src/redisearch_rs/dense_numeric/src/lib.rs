@@ -232,8 +232,14 @@ impl<O: Copy + Eq> DenseStore<O> {
     /// access. Recompute the live boundary because writers may have reused blocks
     /// since [`Self::empty_blocks`] or the previous batch.
     pub fn detach(&mut self, batch: &mut Detached<O>, limit: usize) -> usize {
-        assert!(batch.values.is_empty() && batch.owners.is_empty());
-        assert!(limit <= batch.values.capacity() && limit <= batch.owners.capacity());
+        assert!(
+            batch.values.is_empty() && batch.owners.is_empty(),
+            "clear the previous GC batch"
+        );
+        assert!(
+            limit <= batch.values.capacity() && limit <= batch.owners.capacity(),
+            "batch limit exceeds reserved capacity"
+        );
         let keep = self.rows.div_ceil(BLOCK_SIZE);
         let mut count = 0;
         for col in &mut self.columns {
