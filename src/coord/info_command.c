@@ -77,28 +77,28 @@ static InfoFieldSpec toplevelSpecs_g[] = {
 };
 
 static InfoFieldSpec docTableSpecs[] = {
-    {.name = "memtable_bytes", .type = InfoField_WholeSum},
+    {.name = "write_buffer_ram_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
     {.name = "deleted_ids_count", .type = InfoField_WholeSum},
 };
 
 static InfoFieldSpec textResourceSpecs[] = {
-    {.name = "memtable_bytes", .type = InfoField_WholeSum},
+    {.name = "write_buffer_ram_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
 };
 
 static InfoFieldSpec tagResourceSpecs[] = {
-    {.name = "memtable_bytes", .type = InfoField_WholeSum},
+    {.name = "write_buffer_ram_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
 };
 
 static InfoFieldSpec storageResourceSpecs[] = {
-    {.name = "memtable_bytes", .type = InfoField_WholeSum},
+    {.name = "write_buffer_ram_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
 };
 
 static InfoFieldSpec missingResourceSpecs[] = {
-    {.name = "memtable_bytes", .type = InfoField_WholeSum},
+    {.name = "write_buffer_ram_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
     {.name = "active_memtable_bytes", .type = InfoField_WholeSum},
     {.name = "immutable_memtable_count", .type = InfoField_WholeSum},
@@ -113,7 +113,7 @@ static InfoFieldSpec vectorResourceSpecs[] = {
     {.name = "frontend_ram_bytes", .type = InfoField_WholeSum},
     {.name = "backend_ram_bytes", .type = InfoField_WholeSum},
     {.name = "management_ram_bytes", .type = InfoField_WholeSum},
-    {.name = "memtable_bytes", .type = InfoField_WholeSum},
+    {.name = "write_buffer_ram_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
 };
 
@@ -354,7 +354,7 @@ static void handleSpecialField(InfoFields *fields, const char *name, MRReply *va
     if (!fields->stopWordList) {
       fields->stopWordList = value;
     }
-  } else if (!strcmp(name, "column_families")) {
+  } else if (!strcmp(name, "components")) {
     if (MRReply_Type(value) == MR_REPLY_ARRAY || MRReply_Type(value) == MR_REPLY_MAP) {
       for (size_t i = 0; i + 1 < MRReply_Length(value); i += 2) {
         const char *group = MRReply_String(MRReply_ArrayElement(value, i), NULL);
@@ -539,7 +539,7 @@ static void generateFieldsReply(InfoFields *fields, RedisModule_Reply *reply, bo
       fields->missingResources[0].isSet || fields->tagResources[0].isSet ||
       fields->numericResources[0].isSet || fields->geoResources[0].isSet ||
       fields->vectorResources[0].isSet) {
-    RedisModule_ReplyKV_Map(reply, "column_families");
+    RedisModule_ReplyKV_Map(reply, "components");
     if (fields->textResources[0].isSet) {
       RedisModule_ReplyKV_Map(reply, "text");
       replyKvArray(reply, fields, fields->textResources, textResourceSpecs,

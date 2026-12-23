@@ -1189,7 +1189,7 @@ TEST_F(DiskSchemaOpenTest, IndexInfoReportsMissingDiagnostics) {
   ASSERT_EQ(IndexInfoCommand(RSDummyContext, args.data(), args.size()), REDISMODULE_OK);
   const std::vector<std::string> expected = {"missing",
                                              "map:postponed",
-                                             "memtable_bytes",
+                                             "write_buffer_ram_bytes",
                                              "41",
                                              "storage_bytes",
                                              "42",
