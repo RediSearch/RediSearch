@@ -102,7 +102,8 @@ pub(crate) fn eval<'index>(
     // the spec the query holds.
     let def = unsafe { def.as_ref() };
     // Reserved before anything can find the group empty, so the pipeline learns the alias even
-    // when nothing matches. The parser admits `$as` only on a group whose terminal is NUMERIC.
+    // when nothing matches. The parser admits `$yield_value_as` only on a group whose terminal is
+    // NUMERIC.
     let load = index_load::reserve_alias_request(ctx, &node)?;
     // A field whose index could not be built matches nothing.
     let index = NonNull::new(opts.compoundIndex.cast::<CompoundFieldIndex>())?;

@@ -5,7 +5,7 @@
 # (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
 # GNU Affero General Public License v3 (AGPLv3).
 
-"""Index loading: `@num:[lo hi] => {$as: alias}` puts the value the clause matched into each
+"""Index loading: `@num:[lo hi] => {$yield_value_as: alias}` puts the value the clause matched into each
 result as `alias`, read from the index rather than the document. An unstable feature."""
 
 from common import *
@@ -32,24 +32,36 @@ def setup_hash_index(env, index_all=False):
 
 @with_unstable_features
 def testRequiresUnstableFeatures(env):
-    """With the gate off, `$as` is rejected with an error naming the config that enables it."""
+    """With the gate off, `$yield_value_as` is rejected with an error naming the config that enables it."""
     setup_hash_index(env)
     set_unstable_features(env, False)
-    env.expect('FT.AGGREGATE', 'idx', '@n:[15 25] => {$as: v}').error() \
+    env.expect('FT.AGGREGATE', 'idx', '@n:[15 25] => {$yield_value_as: v}').error() \
         .contains('`CONFIG SET search-enable-unstable-features yes`')
     for cmd in ['FT.SEARCH', 'FT.EXPLAIN']:
-        env.expect(cmd, 'idx', '@n:[15 25] => {$as: v}').error() \
+        env.expect(cmd, 'idx', '@n:[15 25] => {$yield_value_as: v}').error() \
             .contains('ENABLE_UNSTABLE_FEATURES')
 
     set_unstable_features(env, True)
-    env.assertEqual(aggregate_rows(env, '@n:[15 25] => {$as: v}'), [{'v': '20'}])
+    env.assertEqual(aggregate_rows(env, '@n:[15 25] => {$yield_value_as: v}'), [{'v': '20'}])
+
+
+@with_unstable_features
+def testAttributeName(env):
+    """`$as`, the attribute's former name, is an unknown attribute; the name matches case-insensitively,
+    like every other query attribute."""
+    setup_hash_index(env)
+    for query in ['@n:[15 25] => {$as: v}', '@t:{a} => {$as: v}']:
+        for cmd in ['FT.AGGREGATE', 'FT.SEARCH', 'FT.EXPLAIN']:
+            env.expect(cmd, 'idx', query).error().contains('Invalid attribute as')
+    env.assertEqual(aggregate_rows(env, '@n:[15 25] => {$YIELD_VALUE_AS: v}'), [{'v': '20'}])
+    env.assertEqual(aggregate_rows(env, '@n:[15 25] => {$Yield_Value_As: v}'), [{'v': '20'}])
 
 
 @with_unstable_features
 def testLoadsMatchedValueOnHash(env):
     """The loaded value is the number the index holds, not the document's spelling."""
     setup_hash_index(env)
-    rows = aggregate_rows(env, '@n:[25 45] => {$as: v}', 'LOAD', '1', '@id', 'SORTBY', '2', '@v', 'ASC')
+    rows = aggregate_rows(env, '@n:[25 45] => {$yield_value_as: v}', 'LOAD', '1', '@id', 'SORTBY', '2', '@v', 'ASC')
     env.assertEqual(rows, [{'v': '30.5', 'id': '3'}, {'v': '40', 'id': '4'}])
 
 
@@ -69,7 +81,7 @@ def json_multi_value_loads_one_element(env):
     conn.execute_command('JSON.SET', 'j:3', '$', '{"n": 7, "id": 3}')
     conn.execute_command('JSON.SET', 'j:4', '$', '{"n": 22.5, "id": 4}')
 
-    res = env.cmd('FT.AGGREGATE', 'idx', '@n:[20 30] => {$as: v}', 'LOAD', '1', '@id',
+    res = env.cmd('FT.AGGREGATE', 'idx', '@n:[20 30] => {$yield_value_as: v}', 'LOAD', '1', '@id',
                   'SORTBY', '2', '@id', 'ASC')
     env.assertEqual(res['warning'], [])
     values = {row['extra_attributes']['id']: float(row['extra_attributes']['v'])
@@ -86,15 +98,15 @@ def testPlacementUnderAndOrOptional(env):
     results matched through the clause have it."""
     setup_hash_index(env)
 
-    rows = aggregate_rows(env, '@t:{a} @n:[25 75] => {$as: v}', 'LOAD', '1', '@id',
+    rows = aggregate_rows(env, '@t:{a} @n:[25 75] => {$yield_value_as: v}', 'LOAD', '1', '@id',
                           'SORTBY', '2', '@id', 'ASC')
     env.assertEqual(rows, [{'v': '30.5', 'id': '3'}, {'v': '50', 'id': '5'}, {'v': '70', 'id': '7'}])
 
-    rows = aggregate_rows(env, '@n:[35 45] => {$as: v} | @t:{a}', 'LOAD', '1', '@id',
+    rows = aggregate_rows(env, '@n:[35 45] => {$yield_value_as: v} | @t:{a}', 'LOAD', '1', '@id',
                           'SORTBY', '2', '@id', 'ASC')
     env.assertEqual(rows, [{'id': '1'}, {'id': '3'}, {'v': '40', 'id': '4'}, {'id': '5'}, {'id': '7'}])
 
-    rows = aggregate_rows(env, '@t:{b} ~(@n:[35 65] => {$as: v})', 'LOAD', '1', '@id',
+    rows = aggregate_rows(env, '@t:{b} ~(@n:[35 65] => {$yield_value_as: v})', 'LOAD', '1', '@id',
                           'SORTBY', '2', '@id', 'ASC')
     env.assertEqual(rows, [{'id': '2'}, {'v': '40', 'id': '4'}, {'v': '60', 'id': '6'}, {'id': '8'}])
 
@@ -104,7 +116,7 @@ def testOptionalOnAnIndexAllIndex(env):
     """With `INDEXALL ENABLE` the optional node walks the existing-documents index instead, and
     still only the results its clause matched have the value."""
     setup_hash_index(env, index_all=True)
-    rows = aggregate_rows(env, '@t:{b} ~(@n:[35 65] => {$as: v})', 'LOAD', '1', '@id',
+    rows = aggregate_rows(env, '@t:{b} ~(@n:[35 65] => {$yield_value_as: v})', 'LOAD', '1', '@id',
                           'SORTBY', '2', '@id', 'ASC')
     env.assertEqual(rows, [{'id': '2'}, {'v': '40', 'id': '4'}, {'v': '60', 'id': '6'}, {'id': '8'}])
 
@@ -114,8 +126,8 @@ def testDocumentMatchedByEveryBranchKeepsTheValue(env):
     """A union with a loading branch is evaluated in full, even with weight 0, so a document
     matched by several branches keeps the value."""
     setup_hash_index(env)
-    for query in ['(@t:{a} | @n:[25 35] => {$as: v}) => {$weight: 0}',
-                  '((@t:{a} | @n:[25 35] => {$as: v}) => {$weight: 0} | @t:{zzz}) => {$weight: 0}']:
+    for query in ['(@t:{a} | @n:[25 35] => {$yield_value_as: v}) => {$weight: 0}',
+                  '((@t:{a} | @n:[25 35] => {$yield_value_as: v}) => {$weight: 0} | @t:{zzz}) => {$weight: 0}']:
         rows = aggregate_rows(env, query, 'LOAD', '1', '@id', 'FILTER', '@id == 3')
         env.assertEqual(rows, [{'v': '30.5', 'id': '3'}], message=query)
 
@@ -125,10 +137,10 @@ def testRejectedUnderNegation(env):
     """The documents a NOT yields are those its child did not match, so there is no value to
     load."""
     setup_hash_index(env)
-    env.expect('FT.AGGREGATE', 'idx', '-(@n:[25 45] => {$as: v})').error() \
-        .contains('`$as` is not supported under a negation')
-    env.expect('FT.AGGREGATE', 'idx', '@t:{a} -(@t:{b} | @n:[25 45] => {$as: v})').error() \
-        .contains('`$as` is not supported under a negation')
+    env.expect('FT.AGGREGATE', 'idx', '-(@n:[25 45] => {$yield_value_as: v})').error() \
+        .contains('`$yield_value_as` is not supported under a negation')
+    env.expect('FT.AGGREGATE', 'idx', '@t:{a} -(@t:{b} | @n:[25 45] => {$yield_value_as: v})').error() \
+        .contains('`$yield_value_as` is not supported under a negation')
 
 
 @with_unstable_features
@@ -136,7 +148,7 @@ def testSortByAliasPutsMissingValuesLast(env):
     """Rows the clause did not match have no value, and sort last in both directions, also after a
     cluster merge of shard-local top-k."""
     setup_hash_index(env)
-    query = '@n:[15 45] => {$as: v} | @t:{a}'
+    query = '@n:[15 45] => {$yield_value_as: v} | @t:{a}'
     rows = aggregate_rows(env, query, 'LOAD', '1', '@id', 'SORTBY', '4', '@v', 'ASC', '@id', 'ASC',
                           'LIMIT', '0', '4')
     env.assertEqual(rows, [{'v': '20', 'id': '2'}, {'v': '30.5', 'id': '3'}, {'v': '40', 'id': '4'},
@@ -155,7 +167,7 @@ def testSortByAliasWithTieBreaker(env):
     env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SCHEMA', 'n', 'NUMERIC', 'id', 'NUMERIC', 'SORTABLE').ok()
     for i in range(1, 31):
         conn.execute_command('HSET', f'k{i}', 'n', str(i % 5), 'id', str(i))
-    rows = aggregate_rows(env, '@n:[1 3] => {$as: v}', 'LOAD', '1', '@id',
+    rows = aggregate_rows(env, '@n:[1 3] => {$yield_value_as: v}', 'LOAD', '1', '@id',
                           'SORTBY', '4', '@v', 'DESC', '@id', 'ASC', 'LIMIT', '0', '8')
     expected = sorted(((i % 5, i) for i in range(1, 31) if 1 <= i % 5 <= 3),
                       key=lambda p: (-p[0], p[1]))[:8]
@@ -166,13 +178,13 @@ def testSortByAliasWithTieBreaker(env):
 def testApplyAndFilterReadTheAlias(env):
     """APPLY and FILTER read the alias like any field, and exists() tells rows without it."""
     setup_hash_index(env)
-    rows = aggregate_rows(env, '@n:[35 45] => {$as: v} | @t:{a}', 'LOAD', '1', '@id',
+    rows = aggregate_rows(env, '@n:[35 45] => {$yield_value_as: v} | @t:{a}', 'LOAD', '1', '@id',
                           'APPLY', 'exists(@v)', 'AS', 'has', 'FILTER', '@id <= 4',
                           'SORTBY', '2', '@id', 'ASC')
     env.assertEqual(rows, [{'id': '1', 'has': '0'}, {'id': '3', 'has': '0'},
                            {'v': '40', 'id': '4', 'has': '1'}])
 
-    rows = aggregate_rows(env, '@n:[15 35] => {$as: v}', 'APPLY', '@v * 2', 'AS', 'twice',
+    rows = aggregate_rows(env, '@n:[15 35] => {$yield_value_as: v}', 'APPLY', '@v * 2', 'AS', 'twice',
                           'FILTER', '@v > 25', 'SORTBY', '2', '@v', 'ASC')
     env.assertEqual(rows, [{'v': '30.5', 'twice': '61'}])
 
@@ -181,11 +193,11 @@ def testApplyAndFilterReadTheAlias(env):
 def testSeveralAliases(env):
     """Each loading clause has its own alias, under OR and under AND."""
     setup_hash_index(env)
-    rows = aggregate_rows(env, '@n:[15 25] => {$as: lo} | @n:[65 75] => {$as: hi}',
+    rows = aggregate_rows(env, '@n:[15 25] => {$yield_value_as: lo} | @n:[65 75] => {$yield_value_as: hi}',
                           'LOAD', '1', '@id', 'SORTBY', '2', '@id', 'ASC')
     env.assertEqual(rows, [{'lo': '20', 'id': '2'}, {'hi': '70', 'id': '7'}])
 
-    rows = aggregate_rows(env, '@n:[15 25] => {$as: a} @m:[100 200] => {$as: b}')
+    rows = aggregate_rows(env, '@n:[15 25] => {$yield_value_as: a} @m:[100 200] => {$yield_value_as: b}')
     env.assertEqual(rows, [{'a': '20', 'b': '102'}])
 
 
@@ -193,8 +205,8 @@ def testSeveralAliases(env):
 def testAliasDefinedWhenNothingMatches(env):
     """The alias exists for SORTBY and APPLY even when the clause, or a sibling, matches nothing."""
     setup_hash_index(env)
-    env.assertEqual(aggregate_rows(env, '@n:[1000 2000] => {$as: v}', 'SORTBY', '1', '@v'), [])
-    env.assertEqual(aggregate_rows(env, '@t:{zzz} @n:[15 25] => {$as: v}',
+    env.assertEqual(aggregate_rows(env, '@n:[1000 2000] => {$yield_value_as: v}', 'SORTBY', '1', '@v'), [])
+    env.assertEqual(aggregate_rows(env, '@t:{zzz} @n:[15 25] => {$yield_value_as: v}',
                                    'APPLY', '@v + 1', 'AS', 'w', 'SORTBY', '1', '@v'), [])
 
 
@@ -203,7 +215,7 @@ def testLoadOfSameNameIsServedByTheAlias(env):
     """A document field named like the alias is not loaded: the clause's value wins."""
     setup_hash_index(env)
     getConnectionByEnv(env).execute_command('HSET', 'doc:2', 'v', 'from-document')
-    rows = aggregate_rows(env, '@n:[15 25] => {$as: v}', 'LOAD', '1', '@v')
+    rows = aggregate_rows(env, '@n:[15 25] => {$yield_value_as: v}', 'LOAD', '1', '@v')
     env.assertEqual(rows, [{'v': '20'}])
 
 
@@ -211,9 +223,9 @@ def testLoadOfSameNameIsServedByTheAlias(env):
 def testAliasCollisions(env):
     """An alias that collides with a schema field or another alias is rejected."""
     setup_hash_index(env)
-    env.expect('FT.AGGREGATE', 'idx', '@n:[15 25] => {$as: m}').error() \
+    env.expect('FT.AGGREGATE', 'idx', '@n:[15 25] => {$yield_value_as: m}').error() \
         .contains('Property `m` already exists in schema')
-    env.expect('FT.AGGREGATE', 'idx', '@n:[15 25] => {$as: v} | @m:[100 200] => {$as: v}').error() \
+    env.expect('FT.AGGREGATE', 'idx', '@n:[15 25] => {$yield_value_as: v} | @m:[100 200] => {$yield_value_as: v}').error() \
         .contains('Property `v` specified more than once')
 
 
@@ -223,58 +235,58 @@ def testReservedAliasPrefix(env):
     alias may not; a single leading `_` is fine."""
     setup_hash_index(env)
     for alias in ['__key', '__score', '__v']:
-        env.expect('FT.AGGREGATE', 'idx', f'@n:[15 25] => {{$as: {alias}}}').error() \
-            .contains('`$as` aliases starting with `__` are reserved')
-    env.assertEqual(aggregate_rows(env, '@n:[15 25] => {$as: _v}'), [{'_v': '20'}])
+        env.expect('FT.AGGREGATE', 'idx', f'@n:[15 25] => {{$yield_value_as: {alias}}}').error() \
+            .contains('`$yield_value_as` aliases starting with `__` are reserved')
+    env.assertEqual(aggregate_rows(env, '@n:[15 25] => {$yield_value_as: _v}'), [{'_v': '20'}])
 
     env.expect('FT.CREATE', 'vidx', 'PREFIX', '1', 'vdoc:', 'SCHEMA', 'n', 'NUMERIC',
                'emb', 'VECTOR', 'FLAT', '6', 'TYPE', 'FLOAT32', 'DIM', '2', 'DISTANCE_METRIC', 'L2').ok()
     blob = np.array([0.0, 0.0]).astype(np.float32).tobytes()
-    env.expect('FT.HYBRID', 'vidx', 'SEARCH', '@n:[1 9] => {$as: __key}', 'VSIM', '@emb', '$BLOB',
+    env.expect('FT.HYBRID', 'vidx', 'SEARCH', '@n:[1 9] => {$yield_value_as: __key}', 'VSIM', '@emb', '$BLOB',
                'PARAMS', '2', 'BLOB', blob).error() \
-        .contains('`$as` aliases starting with `__` are reserved')
+        .contains('`$yield_value_as` aliases starting with `__` are reserved')
 
 
 @skip(cluster=True)
 @with_unstable_features
 def testAliasErrors(env):
-    """An invalid property name, and `$as` on anything but a single NUMERIC or TAG clause, are
+    """An invalid property name, and `$yield_value_as` on anything but a single NUMERIC or TAG clause, are
     rejected at parse time."""
     setup_hash_index(env)
     for name in ['a b', 'a.b', '@v', 'a-b', 'a\tb', 'a\x01b', 'a\x7fb']:
-        env.expect('FT.AGGREGATE', 'idx', '@n:[15 25] => {$as: $name}', 'PARAMS', '2', 'name', name,
-                   'DIALECT', '2').error().contains('`$as` requires a valid property name')
-    # The parser rejects an empty attribute value before `$as` sees it.
-    env.expect('FT.AGGREGATE', 'idx', '@n:[15 25] => {$as: $name}', 'PARAMS', '2', 'name', '',
-               'DIALECT', '2').error().contains('Invalid value () for `as`')
-    for query in ['@title:hello => {$as: v}', '@g:[1 1 10 km] => {$as: v}',
-                  '(@n:[15 25] @t:{b}) => {$as: v}', '@n != 20 => {$as: v}']:
+        env.expect('FT.AGGREGATE', 'idx', '@n:[15 25] => {$yield_value_as: $name}', 'PARAMS', '2', 'name', name,
+                   'DIALECT', '2').error().contains('`$yield_value_as` requires a valid property name')
+    # The parser rejects an empty attribute value before `$yield_value_as` sees it.
+    env.expect('FT.AGGREGATE', 'idx', '@n:[15 25] => {$yield_value_as: $name}', 'PARAMS', '2', 'name', '',
+               'DIALECT', '2').error().contains('Invalid value () for `yield_value_as`')
+    for query in ['@title:hello => {$yield_value_as: v}', '@g:[1 1 10 km] => {$yield_value_as: v}',
+                  '(@n:[15 25] @t:{b}) => {$yield_value_as: v}', '@n != 20 => {$yield_value_as: v}']:
         env.expect('FT.AGGREGATE', 'idx', query).error() \
-            .contains('`$as` is supported only on NUMERIC and TAG clauses')
+            .contains('`$yield_value_as` is supported only on NUMERIC and TAG clauses')
 
 
 @skip(cluster=True)
 @with_unstable_features
 def testRejectedOnVectorClause(env):
-    """A vector range clause yields distances through `$yield_distance_as`, not `$as`."""
+    """A vector range clause yields distances through `$yield_distance_as`, not `$yield_value_as`."""
     env.flush()
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'vec', 'VECTOR', 'FLAT', '6', 'TYPE', 'FLOAT32', 'DIM', '2',
                'DISTANCE_METRIC', 'L2').ok()
     blob = np.array([0.0, 0.0]).astype(np.float32).tobytes()
-    env.expect('FT.AGGREGATE', 'idx', '@vec:[VECTOR_RANGE 1 $b] => {$as: v}', 'PARAMS', '2', 'b', blob) \
-        .error().contains('`$as` is supported only on NUMERIC and TAG clauses')
+    env.expect('FT.AGGREGATE', 'idx', '@vec:[VECTOR_RANGE 1 $b] => {$yield_value_as: v}', 'PARAMS', '2', 'b', blob) \
+        .error().contains('`$yield_value_as` is supported only on NUMERIC and TAG clauses')
 
 
 @skip(cluster=True)
 @with_unstable_features
 def testLoadsTheValueACompressedTreeStores(env):
     """A range tree built with float compression may store a value slightly off the document's,
-    and `$as` loads the stored one."""
+    and `$yield_value_as` loads the stored one."""
     env.expect('CONFIG', 'SET', 'search-_numeric-compress', 'yes').ok()
     try:
         env.expect('FT.CREATE', 'idx', 'SCHEMA', 'n', 'NUMERIC').ok()
         getConnectionByEnv(env).execute_command('HSET', 'doc:1', 'n', '1.1')
-        [row] = aggregate_rows(env, '@n:[1 2] => {$as: v}')
+        [row] = aggregate_rows(env, '@n:[1 2] => {$yield_value_as: v}')
         env.assertAlmostEqual(float(row['v']), 1.1, delta=0.01, message=row)
     finally:
         env.expect('CONFIG', 'SET', 'search-_numeric-compress', 'no').ok()
@@ -287,7 +299,7 @@ def testSearchReturnsTheAliasAmongTheDocumentFields(env):
     setup_hash_index(env)
     conn = getConnectionByEnv(env)
     conn.execute_command('HSET', 'doc:2', 'v', 'from-document')
-    res = env.cmd('FT.SEARCH', 'idx', '@n:[15 25] => {$as: v}')
+    res = env.cmd('FT.SEARCH', 'idx', '@n:[15 25] => {$yield_value_as: v}')
     env.assertEqual(res[:2], [1, 'doc:2'], message=res)
     env.assertEqual(to_dict(res[2]), {'v': '20', 'n': '20', 'm': '102', 'id': '2', 't': 'b',
                                       'title': 'hello', 'g': '1,1'}, message=res)
@@ -297,7 +309,7 @@ def testSearchReturnsTheAliasAmongTheDocumentFields(env):
 def testSearchReturnsTheAlias(env):
     """FT.SEARCH sorts by the alias and returns it when RETURN lists it."""
     setup_hash_index(env)
-    res = env.cmd('FT.SEARCH', 'idx', '@n:[25 45] => {$as: v}', 'SORTBY', 'v', 'ASC', 'RETURN', '1', 'v')
+    res = env.cmd('FT.SEARCH', 'idx', '@n:[25 45] => {$yield_value_as: v}', 'SORTBY', 'v', 'ASC', 'RETURN', '1', 'v')
     env.assertEqual(res, [2, 'doc:3', ['v', '30.5'], 'doc:4', ['v', '40']])
 
 
@@ -314,13 +326,13 @@ def testHybridSearchSubqueryLoadsTheAlias(env):
                              'emb', np.array([float(i), 0.0]).astype(np.float32).tobytes())
     blob = np.array([0.0, 0.0]).astype(np.float32).tobytes()
 
-    res = env.cmd('FT.HYBRID', 'idx', 'SEARCH', '@n:[25 45] => {$as: v}',
+    res = env.cmd('FT.HYBRID', 'idx', 'SEARCH', '@n:[25 45] => {$yield_value_as: v}',
                   'VSIM', '@emb', '$BLOB', 'LOAD', '2', '@__key', '@v', 'PARAMS', '2', 'BLOB', blob)
     results, _ = get_results_from_hybrid_response(res)
     loaded = {key: fields['v'] for key, fields in results.items() if 'v' in fields}
     env.assertEqual(loaded, {'doc:3': '30', 'doc:4': '40'}, message=res)
 
-    rows = aggregate_rows(env, '@n:[25 45] => {$as: v}', 'SORTBY', '2', '@v', 'ASC')
+    rows = aggregate_rows(env, '@n:[25 45] => {$yield_value_as: v}', 'SORTBY', '2', '@v', 'ASC')
     env.assertEqual([row['v'] for row in rows], ['30', '40'])
 
 
@@ -340,7 +352,7 @@ def testProfileShowsNoKeyspaceLoader(env):
                     types.extend(rp_types(item))
         return types
 
-    loaded = env.cmd('FT.PROFILE', 'idx', 'AGGREGATE', 'QUERY', '@n:[25 45] => {$as: v}',
+    loaded = env.cmd('FT.PROFILE', 'idx', 'AGGREGATE', 'QUERY', '@n:[25 45] => {$yield_value_as: v}',
                      'LOAD', '1', '@id', 'SORTBY', '1', '@v')
     from_document = env.cmd('FT.PROFILE', 'idx', 'AGGREGATE', 'QUERY', '@n:[25 45]',
                             'LOAD', '1', '@n', 'SORTBY', '1', '@n')
@@ -356,8 +368,8 @@ def testProfileShowsNoKeyspaceLoader(env):
 def testExplainShowsTheAlias(env):
     """FT.EXPLAIN prints the alias on the NUMERIC clause that loads it."""
     setup_hash_index(env)
-    res = env.cmd('FT.EXPLAIN', 'idx', '@n:[15 25] => {$as: v}')
-    env.assertContains('NUMERIC {15.000000 <= @n <= 25.000000} => {$as: v}', res)
+    res = env.cmd('FT.EXPLAIN', 'idx', '@n:[15 25] => {$yield_value_as: v}')
+    env.assertContains('NUMERIC {15.000000 <= @n <= 25.000000} => {$yield_value_as: v}', res)
 
 
 @with_unstable_features
@@ -366,7 +378,7 @@ def testOptimizedQueryKeepsTheAlias(env):
     the optimizer would replace the iterator tree's root with a numeric top-k that drops the
     loaded value. A query with a loading clause therefore runs unoptimized."""
     setup_hash_index(env)
-    query = '@t:{a} @n:[25 75] => {$as: v}'
+    query = '@t:{a} @n:[25 75] => {$yield_value_as: v}'
 
     def without(rows, field):
         return [{k: v for k, v in row.items() if k != field} for row in rows]
@@ -393,7 +405,7 @@ def testOptimizedQueryKeepsTheAlias(env):
 def testLoadsOnEquality(env):
     """`@n == x` is a NUMERIC clause too."""
     setup_hash_index(env)
-    env.assertEqual(aggregate_rows(env, '@n == 40 => {$as: v}', 'LOAD', '1', '@id'),
+    env.assertEqual(aggregate_rows(env, '@n == 40 => {$yield_value_as: v}', 'LOAD', '1', '@id'),
                     [{'v': '40', 'id': '4'}])
 
 
@@ -401,14 +413,14 @@ def testLoadsOnEquality(env):
 @with_unstable_features
 def testProfileIteratorTreeIsUnchanged(env):
     """The index-loading decorator is invisible in FT.PROFILE: the iterator tree is the one the
-    clause builds without `$as`."""
+    clause builds without `$yield_value_as`."""
     setup_hash_index(env)
 
     for query in ['@n:[25 75]', '@t:{a} @n:[25 75]', '@n:[25 35] | @t:{b}']:
         plain = env.cmd('FT.PROFILE', 'idx', 'AGGREGATE', 'QUERY', query)
         loading = env.cmd('FT.PROFILE', 'idx', 'AGGREGATE', 'QUERY',
-                          query.replace('@n:[25 75]', '@n:[25 75] => {$as: v}')
-                               .replace('@n:[25 35]', '@n:[25 35] => {$as: v}'))
+                          query.replace('@n:[25 75]', '@n:[25 75] => {$yield_value_as: v}')
+                               .replace('@n:[25 35]', '@n:[25 35] => {$yield_value_as: v}'))
         env.assertIsNotNone(iterators_profile(plain), message=plain)
         env.assertEqual(iterators_profile(loading), iterators_profile(plain), message=query)
 
@@ -428,9 +440,9 @@ def testLoadsInsideVectorFilter(env):
 
     # (filter, docs the KNN returns, nearest first, mapped to the value each loads or None)
     cases = [
-        ('@n:[25 75] => {$as: v}', [(3, '30'), (4, '40'), (5, '50')]),
+        ('@n:[25 75] => {$yield_value_as: v}', [(3, '30'), (4, '40'), (5, '50')]),
         # doc:1 passes the filter through the TAG branch only, so it loads nothing.
-        ('@n:[25 45] => {$as: v} | @t:{a}', [(1, None), (3, '30'), (4, '40')]),
+        ('@n:[25 45] => {$yield_value_as: v} | @t:{a}', [(1, None), (3, '30'), (4, '40')]),
     ]
     for policy in ['ADHOC_BF', 'BATCHES']:
         for flt, expected in cases:
@@ -452,17 +464,17 @@ def testLoadsInsideVectorFilter(env):
 @skip(cluster=True)
 @with_unstable_features
 def testLoadsUnderDialect1(env):
-    """The DIALECT 1 parser applies `$as` like the later ones."""
+    """The DIALECT 1 parser applies `$yield_value_as` like the later ones."""
     setup_hash_index(env)
-    env.assertEqual(aggregate_rows(env, '@n:[15 25] => {$as: v}', 'DIALECT', '1'), [{'v': '20'}])
+    env.assertEqual(aggregate_rows(env, '@n:[15 25] => {$yield_value_as: v}', 'DIALECT', '1'), [{'v': '20'}])
 
 
 @skip(cluster=True)
 @with_unstable_features
 def testRepeatedAsKeepsTheLast(env):
-    """A clause given `$as` twice loads under the last alias only."""
+    """A clause given `$yield_value_as` twice loads under the last alias only."""
     setup_hash_index(env)
-    env.assertEqual(aggregate_rows(env, '@n:[15 25] => {$as: a; $as: b}'), [{'b': '20'}])
+    env.assertEqual(aggregate_rows(env, '@n:[15 25] => {$yield_value_as: a; $yield_value_as: b}'), [{'b': '20'}])
 
 
 @skip(cluster=True)
@@ -470,7 +482,7 @@ def testRepeatedAsKeepsTheLast(env):
 def testNonAsciiAlias(env):
     """An alias of non-ASCII letters works like any other, in SORTBY, APPLY and FILTER."""
     setup_hash_index(env)
-    rows = aggregate_rows(env, '@n:[15 35] => {$as: $name}', 'PARAMS', '2', 'name', 'ערך',
+    rows = aggregate_rows(env, '@n:[15 35] => {$yield_value_as: $name}', 'PARAMS', '2', 'name', 'ערך',
                           'APPLY', '@ערך * 2', 'AS', 'twice', 'FILTER', '@ערך > 25',
                           'SORTBY', '2', '@ערך', 'ASC', 'DIALECT', '2')
     env.assertEqual(rows, [{'ערך': '30.5', 'twice': '61'}])
@@ -493,15 +505,15 @@ def testHybridRejections(env):
         return env.expect('FT.HYBRID', 'idx', 'SEARCH', query, 'VSIM', '@emb', '$BLOB',
                           'PARAMS', '2', 'BLOB', blob)
 
-    hybrid('-(@n:[5 15] => {$as: v})').error().contains('`$as` is not supported under a negation')
+    hybrid('-(@n:[5 15] => {$yield_value_as: v})').error().contains('`$yield_value_as` is not supported under a negation')
     set_unstable_features(env, False)
-    hybrid('@n:[5 15] => {$as: v}').error().contains('ENABLE_UNSTABLE_FEATURES')
+    hybrid('@n:[5 15] => {$yield_value_as: v}').error().contains('ENABLE_UNSTABLE_FEATURES')
 
 
 @with_unstable_features
 def testOptimizerKeepsTheScorerDecision(env):
     """Without SORTBY the optimizer only decides whether results need scoring and sorting, which
-    `$as` must not change: an optimized query replies the same, total, order and scores, with or
+    `$yield_value_as` must not change: an optimized query replies the same, total, order and scores, with or
     without a loading clause."""
     setup_hash_index(env)
 
@@ -509,22 +521,22 @@ def testOptimizerKeepsTheScorerDecision(env):
         for args in [[], ['WITHSCORES']]:
             plain = env.cmd('FT.SEARCH', 'idx', '@t:{a} @n:[5 85]', *args, 'NOCONTENT',
                             'LIMIT', '0', '2', *optimize)
-            loading = env.cmd('FT.SEARCH', 'idx', '@t:{a} @n:[5 85] => {$as: v}', *args,
+            loading = env.cmd('FT.SEARCH', 'idx', '@t:{a} @n:[5 85] => {$yield_value_as: v}', *args,
                               'NOCONTENT', 'LIMIT', '0', '2', *optimize)
             env.assertEqual(loading, plain, message=(optimize, args))
 
 
 @with_unstable_features
 def testGateErrorPrecedesTheClauseCheck(env):
-    """With the gate off, `$as` on a clause it never supports reports the gate, not the clause."""
+    """With the gate off, `$yield_value_as` on a clause it never supports reports the gate, not the clause."""
     env.flush()
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'title', 'TEXT', 'vec', 'VECTOR', 'FLAT', '6',
                'TYPE', 'FLOAT32', 'DIM', '2', 'DISTANCE_METRIC', 'L2').ok()
     blob = np.array([0.0, 0.0]).astype(np.float32).tobytes()
     set_unstable_features(env, False)
-    for query in ['@title:hello => {$as: v}', '@vec:[VECTOR_RANGE 1 $b] => {$as: v}']:
+    for query in ['@title:hello => {$yield_value_as: v}', '@vec:[VECTOR_RANGE 1 $b] => {$yield_value_as: v}']:
         env.expect('FT.AGGREGATE', 'idx', query, 'PARAMS', '2', 'b', blob, 'DIALECT', '2').error() \
-            .contains('SEARCH_QUERY_BAD `$as` is unavailable when `ENABLE_UNSTABLE_FEATURES` is off')
+            .contains('SEARCH_QUERY_BAD `$yield_value_as` is unavailable when `ENABLE_UNSTABLE_FEATURES` is off')
 
 
 @with_unstable_features
@@ -536,7 +548,7 @@ def testAliasCollidesWithKnnDistance(env):
     blob = np.array([0.0, 0.0]).astype(np.float32).tobytes()
     for knn in ['[KNN 3 @vec $b AS v]', '[KNN 3 @vec $b]=>{$yield_distance_as: v}']:
         for cmd in ['FT.SEARCH', 'FT.AGGREGATE']:
-            env.expect(cmd, 'idx', f'(@n:[0 100] => {{$as: v}})=>{knn}', 'PARAMS', '2', 'b', blob,
+            env.expect(cmd, 'idx', f'(@n:[0 100] => {{$yield_value_as: v}})=>{knn}', 'PARAMS', '2', 'b', blob,
                        'DIALECT', '2').error().contains('Property `v` specified more than once')
 
 
@@ -544,7 +556,7 @@ def testAliasCollidesWithKnnDistance(env):
 def testApplyOverridesTheAlias(env):
     """An APPLY naming the alias replaces the loaded value."""
     setup_hash_index(env)
-    rows = aggregate_rows(env, '@n:[15 25] => {$as: v}', 'APPLY', '@v * 2', 'AS', 'v')
+    rows = aggregate_rows(env, '@n:[15 25] => {$yield_value_as: v}', 'APPLY', '@v * 2', 'AS', 'v')
     env.assertEqual(rows, [{'v': '40'}])
 
 
@@ -561,7 +573,7 @@ def testHybridVsimFilterLoadsTheAlias(env):
     blob = np.array([0.0, 0.0]).astype(np.float32).tobytes()
 
     res = env.cmd('FT.HYBRID', 'idx', 'SEARCH', '@n:[1000 2000]', 'VSIM', '@emb', '$BLOB',
-                  'FILTER', '@n:[15 35] => {$as: v}', 'LOAD', '2', '@__key', '@v',
+                  'FILTER', '@n:[15 35] => {$yield_value_as: v}', 'LOAD', '2', '@__key', '@v',
                   'PARAMS', '2', 'BLOB', blob)
     results, _ = get_results_from_hybrid_response(res)
     env.assertEqual({key: fields.get('v') for key, fields in results.items()},
@@ -573,7 +585,7 @@ def testSearchSortByAliasPutsMissingValuesLast(env):
     """FT.SEARCH sorts the documents the clause did not match last in both directions, also after
     a cluster merge."""
     setup_hash_index(env)
-    query = '@n:[15 45] => {$as: v} | @t:{a}'
+    query = '@n:[15 45] => {$yield_value_as: v} | @t:{a}'
     res = env.cmd('FT.SEARCH', 'idx', query, 'SORTBY', 'v', 'ASC', 'RETURN', '1', 'v',
                   'LIMIT', '0', '4')
     env.assertEqual(res[1:7], ['doc:2', ['v', '20'], 'doc:3', ['v', '30.5'], 'doc:4', ['v', '40']],
@@ -594,7 +606,7 @@ def testLoadsInfinities(env):
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'n', 'NUMERIC').ok()
     for key, n in [('doc:1', 'inf'), ('doc:2', '-inf'), ('doc:3', '5')]:
         conn.execute_command('HSET', key, 'n', n)
-    rows = aggregate_rows(env, '@n:[-inf +inf] => {$as: v}', 'SORTBY', '2', '@v', 'ASC')
+    rows = aggregate_rows(env, '@n:[-inf +inf] => {$yield_value_as: v}', 'SORTBY', '2', '@v', 'ASC')
     env.assertEqual(rows, [{'v': '-inf'}, {'v': '5'}, {'v': 'inf'}])
 
 
@@ -602,10 +614,10 @@ def testLoadsInfinities(env):
 def testGroupByReducesTheAlias(env):
     """GROUPBY groups by the alias and REDUCE reduces it."""
     setup_hash_index(env)
-    rows = aggregate_rows(env, '@n:[15 45] => {$as: v}', 'GROUPBY', '0',
+    rows = aggregate_rows(env, '@n:[15 45] => {$yield_value_as: v}', 'GROUPBY', '0',
                           'REDUCE', 'SUM', '1', '@v', 'AS', 'sum', 'REDUCE', 'MAX', '1', '@v', 'AS', 'max')
     env.assertEqual(rows, [{'sum': '90.5', 'max': '40'}])
-    rows = aggregate_rows(env, '@n:[15 45] => {$as: v}', 'GROUPBY', '1', '@v',
+    rows = aggregate_rows(env, '@n:[15 45] => {$yield_value_as: v}', 'GROUPBY', '1', '@v',
                           'REDUCE', 'COUNT', '0', 'AS', 'count', 'SORTBY', '2', '@v', 'ASC')
     env.assertEqual(rows, [{'v': '20', 'count': '1'}, {'v': '30.5', 'count': '1'},
                            {'v': '40', 'count': '1'}])
@@ -624,8 +636,8 @@ def cursor_reads_after_revalidation(env):
     # (query, documents deleted after the first row, the (id, value) rows read after them)
     cases = [
         # The document just returned, and the next one the clause matches.
-        ('@t:{a} @n:[5 85] => {$as: v}', ['doc:1', 'doc:3'], [('5', '50'), ('7', '70')]),
-        ('@n:[5 45] => {$as: v} | @t:{a}', ['doc:1', 'doc:2'],
+        ('@t:{a} @n:[5 85] => {$yield_value_as: v}', ['doc:1', 'doc:3'], [('5', '50'), ('7', '70')]),
+        ('@n:[5 45] => {$yield_value_as: v} | @t:{a}', ['doc:1', 'doc:2'],
          [('3', '30.5'), ('4', '40'), ('5', None), ('7', None)]),
     ]
     for query, deleted, expected in cases:

@@ -399,6 +399,11 @@ static inline const char *toksep2(const char **s, const char *end, size_t *tokLe
 
 %type nested_open { FieldName }
 
+%type bracket_values { QueryNode * }
+%destructor bracket_values {
+  QueryNode_Free($$);
+}
+
 %type modifierlist { FieldName* }
 %destructor modifierlist {
   array_free($$);
@@ -786,6 +791,70 @@ expr(A) ::= nested_open(B) expr(C) RP . {
     A = NULL;
   } else {
     A = C ? NewNestedNode(B.fs, C) : NULL;
+  }
+}
+
+// The bracket shorthand: `@items[red][M]:[-inf (30]` is
+// `@items:( @color:{red} @size:{M} @price:[-inf (30] )`, one bracket per routing level, in routing
+// order, and the range on the NUMERIC terminal. It builds the same QN_NESTED node as the group.
+bracket_values(A) ::= LSQB param_term_case(B) RSQB . {
+  A = NewPhraseNode(0);
+  QueryNode_AddChild(A, NewTokenNode_WithParams(ctx, &B));
+}
+
+bracket_values(A) ::= bracket_values(B) LSQB param_term_case(C) RSQB . {
+  QueryNode_AddChild(B, NewTokenNode_WithParams(ctx, &C));
+  A = B;
+}
+
+expr(A) ::= modifier(B) bracket_values(V) COLON numeric_range(C) . {
+  A = NULL;
+  const char *error = NULL;
+  const NestedDef *def = NULL;
+  _Static_assert(NESTED_MAX_SUBFIELDS - 1 == 3, "the error below names the routing level limit");
+  if (ctx->inNestedGroup) {
+    error = "The bracket shorthand cannot be used inside a NESTED group";
+  } else if (QueryNode_NumChildren(V) > NESTED_MAX_SUBFIELDS - 1) {
+    // Checked with or without a spec: a coordinator-side parse has none.
+    error = "The bracket shorthand takes at most 3 values, one per routing level";
+  } else if (ctx->sctx->spec) {
+    if (!FIELD_IS(B.fs, INDEXFLD_T_NESTED)) {
+      error = "The bracket shorthand needs a NESTED field";
+    } else {
+      def = B.fs->nestedOpts.def;
+      if (QueryNode_NumChildren(V) != def->numSubFields - 1) {
+        error = "The bracket shorthand needs one value per routing level of the NESTED field";
+      } else if (def->subFields[def->numSubFields - 1].type != INDEXFLD_T_NUMERIC) {
+        error = "The bracket shorthand needs a NESTED field whose last sub-field is NUMERIC";
+      }
+    }
+  }
+  if (error) {
+    reportSyntaxError(ctx->status, &B.tok, error);
+    QueryNode_Free(V);
+    QueryParam_Free(C);
+  } else {
+    // Without a spec (a coordinator-side parse) the nodes stay unresolved, as other clauses' do.
+    const FieldSpec *fs = ctx->sctx->spec ? B.fs : NULL;
+    // At most NESTED_MAX_SUBFIELDS - 1, checked above, so every count fits a sub-field index.
+    uint8_t numLevels = (uint8_t)QueryNode_NumChildren(V);
+    QueryNode *inner = NewPhraseNode(0);
+    for (uint8_t i = 0; i < numLevels; i++) {
+      QueryNode *tag = NewTagNode(fs);
+      if (def) {
+        tag->tag.subField = i;
+      }
+      QueryNode_AddChild(tag, V->children[i]);
+      QueryNode_AddChild(inner, tag);
+    }
+    // The tag nodes own the values now.
+    QueryNode_ClearChildren(V, 0);
+    QueryNode_Free(V);
+    FieldName terminal = B;
+    terminal.sub = def ? &def->subFields[numLevels] : NULL;
+    terminal.subField = numLevels;
+    QueryNode_AddChild(inner, fieldNumericNode(ctx, C, &terminal));
+    A = NewNestedNode(fs, inner);
   }
 }
 
