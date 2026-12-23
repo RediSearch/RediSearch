@@ -1901,6 +1901,29 @@ def testGCRatioSurvivesDebugReload():
         assertScheduledCycleCollects(env, idx, collects)
 
 
+def emptyIndexCleansOnItsThreshold(policy):
+    """With no live documents the ratio's share is zero, so the threshold alone decides, however
+    large the ratio. The index has 100 documents and a threshold of 100: 99 deletions leave one
+    live document and stay under the threshold; the 100th empties the index and collects."""
+    env = gcPolicyEnv(policy)
+    indexWithDeletes(env, 'idx', docs=100, deleted=99)
+    alterConfig(env, 'idx', GC_GLOBAL_CONFIGS[policy][1], 100,
+                GC_RATIO_CONFIGS[policy], 1_000_000).ok()
+    assertScheduledCycleCollects(env, 'idx', False, '99 deletions passed a threshold of 100')
+    env.expect('DEL', 'idx:99').equal(1)
+    assertScheduledCycleCollects(env, 'idx', True, 'an empty index waited for its ratio')
+
+
+@skip(cluster=True)
+def testGCEmptyIndexCleansOnItsThresholdFork():
+    emptyIndexCleansOnItsThreshold('FORK')
+
+
+@skip(cluster=True)
+def testGCEmptyIndexCleansOnItsThresholdThread():
+    emptyIndexCleansOnItsThreshold('THREAD')
+
+
 def alterWhileARunIsInFlight(policy, point):
     """A run queued or running holds the context with no timer armed. FT.ALTER arms nothing
     then, and the run's re-arm picks the new interval up."""
@@ -2140,6 +2163,56 @@ def testGCInfoReportsSettingsThreadResp2():
 @skip(redis_less_than='7.0.0')
 def testGCInfoReportsSettingsThreadResp3():
     infoReportsGCSettings('THREAD', 3)
+
+
+def infoReportsGCRatio(policy, protocol):
+    """FT.INFO reports the policy's clean ratio with the index's override, or null, and the value
+    the index uses: the override, or the global as it is now. The other policy's ratio appears
+    only while the index has a value for it, with a null effective."""
+    env = gcPolicyEnv(policy, protocol=protocol)
+    ratio, other_ratio = GC_RATIO_CONFIGS[policy], GC_RATIO_CONFIGS[otherPolicy(policy)]
+    try:
+        setGlobalGC(env, policy, clean_ratio_ppm=40)
+        setGlobalGC(env, otherPolicy(policy), clean_ratio_ppm=50)
+        env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+        info = gcSettingsInfo(env, 'idx')
+        env.assertEqual(info[ratio], {'override': None, 'effective': 40}, message=info)
+        env.assertFalse(other_ratio in info, message=info)
+
+        alterConfig(env, 'idx', ratio, 250_000).ok()
+        setGlobalGC(env, policy, clean_ratio_ppm=41)
+        info = gcSettingsInfo(env, 'idx')
+        env.assertEqual(info[ratio], {'override': 250_000, 'effective': 250_000}, message=info)
+
+        alterConfig(env, 'idx', other_ratio, 0).ok()
+        info = gcSettingsInfo(env, 'idx')
+        env.assertEqual(info[other_ratio], {'override': 0, 'effective': None}, message=info)
+
+        alterConfig(env, 'idx', ratio, 'DEFAULT').ok()
+        info = gcSettingsInfo(env, 'idx')
+        env.assertEqual(info[ratio], {'override': None, 'effective': 41}, message=info)
+    finally:
+        restoreGlobalRatios(env)
+
+
+@skip(cluster=True)
+def testGCInfoReportsRatioForkResp2():
+    infoReportsGCRatio('FORK', 2)
+
+
+@skip(cluster=True, redis_less_than='7.0.0')
+def testGCInfoReportsRatioForkResp3():
+    infoReportsGCRatio('FORK', 3)
+
+
+@skip(cluster=True)
+def testGCInfoReportsRatioThreadResp2():
+    infoReportsGCRatio('THREAD', 2)
+
+
+@skip(cluster=True, redis_less_than='7.0.0')
+def testGCInfoReportsRatioThreadResp3():
+    infoReportsGCRatio('THREAD', 3)
 
 
 def testGCInfoReportsTheIntervalAsSet():
