@@ -41,6 +41,9 @@ extern "C" {
  * - IMPORT_COMPLETED / IMPORT_FAILED: ends the attempt, stopping its sweep.
  * - After IMPORT_FAILED, the slots stay in the import window until Flex trims them with
  *   TRIM_BACKGROUND, whose handler deletes their documents.
+ * - The backfill of an index created after the overlay ended waits for the import to end
+ *   (DiskASM_ImportRebuild_DefersBackfill): the sweep never indexes into it, and the backfill
+ *   skips slots this node does not serve yet, so started earlier it would miss them for good.
  *
  * Every function runs on the main thread or under the GIL.
  */
@@ -71,7 +74,8 @@ void DiskASM_ImportRebuild_OnLoadingFailed(void);
 // Registers the aux-only type a snapshot saves the live attempt in: its task, slots, frozen
 // specId, and how far its rebuild got. A replica that loads its master's snapshot during the hold
 // restores the attempt from it: it waits for the stages still to come, sweeps the slots again
-// when the snapshot caught the sweep part way, or is done.
+// when the snapshot caught the sweep part way, or is done. The backfills the load starts for later
+// indexes wait for the restored attempt as for a live one.
 int DiskASM_ImportRebuild_RegisterType(RedisModuleCtx *ctx);
 
 // Makes the next rebuild that finishes on this node fail, as if its sweep had.
@@ -81,6 +85,9 @@ void DiskASM_ImportRebuild_FailNextRebuildForTests(void);
 // replica rebuilt the slots of its master's attempt `task_id`. Called by the master's replica wait
 // (disk_asm_replica_wait.h).
 int DiskASM_ImportRebuild_StatusCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
+// Whether the backfill of the index `specId` must not start yet. Only meaningful on disk, the only
+// mode with SST imports. Lock-free, for reindex threads.
+bool DiskASM_ImportRebuild_DefersBackfill(uint64_t specId);
 
 // INFO fields of the latest import attempt, active or ended.
 void DiskASM_ImportRebuild_AddInfo(RedisModuleInfoCtx *ctx);
