@@ -1341,15 +1341,22 @@ def test_ram_float64_ignores_disk_admission(env):
 def test_doc_table_mode_keyword_is_length_checked(env):
     env.expect('FT.CREATE', 'idx', b'DOCTABLE-MODE\x00extra', 'DISK',
                'SCHEMA', 'value', 'TEXT').error().contains('Unknown argument')
+    env.expect('FT.CREATE', 'idx', 'DOCTABLE-MODE', b'DISK\x00extra',
+               'SCHEMA', 'value', 'TEXT').error().contains('DOCTABLE-MODE requires')
     env.expect('FT.CREATE', 'idx', 'doctable-mode', 'DISK', 'SCHEMA', 'value', 'TEXT').ok()
 
 
 @with_simulate_in_flex(True)
-def test_resident_doc_table_requires_backend_capability(env):
-    env.expect('FT.CREATE', 'resident', 'DOCTABLE-MODE', 'RAM_SLIM',
-               'SCHEMA', 'value', 'TEXT').error().contains('compatible Flex backend')
+def test_simulated_flex_accepts_doc_table_modes(env):
+    env.expect('FT.CREATE', 'default', 'SCHEMA', 'value', 'TEXT').ok()
     env.expect('FT.CREATE', 'obsolete', 'DOCTABLE', 'DISK', 'SCHEMA', 'value', 'TEXT').error()
-    env.expect('FT.CREATE', 'disk', 'DOCTABLE-MODE', 'DISK', 'SCHEMA', 'value', 'TEXT').ok()
+    modes = ('DISK', 'RAM_SLIM')
+    for mode in modes:
+        env.expect('FT.CREATE', mode, 'DOCTABLE-MODE', mode, 'SCHEMA', 'value', 'TEXT').ok()
+
+    env.dumpAndReload()
+    for mode in modes:
+        env.expect('FT.SEARCH', mode, '*').equal([0])
 
 
 @skip(cluster=True)

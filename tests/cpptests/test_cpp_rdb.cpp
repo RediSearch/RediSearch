@@ -315,10 +315,11 @@ TEST_F(RdbMockTest, testIndexSpecRdbDocTableMode) {
   ASSERT_EQ(RMCK_IsIOError(io.get()), 0);
 
   io->read_pos = 0;
-  EXPECT_EQ(nullptr, IndexSpec_RdbLoad(io.get(), INDEX_CURRENT_VERSION, false, &status));
-  EXPECT_TRUE(QueryError_HasError(&status));
-  EXPECT_NE(nullptr, strstr(QueryError_GetUserError(&status), "compatible Flex backend"));
-  QueryError_ClearError(&status);
+  IndexSpec *loaded = IndexSpec_RdbLoad(io.get(), INDEX_CURRENT_VERSION, false, &status);
+  ASSERT_NE(nullptr, loaded) << QueryError_GetUserError(&status);
+  EXPECT_EQ(nullptr, loaded->diskSpec);
+  EXPECT_TRUE(loaded->flags & Index_DiskDocTableRamSlim);
+  IndexSpec_RdbLoadDiscard(loaded->own_ref);
 }
 
 TEST_F(RdbMockTest, testIndexSpecRdbLoadRejectsNumericStorageFlag) {

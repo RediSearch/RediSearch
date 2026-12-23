@@ -2259,6 +2259,9 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
   int rc = AC_OK;
   ACArgSpec *errarg = NULL;
   const char *scoreSkipping = NULL;
+  const char *modeError = "DOCTABLE-MODE requires DISK or RAM_SLIM";
+  const char *docTableMode = NULL;
+  size_t docTableModeLen = 0;
   ACArgSpec flex_argopts[] = {
     {.name = "ON", .target = &options->rule.type, .len = &dummy2, .type = AC_ARGTYPE_STRING},
     {.name = "PREFIX", .target = &options->prefixes, .type = AC_ARGTYPE_SUBARGS},
@@ -2272,6 +2275,7 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
     {AC_MKUNFLAG(SPEC_NOOFFSETS_STR, &options->flags,
                 Index_StoreTermOffsets | Index_StoreByteOffsets)},
     {AC_MKUNFLAG(SPEC_NOFIELDS_STR, &options->flags, Index_StoreFieldFlags)},
+    {.name = SPEC_DOCTABLE_MODE_STR, .target = &docTableMode, .len = &docTableModeLen, .type = AC_ARGTYPE_STRING_ONCE},
     {.name = SPEC_SCORE_SKIPPING_STR, .target = &scoreSkipping, .len = &dummy2, .type = AC_ARGTYPE_STRING},
     {.name = NULL}
   };
@@ -2294,32 +2298,14 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
     {.name = NULL}
   };
   ACArgSpec *argopts = flex ? flex_argopts : non_flex_argopts;
-  // The option table overwrites repeated values. Check the persisted mode once at its boundary.
-  while ((rc = AC_ParseArgSpec(ac, argopts, &errarg)) == AC_ERR_ENOENT && flex) {
-    const char *keyword;
-    size_t keywordLen;
-    if (AC_GetString(ac, &keyword, &keywordLen, AC_F_NOADVANCE) != AC_OK ||
-        !STR_EQCASE(keyword, keywordLen, SPEC_DOCTABLE_MODE_STR)) {
-      break;
-    }
-    AC_Advance(ac);
-    if (options->hasDocTableMode) {
+  rc = AC_ParseArgSpec(ac, argopts, &errarg);
+  if (errarg && errarg->target == &docTableMode) {
+    if (rc == AC_ERR_ELIMIT) {
       QueryError_SetError(status, QUERY_ERROR_CODE_INVAL, "DOCTABLE-MODE may only be specified once");
-      return REDISMODULE_ERR;
+    } else {
+      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, modeError);
     }
-    options->hasDocTableMode = true;
-    const char *mode;
-    size_t modeLen;
-    if (AC_GetString(ac, &mode, &modeLen, 0) != AC_OK) {
-      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "DOCTABLE-MODE requires DISK or RAM_SLIM");
-      return REDISMODULE_ERR;
-    }
-    if (modeLen == sizeof("RAM_SLIM") - 1 && !strncasecmp(mode, "RAM_SLIM", modeLen)) {
-      options->flags |= Index_DiskDocTableRamSlim;
-    } else if (modeLen != sizeof("DISK") - 1 || strncasecmp(mode, "DISK", modeLen)) {
-      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "DOCTABLE-MODE requires DISK or RAM_SLIM");
-      return REDISMODULE_ERR;
-    }
+    return REDISMODULE_ERR;
   }
   if (rc == AC_ERR_ENOENT && flex) {
     const char *arg;
@@ -2329,6 +2315,15 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
   if (rc != AC_OK) {
     if (rc != AC_ERR_ENOENT) {
       QERR_MKBADARGS_AC(status, errarg->name, rc);
+      return REDISMODULE_ERR;
+    }
+  }
+  if (docTableMode) {
+    options->hasDocTableMode = true;
+    if (STR_EQCASE(docTableMode, docTableModeLen, "RAM_SLIM")) {
+      options->flags |= Index_DiskDocTableRamSlim;
+    } else if (!STR_EQCASE(docTableMode, docTableModeLen, "DISK")) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, modeError);
       return REDISMODULE_ERR;
     }
   }
@@ -2374,18 +2369,17 @@ static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, IndexSpec *sp
   spec->flags = options.flags;
   SchemaRuleArgs *rule_args = &options.rule;
   ArgsCursor *rule_prefixes = &options.prefixes;
+  const bool onDisk = isSpecOnDisk(spec);
   ArgsCursor *acStopwords = &options.stopwords;
-  const bool supportsSlim = SearchDisk_SupportsDocTableMode(Index_DiskDocTableRamSlim);
   if (rc != REDISMODULE_OK) {
     goto failure;
   }
-  *defaultedToRamSlim = !options.hasDocTableMode && supportsSlim;
+  *defaultedToRamSlim = onDisk && !options.hasDocTableMode;
   if (*defaultedToRamSlim) {
     spec->flags |= Index_DiskDocTableRamSlim;
-  } else if ((spec->flags & Index_DiskDocTableRamSlim) && !supportsSlim) {
-    QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
-                        "DOCTABLE-MODE RAM_SLIM requires a compatible Flex backend");
-    goto failure;
+  } else if (!onDisk) {
+    // Simulated Flex validates the syntax but must never persist a disk layout.
+    spec->flags &= ~Index_DiskDocTableRamSlim;
   }
   if (spec->flags & Index_Temporary) {
     RS_ASSERT(!SearchDisk_IsEnabled());
@@ -2427,7 +2421,7 @@ static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, IndexSpec *sp
   }
 
   // Store on disk if we're on Flex.
-  if (isSpecOnDisk(spec)) {
+  if (onDisk) {
     RS_ASSERT(disk_db);
     if (!SearchDisk_CanCreateIndex(status)) {
       goto failure;
@@ -4079,15 +4073,8 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
   flags = IndexSpec_NormalizeDocTableMode(flags, encver);
   // Before placement flags, only a keyspace rebuild can choose a new layout.
   // In newer definitions clear bits explicitly select DISK, even without SSTs.
-  if (encver < INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION && !useSst &&
-      SearchDisk_SupportsDocTableMode(Index_DiskDocTableRamSlim)) {
+  if (encver < INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION && !useSst && SearchDisk_IsEnabled()) {
     flags |= Index_DiskDocTableRamSlim;
-  }
-  if ((flags & Index_DiskDocTableRamSlim) &&
-      !SearchDisk_SupportsDocTableMode(Index_DiskDocTableRamSlim)) {
-    QueryError_SetError(status, QUERY_ERROR_CODE_DISK_CREATION,
-                        "Cannot restore DOCTABLE-MODE RAM_SLIM without a compatible Flex backend");
-    goto cleanup_name;
   }
   if (flags & Index_StoreNumeric) {
     QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Invalid index storage flags");
