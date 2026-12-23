@@ -1210,7 +1210,7 @@ TEST_F(DocIdMetaTest, TestRdbLoadVersion2PayloadIsUnstamped) {
   RedisModule_FreeString(ctx, newKeyName);
 }
 
-TEST_F(DocIdMetaTest, TestRdbLoadRejectsAnnouncedZeroStamp) {
+TEST_F(DocIdMetaTest, TestRdbLoadOfAnnouncedZeroStampIsUnstamped) {
   addTestSpec("spec1", SPEC1_ID);
   RedisModule_SaveUnsigned(rdbIO, (1u << 1) | 1);
   RedisModule_SaveUnsigned(rdbIO, DOCID_META_NO_STAMP);
@@ -1218,12 +1218,34 @@ TEST_F(DocIdMetaTest, TestRdbLoadRejectsAnnouncedZeroStamp) {
   RedisModule_SaveUnsigned(rdbIO, 1001);
   RedisModule_SaveUnsigned(rdbIO, 3);
 
-  rdbIO->read_pos = 0;
-  uint64_t loadedMeta = 0xDEADBEEF;
-  int result = RMCK_KeyMetaRdbLoad(getDocIdMetaClassId(), rdbIO, &loadedMeta, currentVersion());
+  uint64_t loadedMeta = rdbLoad();
+  EXPECT_EQ(rdbIO->read_pos, rdbIO->buffer.size());
+  RedisModuleString *newKeyName = createKeyWithMeta("zerostampkey", loadedMeta);
 
-  EXPECT_EQ(result, -1);
-  EXPECT_EQ(loadedMeta, 0u);
+  EXPECT_EQ(DocIdMeta_GetStamp(ctx, newKeyName), (uint64_t)DOCID_META_NO_STAMP);
+  verifyEntry(newKeyName, SPEC1_ID, 1001, 3);
+
+  RedisModule_FreeString(ctx, newKeyName);
+}
+
+// A stamped key whose every entry names an index this process does not have loads unstamped.
+TEST_F(DocIdMetaTest, TestRdbLoadDropsStampWhenNoEntrySurvives) {
+  addTestSpec("spec1", SPEC1_ID);
+  EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1001, 3), REDISMODULE_OK);
+  EXPECT_EQ(DocIdMeta_SetStamp(ctx, testKeyName, DocIdMeta_TaskStamp("task-a", 6)), REDISMODULE_OK);
+  rdbSave(getKeyMeta(testKeyName));
+
+  // Remove SPEC1 from specDict_g, so its entry is skipped on load.
+  freeSpec(createdSpecs[0]);
+  createdSpecs.erase(createdSpecs.begin());
+
+  uint64_t loadedMeta = rdbLoad();
+  EXPECT_EQ(rdbIO->read_pos, rdbIO->buffer.size());
+  RedisModuleString *newKeyName = createKeyWithMeta("orphankey", loadedMeta);
+
+  EXPECT_EQ(DocIdMeta_GetStamp(ctx, newKeyName), (uint64_t)DOCID_META_NO_STAMP);
+
+  RedisModule_FreeString(ctx, newKeyName);
 }
 
 TEST_F(DocIdMetaTest, TestRdbLoadDuringPersistenceConsumesStamp) {

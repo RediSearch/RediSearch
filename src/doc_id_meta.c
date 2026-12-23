@@ -279,13 +279,9 @@ static int docIdMetaRDBLoad(RedisModuleIO *rdb, uint64_t *meta, int encver) {
   const uint64_t header = LoadUnsigned_IOError(rdb, goto cleanup);
   if (encver >= 3) {
     numEntries = header >> 1;
+    // A stamp of DOCID_META_NO_STAMP loads the key unstamped.
     if (header & DOCID_META_HEADER_HAS_STAMP) {
       stamp = LoadUnsigned_IOError(rdb, goto cleanup);
-      if (stamp == DOCID_META_NO_STAMP) {
-        RedisModule_Log(RSDummyContext, "warning",
-                        "DocIdMeta: key metadata announces an import task stamp but holds none");
-        goto cleanup;
-      }
     }
   } else {
     numEntries = header;
@@ -328,7 +324,10 @@ static int docIdMetaRDBLoad(RedisModuleIO *rdb, uint64_t *meta, int encver) {
     return DOCID_META_RDB_LOAD_SKIP;
   }
 
-  docIdMetaDictSetStamp(specIdToEntry, stamp);
+  // As on save, a stamp with no live entry left to vouch for is dropped.
+  if (dictSize(specIdToEntry) != 0) {
+    docIdMetaDictSetStamp(specIdToEntry, stamp);
+  }
   *meta = (uint64_t)(specIdToEntry);
   return DOCID_META_RDB_LOAD_ATTACH;
 
