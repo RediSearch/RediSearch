@@ -26,12 +26,15 @@ index or vector pointer escapes into the expression.
 ## Document storage
 
 An in-memory HASH index registers each selected column when its schema
-batch commits or loads from RDB. Each row number follows the full document metadata allocation
-so compaction never writes into metadata borrowed by a loader. The reverse
-directory lets a deletion move the last row into the hole and repair its
-owner immediately. Each column allocates blocks of 512 doubles. A missing
-field reads as NaN. Numeric insertion returns the value visible to posting
-readers. Indexing copies it into the row only if the tree accepted the insert.
+batch commits or loads from RDB. Each row number follows the full document
+metadata struct so compaction can update the row while a loader borrows the
+struct. One shared owner column stores a borrowed pointer to the document
+metadata for each row.
+Deletion moves the last row into the hole and returns the moved owner to
+the document table so it can update the row number. Each block holds
+512 owner pointers or 512 numeric values. A missing field reads as NaN.
+Numeric insertion returns the value visible to posting readers. Indexing
+copies it into the row only if the tree accepted the insert.
 
 FT.ALTER grows the field directory when needed and preserves existing columns.
 Under the spec write lock each new column allocates blocks for the live rows
@@ -50,22 +53,23 @@ A selective scan can leave documents missing the added fields untouched.
 SORTABLE and INDEXMISSING still require a full scan. SKIPINITIALSCAN leaves
 old values missing until a later write or rebuild indexes the document.
 
-Live writes and background scans use the same append path. The owner
-directory doubles when full. At each 512-row boundary, each column reuses
-its next block or allocates one. There is no separate DENSE memory limit.
+Live writes and background scans use the same append path. At each 512-row
+boundary, the owner and value columns each reuse their next block or allocate
+one. Only the block pointer directories double in capacity when full.
+There is no separate DENSE memory limit.
 
 Before either GC policy applies its posting threshold, the parent counts
-empty DENSE blocks under the spec read lock. If the oldest column has no
+empty DENSE blocks under the spec read lock. If the owner column has no
 empty blocks, the check ends immediately. Otherwise the initial count across
 columns bounds the work for this pass, even if more rows are deleted.
 
 Each write lock acquisition rechecks the live row count and detaches at
-most 64 empty blocks across all columns. GC detaches from the oldest column
-last to preserve the fast check after a partial batch. The worker releases
-the spec lock before freeing the detached blocks and reacquires it for the
-next batch. Periodic GC defers remaining work if either lock is busy.
-Forced GC waits for the locks.
+most 64 empty blocks across all columns. GC detaches owner blocks last so
+the owner column always has at least as many blocks as every value column,
+even after a partial batch. The worker releases the spec lock before freeing
+the detached blocks and reacquires it for the next batch. Periodic GC defers
+remaining work if either lock is busy. Forced GC waits for the locks.
 
-Directory capacity is retained. With GC off, empty blocks remain available
-until reuse or index teardown. FT.INFO counts blocks while they belong to
-the document table. This stage leaves query execution unchanged.
+GC retains the block pointer directories. With GC off, empty blocks remain
+available until reuse or index teardown. FT.INFO counts blocks while they
+belong to the document table. This stage leaves query execution unchanged.

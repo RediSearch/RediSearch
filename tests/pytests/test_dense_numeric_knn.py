@@ -144,9 +144,9 @@ def _check_dense_gc(policy):
             pipe.hset(f"other:{i}", mapping={"price": i})
         pipe.execute()
 
-    # One empty block per field forces a second lock acquisition. The extra fields
-    # are absent in every hash but still have a missing value in each DENSE row.
-    fields = ["price", "rating"] + [f"extra{i}" for i in range(63)]
+    # The 64 value blocks fill the first batch. Only the owner block remains
+    # for the second lock acquisition, even though most fields are missing.
+    fields = ["price", "rating"] + [f"extra{i}" for i in range(62)]
     # Use an otherwise identical index to subtract GC changes to the deleted ID set.
     for name, flags in (("dense", ["DENSE"]), ("plain", [])):
         schema = [arg for field in fields for arg in (field, "NUMERIC", *flags)]
@@ -178,7 +178,7 @@ def _check_dense_gc(policy):
         forceInvokeGC(env, name)
     after = extra_bytes()
     for field in before:
-        env.assertEqual(before[field] - after[field], len(fields) * width * 8, message=field)
+        env.assertEqual(before[field] - after[field], (len(fields) + 1) * width * 8, message=field)
     conn.hset("product:new", mapping={"price": 7})
     env.assertEqual(extra_bytes()["doc_table_size_mb"], initial)
     env.expect("FT.SEARCH", "dense", "@price:[7 7] @rating:[5 5]", "NOCONTENT",

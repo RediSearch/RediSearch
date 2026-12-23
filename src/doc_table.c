@@ -94,12 +94,10 @@ static RSDocumentMetadata *DocTable_GetVisible(const DocTable *t, t_docId docId)
   return dmd;
 }
 
-// The table owns its metadata until unlink. This reverse directory lets deletion
-// move the last row into a hole and fix the moved document in constant time.
+// The table owns its metadata until unlink. The columns borrow one metadata
+// pointer per row so deletion can repair the moved document in constant time.
 struct DenseRows {
   DenseNumericColumns *columns;
-  RSDocumentMetadata **owners;
-  size_t capacity;
   // Documents indexed before the first DENSE field have no trailing row number.
   // Replacements, including ALTER backfill, always receive a fresh ID.
   t_docId lastIdWithoutRow;
@@ -133,7 +131,6 @@ static size_t getDenseRow(const RSDocumentMetadata *md) {
 
 static void freeDenseRows(struct DenseRows *d) {
   DenseNumericColumns_Free(d->columns);
-  rm_free(d->owners);
   rm_free(d);
 }
 
@@ -146,36 +143,23 @@ void DocTable_RegisterDense(DocTable *t, size_t field, size_t fieldCount) {
 }
 
 static void appendDenseRow(DocTable *t, RSDocumentMetadata *md) {
-  struct DenseRows *d = t->dense;
-  const size_t row = DenseNumericColumns_Size(d->columns);
-  if (row == d->capacity) {
-    RS_ASSERT_ALWAYS(d->capacity <= SIZE_MAX / sizeof(*d->owners) / 2);
-    d->capacity = d->capacity ? d->capacity * 2 : DENSE_NUMERIC_BLOCK_SIZE;
-    d->owners = rm_realloc(d->owners, d->capacity * sizeof(*d->owners));
-  }
-  DenseNumericColumns_AppendMissing(d->columns);
+  const size_t row = DenseNumericColumns_AppendMissing(t->dense->columns, md);
   setDenseRow(md, row);
-  d->owners[row] = md;
 }
 
 static void eraseDenseRow(DocTable *t, RSDocumentMetadata *md) {
-  struct DenseRows *d = t->dense;
   const size_t row = getDenseRow(md);
-  RS_ASSERT_ALWAYS(row < DenseNumericColumns_Size(d->columns) && d->owners[row] == md);
-  DenseNumericColumns_Erase(d->columns, row);
-  const size_t last = DenseNumericColumns_Size(d->columns);
-  if (row != last) {
-    d->owners[row] = d->owners[last];
-    setDenseRow(d->owners[row], row);
+  RSDocumentMetadata *moved = DenseNumericColumns_Erase(t->dense->columns, row, md);
+  if (moved) {
+    setDenseRow(moved, row);
   }
-  d->owners[last] = NULL;
 }
 
 size_t DocTable_DenseEmptyBlocks(const DocTable *t) {
   return t->dense ? DenseNumericColumns_EmptyBlockCount(t->dense->columns) : 0;
 }
 
-size_t DocTable_DetachDenseBlocks(DocTable *t, double **out, size_t limit) {
+size_t DocTable_DetachDenseBlocks(DocTable *t, DenseNumericBlock **out, size_t limit) {
   return t->dense ? DenseNumericColumns_DetachEmptyBlocks(t->dense->columns, out, limit) : 0;
 }
 
@@ -198,9 +182,7 @@ size_t DocTable_DenseRow(const DocTable *t, t_docId id) {
 
 size_t DocTable_DenseMemoryUsage(const DocTable *t) {
   const struct DenseRows *d = t->dense;
-  return d ? sizeof(*d) + d->capacity * sizeof(*d->owners) +
-                 DenseNumericColumns_MemoryUsage(d->columns)
-           : 0;
+  return d ? sizeof(*d) + DenseNumericColumns_MemoryUsage(d->columns) : 0;
 }
 
 bool DocTable_IsVisible(const DocTable *t, t_docId docId) {

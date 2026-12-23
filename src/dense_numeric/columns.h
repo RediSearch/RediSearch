@@ -17,7 +17,13 @@ extern "C" {
 #endif
 
 #define DENSE_NUMERIC_BLOCK_SIZE 512u
-#define DENSE_NUMERIC_BLOCK_BYTES (DENSE_NUMERIC_BLOCK_SIZE * sizeof(double))
+// Each block belongs to one column for its entire lifetime. Both kinds share
+// the same allocation size so GC can detach and account for them in one batch.
+typedef union DenseNumericBlock {
+  double values[DENSE_NUMERIC_BLOCK_SIZE];
+  void *owners[DENSE_NUMERIC_BLOCK_SIZE];
+} DenseNumericBlock;
+#define DENSE_NUMERIC_BLOCK_BYTES sizeof(DenseNumericBlock)
 
 // The owner serializes mutations and maps documents to compact row numbers.
 // All registered fields share the same row count.
@@ -28,23 +34,24 @@ typedef struct DenseNumericColumn DenseNumericColumn;
 // can move when the schema grows. Existing rows start missing in the new column.
 void DenseNumericColumns_Register(DenseNumericColumns **store, size_t field, size_t fieldCount);
 void DenseNumericColumns_Free(DenseNumericColumns *columns);
-size_t DenseNumericColumns_Size(const DenseNumericColumns *columns);
 size_t DenseNumericColumns_MemoryUsage(const DenseNumericColumns *columns);
 
-// Append a missing value to each registered column, growing on block boundaries.
-void DenseNumericColumns_AppendMissing(DenseNumericColumns *columns);
+// Append missing values and return the new row. The caller keeps the owner
+// alive until erasure. The store never dereferences or frees it.
+size_t DenseNumericColumns_AppendMissing(DenseNumericColumns *columns, void *owner);
 bool DenseNumericColumns_Write(DenseNumericColumns *columns, size_t field, size_t row,
                                double value);
 
-// Erase a live row, filling the hole from the last row. The owner updates the moved row's ID.
-void DenseNumericColumns_Erase(DenseNumericColumns *columns, size_t row);
+// Fill the hole from the last row. Return the moved owner so the caller can
+// update its row number, or NULL if the erased row was already last.
+void *DenseNumericColumns_Erase(DenseNumericColumns *columns, size_t row, const void *owner);
 
 // Count whole unused blocks. Detach transfers up to limit blocks to the caller.
 // Only the returned pointers may outlive the lock. Free them once after unlocking.
 size_t DenseNumericColumns_EmptyBlockCount(const DenseNumericColumns *columns);
-size_t DenseNumericColumns_DetachEmptyBlocks(DenseNumericColumns *columns, double **out,
+size_t DenseNumericColumns_DetachEmptyBlocks(DenseNumericColumns *columns, DenseNumericBlock **out,
                                              size_t limit);
-void DenseNumericColumns_FreeBlocks(double **blocks, size_t count);
+void DenseNumericColumns_FreeBlocks(DenseNumericBlock **blocks, size_t count);
 
 // Borrow until the next mutation. A missing numeric value reads as NaN.
 // Pass a registered column and a live row, or SIZE_MAX for a document without a row.

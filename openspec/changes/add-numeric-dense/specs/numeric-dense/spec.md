@@ -29,14 +29,14 @@ and absent fields SHALL read as missing until indexed.
 - **THEN** the column is registered immediately and existing documents read as missing for that field until reindexed
 
 #### Scenario: Reuse before collection
-- **WHEN** a deletion empties a value block and an insertion reuses it before GC
-- **THEN** the moved document retains its values and GC keeps the reused block
+- **WHEN** a deletion empties owner and value blocks and an insertion reuses them before GC
+- **THEN** the moved document retains its values and GC keeps the reused blocks
 
 #### Scenario: Reclaim unused blocks
 - **WHEN** index GC runs after rows have been removed
-- **THEN** only fully unused value blocks are freed and document table memory reflects the release
+- **THEN** only fully unused owner and value blocks are freed and document table memory reflects the release
 
 #### Scenario: Reclaim a backlog across several batches
-- **WHEN** more than 64 empty blocks are eligible
+- **WHEN** more than 64 empty blocks are eligible across owner and value columns combined
 - **THEN** GC detaches at most 64 blocks per acquisition of the spec write lock and releases that lock before freeing them
 - **AND** each subsequent batch preserves any blocks reused by intervening writes

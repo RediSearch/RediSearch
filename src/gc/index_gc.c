@@ -60,7 +60,7 @@ static bool belowCleanThreshold(IndexSpec *sp, size_t deleted) {
                                  settings->gcCleanRatioPpm);
 }
 
-// Limit each write lock to 256 KiB of detached value blocks across all columns.
+// Owner and value blocks share a single 256 KiB budget per write lock.
 #define DENSE_TRIM_BATCH_SIZE 64u
 
 // Periodic GC skips the rest of the trim if it cannot acquire the spec lock
@@ -78,7 +78,7 @@ static void trimDenseBlocks(IndexGC *gc, IndexSpec *sp, bool forced) {
   size_t remaining = DocTable_DenseEmptyBlocks(&sp->docs);
   IndexSpec_Unlock(sp);
 
-  double *detached[DENSE_TRIM_BATCH_SIZE];
+  DenseNumericBlock *detached[DENSE_TRIM_BATCH_SIZE];
   while (remaining) {
     const size_t limit = remaining < DENSE_TRIM_BATCH_SIZE ? remaining : DENSE_TRIM_BATCH_SIZE;
     if (forced) {
