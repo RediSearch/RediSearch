@@ -81,6 +81,8 @@ typedef struct {
   // Allocated on first INKEYS use; disk indexes never activate it.
   DocKeyMap *keyMap;
   DocKeyMapState keyMapState;
+  // Accessed atomically. Only the GC uses this hint outside the spec lock.
+  bool denseTrimPending;
   // Holds field-level expirations only; created lazily on the first HEXPIRE
   // and destroyed when the last entry is removed. Iterators use a NULL check
   // on this pointer as their HFE gate, so a NULL `ttl` means no doc in this
@@ -95,16 +97,25 @@ typedef struct {
   struct DeletedDocs *deletedDocs;
 } DocTable;
 
-// Enable only on an empty table. The spec write lock covers row moves and indexing.
-void DocTable_EnableDense(DocTable *t);
+// Register schema ordinals on an empty table, before inserting the first document.
+// Changes to values and row positions require the spec write lock.
+void DocTable_EnableDense(DocTable *t, size_t fieldCount);
+void DocTable_RegisterDense(DocTable *t, size_t field);
+// Optional bulk hint for a known total number of rows. The database key count
+// alone is insufficient because index rules can exclude keys.
+bool DocTable_ReserveDense(DocTable *t, size_t rows);
+void DocTable_SetDense(DocTable *t, size_t row, size_t field, double value);
 size_t DocTable_DenseMemoryUsage(const DocTable *t);
-void DocTable_SetDense(DocTable *t, t_docId id, size_t field, double value);
 
-// Borrow complete columns and resolve visible IDs under the same spec read lock.
-// Missing documents return SIZE_MAX. Discard all bindings before yielding.
-const void *DocTable_DenseColumn(const DocTable *t, size_t field);
+// GC checks the hint without a lock, then trims under the write lock.
+bool DocTable_DenseTrimPending(const DocTable *t);
+size_t DocTable_TrimDense(DocTable *t);
+
+// Borrow a column and resolve visible IDs under the same spec lock.
+// Missing documents return SIZE_MAX. Discard borrowed pointers before yielding.
+struct DenseNumericColumn;
+const struct DenseNumericColumn *DocTable_DenseColumn(const DocTable *t, size_t field);
 size_t DocTable_DenseRow(const DocTable *t, t_docId id);
-double DocTable_DenseValue(const void *column, size_t row);
 
 #define DOCTABLE_FOREACH(dt, code)                                           \
   for (size_t i = 0; i < dt->cap; ++i) {                                     \

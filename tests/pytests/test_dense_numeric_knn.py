@@ -5,11 +5,9 @@
 # (RSALv2); or (b) the Server Side Public License v1 (SSPLv1), version 1; or (c) the
 # GNU Affero General Public License v3 (AGPLv3).
 
-import struct
 import time
 
 from RLTest import Env
-from common import getConnectionByEnv, skip
 
 
 def test_dense_field_schema_and_reload():
@@ -93,58 +91,46 @@ def test_dense_field_schema_and_reload():
                    "NOCONTENT", "DIALECT", 2).equal([1, "i:1"])
 
 
-@skip(cluster=True)
-def test_dense_label_callback():
-    """Two vector indexes share numeric rows across block moves and field updates."""
-    env = Env(env="oss", decodeResponses=True)
-    conn = getConnectionByEnv(env)
-    gate = "search-enable-unstable-features"
-    enabled = "search-_dense-numeric-knn"
-    previous = {k: env.cmd("CONFIG", "GET", k)[1] for k in (gate, enabled)}
-    opts = (6, "TYPE", "FLOAT32", "DIM", 2, "DISTANCE_METRIC", "L2")
-    try:
-        env.expect("CONFIG", "SET", gate, "yes").ok()
-        env.expect("CONFIG", "SET", enabled, "no").ok()
-        env.expect("FT.CREATE", "idx", "ON", "HASH", "PREFIX", 1, "d:", "SCHEMA",
-                   "a", "NUMERIC", "DENSE", "b", "NUMERIC", "DENSE", "plain", "NUMERIC",
-                   "v", "VECTOR", "HNSW", *opts, "u", "VECTOR", "FLAT", *opts).ok()
-        for i in range(513):
-            conn.hset(f"d:{i}", mapping={"a": i, "b": 1, "plain": i,
-                                         "v": struct.pack("<2f", i, 0),
-                                         "u": struct.pack("<2f", 0, 512 - i)})
-        env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+def _check_dense_gc(policy):
+    """Only GC releases the empty trailing value block of each numeric column."""
+    from common import debug_cmd, forceInvokeGC, index_info, waitForIndex
 
-        def check(field, expr, keys, callback=True, policy="BATCHES BATCH_SIZE 7"):
-            # Force empty early batches. Compare ordered IDs and distances on the same graph.
-            ef = "EF_RUNTIME 1024 " if field == "v" and policy.startswith("BATCHES") else ""
-            args = (f"({expr})=>[KNN 3 @{field} $q {ef}HYBRID_POLICY {policy} AS dist]",
-                    "SORTBY", "dist", "RETURN", 1, "dist", "PARAMS", 2, "q",
-                    struct.pack("<2f", 0, 0), "DIALECT", 4)
-            env.expect("CONFIG", "SET", enabled, "no").ok()
-            baseline = env.cmd("FT.SEARCH", "idx", *args)
-            env.expect("CONFIG", "SET", enabled, "yes").ok()
-            result, profile = env.cmd("FT.PROFILE", "idx", "SEARCH", "QUERY", *args)
-            env.assertEqual(result, baseline)
-            env.assertEqual(result[0], len(keys))
-            env.assertEqual(result[1::2], keys)
-            env.assertEqual("DENSE callback probes" in repr(profile), callback)
-            for key, fields in zip(result[1::2], result[2::2]):
-                i = int(key.split(":")[1])
-                expected = i if field == "v" else 512 - i
-                env.assertEqual(float(fields[1]), float(expected ** 2))
+    env = Env(env="oss", decodeResponses=True, moduleArgs=f"GC_POLICY {policy}")
+    conn = env.getConnection()
+    width = 512  # DENSE_NUMERIC_BLOCK_SIZE
+    with conn.pipeline(transaction=False) as pipe:
+        for i in range(width + 1):
+            pipe.hset(f"product:{i}", mapping={"price": i, "rating": 5})
+            pipe.hset(f"other:{i}", mapping={"price": i})
+        pipe.execute()
 
-        # Delete across the block boundary. The last document must keep its values.
-        conn.delete("d:4")
-        expr = "@a:[510 512] @b:[1 1]"
-        check("v", expr, ["d:510", "d:511", "d:512"])
-        check("u", expr, ["d:512", "d:511", "d:510"])
-        conn.hset("d:510", "a", -1)
-        conn.hdel("d:511", "b")
-        env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
-        check("v", expr, ["d:512"])
-        check("u", "(@a:[510 512] | @a:[-1 -1]) -@b:[1 1]", ["d:511"])
-        check("v", "@a:[510 512] @plain:[512 512]", ["d:512"], callback=False)
-        check("v", expr, ["d:512"], callback=False, policy="ADHOC_BF")
-    finally:
-        for name in (enabled, gate):
-            env.expect("CONFIG", "SET", name, previous[name]).ok()
+    # Use an otherwise identical index to subtract GC changes to the deleted ID set.
+    for name, flags in (("dense", ["DENSE"]), ("plain", [])):
+        env.expect("FT.CREATE", name, "ON", "HASH", "PREFIX", 1, "product:", "SCHEMA",
+                   "price", "NUMERIC", *flags, "rating", "NUMERIC", *flags).ok()
+        waitForIndex(env, name)
+        env.assertEqual(int(index_info(env, name)["num_docs"]), width + 1)
+        env.expect(debug_cmd(), "GC_STOP_SCHEDULE", name).ok()
+
+    def extra_bytes():
+        def memory(name):
+            return float(index_info(env, name)["doc_table_size_mb"]) * 1024 * 1024
+        return round(memory("dense") - memory("plain"))
+
+    conn.delete("product:1")
+    before = extra_bytes()
+    for name in ("dense", "plain"):
+        forceInvokeGC(env, name)
+    env.assertEqual(before - extra_bytes(), 2 * width * 8)
+    conn.hset("product:new", mapping={"price": 7})
+    env.expect("FT.SEARCH", "dense", "@price:[7 7] @rating:[5 5]", "NOCONTENT",
+               "DIALECT", 2).equal([1, "product:7"])
+    env.assertEqual(int(index_info(env, "dense")["num_docs"]), width + 1)
+
+
+def test_dense_gc_fork():
+    _check_dense_gc("FORK")
+
+
+def test_dense_gc_thread():
+    _check_dense_gc("THREAD")

@@ -585,9 +585,7 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
             // Borrow-checker split: we can't hold `&mut self.child` and call
             // `self.heap.push` at the same time.  Pass fields explicitly.
             let capture = self.child_capture();
-            if let Some(child) = self.child.as_mut()
-                && !self.source.batch_is_filtered()
-            {
+            if let Some(child) = self.child.as_mut() {
                 intersect_batch_with_child(
                     child,
                     &mut batch,
@@ -596,7 +594,7 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
                     capture,
                 )?;
             } else {
-                // Unfiltered or already filtered by the source. Feed
+                // No filter child: every source batch record is a candidate, so feed
                 // the whole batch through the heap, which retains the top k.
                 // Keep decoding and heap updates in separate hot loops: fusing them
                 // regresses some numeric top-k benchmarks.

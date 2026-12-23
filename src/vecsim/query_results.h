@@ -123,14 +123,6 @@ typedef struct VecSimBatchIterator VecSimBatchIterator;
 VecSimQueryReply *VecSimBatchIterator_Next(VecSimBatchIterator *iterator, size_t n_results,
                                            VecSimQueryReply_Order order);
 
-// Apply a synchronous label predicate after merging and deduplicating a batch.
-// The callback and context are borrowed only for this call. The iterator consumes
-// all candidates even when the reply is empty. Never alter stored or queued labels.
-typedef bool (*VecSimLabelPredicate)(void *context, size_t label);
-VecSimQueryReply *VecSimBatchIterator_NextFiltered(VecSimBatchIterator *iterator, size_t n_results,
-                                                   VecSimQueryReply_Order order,
-                                                   VecSimLabelPredicate matches, void *context);
-
 /**
  * @brief Return true while the iterator has new results to return, false if it is depleted
  * (using BatchIterator_HasNext method) .

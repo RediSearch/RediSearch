@@ -15,7 +15,6 @@
 #include "inverted_index.h"
 #include "inverted_index_ffi.h"
 #include "numeric_range_tree_ffi.h"
-#include <math.h>
 #include "sorting_vector_ffi.h"
 #include "vector_index.h"
 #include "vector_compare/vector_compare.h"
@@ -335,7 +334,12 @@ static RSDocumentMetadata *newDocumentId(RedisSearchCtx *sctx, RSAddDocumentCtx 
     flags |= Document_HasPayloadSlot;
   }
   if (spec->hasDenseNumeric && !table->dense && DocTable_IsEmpty(table)) {
-    DocTable_EnableDense(table);
+    DocTable_EnableDense(table, spec->numFields);
+    for (size_t i = 0; i < spec->numFields; ++i) {
+      if (FieldSpec_IsDense(&spec->fields[i])) {
+        DocTable_RegisterDense(table, i);
+      }
+    }
   }
   RSDocumentMetadata *dmd =
       DocTable_Put(table, s, n, doc->score, flags, doc->payload, doc->payloadSize, doc->type);
@@ -431,26 +435,6 @@ static void revertPendingRelabels(RSAddDocumentCtx *aCtx, const IndexSpec *spec,
   }
 }
 
-// Only after all fields have been applied do we know the posting representation,
-// irrespective of schema order. A relabel can also change every numeric value.
-static void indexDenseFields(const RSAddDocumentCtx *aCtx, IndexSpec *spec,
-                                     size_t applied) {
-  const Document *doc = aCtx->doc;
-  for (size_t i = 0; i < spec->numFields; ++i) {
-    const FieldSpec *numeric = spec->fields + i;
-    if (!FieldSpec_IsDense(numeric)) {
-      continue;
-    }
-    const FieldIndexerData *data = fieldValue(aCtx, numeric->index);
-    // A later field failure leaves the committed prefix (including any relabels)
-    // live. Do not admit numeric values that never reached their posting lists.
-    double value = data && data < aCtx->fdatas + applied && !data->isMulti && numeric->tree
-                       ? NumericRangeTree_DenseStoredValue(numeric->tree, data->numeric)
-                       : NAN;
-    DocTable_SetDense(&spec->docs, doc->docId, i, value);
-  }
-}
-
 /**
  * Memory-mode non-fulltext indexing: loop over indexable fields, calling
  * `IndexerBulkAdd` (writes inline) followed by `IndexerBulkApply` (in-memory
@@ -469,8 +453,9 @@ static void bulkIndexFields(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
   }
 
   const Document *doc = aCtx->doc;
-  size_t ii = 0;
-  for (; ii < doc->numFields; ++ii) {
+  DocTable *docs = &sctx->spec->docs;
+  const size_t row = docs->dense ? DocTable_DenseRow(docs, doc->docId) : SIZE_MAX;
+  for (size_t ii = 0; ii < doc->numFields; ++ii) {
     const FieldSpec *fs = &aCtx->spec->fields[doc->fields[ii].schemaIndex];
     FieldIndexerData *fdata = aCtx->fdatas + ii;
     if (fs->types == INDEXFLD_T_FULLTEXT || !FieldSpec_IsIndexable(fs) || fdata->isNull) {
@@ -482,12 +467,14 @@ static void bulkIndexFields(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
       QueryError_ClearError(&aCtx->status);
       aCtx->stateFlags |= ACTX_F_ERRORED;
       revertPendingRelabels(aCtx, sctx->spec, ii);
-      break;
+      return;
     }
     IndexerBulkApply(aCtx, doc->fields + ii, fs, fdata);
-  }
-  if (sctx->spec->docs.dense) {
-    indexDenseFields(aCtx, sctx->spec, ii);
+    // Rows start missing. Publish only values that reached the numeric posting list.
+    if (row != SIZE_MAX && FieldSpec_IsDense(fs) && !fdata->isMulti && fs->tree) {
+      DocTable_SetDense(docs, row, fs->index,
+                        NumericRangeTree_DenseStoredValue(fs->tree, fdata->numeric));
+    }
   }
 }
 

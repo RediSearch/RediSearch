@@ -169,9 +169,6 @@ impl<E: ExpirationChecker> TopKSourceProfile for VectorScoreSource<'_, E> {
             || (matches!(mode, TopKMode::AdhocBF) && switches > 0);
         if is_batch_mode {
             map.kv_long_long(c"Batches number", self.num_iterations as i64);
-            if self.predicate_probes > 0 {
-                map.kv_long_long(c"DENSE callback probes", self.predicate_probes as i64);
-            }
             map.kv_long_long(c"Largest batch size", self.max_batch_size as i64);
             map.kv_long_long(
                 c"Largest batch iteration (zero based)",

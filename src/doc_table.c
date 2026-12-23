@@ -18,7 +18,6 @@
 #include "redismodule.h"
 #include "sorting_vector_ffi.h"
 #include "rmalloc.h"
-#include "dense_numeric.h"
 #include "dense_numeric/columns.h"
 #include "spec.h"
 #include "config.h"
@@ -100,7 +99,6 @@ static RSDocumentMetadata *DocTable_GetVisible(const DocTable *t, t_docId docId)
 struct DenseRows {
   DenseNumericColumns *columns;
   RSDocumentMetadata **owners;
-  size_t count;
   size_t capacity;
 };
 
@@ -129,12 +127,11 @@ static void denseFree(void *ctx, void *p) {
   rm_free(p);
 }
 
-void DocTable_EnableDense(DocTable *t) {
+void DocTable_EnableDense(DocTable *t, size_t fieldCount) {
   RS_ASSERT(!t->dense && DocTable_IsEmpty(t));
   t->dense = rm_calloc(1, sizeof(*t->dense));
-  t->dense->columns = DenseNumericColumns_New((DenseNumericAllocator){
-      .allocate = denseAlloc, .deallocate = denseFree,
-      .reserve = DenseNumeric_Reserve, .release = DenseNumeric_Release});
+  t->dense->columns = DenseNumericColumns_New(
+      (DenseNumericAllocator){.allocate = denseAlloc, .deallocate = denseFree}, fieldCount);
 }
 
 // Keep the disabled table marker so a later write cannot silently re-enable a
@@ -146,77 +143,88 @@ static void dropDenseColumns(DocTable *t) {
   *d = (struct DenseRows){0};
 }
 
-static void appendDenseRow(DocTable *t, RSDocumentMetadata *md) {
-  struct DenseRows *d = t->dense;
-  if (!DenseNumericColumns_AppendMissing(d->columns, d->count)) {
+void DocTable_RegisterDense(DocTable *t, size_t field) {
+  if (t->dense->columns && !DenseNumericColumns_Register(t->dense->columns, field)) {
     dropDenseColumns(t);
-    return;
   }
-  if (d->count == d->capacity) {
+}
+
+bool DocTable_ReserveDense(DocTable *t, size_t rows) {
+  struct DenseRows *d = t->dense;
+  if (!d || !d->columns || rows > SIZE_MAX / sizeof(*d->owners)) {
+    return false;
+  }
+  if (rows > d->capacity) {
     size_t next = d->capacity ? d->capacity * 2 : DENSE_NUMERIC_BLOCK_SIZE;
-    if (next <= d->capacity || next > SIZE_MAX / sizeof(*d->owners)) {
-      dropDenseColumns(t);
-      return;
-    }
+    if (next < rows || next > SIZE_MAX / sizeof(*d->owners)) next = rows;
     RSDocumentMetadata **owners = rm_realloc(d->owners, next * sizeof(*owners));
-    if (!owners) {
-      dropDenseColumns(t);
-      return;
-    }
+    if (!owners) return false;
     d->owners = owners;
     d->capacity = next;
   }
-  setDenseRow(md, d->count);
-  d->owners[d->count++] = md;
+  return DenseNumericColumns_Reserve(d->columns, rows);
+}
+
+static void appendDenseRow(DocTable *t, RSDocumentMetadata *md) {
+  struct DenseRows *d = t->dense;
+  const size_t row = DenseNumericColumns_Size(d->columns);
+  if ((row == d->capacity && !DocTable_ReserveDense(t, row + 1)) ||
+      !DenseNumericColumns_AppendMissing(d->columns)) {
+    dropDenseColumns(t);
+    return;
+  }
+  setDenseRow(md, row);
+  d->owners[row] = md;
 }
 
 static void eraseDenseRow(DocTable *t, RSDocumentMetadata *md) {
   struct DenseRows *d = t->dense;
   const size_t row = getDenseRow(md);
-  if (row >= d->count || d->owners[row] != md ||
-      !DenseNumericColumns_Erase(d->columns, row, d->count - 1)) {
+  if (row >= DenseNumericColumns_Size(d->columns) || d->owners[row] != md ||
+      !DenseNumericColumns_Erase(d->columns, row)) {
     dropDenseColumns(t);
     return;
   }
-  --d->count;
-  if (row != d->count) {
-    d->owners[row] = d->owners[d->count];
+  const size_t last = DenseNumericColumns_Size(d->columns);
+  if (row != last) {
+    d->owners[row] = d->owners[last];
     setDenseRow(d->owners[row], row);
   }
-  d->owners[d->count] = NULL;
+  d->owners[last] = NULL;
+  if (last % DENSE_NUMERIC_BLOCK_SIZE == 0) {
+    __atomic_store_n(&t->denseTrimPending, true, __ATOMIC_RELAXED);
+  }
 }
 
-void DocTable_SetDense(DocTable *t, t_docId id, size_t field, double value) {
-  struct DenseRows *d = t->dense;
-  if (!d->columns) {
-    return;
-  }
-  RSDocumentMetadata *md = DocTable_GetOwn(t, id);
-  if (!md) {
-    dropDenseColumns(t);
-    return;
-  }
-  // New fields on a populated table stay on postings. A failed append disables
-  // the store, so no subsequent query can observe a partially written column.
-  DenseNumericColumns_Write(d->columns, field, getDenseRow(md), d->count, value);
+bool DocTable_DenseTrimPending(const DocTable *t) {
+  return __atomic_load_n(&t->denseTrimPending, __ATOMIC_RELAXED);
 }
 
-const void *DocTable_DenseColumn(const DocTable *t, size_t field) {
+size_t DocTable_TrimDense(DocTable *t) {
+  // A later insert may already have reused some or all of the empty blocks.
+  __atomic_store_n(&t->denseTrimPending, false, __ATOMIC_RELAXED);
+  return t->dense && t->dense->columns ? DenseNumericColumns_Trim(t->dense->columns) : 0;
+}
+
+void DocTable_SetDense(DocTable *t, size_t row, size_t field, double value) {
+  // Fields added after the table was populated have no complete column.
+  if (t->dense && t->dense->columns) {
+    DenseNumericColumns_Write(t->dense->columns, field, row, value);
+  }
+}
+
+const DenseNumericColumn *DocTable_DenseColumn(const DocTable *t, size_t field) {
   const struct DenseRows *d = t->dense;
-  if (!d || !d->columns || d->count != t->size - 1) {
+  if (!d || !d->columns || DenseNumericColumns_Size(d->columns) != t->size - 1) {
     return NULL;
   }
-  const DenseNumericColumn *col = DenseNumericColumns_Find(d->columns, field);
-  return col && col->size == d->count ? col : NULL;
+  return DenseNumericColumns_Find(d->columns, field);
 }
 
 size_t DocTable_DenseRow(const DocTable *t, t_docId id) {
+  if (!t->dense || !t->dense->columns) return SIZE_MAX;
   const RSDocumentMetadata *md = DocTable_GetVisible(t, id);
   return md ? getDenseRow(md) : SIZE_MAX;
-}
-
-double DocTable_DenseValue(const void *column, size_t row) {
-  return *DenseNumericColumn_At(column, row);
 }
 
 size_t DocTable_DenseMemoryUsage(const DocTable *t) {

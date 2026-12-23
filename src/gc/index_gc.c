@@ -76,7 +76,16 @@ bool IndexGC_RunCycle(IndexGC *gc, GCForcedRun *forced, const IndexGCHook *hook)
     return false;
   }
 
-  IndexGC_TakeDeferredDeletes(gc, StrongRef_Get(early_check));
+  IndexSpec *sp = StrongRef_Get(early_check);
+  IndexGC_TakeDeferredDeletes(gc, sp);
+
+  // Trim in the parent for both policies. Reclaim even below the posting GC
+  // threshold, but leave indexes with no newly empty blocks off the write lock.
+  if (DocTable_DenseTrimPending(&sp->docs)) {
+    IndexSpec_LockWrite(sp);
+    gc->stats.totalCollected += DocTable_TrimDense(&sp->docs);
+    IndexSpec_Unlock(sp);
+  }
 
   if (!forced && belowCleanThreshold(StrongRef_Get(early_check), gc->deletedOrUpdatedDocsFromLastRun)) {
     // A cycle sets the interval it re-arms with; a skipped one must too, or a CONFIG SET never

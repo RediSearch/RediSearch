@@ -45,7 +45,7 @@ impl NumericRange {
         }
     }
 
-    pub(crate) fn matches(&self, value: f64) -> bool {
+    fn matches(&self, value: f64) -> bool {
         NumericFilter {
             min: self.min,
             max: self.max,

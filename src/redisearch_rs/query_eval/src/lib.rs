@@ -39,7 +39,6 @@ use scorers::{BuiltInScorer, RequestedScorer};
 
 mod config;
 pub mod constant_leaf_bound;
-mod dense_numeric_knn;
 mod disk;
 mod expansion;
 mod index_load;
