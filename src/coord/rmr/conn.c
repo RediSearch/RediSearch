@@ -9,7 +9,6 @@
 #include "conn.h"
 
 #include <uv.h>
-#include <openssl/ssl.h>
 #include <stdatomic.h>
 #include <string.h>
 #include <sys/time.h>
@@ -20,7 +19,6 @@
 #include "hiredis/adapters/libuv.h"
 #include "config.h"
 #include "hiredis/hiredis.h"
-#include "hiredis/hiredis_ssl.h"
 #include "hiredis/read.h"
 #include "hiredis/sds.h"
 #include "rmalloc.h"
@@ -28,6 +26,7 @@
 #include "rmr/rmr.h"
 #include "rmr/endpoint.h"
 #include "rmutil/rm_assert.h"
+#include "tls_client.h"
 #include "util/arr/arr.h"
 
 // Hot path first: callbacks read conn+state+protocol on every entry, so
@@ -53,7 +52,6 @@ static int MRConn_SendAuth(MRConn *conn);
 
 #define RECONNECT_MS_DELAY 250
 #define REAUTH_MS_DELAY 1000
-#define INTERNALAUTH_USERNAME "internal connection"
 #define UNUSED(x) (void)(x)
 
 #define CONN_LOG(conn, fmt, ...)                                                      \
@@ -530,102 +528,7 @@ static int MRConn_SendAuth(MRConn *conn) {
   }
 }
 
-/* OpenSSL passphrase callback. Userdata is the RedisModuleString* holding the
- * key-file password (or NULL once we've cleared it after use). */
-static int MRConn_TlsPasswordCallback(char *buf, int size, int rwflag, void *u) {
-    const RedisModuleString *pass = u;
-    if (!pass) return -1;
-    size_t pass_len;
-    const char *p = RedisModule_StringPtrLen(pass, &pass_len);
-    if (pass_len > (size_t) size) return -1;
-    memcpy(buf, p, pass_len);
-    return (int) pass_len;
-}
-
-/* Build a client SSL_CTX from the cluster's TLS config. ca_cert/client_cert/
- * client_key are required; key_pass is optional. The caller owns the strings
- * and may free them as soon as this returns: the password callback fires
- * synchronously from SSL_CTX_use_PrivateKey_file and the userdata is cleared
- * before returning, so the ctx never holds a dangling reference. */
-static SSL_CTX* MRConn_CreateSSLContext(RedisModuleString *ca_cert,
-                                        RedisModuleString *client_cert,
-                                        RedisModuleString *client_key,
-                                        RedisModuleString *key_pass,
-                                        redisSSLContextError *error)
-{
-    RS_ASSERT(ca_cert && client_cert && client_key && error);
-
-    SSL_CTX *ssl_ctx = SSL_CTX_new(SSLv23_client_method());
-    if (!ssl_ctx) {
-      *error = REDIS_SSL_CTX_CREATE_FAILED;
-      goto error;
-    }
-
-    SSL_CTX_set_options(ssl_ctx, SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3);
-    SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER, NULL);
-
-    /* always set the callback, otherwise if key is encrypted and password
-     * was not given, we will be waiting on stdin. */
-    SSL_CTX_set_default_passwd_cb(ssl_ctx, MRConn_TlsPasswordCallback);
-    SSL_CTX_set_default_passwd_cb_userdata(ssl_ctx, key_pass);
-
-    if (!SSL_CTX_load_verify_locations(ssl_ctx, RedisModule_StringPtrLen(ca_cert, NULL), NULL)) {
-      *error = REDIS_SSL_CTX_CA_CERT_LOAD_FAILED;
-      goto error;
-    }
-    if (!SSL_CTX_use_certificate_chain_file(ssl_ctx, RedisModule_StringPtrLen(client_cert, NULL))) {
-      *error = REDIS_SSL_CTX_CLIENT_CERT_LOAD_FAILED;
-      goto error;
-    }
-    if (!SSL_CTX_use_PrivateKey_file(ssl_ctx, RedisModule_StringPtrLen(client_key, NULL), SSL_FILETYPE_PEM)) {
-      *error = REDIS_SSL_CTX_PRIVATE_KEY_LOAD_FAILED;
-      goto error;
-    }
-
-    SSL_CTX_set_default_passwd_cb_userdata(ssl_ctx, NULL);
-    return ssl_ctx;
-
-error:
-    if (ssl_ctx) SSL_CTX_free(ssl_ctx);
-    return NULL;
-}
-
 extern RedisModuleCtx *RSDummyContext;
-static int checkTLS(RedisModuleString **client_key, RedisModuleString **client_cert,
-                    RedisModuleString **ca_cert, RedisModuleString **key_pass) {
-  int ret = REDIS_OK;
-  RedisModuleCtx *ctx = RSDummyContext;
-  MR_LockGIL(ctx);
-
-  *client_key = getRedisConfigValue(ctx, "tls-key-file");
-  *client_cert = getRedisConfigValue(ctx, "tls-cert-file");
-  *ca_cert = getRedisConfigValue(ctx, "tls-ca-cert-file");
-  *key_pass = getRedisConfigValue(ctx, "tls-key-file-pass");
-
-  if (!*client_key || !*client_cert || !*ca_cert){
-    ret = REDIS_ERR;
-    if(*client_key){
-      RedisModule_FreeString(ctx, *client_key);
-      *client_key = NULL;
-    }
-    if(*client_cert){
-      RedisModule_FreeString(ctx, *client_cert);
-      *client_cert = NULL;
-    }
-    if(*ca_cert){
-      RedisModule_FreeString(ctx, *ca_cert);
-      *ca_cert = NULL;
-    }
-    if (*key_pass) {
-      RedisModule_FreeString(ctx, *key_pass);
-      *key_pass = NULL;
-    }
-  }
-
-  MR_UnlockGIL(ctx);
-  return ret;
-}
-
 /* Serves MREndpointTLS_LegacyFromLocalConfig only. The `tls-port` fallback is legacy Enterprise
  * logic: `tls-cluster` should always be `yes` when `tls-port` is set, but dual port is not expected
  * there, so `tls-port` alone also means the cluster ports are TLS. Elsewhere, `tls-port` says
@@ -656,44 +559,19 @@ static int MRConn_InitTLS(MRConn *conn) {
   if (!MRConn_UsesTLS(conn)) {
     return REDIS_OK;
   }
-
-  RedisModuleString *client_cert = NULL, *client_key = NULL, *ca_cert = NULL, *key_file_pass = NULL;
-  if (checkTLS(&client_key, &client_cert, &ca_cert, &key_file_pass) == REDIS_ERR) {
+  MR_LockGIL(RSDummyContext);
+  TLSClientConfig *config = TLSClientConfig_Read(RSDummyContext);
+  MR_UnlockGIL(RSDummyContext);
+  if (!config) {
     return REDIS_ERR;
   }
-
-  redisSSLContextError ssl_error = 0;
-  SSL_CTX *ssl_context = MRConn_CreateSSLContext(ca_cert, client_cert, client_key, key_file_pass, &ssl_error);
-
-  RedisModule_FreeString(RSDummyContext, client_key);
-  RedisModule_FreeString(RSDummyContext, client_cert);
-  RedisModule_FreeString(RSDummyContext, ca_cert);
-  if (key_file_pass) RedisModule_FreeString(RSDummyContext, key_file_pass);
-
-  if (ssl_context == NULL || ssl_error != 0) {
-    CONN_LOG_WARNING(conn, "Error on ssl context creation: %s",
-                     ssl_error != 0 ? redisSSLContextGetError(ssl_error) : "Unknown error");
-    if (ssl_context) SSL_CTX_free(ssl_context);
-    return REDIS_ERR;
-  }
-
-  SSL *ssl = SSL_new(ssl_context);
-  if (!ssl) {
-    CONN_LOG_WARNING(conn, "Error creating SSL object");
-    SSL_CTX_free(ssl_context);
-    return REDIS_ERR;
-  }
-
-  redisContext *c = &conn->conn->c;
-  int rc = redisInitiateSSL(c, ssl);
-  SSL_CTX_free(ssl_context);
+  const char *error;
+  int rc = TLSClient_Bind(&conn->conn->c, config, &error);
+  TLSClientConfig_Free(config);
   if (rc != REDIS_OK) {
-    CONN_LOG_WARNING(conn, "Error on tls auth, %s.", c->err ? c->errstr : "Unknown error");
-    SSL_free(ssl);
-    return REDIS_ERR;
+    CONN_LOG_WARNING(conn, "Error on tls setup: %s", error);
   }
-
-  return REDIS_OK;
+  return rc;
 }
 
 /* hiredis async connect callback.

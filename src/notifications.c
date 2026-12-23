@@ -31,6 +31,7 @@
 #include "asm_state_machine.h"
 #include "disk_asm_import_window.h"
 #include "disk_asm_import_rebuild.h"
+#include "disk_asm_replica_wait.h"
 #include "slot_cleanup.h"
 #include "coord/rmr/redis_cluster.h"
 #include "coord/config.h"
@@ -837,6 +838,7 @@ void Initialize_ServerEventNotifications(RedisModuleCtx *ctx) {
   RedisModule_Log(ctx, "notice", "Subscribe to cluster slot migration events");
   RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_ClusterSlotMigration, ClusterSlotMigrationEvent);
   RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_ClusterSlotMigrationTrim, ClusterSlotMigrationTrimEvent);
+  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_ForkChild, DiskASMReplicaWait_OnForkChild);
 
   // Proxy coordination receives topology through SEARCH.CLUSTERSET.
   if (!RS_UsesProxyCoordination()) {
