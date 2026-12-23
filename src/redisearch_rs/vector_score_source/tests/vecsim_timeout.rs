@@ -125,3 +125,22 @@ fn unfiltered_timeout_does_not_mark_consumed() {
         "retry after a timed-out query must re-run it, not short-circuit to EOF"
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+fn filtered_scan_reports_stop_instead_of_no_matches() {
+    let _serial = serialize();
+    let index = TestIndex::flat(3, 1);
+    let _mock = MockTimeout::enable();
+    // SAFETY: the test fixture owns the index until the query is dropped.
+    let handle =
+        unsafe { vecsim::IndexRef::from_raw(std::ptr::NonNull::new(index.as_ptr()).unwrap()) };
+    // SAFETY: (1) the fixture takes exactly one FLOAT32.
+    let query = unsafe { vecsim::QueryVector::new(handle, uniform_blob(0.0, 1)) };
+    // SAFETY: (1, 2) the private fixture and query agree. (3) the installed
+    // mock ignores its context. (4) the predicate is pure and cannot unwind.
+    let result = unsafe {
+        handle.filtered_knn(&query, 1, 3, index.timeout_ptr().cast(), |_| false)
+    };
+    assert!(matches!(result, Err(vecsim::QueryError::Stopped)));
+}

@@ -29,3 +29,16 @@ pub use batch::BatchIterator;
 pub use index::{AdhocBfCtx, IndexRef, QueryVector, SharedLockGuard};
 pub use params::{QueryError, ReplyOrder};
 pub use reply::{QueryReply, ReplyResults};
+
+/// Bridge a synchronous label test to VecSim.
+///
+/// # Safety
+/// 1. The context points to the uniquely borrowed closure of type F for the call.
+/// 2. The closure must not unwind or reenter the index.
+unsafe extern "C" fn invoke_label_predicate<F: FnMut(usize) -> bool>(
+    context: *mut std::ffi::c_void,
+    label: usize,
+) -> bool {
+    // SAFETY: (1) pins this exact closure for the serial, non-reentrant call (2).
+    unsafe { (&mut *context.cast::<F>())(label) }
+}

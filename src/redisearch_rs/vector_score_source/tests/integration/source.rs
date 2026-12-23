@@ -698,3 +698,62 @@ fn batches_suspended_before_first_read_collects_after_resume() {
 
     assert_eq!(collect_ids(&mut *it), vec![100, LATE_DOC, 99]);
 }
+
+#[test]
+#[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+fn label_filter_preserves_batch_order_scores_and_progress() {
+    let index = TestIndex::flat(5, DIM);
+    // SAFETY: the fixture owns the index for the entire query.
+    let handle = unsafe { IndexRef::from_raw(NonNull::new(index.as_ptr()).unwrap()) };
+    assert!(handle.supports_label_filter());
+    // SAFETY: (1) this query has DIM FLOAT32 components for the fixture.
+    let query = unsafe { QueryVector::new(handle, uniform_blob(0.0, DIM)) };
+    // SAFETY: zero selects the default VecSim parameters, including no raw arguments.
+    let mut params: ffi::VecSimQueryParams = unsafe { std::mem::zeroed() };
+    params.stopCtx = index.timeout_ptr().cast();
+    // SAFETY: params is initialized and the fixture outlives the batch and its stop context.
+    let mut batch = unsafe { handle.batch_iterator_unchecked(&query, &mut params) }.unwrap();
+    let mut seen = Vec::new();
+    // SAFETY: (1) the closure records labels locally without accessing the index or timeout.
+    let reply = unsafe {
+        batch.next_filtered(NonZeroUsize::new(4).unwrap(), vecsim::ReplyOrder::ById, |id| {
+            seen.push(id);
+            id % 2 == 0
+        })
+    }
+    .unwrap()
+    .unwrap();
+    assert_eq!(seen, [1, 2, 3, 4]);
+    let rows: Vec<_> = reply.into_results().unwrap().collect();
+    assert_eq!(rows, [(2, 16.0), (4, 64.0)]);
+    let next = batch
+        .next(NonZeroUsize::MIN, vecsim::ReplyOrder::ById)
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.into_results().unwrap().next(), Some((5, 100.0)));
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+fn filtered_scan_distinguishes_empty_reply_from_unsupported_index() {
+    for (index, supported) in [(TestIndex::flat(3, DIM), true), (TestIndex::hnsw(3, DIM), false)] {
+        // SAFETY: the fixture owns the index for the entire query.
+        let handle = unsafe { IndexRef::from_raw(NonNull::new(index.as_ptr()).unwrap()) };
+        assert_eq!(handle.supports_label_filter(), supported);
+        // SAFETY: (1) the fixture and blob have the same dimensionality and type.
+        let query = unsafe { QueryVector::new(handle, uniform_blob(0.0, DIM)) };
+        let mut calls = 0;
+        // SAFETY: (1, 2) the fixture is private and owns the compatible query.
+        // (3) its initialized timeout has no concurrent access. (4) the closure
+        // touches only the local counter.
+        let reply = unsafe {
+            handle.filtered_knn(&query, 1, 2, index.timeout_ptr().cast(), |_| {
+                calls += 1;
+                false
+            })
+        }
+        .unwrap();
+        assert_eq!(reply.map(|r| r.len()), supported.then_some(0));
+        assert_eq!(calls, if supported { 2 } else { 0 });
+    }
+}

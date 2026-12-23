@@ -159,6 +159,56 @@ impl<'index> IndexRef<'index> {
         unsafe { VecSimIndex_IndexSize(self.inner.as_ptr()) }
     }
 
+    /// Whether this index can filter batches by external label. Exact scans
+    /// can still decline a quantized backend.
+    pub fn supports_label_filter(&self) -> bool {
+        // SAFETY: the index reference pins the immutable metadata.
+        let info = unsafe { VecSimIndex_BasicInfo(self.inner.as_ptr()) };
+        !info.isDisk
+            && !info.isMulti
+            && info.type_ == VecSimType_VecSimType_FLOAT32
+            && (info.algo == VecSimAlgo_VecSimAlgo_BF
+                || (info.isTiered && info.algo == VecSimAlgo_VecSimAlgo_HNSWLIB))
+    }
+
+    /// Exact single-value scan. A null reply lets the caller use postings.
+    ///
+    /// # Safety
+    /// 1. The index is locked against user writes, with no tier guards held by this thread.
+    /// 2. The query was prepared for this index.
+    /// 3. The stop context points to an initialized, aligned [`ffi::QueryRequestLimits`]
+    ///    that stays [valid] for the registered callback. Serialize clock checks
+    ///    and keep the timeout source stable. Only the atomic blocked-client
+    ///    marker and memory stop flag may change concurrently.
+    /// 4. The predicate must not unwind, reenter VecSim or touch the stop context.
+    ///
+    /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+    pub unsafe fn filtered_knn<F: FnMut(usize) -> bool>(
+        &self,
+        query: &QueryVector<'index>,
+        k: usize,
+        max_doc_id: DocId,
+        stop_ctx: *mut c_void,
+        mut matches: F,
+    ) -> Result<Option<QueryReply>, QueryError> {
+        // SAFETY: (1) pins the index. (2) covers the query buffer. The stop
+        // context and exclusively borrowed closure remain live under (3, 4).
+        // VecSim invokes the callback serially and retains neither pointer.
+        let reply = unsafe {
+            ffi::VecSimIndex_FilteredKnn(
+                self.inner.as_ptr(),
+                query.as_bytes().as_ptr().cast(),
+                k,
+                Some(crate::invoke_label_predicate::<F>),
+                std::ptr::from_mut(&mut matches).cast(),
+                usize::try_from(max_doc_id).unwrap_or(usize::MAX),
+                stop_ctx,
+            )
+        };
+        // SAFETY: this call owns the new reply in ascending score order, or null.
+        unsafe { QueryReply::from_raw_checked(reply, ReplyOrder::ByScore) }
+    }
+
     /// Whether VecSim stores this index's vectors on disk.
     pub fn is_disk(&self) -> bool {
         // SAFETY: `self.inner` upholds its invariant.

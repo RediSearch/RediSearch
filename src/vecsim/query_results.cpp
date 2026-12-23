@@ -9,6 +9,7 @@
 #include "vecsim/query_result_definitions.h"
 #include "vecsim/vec_sim.h"
 #include "vecsim/batch_iterator.h"
+#include "vecsim/vec_sim_interface.h"
 #include <assert.h>
 
 struct VecSimQueryReply_Iterator {
@@ -70,6 +71,37 @@ VecSimQueryReply *VecSimBatchIterator_Next(VecSimBatchIterator *iterator, size_t
     assert((order == BY_ID || order == BY_SCORE) &&
            "Possible order values are only 'BY_ID' or 'BY_SCORE'");
     return iterator->getNextResults(n_results, order);
+}
+
+VecSimQueryReply *VecSimBatchIterator_NextFiltered(VecSimBatchIterator *iterator, size_t n_results,
+                                                   VecSimQueryReply_Order order,
+                                                   VecSimLabelPredicate matches, void *context) {
+    if (!matches) {
+        return nullptr;
+    }
+    auto *reply = VecSimBatchIterator_Next(iterator, n_results, order);
+    if (!reply || reply->code != VecSim_QueryReply_OK) {
+        return reply;
+    }
+    size_t kept = 0;
+    for (const auto &candidate : reply->results) {
+        // Filtering itself can be the longest part of a large, already sorted batch.
+        if (VECSIM_STOP(iterator->getStopCtx())) {
+            reply->results.clear();
+            reply->code = VecSim_QueryReply_Stopped;
+            return reply;
+        }
+        if (matches(context, candidate.id)) {
+            reply->results[kept++] = candidate;
+        }
+    }
+    if (VECSIM_STOP(iterator->getStopCtx())) {
+        reply->results.clear();
+        reply->code = VecSim_QueryReply_Stopped;
+        return reply;
+    }
+    reply->results.resize(kept);
+    return reply;
 }
 
 bool VecSimBatchIterator_HasNext(VecSimBatchIterator *iterator) { return !iterator->isDepleted(); }

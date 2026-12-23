@@ -8151,3 +8151,54 @@ TYPED_TEST(HNSWTieredIndexTestSQ8, CosineDeleteAndReinsertAfterTransition) {
     VecSimQueryReply_IteratorFree(it);
     VecSimQueryReply_Free(results);
 }
+
+using TieredLabelPredicate = HNSWTieredIndexTest<IndexType<VecSimType_FLOAT32, float>>;
+
+TEST_F(TieredLabelPredicate, ExactScanFiltersAcrossMigrationAndDeletion) {
+    HNSWParams params = {.type = VecSimType_FLOAT32, .dim = 4, .metric = VecSimMetric_L2};
+    auto cfg = CreateParams(params);
+    auto pool = tieredIndexMock();
+    VecSim_SetWriteMode(VecSim_WriteAsync);
+    auto *index = this->CreateTieredHNSWIndex(cfg, pool);
+    const size_t labels[] = {90000000, 37, 80000001, 4000000000U};
+    for (int i = 0; i < 4; ++i) {
+        float v[] = {1, float(i), 0, 1};
+        VecSimIndex_AddVector(index, v, labels[i]);
+    }
+    float query[] = {1, 0, 0, 1};
+    auto scan = [&](std::initializer_list<size_t> expected) {
+        auto matches = [](void *, size_t label) { return label % 2 == 1; };
+        auto *reply = VecSimIndex_FilteredKnn(index, query, 4, matches, nullptr, SIZE_MAX, nullptr);
+        ASSERT_NE(reply, nullptr);
+        EXPECT_EQ(VecSimQueryReply_GetCode(reply), VecSim_QueryReply_OK);
+        ASSERT_EQ(VecSimQueryReply_Len(reply), expected.size());
+        auto *it = VecSimQueryReply_GetIterator(reply);
+        for (auto label : expected) {
+            auto *result = VecSimQueryReply_IteratorNext(it);
+            ASSERT_NE(result, nullptr);
+            EXPECT_EQ(VecSimQueryResult_GetId(result), label);
+            EXPECT_DOUBLE_EQ(VecSimQueryResult_GetScore(result), label == labels[1] ? 1.0 : 4.0);
+        }
+        VecSimQueryReply_IteratorFree(it);
+        VecSimQueryReply_Free(reply);
+    };
+    scan({labels[1], labels[2]});
+    // Both tiers contain the migrating vector until this hook returns.
+    size_t overlaps = 0;
+    index->setAfterBackendInsertBeforeFlatRemovalHook([&] {
+        ++overlaps;
+        scan({labels[1], labels[2]});
+    });
+    while (!pool.jobQ.empty()) {
+        pool.thread_iteration();
+        scan({labels[1], labels[2]});
+    }
+    EXPECT_EQ(overlaps, 4u);
+    index->setAfterBackendInsertBeforeFlatRemovalHook({});
+    VecSimIndex_DeleteVector(index, labels[1]);
+    scan({labels[2]});
+    while (!pool.jobQ.empty()) {
+        pool.thread_iteration();
+    }
+    scan({labels[2]});
+}
