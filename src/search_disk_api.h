@@ -918,7 +918,7 @@ typedef struct DocTableDiskAPI {
                              t_docId docId, const t_expirationTimePoint* now, bool pinKey,
                              RSDocumentMetadata* dmd, bool* visible);
 
-  /** Resolves the keys of admitted rows using their binding in view, on a query worker.
+  /** Resolves live names by admitted ID and recovers removed names from the view on a worker.
    *  Any keys installed before a failure still belong to their caller-owned rows. */
   bool (*resolveDocumentKeys)(RedisSearchDiskIndexSpec* index, RedisSearchDiskQueryView* view,
                               RSDocumentMetadata* const* rows, size_t count,
