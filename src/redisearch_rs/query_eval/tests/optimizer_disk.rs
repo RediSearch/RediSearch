@@ -181,6 +181,10 @@ impl<'index> DiskNumericRanges<'index> for NoRanges {
     fn revision(&self) -> u64 {
         0
     }
+
+    fn deleted_at_open(&self, _doc_id: DocId) -> bool {
+        false
+    }
 }
 
 /// What optimizing a disk spec's tree produced.

@@ -416,15 +416,19 @@ impl<'index, V: DocValidity, E: ExpirationChecker, T: TimeoutContext, R: Numeric
 
     fn accept_candidate(&mut self, doc_id: DocId, score: f64) -> Result<bool, RQEIteratorError> {
         self.timeout.check_timeout()?;
+        if self.scan.ranges.is_retained(doc_id) {
+            return Ok(false);
+        }
         // Drop stale entries pre-heap so they never displace a live document from
         // the bounded top-k: document deletion and field-level TTL, the two the
         // range tree only sheds at GC time.
-        Ok(!self.scan.ranges.is_retained(doc_id)
-            && self.validity.is_valid(doc_id)
-            && !(self.expiration.has_expiration()
-                && self
-                    .expiration
-                    .is_expired(&self.build_result(doc_id, score))))
+        if self.scan.ranges.deleted_at_open(doc_id) || !self.validity.is_valid(doc_id) {
+            return Ok(false);
+        }
+        Ok(!(self.expiration.has_expiration()
+            && self
+                .expiration
+                .is_expired(&self.build_result(doc_id, score))))
     }
 
     fn admitted(&mut self, doc_id: DocId, evicted: Option<DocId>) {

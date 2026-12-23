@@ -11,6 +11,7 @@
 
 use inverted_index::NumericFilter;
 use numeric_range_tree::{RangeWindow, WindowCursor};
+use rqe_core::DocId;
 use rqe_iterators::{
     RQEIteratorError,
     disk_numeric_ranges::{DiskNumericRange, DiskNumericRanges},
@@ -74,5 +75,9 @@ impl<'index> NumericRangeIndex<'index> for DiskRangeIndex<'index> {
 
     fn revision(&self) -> u64 {
         self.0.revision()
+    }
+
+    fn deleted_at_open(&self, doc_id: DocId) -> bool {
+        self.0.deleted_at_open(doc_id)
     }
 }
