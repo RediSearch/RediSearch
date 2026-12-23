@@ -340,6 +340,12 @@ int Indexes_RdbLoad(RedisModuleIO *rdb, int encver, int when) {
     }
   }
 
+  if (encver >= INDEX_SPEC_ID_COUNTER_VERSION &&
+      !IndexSpec_AdoptSavedNextSpecId(LoadUnsigned_IOError(rdb, return REDISMODULE_ERR))) {
+    RedisModule_LogIOError(rdb, "warning", "RDB Load: Invalid saved index id counter");
+    return REDISMODULE_ERR;
+  }
+
   // If we have indexes in the auxiliary data, we need to subscribe to the
   // keyspace notifications
   Initialize_KeyspaceNotifications();
@@ -420,10 +426,15 @@ static void Indexes_RdbSave(RedisModuleIO *rdb, int when) {
   }
 
   dictReleaseIterator(iter);
+
+  RedisModule_SaveUnsigned(rdb, IndexSpec_NextSpecId());
 }
 
 static void Indexes_RdbSave2(RedisModuleIO *rdb, int when) {
-  if (dictSize(specDict_g)) {
+  // Without indexes the RDB stays loadable without the module. Disk mode still saves
+  // the specId counter once an index was ever created, because keys on flash keep
+  // DocIdMeta entries of dropped indexes (see IndexSpec_NextSpecId).
+  if (dictSize(specDict_g) || (SearchDisk_IsEnabled() && IndexSpec_NextSpecId() > 1)) {
     Indexes_RdbSave(rdb, when);
   }
 }

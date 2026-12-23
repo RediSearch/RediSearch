@@ -2845,6 +2845,22 @@ static bool adoptSavedSpecId(IndexSpec *sp, uint64_t savedSpecId) {
   return true;
 }
 
+uint64_t IndexSpec_NextSpecId(void) {
+  return nextSpecId_g;
+}
+
+bool IndexSpec_AdoptSavedNextSpecId(uint64_t savedNext) {
+  // Same bounds as adoptSavedSpecId: the counter starts at 1 and an adopted id moves
+  // it to at most INT64_MAX + 1.
+  if (savedNext == 0 || savedNext > (uint64_t)INT64_MAX + 1) {
+    return false;
+  }
+  if (nextSpecId_g < savedNext) {
+    nextSpecId_g = savedNext;
+  }
+  return true;
+}
+
 // Helper function for initializing an index spec
 // Solves issues where a field is initialized in index creation but not when loading from RDB
 static void initializeIndexSpec(IndexSpec *sp, const HiddenString *name, IndexFlags flags,
