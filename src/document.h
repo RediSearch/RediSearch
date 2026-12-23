@@ -230,7 +230,9 @@ void Document_Clear(Document *doc);
  * callback) so the load reuses the handle instead of opening the same key a second
  * time, which is unsafe while the caller's handle is live; pass NULL otherwise. The
  * caller retains ownership of `openKey` and must keep it valid for the duration of
- * the call.
+ * the call. For JSON, an `openKey` must be such a pinned handle: on RedisJSON API
+ * V7 its module value is read as the JSON root, which is wrong for a key the CRDT
+ * module owns (see JSON_GetJsonFromHandleCompat).
  */
 int Document_LoadSchemaFieldHash(Document *doc, RedisSearchCtx *sctx, RedisModuleKey *openKey,
                                  QueryError* status);
@@ -255,9 +257,12 @@ typedef enum {
  * field loading does -- Hash via FieldSpec.fieldPath and RedisModule_HashGet (as in
  * Document_LoadSchemaFieldHash), JSON via FieldSpec.fieldPath and the RedisJSON API (as in
  * Document_LoadSchemaFieldJson) -- so Hash aliases and nested/multi-value JSONPaths resolve
- * the same way here as they do for the full load.
+ * the same way here as they do for the full load. `ctx` and `keyName` are the caller's
+ * context and the key's name, passed to JSON_GetJsonFromHandleCompat.
  */
-DocumentFieldsProbeResult Document_ProbeFieldsPresent(const IndexSpec *spec, RedisModuleKey *key,
+DocumentFieldsProbeResult Document_ProbeFieldsPresent(RedisModuleCtx *ctx, const IndexSpec *spec,
+                                                      RedisModuleKey *key,
+                                                      RedisModuleString *keyName,
                                                       DocumentType type, t_fieldIndex start,
                                                       t_fieldIndex end);
 

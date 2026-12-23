@@ -174,7 +174,7 @@ static void IndexScanner_ScanKeyForSpec(RedisModuleCtx *ctx, const IndexesScanne
   // the ALTER cannot affect. A probe failure falls through to the full-reindex path.
   bool skipUnchanged =
       shouldIndex && scanner->addedFields.start != scanner->addedFields.end &&
-      Document_ProbeFieldsPresent(sp, key, type, scanner->addedFields.start,
+      Document_ProbeFieldsPresent(ctx, sp, key, keyname, type, scanner->addedFields.start,
                                   scanner->addedFields.end) == DOCUMENT_FIELDS_ABSENT;
   // IndexSpec_UpdateDoc can update key metadata and must retain its own key-opening behavior,
   // so the read-only handle is closed rather than passed through.

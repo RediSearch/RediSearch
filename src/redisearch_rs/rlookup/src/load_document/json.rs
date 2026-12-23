@@ -86,7 +86,9 @@ impl DocumentFormat for JsonDocumentFormat<'_> {
         open_key: &'key redis_module::RedisModuleKey,
         key_name: &'key RedisString,
     ) -> Result<Self::FieldLoader<'key>, LoadFieldError> {
-        // Safety: the `&'key` reference guarantees `open_key` is valid for `'key`.
+        // Safety: the `&'key` reference guarantees `open_key` is valid for `'key`. A JSON
+        // document is only borrowed from the async scan's pinned handle, which
+        // `open_from_handle` requires on API V7.
         let value = unsafe {
             self.japi
                 .open_from_handle(ptr::from_ref(open_key).cast_mut().cast())

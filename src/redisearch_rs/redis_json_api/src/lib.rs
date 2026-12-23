@@ -195,19 +195,28 @@ impl RedisJsonApi {
     /// [`JsonValueRef`] is in use.
     ///
     /// Delegates to the C helper [`ffi::JSON_GetJsonFromHandleCompat`], which
-    /// handles the V7/V8 version dispatch (see its docs).
+    /// handles the V7/V8 version dispatch (see its docs), as for a pinned handle:
+    /// on RedisJSON API V7 the key's module value is returned as the root. That is
+    /// only correct when the value is the JSON root, so `redis_key` must be the
+    /// pinned handle of an async scan callback, which never runs on Active-Active,
+    /// where the CRDT module owns the value.
     ///
     /// # Safety
     ///
     /// 1. `redis_key` must be a valid, open `RedisModuleKey` handle (or NULL).
+    /// 2. On RedisJSON API V7, `redis_key` must be the pinned handle of an async scan
+    ///    callback (see above).
     ///
     /// [`RedisModuleKey`]: redis_module::RedisModuleKey
     pub unsafe fn open_from_handle(
         &self,
         redis_key: *mut redis_module::RedisModuleKey,
     ) -> Option<JsonValueRef<'_>> {
-        // Safety: ensured by caller (1.); the helper tolerates a NULL/non-JSON key.
-        let ptr = unsafe { ffi::JSON_GetJsonFromHandleCompat(redis_key) };
+        // Safety: ensured by caller (1., 2.); the helper tolerates a NULL/non-JSON key. A
+        // pinned handle is not addressable by name, so no context or key name is passed.
+        let ptr = unsafe {
+            ffi::JSON_GetJsonFromHandleCompat(std::ptr::null_mut(), redis_key, std::ptr::null_mut())
+        };
 
         if ptr.is_null() {
             None
