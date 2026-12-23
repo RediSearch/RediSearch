@@ -346,7 +346,6 @@ typedef struct IndexSpec {
   // build is distinguishable from a completed one (which reports 1.0). Only meaningful
   // when scan_failed_OOM is set.
   size_t scan_failed_OOM_scanned_keys;
-  bool hasDenseNumeric;  // Derived from committed field options, including after RDB load.
   bool monitorDocumentExpiration;
   bool monitorFieldExpiration;
   bool isDuplicate;               // Marks that this index is a duplicate of an existing one

@@ -1770,7 +1770,7 @@ static void IndexSpec_EnsureSuffixForField(IndexSpec *sp, const FieldSpec *fs) {
 // options are final and the field is guaranteed to stay in the schema.
 static void IndexSpec_TrackFieldOptions(IndexSpec *sp, const FieldSpec *fs) {
   if (FieldSpec_IsDense(fs)) {
-    sp->hasDenseNumeric = true;
+    DocTable_RegisterDense(&sp->docs, fs->index, sp->numFields);
   }
   if (FieldSpec_IndexesMissing(fs)) {
     array_append(sp->missing.fields, fs->index);
@@ -3840,7 +3840,7 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
     QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Failed to load schema rule");
     goto cleanup;
   }
-  if (sp->hasDenseNumeric && !isSpecHash(sp)) {
+  if (sp->docs.dense && !isSpecHash(sp)) {
     QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS,
                         "NUMERIC DENSE requires an ON HASH index");
     goto cleanup;

@@ -24,12 +24,10 @@ extern "C" {
 typedef struct DenseNumericColumns DenseNumericColumns;
 typedef struct DenseNumericColumn DenseNumericColumn;
 
-// Field IDs are schema ordinals in [0, fieldCount). Register each participating
-// field once before the first append. At least one column is required to append.
-DenseNumericColumns *DenseNumericColumns_New(size_t fieldCount);
+// Start with a NULL store. Register each field once by schema ordinal. The directory
+// can move when the schema grows. Existing rows start missing in the new column.
+void DenseNumericColumns_Register(DenseNumericColumns **store, size_t field, size_t fieldCount);
 void DenseNumericColumns_Free(DenseNumericColumns *columns);
-void DenseNumericColumns_Register(DenseNumericColumns *columns, size_t field);
-size_t DenseNumericColumns_FieldCount(const DenseNumericColumns *columns);
 size_t DenseNumericColumns_Size(const DenseNumericColumns *columns);
 size_t DenseNumericColumns_MemoryUsage(const DenseNumericColumns *columns);
 
@@ -45,7 +43,7 @@ bool DenseNumericColumns_HasEmptyBlocks(const DenseNumericColumns *columns);
 size_t DenseNumericColumns_Trim(DenseNumericColumns *columns);
 
 // Borrow until the next mutation. A missing numeric value reads as NaN.
-// The caller supplies a registered column and a row below DenseNumericColumns_Size.
+// Pass a registered column and a live row, or SIZE_MAX for a document without a row.
 const DenseNumericColumn *DenseNumericColumns_Find(const DenseNumericColumns *columns,
                                                    size_t field);
 double DenseNumericColumn_Get(const DenseNumericColumn *column, size_t row);

@@ -24,61 +24,63 @@ extern "C" {
 #include <future>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace {
 constexpr size_t width = DENSE_NUMERIC_BLOCK_SIZE;
 
 class DenseNumericColumnsTest : public ::testing::Test {
  protected:
-  std::unique_ptr<DenseNumericColumns, decltype(&DenseNumericColumns_Free)> store{
-      DenseNumericColumns_New(20), DenseNumericColumns_Free};
+  DenseNumericColumns *store = nullptr;
 
   void SetUp() override {
-    DenseNumericColumns_Register(store.get(), 19);
-    DenseNumericColumns_Register(store.get(), 3);
+    DenseNumericColumns_Register(&store, 19, 20);
+    DenseNumericColumns_Register(&store, 3, 20);
+  }
+  void TearDown() override {
+    DenseNumericColumns_Free(store);
   }
 };
 
 TEST_F(DenseNumericColumnsTest, AllocateOnlyAtBlockBoundaries) {
-  EXPECT_EQ(DenseNumericColumns_Size(store.get()), 0u);
-  EXPECT_FALSE(DenseNumericColumns_Write(store.get(), 3, 0, 1.0));
+  EXPECT_EQ(DenseNumericColumns_Size(store), 0u);
+  EXPECT_FALSE(DenseNumericColumns_Write(store, 3, 0, 1.0));
   for (size_t i = 0; i < 3 * width; ++i) {
-    const size_t before = DenseNumericColumns_MemoryUsage(store.get());
-    DenseNumericColumns_AppendMissing(store.get());
-    ASSERT_TRUE(DenseNumericColumns_Write(store.get(), 19, i, double(i)));
-    EXPECT_EQ(DenseNumericColumns_MemoryUsage(store.get()) > before, i % width == 0);
+    const size_t before = DenseNumericColumns_MemoryUsage(store);
+    DenseNumericColumns_AppendMissing(store);
+    ASSERT_TRUE(DenseNumericColumns_Write(store, 19, i, double(i)));
+    EXPECT_EQ(DenseNumericColumns_MemoryUsage(store) > before, i % width == 0);
   }
-  EXPECT_EQ(DenseNumericColumns_Size(store.get()), 3 * width);
-  EXPECT_EQ(DenseNumericColumns_Trim(store.get()), 0u);
-  EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(DenseNumericColumns_Find(store.get(), 19), width), width);
-  EXPECT_TRUE(std::isnan(DenseNumericColumn_Get(DenseNumericColumns_Find(store.get(), 3), width)));
-  EXPECT_FALSE(DenseNumericColumns_Write(store.get(), 4, 0, 1.0));
-  EXPECT_EQ(DenseNumericColumns_Find(store.get(), 20), nullptr);
+  EXPECT_EQ(DenseNumericColumns_Size(store), 3 * width);
+  EXPECT_EQ(DenseNumericColumns_Trim(store), 0u);
+  EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(DenseNumericColumns_Find(store, 19), width), width);
+  EXPECT_TRUE(std::isnan(DenseNumericColumn_Get(DenseNumericColumns_Find(store, 3), width)));
+  EXPECT_FALSE(DenseNumericColumns_Write(store, 4, 0, 1.0));
+  EXPECT_EQ(DenseNumericColumns_Find(store, 20), nullptr);
 }
 
 TEST_F(DenseNumericColumnsTest, ReclaimMultipleTailBlocksWithoutMovingLiveValues) {
   for (size_t i = 0; i < 2 * width + 1; ++i) {
-    DenseNumericColumns_AppendMissing(store.get());
-    ASSERT_TRUE(DenseNumericColumns_Write(store.get(), 3, i, double(i)));
+    DenseNumericColumns_AppendMissing(store);
+    ASSERT_TRUE(DenseNumericColumns_Write(store, 3, i, double(i)));
   }
-  const size_t before = DenseNumericColumns_MemoryUsage(store.get());
+  const size_t before = DenseNumericColumns_MemoryUsage(store);
   for (size_t i = 0; i <= width; ++i) {
-    DenseNumericColumns_Erase(store.get(), 0);
+    DenseNumericColumns_Erase(store, 0);
   }
-  EXPECT_EQ(DenseNumericColumns_MemoryUsage(store.get()), before);
-  EXPECT_EQ(DenseNumericColumns_Trim(store.get()), 4 * DENSE_NUMERIC_BLOCK_BYTES);
-  EXPECT_EQ(DenseNumericColumns_MemoryUsage(store.get()), before - 4 * DENSE_NUMERIC_BLOCK_BYTES);
-  EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(DenseNumericColumns_Find(store.get(), 3), 0), width);
-  EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(DenseNumericColumns_Find(store.get(), 3), 1), 1.0);
+  EXPECT_EQ(DenseNumericColumns_MemoryUsage(store), before);
+  EXPECT_EQ(DenseNumericColumns_Trim(store), 4 * DENSE_NUMERIC_BLOCK_BYTES);
+  EXPECT_EQ(DenseNumericColumns_MemoryUsage(store), before - 4 * DENSE_NUMERIC_BLOCK_BYTES);
+  EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(DenseNumericColumns_Find(store, 3), 0), width);
+  EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(DenseNumericColumns_Find(store, 3), 1), 1.0);
 }
 
 class DenseDocTableTest : public ::testing::Test {
  protected:
   DocTable docs = NewDocTable(16, 16, false);
   void SetUp() override {
-    DocTable_EnableDense(&docs, 8);
-    DocTable_RegisterDense(&docs, 1);
-    DocTable_RegisterDense(&docs, 7);
+    DocTable_RegisterDense(&docs, 1, 8);
+    DocTable_RegisterDense(&docs, 7, 8);
   }
   void TearDown() override {
     DocTable_Free(&docs);
@@ -119,29 +121,60 @@ TEST_F(DenseDocTableTest, GrowOwnersAndColumnsOnDemand) {
   EXPECT_FALSE(DocTable_DenseTrimPending(&docs));
 }
 
-TEST_F(DenseDocTableTest, RebuildOnlyWhenEmptyTableChangesSchema) {
-  const auto initial = DocTable_DenseMemoryUsage(&docs);
-  for (size_t i = 0; i <= 2 * width; ++i) put();
-  for (t_docId id = docs.maxDocId; id > 0; --id) erase(id);
-  const auto retained = DocTable_DenseMemoryUsage(&docs);
-  ASSERT_GT(retained, initial);
-  EXPECT_FALSE(DocTable_EnableDense(&docs, 8));
-  EXPECT_EQ(DocTable_DenseMemoryUsage(&docs), retained);
-
-  // Adding even a plain field resets the empty store. Register the full schema again.
-  ASSERT_TRUE(DocTable_EnableDense(&docs, 9));
-  DocTable_RegisterDense(&docs, 1);
-  DocTable_RegisterDense(&docs, 7);
-  EXPECT_EQ(DocTable_DenseMemoryUsage(&docs), initial + sizeof(DenseNumericColumn *));
-  EXPECT_FALSE(DocTable_DenseTrimPending(&docs));
-  const auto row = DocTable_DenseRow(&docs, put());
-  ASSERT_EQ(row, 0u);
-  for (auto field : {1, 7}) {
-    const auto *column = DocTable_DenseColumn(&docs, field);
-    ASSERT_NE(column, nullptr);
-    EXPECT_TRUE(std::isnan(DenseNumericColumn_Get(column, row)));
+TEST_F(DenseDocTableTest, ExtendWithLiveAndReclaimableBlocks) {
+  for (size_t i = 0; i <= 3 * width; ++i) put();
+  for (t_docId id = docs.maxDocId; id > width + 1; --id) erase(id);
+  DocTable_SetDense(&docs, width, 1, 42);
+  const auto before = DocTable_DenseMemoryUsage(&docs);
+  DocTable_RegisterDense(&docs, 10, 12);
+  DocTable_RegisterDense(&docs, 11, 12);
+  // Two live blocks per new column. Older columns still retain four each.
+  EXPECT_LT(DocTable_DenseMemoryUsage(&docs) - before, 5 * DENSE_NUMERIC_BLOCK_BYTES);
+  EXPECT_TRUE(DocTable_DenseTrimPending(&docs));
+  EXPECT_EQ(DocTable_DenseColumn(&docs, 9), nullptr);
+  EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(DocTable_DenseColumn(&docs, 1), width), 42);
+  for (auto field : {10, 11}) {
+    const auto *col = DocTable_DenseColumn(&docs, field);
+    ASSERT_NE(col, nullptr);
+    for (size_t row = 0; row <= width; ++row) {
+      EXPECT_TRUE(std::isnan(DenseNumericColumn_Get(col, row)));
+    }
   }
-  EXPECT_EQ(DocTable_DenseColumn(&docs, 8), nullptr);
+  // Grow past the second block. Only the new columns need more space.
+  for (size_t i = 0; i < width; ++i) put();
+  DocTable_SetDense(&docs, 2 * width, 11, 7);
+  EXPECT_EQ(DocTable_TrimDense(&docs), 2 * DENSE_NUMERIC_BLOCK_BYTES);
+  EXPECT_FALSE(DocTable_DenseTrimPending(&docs));
+  erase(1);
+  EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(DocTable_DenseColumn(&docs, 11), 0), 7);
+  EXPECT_EQ(DocTable_TrimDense(&docs), 4 * DENSE_NUMERIC_BLOCK_BYTES);
+}
+
+TEST(DenseDocTableAlterTest, FirstColumnPreservesBorrowedDocumentsAndAccounting) {
+  DocTable docs = NewDocTable(16, 16, false);
+  const auto baseline = docs.memsize;
+  auto *old =
+      DocTable_Put(&docs, "a", 1, 1.0, Document_DefaultFlags, nullptr, 0, DocumentType_Hash);
+  auto *payload =
+      DocTable_Put(&docs, "b", 1, 1.0, Document_DefaultFlags, "x", 1, DocumentType_Hash);
+  DocTable_RegisterDense(&docs, 2, 3);
+  const auto *col = DocTable_DenseColumn(&docs, 2);
+  ASSERT_NE(col, nullptr);
+  EXPECT_EQ(DocTable_DenseRow(&docs, old->id), SIZE_MAX);
+  EXPECT_TRUE(std::isnan(DenseNumericColumn_Get(col, DocTable_DenseRow(&docs, payload->id))));
+  auto *fresh =
+      DocTable_Put(&docs, "c", 1, 1.0, Document_DefaultFlags, nullptr, 0, DocumentType_Hash);
+  ASSERT_EQ(DocTable_DenseRow(&docs, fresh->id), 0u);
+  DocTable_SetDense(&docs, 0, 2, 17);
+  for (auto *md : {old, payload}) {
+    DMD_Return(DocTable_DeleteById(&docs, md->id));
+    DMD_Return(md);
+  }
+  EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(col, 0), 17);
+  DMD_Return(DocTable_DeleteById(&docs, fresh->id));
+  DMD_Return(fresh);
+  EXPECT_EQ(docs.memsize, baseline);
+  DocTable_Free(&docs);
 }
 
 TEST_F(DenseDocTableTest, CompactOutsideBorrowedMetadata) {
@@ -211,19 +244,31 @@ TEST_F(DenseDocTableTest, TrimToEmptyAndAppendAgain) {
   EXPECT_EQ(DocTable_DenseColumn(&docs, 4), nullptr);
 }
 
+// Commit a schema batch without scheduling a scan. Tests can then inspect the
+// column before replaying only the documents selected by the ALTER scanner.
+static bool addFields(RedisModuleCtx *ctx, RefManager *owner, std::vector<const char *> args) {
+  auto *spec = get_spec(owner);
+  ArgsCursor cursor;
+  ArgsCursor_InitCString(&cursor, args.data(), args.size());
+  QueryError error = QueryError_Default();
+  IndexSpec_LockWrite(spec);
+  const bool added = IndexSpec_AddFields({owner}, spec, ctx, &cursor, &error);
+  IndexSpec_Unlock(spec);
+  QueryError_ClearError(&error);
+  return added;
+}
+
 TEST(DenseIndexingTest, IngestAndUpdateBySchemaOrdinal) {
   RMCK::Context ctx;
   Initialize_KeyspaceNotifications();
   std::unique_ptr<RefManager, decltype(&freeSpec)> owner(createSpec(ctx), freeSpec);
   ASSERT_NE(owner, nullptr);
   auto *spec = get_spec(owner.get());
-  const auto price = RediSearch_CreateNumericField(owner.get(), "price");
-  const auto plain = RediSearch_CreateNumericField(owner.get(), "plain");
-  const auto rating = RediSearch_CreateNumericField(owner.get(), "rating");
-  spec->hasDenseNumeric = true;
-  for (auto id : {price, rating}) {
-    spec->fields[id].options = (FieldSpecOptions)(spec->fields[id].options | FieldSpec_Dense);
-  }
+  ASSERT_TRUE(
+      addFields(ctx, owner.get(),
+                {"price", "NUMERIC", "DENSE", "plain", "NUMERIC", "rating", "NUMERIC", "DENSE"}));
+  constexpr size_t price = 0, plain = 1, rating = 2;
+  ASSERT_NE(DocTable_DenseColumn(&spec->docs, price), nullptr);
 
   ASSERT_TRUE(RS::addDocument(ctx, owner.get(), "a", "rating", "4.5", "price", "42"));
   auto *docs = &spec->docs;
@@ -258,8 +303,7 @@ TEST(DenseIndexingTest, PeriodicTrimDefersWhileSpecIsBusy) {
   auto *spec = get_spec(owner.get());
   auto *gc = static_cast<IndexGC *>(spec->gc->gcCtx);
   auto *docs = &spec->docs;
-  ASSERT_TRUE(DocTable_EnableDense(docs, 1));
-  DocTable_RegisterDense(docs, 0);
+  DocTable_RegisterDense(docs, 0, 1);
   auto *md =
       DocTable_Put(docs, "key", 3, 1.0, Document_DefaultFlags, nullptr, 0, DocumentType_Hash);
   ASSERT_NE(md, nullptr);
@@ -308,6 +352,8 @@ TEST(DenseIndexingTest, RebuildValuesAndMissingCellsAfterRdbLoad) {
       IndexSpec_RdbLoad(io, INDEX_CURRENT_VERSION, false, &err), discard);
   RMCK_FreeRdbIO(io);
   ASSERT_NE(loaded, nullptr);
+  EXPECT_NE(DocTable_DenseColumn(&loaded->docs, 0), nullptr);
+  EXPECT_NE(DocTable_DenseColumn(&loaded->docs, 1), nullptr);
 
   // Reload restores the schema. Replay both hashes as a backfill would.
   for (auto key : {"reload:p", "reload:q"}) {
@@ -333,9 +379,8 @@ TEST(DenseIndexingTest, KeepTreePrecisionAfterConfigChange) {
   std::unique_ptr<RefManager, decltype(&freeSpec)> owner(createSpec(ctx), freeSpec);
   ASSERT_NE(owner, nullptr);
   auto *spec = get_spec(owner.get());
-  const auto field = RediSearch_CreateNumericField(owner.get(), "a");
-  spec->fields[field].options = (FieldSpecOptions)(spec->fields[field].options | FieldSpec_Dense);
-  spec->hasDenseNumeric = true;
+  ASSERT_TRUE(addFields(ctx, owner.get(), {"a", "NUMERIC", "DENSE"}));
+  constexpr size_t field = 0;
 
   // A tree keeps the compression mode selected at its first insertion.
   const bool saved = RSGlobalConfig.numericCompress;
@@ -361,10 +406,9 @@ TEST(DenseIndexingTest, SkippedPostingLeavesStoredValueIntact) {
   std::unique_ptr<RefManager, decltype(&freeSpec)> owner(createSpec(ctx), freeSpec);
   ASSERT_NE(owner, nullptr);
   auto *spec = get_spec(owner.get());
-  const auto field = RediSearch_CreateNumericField(owner.get(), "a");
+  ASSERT_TRUE(addFields(ctx, owner.get(), {"a", "NUMERIC", "DENSE"}));
+  constexpr size_t field = 0;
   auto *fs = &spec->fields[field];
-  fs->options = (FieldSpecOptions)(fs->options | FieldSpec_Dense);
-  spec->hasDenseNumeric = true;
   ASSERT_TRUE(RS::addDocument(ctx, owner.get(), "key", "a", "42"));
 
   // Re-submit the same scalar doc ID. The tree skips it without an indexing error.
@@ -390,34 +434,68 @@ TEST(DenseIndexingTest, SkippedPostingLeavesStoredValueIntact) {
   EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(column, row), 42);
 }
 
-TEST(DenseIndexingTest, RegisterAddedFieldWhenEmptyAndTrimBelowPostingThreshold) {
+TEST(DenseIndexingTest, SelectiveBackfillAndFailedAlter) {
   RMCK::Context ctx;
   Initialize_KeyspaceNotifications();
   std::unique_ptr<RefManager, decltype(&freeSpec)> owner(createSpec(ctx), freeSpec);
   ASSERT_NE(owner, nullptr);
   auto *spec = get_spec(owner.get());
-  auto addDense = [&](const char *name) {
-    const auto field = RediSearch_CreateNumericField(owner.get(), name);
-    spec->fields[field].options = (FieldSpecOptions)(spec->fields[field].options | FieldSpec_Dense);
-    spec->hasDenseNumeric = true;
-    return field;
-  };
-  const auto a = addDense("a");
+  auto *docs = &spec->docs;
+  ASSERT_TRUE(addFields(ctx, owner.get(), {"a", "NUMERIC"}));
+  ASSERT_TRUE(RS::addDocument(ctx, owner.get(), "first", "a", "1", "b", "6"));
+  const auto before = docs->maxDocId;
+  ASSERT_TRUE(RS::addDocument(ctx, owner.get(), "second", "a", "2"));
+  const auto skipped = docs->maxDocId;
+  const auto bytes = docs->memsize;
+  ASSERT_FALSE(addFields(ctx, owner.get(), {"b", "NUMERIC", "DENSE", "bad", "TAG", "DENSE"}));
+  EXPECT_EQ(DocTable_DenseMemoryUsage(docs), 0u);
+  ASSERT_TRUE(addFields(ctx, owner.get(), {"b", "NUMERIC", "DENSE"}));
+  const auto *b = DocTable_DenseColumn(docs, 1);
+  ASSERT_NE(b, nullptr);
+  EXPECT_EQ(docs->memsize, bytes);
+  EXPECT_TRUE(std::isnan(DenseNumericColumn_Get(b, DocTable_DenseRow(docs, before))));
+  ASSERT_EQ(IndexSpec_UpdateDocForAlter(spec, ctx, RMCK::RString("first"), DocumentType_Hash, 1),
+            REDISMODULE_OK);
+  ASSERT_GT(docs->maxDocId, skipped);
+  EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(b, DocTable_DenseRow(docs, docs->maxDocId)), 6);
+  EXPECT_TRUE(DocTable_Exists(docs, skipped));
+  EXPECT_TRUE(std::isnan(DenseNumericColumn_Get(b, DocTable_DenseRow(docs, skipped))));
+  ASSERT_TRUE(RS::addDocument(ctx, owner.get(), "second", "a", "2", "b", "7"));
+  EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(b, DocTable_DenseRow(docs, docs->maxDocId)), 7);
+}
+
+TEST(DenseIndexingTest, AddColumnToLiveRowsAndTrimBelowPostingThreshold) {
+  RMCK::Context ctx;
+  Initialize_KeyspaceNotifications();
+  std::unique_ptr<RefManager, decltype(&freeSpec)> owner(createSpec(ctx), freeSpec);
+  ASSERT_NE(owner, nullptr);
+  auto *spec = get_spec(owner.get());
+  DocTable *docs = &spec->docs;
+  constexpr size_t a = 0, b = 2;
+  ASSERT_TRUE(addFields(ctx, owner.get(), {"a", "NUMERIC", "DENSE"}));
   ASSERT_TRUE(RS::addDocument(ctx, owner.get(), "first", "a", "1"));
   ASSERT_TRUE(RS::addDocument(ctx, owner.get(), "second", "a", "2"));
-  const auto b = addDense("b");
-  DocTable *docs = &spec->docs;
-  // Adding a field cannot expose an incomplete column, even after a replacement.
+  const auto second = docs->maxDocId;
+  const auto beforePlain = DocTable_DenseMemoryUsage(docs);
+  ASSERT_TRUE(addFields(ctx, owner.get(), {"plain", "NUMERIC"}));
+  EXPECT_EQ(DocTable_DenseMemoryUsage(docs), beforePlain);
+  ASSERT_TRUE(addFields(ctx, owner.get(), {"b", "NUMERIC", "DENSE"}));
+  ASSERT_NE(DocTable_DenseColumn(docs, b), nullptr);
+  EXPECT_TRUE(std::isnan(DenseNumericColumn_Get(DocTable_DenseColumn(docs, b), 0)));
   ASSERT_TRUE(RS::addDocument(ctx, owner.get(), "third", "a", "4", "b", "5"));
-  EXPECT_EQ(DocTable_DenseColumn(docs, b), nullptr);
+  const auto third = docs->maxDocId;
   RMCK::ArgvList update(ctx, "first", "a", "6", "b", "7");
   RedisModuleString **args = update;
   RedisModule_Call(ctx, "HSET", "!v", args, static_cast<size_t>(update.size()));
-  const auto row = DocTable_DenseRow(docs, docs->maxDocId);
-  ASSERT_NE(row, SIZE_MAX);
-  ASSERT_NE(DocTable_DenseColumn(docs, a), nullptr);
-  EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(DocTable_DenseColumn(docs, a), row), 6);
-  EXPECT_EQ(DocTable_DenseColumn(docs, b), nullptr);
+  auto read = [&](size_t field, t_docId id) {
+    return DenseNumericColumn_Get(DocTable_DenseColumn(docs, field), DocTable_DenseRow(docs, id));
+  };
+  EXPECT_DOUBLE_EQ(read(a, docs->maxDocId), 6);
+  EXPECT_DOUBLE_EQ(read(b, docs->maxDocId), 7);
+  EXPECT_DOUBLE_EQ(read(a, second), 2);
+  EXPECT_TRUE(std::isnan(read(b, second)));
+  EXPECT_DOUBLE_EQ(read(a, third), 4);
+  EXPECT_DOUBLE_EQ(read(b, third), 5);
 
   for (auto key : {"first", "second", "third"}) {
     ASSERT_TRUE(RS::deleteDocument(ctx, owner.get(), key));

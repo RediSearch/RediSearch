@@ -25,18 +25,30 @@ index or vector pointer escapes into the expression.
 
 ## Document storage
 
-An in-memory HASH index registers its selected columns before adding its
-first row. Each row number follows the full document metadata allocation
+An in-memory HASH index registers each selected column when its schema
+batch commits or loads from RDB. Each row number follows the full document metadata allocation
 so compaction never writes into metadata borrowed by a loader. The reverse
 directory lets a deletion move the last row into the hole and repair its
 owner immediately. Each column allocates blocks of 512 doubles. A missing
 field reads as NaN. Numeric insertion returns the value visible to posting
 readers. Indexing copies it into the row only if the tree accepted the insert.
 
-A field added to a populated table has no complete column until a rebuild
-or until the table empties. When the schema width changes, the next insert
-into the empty table frees the old store and registers all current DENSE
-fields. An unchanged schema reuses the existing store.
+FT.ALTER grows the field directory when needed and preserves existing columns.
+Under the spec write lock each new column allocates blocks for the live rows
+and fills those rows with NaN. The cost is linear in the number of live
+rows per added column. Older columns may still own empty blocks waiting
+for GC. New columns do not allocate those blocks until they need them.
+
+Documents indexed before the first DENSE field have no row number. The
+store records the current maximum document ID at creation. IDs at or below
+that cutoff read as missing in every column. This avoids resizing metadata
+that loaders may still hold. New documents and replacements receive fresh
+IDs and compact rows.
+
+The existing ALTER scan backfills values through normal document replacement.
+A selective scan can leave documents missing the added fields untouched.
+SORTABLE and INDEXMISSING still require a full scan. SKIPINITIALSCAN leaves
+old values missing until a later write or rebuild indexes the document.
 
 Live writes and background scans use the same append path. The owner
 directory doubles when full. At each 512-row boundary, each column reuses
@@ -48,6 +60,6 @@ the spec read lock. Periodic trims try both locks without waiting and retry
 on the next cycle if either is busy. Forced cycles wait for the locks.
 Under the spec write lock it frees only blocks beyond the current row
 count. Directory capacity is retained. With GC off, empty blocks remain
-available until reuse, a schema rebuild or index teardown. FT.INFO includes
+available until reuse or index teardown. FT.INFO includes
 allocated DENSE storage in document table memory. This stage leaves query
 execution unchanged.

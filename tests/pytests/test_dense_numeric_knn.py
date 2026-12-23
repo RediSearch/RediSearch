@@ -8,6 +8,7 @@
 import time
 
 from RLTest import Env
+from common import getConnectionByEnv, get_internal_id, index_info, skip, waitForIndexFinishScan
 
 
 def test_dense_field_schema_and_reload():
@@ -91,9 +92,47 @@ def test_dense_field_schema_and_reload():
                    "NOCONTENT", "DIALECT", 2).equal([1, "i:1"])
 
 
+@skip(cluster=True)
+def test_dense_alter_reindexes_only_documents_with_new_values(env):
+    """The first DENSE field uses selective backfill even when existing documents lack rows."""
+    env.expect("FT.CREATE", "idx", "ON", "HASH", "SCHEMA", "base", "NUMERIC").ok()
+    conn = getConnectionByEnv(env)
+    conn.hset("doc:1", mapping={"base": 1, "price": 11})
+    conn.hset("doc:2", mapping={"base": 2})
+    old, skipped = (get_internal_id(env, key) for key in ("doc:1", "doc:2"))
+    before = float(index_info(env)["doc_table_size_mb"])
+
+    env.expect("FT.ALTER", "idx", "SCHEMA", "ADD", "price", "NUMERIC", "DENSE").ok()
+    waitForIndexFinishScan(env)
+    env.assertGreater(get_internal_id(env, "doc:1"), old)
+    env.assertEqual(get_internal_id(env, "doc:2"), skipped)
+    # The query reads postings. Check the DENSE allocation separately.
+    env.assertGreater(float(index_info(env)["doc_table_size_mb"]) - before, 4096 / 2**20)
+    env.expect("FT.SEARCH", "idx", "@price:[11 11]", "NOCONTENT").equal([1, "doc:1"])
+    conn.hset("doc:2", "price", 12)
+    env.expect("FT.SEARCH", "idx", "@price:[12 12]", "NOCONTENT").equal([1, "doc:2"])
+
+
+@skip(cluster=True)
+def test_dense_alter_skipinitialscan_registers_column(env):
+    """An added column has storage immediately, while old hashes wait for a write."""
+    env.expect("FT.CREATE", "idx", "ON", "HASH", "SCHEMA", "a", "NUMERIC", "DENSE").ok()
+    conn = getConnectionByEnv(env)
+    conn.hset("doc:1", mapping={"a": 1, "b": 7})
+    conn.hset("doc:2", mapping={"a": 2})
+    old = get_internal_id(env, "doc:1")
+    before = float(index_info(env)["doc_table_size_mb"])
+    env.expect("FT.ALTER", "idx", "SKIPINITIALSCAN", "SCHEMA", "ADD", "b", "NUMERIC", "DENSE").ok()
+    env.assertGreater(float(index_info(env)["doc_table_size_mb"]) - before, 4096 / 2**20)
+    env.assertEqual(get_internal_id(env, "doc:1"), old)
+    env.expect("FT.SEARCH", "idx", "@b:[7 7]", "NOCONTENT").equal([0])
+    conn.hset("doc:1", "a", 3)
+    env.expect("FT.SEARCH", "idx", "@a:[3 3] @b:[7 7]", "NOCONTENT").equal([1, "doc:1"])
+
+
 def _check_dense_gc(policy):
     """Only GC releases the empty trailing value block of each numeric column."""
-    from common import debug_cmd, forceInvokeGC, index_info, waitForIndex
+    from common import debug_cmd, forceInvokeGC, waitForIndex
 
     env = Env(env="oss", decodeResponses=True, moduleArgs=f"GC_POLICY {policy}")
     conn = env.getConnection()

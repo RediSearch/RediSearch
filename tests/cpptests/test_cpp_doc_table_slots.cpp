@@ -125,8 +125,7 @@ TEST_F(DocTableSlotsTest, PendingDeletionHidesOnlyOlderDocsInItsSlots) {
 }
 
 TEST_F(DocTableSlotsTest, DenseRowRespectsSlotCutoffAndMovesOnUnlink) {
-  ASSERT_TRUE(DocTable_EnableDense(&dt, 1));
-  DocTable_RegisterDense(&dt, 0);
+  DocTable_RegisterDense(&dt, 0, 1);
   const auto old = put("{a}1");
   const auto other = put("{b}1");
   auto *pending = addPending({{SLOT_A, SLOT_A}});

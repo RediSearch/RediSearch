@@ -12,6 +12,7 @@
 
 #include <math.h>
 #include <stdint.h>
+#include <string.h>
 
 struct DenseNumericColumn {
   double **blocks;
@@ -28,15 +29,6 @@ struct DenseNumericColumns {
   DenseNumericColumn *byField[];
 };
 
-DenseNumericColumns *DenseNumericColumns_New(size_t fieldCount) {
-  RS_ASSERT_ALWAYS(fieldCount <=
-                   (SIZE_MAX - sizeof(DenseNumericColumns)) / sizeof(DenseNumericColumn *));
-  size_t bytes = sizeof(DenseNumericColumns) + fieldCount * sizeof(DenseNumericColumn *);
-  DenseNumericColumns *columns = rm_calloc(1, bytes);
-  columns->fieldCount = fieldCount;
-  return columns;
-}
-
 static void releaseBlocks(DenseNumericColumn *col, size_t keep) {
   while (col->allocated > keep) {
     rm_free(col->blocks[--col->allocated]);
@@ -52,10 +44,6 @@ void DenseNumericColumns_Free(DenseNumericColumns *columns) {
     rm_free(col);
   }
   rm_free(columns);
-}
-
-size_t DenseNumericColumns_FieldCount(const DenseNumericColumns *columns) {
-  return columns->fieldCount;
 }
 
 size_t DenseNumericColumns_Size(const DenseNumericColumns *columns) {
@@ -76,15 +64,6 @@ const DenseNumericColumn *DenseNumericColumns_Find(const DenseNumericColumns *co
   return columns && field < columns->fieldCount ? columns->byField[field] : NULL;
 }
 
-void DenseNumericColumns_Register(DenseNumericColumns *columns, size_t field) {
-  RS_ASSERT_ALWAYS(field < columns->fieldCount && !columns->byField[field]);
-  RS_ASSERT_ALWAYS(!columns->first || !columns->first->allocated);
-  DenseNumericColumn *col = rm_calloc(1, sizeof(*col));
-  col->next = columns->first;
-  columns->byField[field] = col;
-  columns->first = col;
-}
-
 static size_t blocksFor(size_t rows) {
   return rows / DENSE_NUMERIC_BLOCK_SIZE + (rows % DENSE_NUMERIC_BLOCK_SIZE != 0);
 }
@@ -98,12 +77,51 @@ static void appendBlock(DenseNumericColumn *col) {
   col->blocks[col->allocated++] = rm_malloc(DENSE_NUMERIC_BLOCK_BYTES);
 }
 
+void DenseNumericColumns_Register(DenseNumericColumns **store, size_t field, size_t fieldCount) {
+  RS_ASSERT_ALWAYS(field < fieldCount);
+  DenseNumericColumns *columns = *store;
+  size_t previous = columns ? columns->fieldCount : 0;
+  if (fieldCount > previous) {
+    RS_ASSERT_ALWAYS(fieldCount <= (SIZE_MAX - sizeof(*columns)) / sizeof(*columns->byField));
+    size_t bytes = sizeof(*columns) + fieldCount * sizeof(*columns->byField);
+    if (columns) {
+      columns = rm_realloc(columns, bytes);
+      memset(columns->byField + previous, 0, (fieldCount - previous) * sizeof(*columns->byField));
+    } else {
+      columns = rm_calloc(1, bytes);
+    }
+    columns->fieldCount = fieldCount;
+    *store = columns;
+  }
+  RS_ASSERT_ALWAYS(!columns->byField[field]);
+  DenseNumericColumn *col = rm_calloc(1, sizeof(*col));
+  columns->byField[field] = col;
+
+  // The oldest column always has the most blocks, including any awaiting GC.
+  // Keep it first for the constant-time check in DenseNumericColumns_HasEmptyBlocks.
+  if (columns->first) {
+    col->next = columns->first->next;
+    columns->first->next = col;
+  } else {
+    columns->first = col;
+  }
+
+  // Allocate only for live rows, even if older columns still have empty blocks.
+  for (size_t left = columns->size; left > 0;) {
+    appendBlock(col);
+    size_t count = left < DENSE_NUMERIC_BLOCK_SIZE ? left : DENSE_NUMERIC_BLOCK_SIZE;
+    double *block = col->blocks[col->allocated - 1];
+    for (size_t i = 0; i < count; ++i) block[i] = NAN;
+    left -= count;
+  }
+}
+
 static double *cell(const DenseNumericColumn *col, size_t row) {
   return &col->blocks[row / DENSE_NUMERIC_BLOCK_SIZE][row % DENSE_NUMERIC_BLOCK_SIZE];
 }
 
 double DenseNumericColumn_Get(const DenseNumericColumn *col, size_t row) {
-  return *cell(col, row);
+  return row == SIZE_MAX ? NAN : *cell(col, row);
 }
 
 bool DenseNumericColumns_Write(DenseNumericColumns *columns, size_t field, size_t row,
@@ -117,11 +135,10 @@ bool DenseNumericColumns_Write(DenseNumericColumns *columns, size_t field, size_
 void DenseNumericColumns_AppendMissing(DenseNumericColumns *columns) {
   RS_ASSERT_ALWAYS(columns->first);
   const size_t row = columns->size;
-  // All columns grow and trim together. A delete can leave the next block reusable.
-  if (row % DENSE_NUMERIC_BLOCK_SIZE == 0 &&
-      row / DENSE_NUMERIC_BLOCK_SIZE == columns->first->allocated) {
+  // Older columns may reuse a block while a newly registered column needs one.
+  if (row % DENSE_NUMERIC_BLOCK_SIZE == 0) {
     for (DenseNumericColumn *col = columns->first; col; col = col->next) {
-      appendBlock(col);
+      if (row / DENSE_NUMERIC_BLOCK_SIZE == col->allocated) appendBlock(col);
     }
   }
   for (DenseNumericColumn *col = columns->first; col; col = col->next) {
