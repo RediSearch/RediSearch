@@ -127,6 +127,35 @@ TEST_F(AggTest, testBasic) {
 
 #endif // HAVE_RM_SCANCURSOR_CREATE
 
+TEST_F(AggTest, OnlyAnIsolatedCountCanIgnoreEveryInputField) {
+  RMCK::Context ctx;
+  auto check = [&](bool expected, const std::vector<std::string> &argv) {
+    SCOPED_TRACE(::testing::PrintToString(argv));
+    RMCK::ArgvList args(ctx, argv);
+    QueryError status = QueryError_Default();
+    AREQ *req = AREQ_New(args, args.size());
+    int rc = AREQ_Compile(req, ctx, 0, false, &status);
+    EXPECT_EQ(rc, REDISMODULE_OK) << QueryError_GetUserError(&status);
+    if (rc == REDISMODULE_OK) {
+      EXPECT_EQ(AGPLN_IsGlobalCount(AREQ_AGGPlan(req)), expected);
+    }
+    AREQ_Free(req);
+    QueryError_ClearError(&status);
+  };
+
+  check(true, {"*", "GROUPBY", "0", "REDUCE", "count", "0", "AS", "n"});
+  check(false, {"*"});
+  check(false, {"*", "GROUPBY", "1", "@brand", "REDUCE", "COUNT", "0"});
+  check(false, {"*", "GROUPBY", "0", "REDUCE", "SUM", "1", "@price"});
+  // Isolate the reducer name before the pipeline validates arity.
+  check(false, {"*", "GROUPBY", "0", "REDUCE", "SUM", "0"});
+  check(false, {"*", "GROUPBY", "0", "REDUCE", "COUNT", "1", "@price"});
+  check(false, {"*", "GROUPBY", "0", "REDUCE", "COUNT", "0", "REDUCE", "MAX", "1", "@price"});
+  check(false, {"*", "LOAD", "1", "@brand", "GROUPBY", "0", "REDUCE", "COUNT", "0"});
+  check(false, {"*", "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "n", "GROUPBY", "0",
+                "REDUCE", "COUNT", "0", "AS", "m"});
+}
+
 TEST_F(AggTest, GroupBySealsEveryLookup) {
   RMCK::Context ctx;
   RMCK::ArgvList args(ctx, "*", "APPLY", "1", "AS", "first", "GROUPBY", "1", "@first", "REDUCE",
