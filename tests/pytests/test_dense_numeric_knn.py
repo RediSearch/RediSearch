@@ -100,7 +100,8 @@ def _check_dense_gc(policy):
     width = 512  # DENSE_NUMERIC_BLOCK_SIZE
     with conn.pipeline(transaction=False) as pipe:
         for i in range(width + 1):
-            pipe.hset(f"product:{i}", mapping={"price": i, "rating": 5})
+            # Keep the numeric trees below the split threshold across scan orders.
+            pipe.hset(f"product:{i}", mapping={"price": 7 if i == 7 else 1, "rating": 5})
             pipe.hset(f"other:{i}", mapping={"price": i})
         pipe.execute()
 
@@ -110,13 +111,24 @@ def _check_dense_gc(policy):
                    "price", "NUMERIC", *flags, "rating", "NUMERIC", *flags).ok()
         waitForIndex(env, name)
         env.assertEqual(int(index_info(env, name)["num_docs"]), width + 1)
-        env.expect(debug_cmd(), "GC_STOP_SCHEDULE", name).ok()
-    env.expect(debug_cmd(), "GC_WAIT_FOR_JOBS").equal("DONE")
 
     def extra_bytes():
         dense, plain = (index_info(env, name) for name in ("dense", "plain"))
         return {field: round((float(dense[field]) - float(plain[field])) * 1024 * 1024)
                 for field in ("doc_table_size_mb", "total_index_memory_sz_mb")}
+
+    # Four value blocks, two blocks' worth of owner pointers and two metadata
+    # words per document on 64-bit systems. Directory overhead adds to this minimum.
+    storage = (4 * width + 2 * width + 2 * (width + 1)) * 8
+    initial = extra_bytes()["doc_table_size_mb"]
+    env.assertGreater(initial, storage)
+    env.dumpAndReload()
+    conn = env.getConnection()
+    for name in ("dense", "plain"):
+        waitForIndex(env, name)
+        env.expect(debug_cmd(), "GC_STOP_SCHEDULE", name).ok()
+    env.expect(debug_cmd(), "GC_WAIT_FOR_JOBS").equal("DONE")
+    env.assertEqual(extra_bytes()["doc_table_size_mb"], initial)
 
     conn.delete("product:1")
     before = extra_bytes()
@@ -126,6 +138,7 @@ def _check_dense_gc(policy):
     for field in before:
         env.assertEqual(before[field] - after[field], 2 * width * 8, message=field)
     conn.hset("product:new", mapping={"price": 7})
+    env.assertEqual(extra_bytes()["doc_table_size_mb"], initial)
     env.expect("FT.SEARCH", "dense", "@price:[7 7] @rating:[5 5]", "NOCONTENT",
                "DIALECT", 2).equal([1, "product:7"])
     env.assertEqual(int(index_info(env, "dense")["num_docs"]), width + 1)

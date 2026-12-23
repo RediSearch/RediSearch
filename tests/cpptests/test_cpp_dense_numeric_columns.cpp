@@ -11,6 +11,7 @@
 #include "common.h"
 #include "index_utils.h"
 #include "notifications.h"
+#include "redismock/redismock.h"
 #include "gc/gc.h"
 #include "gc/index_gc.h"
 #include <gtest/gtest.h>
@@ -333,6 +334,45 @@ TEST(DenseIndexingTest, PeriodicTrimDefersWhileSpecIsBusy) {
   EXPECT_TRUE(IndexGC_RunCycle(gc, nullptr, nullptr));
   settings = saved;
   EXPECT_FALSE(DocTable_DenseTrimPending(docs));
+}
+
+TEST(DenseIndexingTest, RebuildValuesAndMissingCellsAfterRdbLoad) {
+  RMCK::Context ctx;
+  RMCK::hset(ctx, "reload:p", "a", "3.75");
+  RMCK::hset(ctx, "reload:q", "b", "7");
+  const char *args[] = {"ON", "HASH",    "PREFIX", "1", "reload:", "SCHEMA",
+                        "a",  "NUMERIC", "DENSE",  "b", "NUMERIC", "DENSE"};
+  QueryError err = QueryError_Default();
+  auto owner = IndexSpec_ParseC(nullptr, "reload_dense", args, std::size(args), &err);
+  auto *spec = static_cast<IndexSpec *>(StrongRef_Get(owner));
+  ASSERT_NE(spec, nullptr);
+  auto *io = RMCK_CreateRdbIO();
+  IndexSpec_RdbSave(io, spec, 0);
+  EXPECT_FALSE(RMCK_IsIOError(io));
+  StrongRef_Release(spec->own_ref);
+  io->read_pos = 0;
+  auto discard = [](IndexSpec *sp) { IndexSpec_RdbLoadDiscard(sp->own_ref); };
+  std::unique_ptr<IndexSpec, decltype(discard)> loaded(
+      IndexSpec_RdbLoad(io, INDEX_CURRENT_VERSION, false, &err), discard);
+  RMCK_FreeRdbIO(io);
+  ASSERT_NE(loaded, nullptr);
+
+  // Reload restores the schema. Replay both hashes as a backfill would.
+  for (auto key : {"reload:p", "reload:q"}) {
+    ASSERT_EQ(IndexSpec_UpdateDoc(loaded.get(), ctx, RMCK::RString(key), DocumentType_Hash, nullptr,
+                                  nullptr, 0),
+              REDISMODULE_OK);
+  }
+  const auto *docs = &loaded->docs;
+  const auto *a = DocTable_DenseColumn(docs, 0);
+  const auto *b = DocTable_DenseColumn(docs, 1);
+  ASSERT_NE(a, nullptr);
+  ASSERT_NE(b, nullptr);
+  ASSERT_EQ(docs->size, 3u);  // Two live rows and the reserved ID.
+  EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(a, 0), 3.75);
+  EXPECT_TRUE(std::isnan(DenseNumericColumn_Get(b, 0)));
+  EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(b, 1), 7);
+  EXPECT_TRUE(std::isnan(DenseNumericColumn_Get(a, 1)));
 }
 
 TEST(DenseIndexingTest, KeepTreePrecisionAfterConfigChange) {
