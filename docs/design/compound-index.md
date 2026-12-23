@@ -480,14 +480,22 @@ Any              → for every child c: walk(c)
 at the terminal depth: return the terminal
 ```
 
-A terminal that several branches reach is opened once, not once per branch. The walks of all
-branches run first and gather, for each terminal, the conditions of every branch that reached it;
-the terminal is then opened over their union. For `@color:{red} | @size:{M}` the terminal under
-`red/M` is reached by both branches and has one set of readers. A numeric terminal merges its ranges
-where they overlap or leave no value between them (`[0 20]` and `[10 30]` become `[0 30]`;
-`[0 10)` and `(10 20]` stay apart, as 10 is in neither), keeping each end's inclusive or exclusive
-form. A tag terminal opens each distinct value its conditions admit, whether listed, left after a
-negation, or found by a prefix. A prefix keeps its `MAXPREFIXEXPANSIONS` budget per branch.
+A terminal that several branches reach is opened once, not once per branch. A terminal is
+identified only by its routing path. The walks of all branches run first and gather, for each
+terminal, the condition on the last attribute (a numeric range or a tag set) of every branch that
+reached it; the terminal is then opened over the union of those conditions. For
+`@color:{red} | @size:{M}` the terminal under `red/M` is reached by both branches and has one set of
+readers.
+
+A numeric terminal merges its ranges where they overlap or leave no value between them
+(`[0 20]` and `[10 30]` become `[0 30]`; `[0 10)` and `(10 20]` stay apart, as 10 is in neither),
+keeping each end's inclusive or exclusive form. Ranges merge only within one terminal, never across
+terminals, so branches that route differently keep their own ranges on the terminals only they
+reach. In `(@color:{red} @price:[0 20]) | (@size:{M} @price:[10 30])`, `red/M` is reached by both
+branches and opens over `[0 30]`, `red/L` is reached only by the first and keeps `[0 20]`, and
+`blue/M` is reached only by the second and keeps `[10 30]`. A tag terminal opens each distinct value
+its conditions admit, whether listed, left after a negation, or found by a prefix. A prefix keeps
+its `MAXPREFIXEXPANSIONS` budget per branch.
 
 For each terminal, build an existing iterator:
 

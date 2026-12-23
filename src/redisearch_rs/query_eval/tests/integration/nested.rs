@@ -248,6 +248,34 @@ fn overlapping_ranges_on_the_terminal_open_the_merged_range_once() {
 }
 
 #[test]
+fn branches_that_route_differently_keep_their_own_ranges_on_the_terminals_only_they_reach() {
+    // `(red AND price in [0 20]) OR (m AND price in [10 30])`: red/m is reached by both branches
+    // and opens over [0 30], red/l only by the first and keeps [0 20], blue/m only by the second
+    // and keeps [10 30]. A merge that ignored which branch reached which terminal would widen the
+    // single-branch terminals and match documents 3 and 4.
+    let docs = vec![
+        (1, vec![priced("red", "m", 5.0)]),
+        (2, vec![priced("red", "m", 25.0)]),
+        (3, vec![priced("red", "l", 25.0)]),
+        (4, vec![priced("blue", "m", 5.0)]),
+        (5, vec![priced("red", "l", 15.0)]),
+        (6, vec![priced("blue", "m", 15.0)]),
+    ];
+    let mut fixture = NestedFixture::priced(&docs);
+    let field = fixture.field_index;
+    let mut q = Query::default();
+    let red = q.tag_values(field, 0, &["red"]);
+    let low = q.range(field, 2, 0.0, 20.0);
+    let red_and_low = q.combine(QueryNodeType::Phrase, &[red, low]);
+    let m = q.tag_values(field, 1, &["m"]);
+    let high = q.range(field, 2, 10.0, 30.0);
+    let m_and_high = q.combine(QueryNodeType::Phrase, &[m, high]);
+    let or = q.combine(QueryNodeType::Union, &[red_and_low, m_and_high]);
+    q.group(field, or);
+    assert_eq!(fixture.eval(&mut q), Some(vec![1, 2, 5, 6]));
+}
+
+#[test]
 fn disjoint_ranges_on_the_terminal_stay_apart() {
     let docs = (1..=30_u32)
         .map(|n| (u64::from(n), vec![priced("red", "m", f64::from(n))]))

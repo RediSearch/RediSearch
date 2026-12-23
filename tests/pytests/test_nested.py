@@ -763,6 +763,26 @@ def testProfileShowsTheGroup(env):
     env.assertEqual([c['Type'] for c in children], ['NUMERIC', 'NUMERIC'])
 
 
+@skip(no_json=True)
+def testBranchesThatRouteDifferentlyKeepTheirOwnRanges(env):
+    """A numeric range merges only on a terminal several branches reach, never across terminals."""
+    conn = getConnectionByEnv(env)
+    create(env).ok()
+    elements = [
+        ('doc:1', {'color': 'red', 'size': 'M', 'price': 5}),
+        ('doc:2', {'color': 'red', 'size': 'M', 'price': 25}),
+        ('doc:3', {'color': 'red', 'size': 'L', 'price': 25}),
+        ('doc:4', {'color': 'blue', 'size': 'M', 'price': 5}),
+        ('doc:5', {'color': 'red', 'size': 'L', 'price': 15}),
+        ('doc:6', {'color': 'blue', 'size': 'M', 'price': 15}),
+    ]
+    for key, item in elements:
+        put(conn, key, [item])
+    # red/M opens over [0 30], red/L over [0 20], blue/M over [10 30].
+    env.assertEqual(ids(env, '@items:( (@color:{red} @price:[0 20]) | (@size:{M} @price:[10 30]) )'),
+                    ['doc:1', 'doc:2', 'doc:5', 'doc:6'])
+
+
 @skip(no_json=True, cluster=True)
 def testProfileShowsOneChildPerTerminalWhenBranchesOverlap(env):
     """Branches of an OR that reach the same terminal open it once, so the profile lists it once."""
