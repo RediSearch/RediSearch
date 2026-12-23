@@ -17,6 +17,7 @@
 //! `docs/design/compound-index.md`, §5.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::ops::Bound;
 use std::ptr::{self, NonNull};
 
@@ -264,7 +265,11 @@ fn gather<'a>(
     timeout: &mut impl TimeoutChecker,
 ) -> Result<Vec<Pending<'a>>, GroupError> {
     let mut pending: Vec<Pending<'a>> = Vec::new();
-    let mut position: HashMap<*const Terminal, usize> = HashMap::new();
+    #[expect(
+        clippy::mutable_key_type,
+        reason = "`ByAddress` hashes and compares only the address, never the interior-mutable terminal"
+    )]
+    let mut position: HashMap<ByAddress<'a>, usize> = HashMap::new();
     for (branch_index, branch) in branches.iter().enumerate() {
         // No cap on terminals: the request's timeout bounds the walk.
         let terminals = index
@@ -272,7 +277,7 @@ fn gather<'a>(
             .collect_terminals(&branch.routing, usize::MAX, timeout)
             .map_err(GroupError::Walk)?;
         for terminal in terminals {
-            let slot = *position.entry(ptr::from_ref(terminal)).or_insert_with(|| {
+            let slot = *position.entry(ByAddress(terminal)).or_insert_with(|| {
                 pending.push(Pending {
                     terminal,
                     ranges: Vec::new(),
@@ -294,6 +299,25 @@ fn gather<'a>(
         }
     }
     Ok(pending)
+}
+
+/// A terminal compared by its address, which identifies its routing path: the routing tree
+/// holds one terminal per path. The borrow keeps the tree from changing while the key lives.
+#[derive(Clone, Copy)]
+struct ByAddress<'a>(&'a Terminal);
+
+impl PartialEq for ByAddress<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        ptr::eq(self.0, other.0)
+    }
+}
+
+impl Eq for ByAddress<'_> {}
+
+impl Hash for ByAddress<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        ptr::hash(self.0, state)
+    }
 }
 
 /// A terminal some branch reaches, with what the branches that reach it ask of it.
