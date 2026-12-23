@@ -634,7 +634,7 @@ typedef struct {
   SchemaRuleArgs rule;
   ArgsCursor prefixes;
   ArgsCursor stopwords;
-  bool hasDocTableMode;
+  bool hasDocTableMode;  // Explicit DISK and an omitted mode both leave the resident bits clear.
   bool unsupportedOption;  // The stopping token is a known option unsupported by Flex.
 } IndexSpecOptions;
 

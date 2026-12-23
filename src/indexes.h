@@ -38,6 +38,7 @@ extern dict *specIdDict_g;  // Maps specId (uint64_t) -> RefManager* (same as sp
 IndexSpec *Indexes_CreateNewSpecEx(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
                                    bool *defaultedToRamSlim, QueryError *status);
 
+// For callers that do not propagate the create command.
 static inline IndexSpec *Indexes_CreateNewSpec(RedisModuleCtx *ctx, RedisModuleString **argv,
                                                int argc, QueryError *status) {
   bool defaultedToRamSlim;
