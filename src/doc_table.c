@@ -136,7 +136,6 @@ bool DocTable_EnableDense(DocTable *t, size_t fieldCount) {
     // ALTER can extend the schema after the last document leaves. At zero
     // rows every field can start complete again. Keep the owner directory.
     DenseNumericColumns_Free(t->dense->columns);
-    __atomic_store_n(&t->denseTrimPending, false, __ATOMIC_RELAXED);
   } else {
     t->dense = rm_calloc(1, sizeof(*t->dense));
   }
@@ -160,7 +159,7 @@ void DocTable_RegisterDense(DocTable *t, size_t field) {
   }
 }
 
-static bool reserveDenseRows(DocTable *t, size_t rows) {
+bool DocTable_ReserveDense(DocTable *t, size_t rows) {
   struct DenseRows *d = t->dense;
   if (!d || !d->columns || rows > SIZE_MAX / sizeof(*d->owners)) {
     return false;
@@ -176,19 +175,10 @@ static bool reserveDenseRows(DocTable *t, size_t rows) {
   return DenseNumericColumns_Reserve(d->columns, rows);
 }
 
-bool DocTable_ReserveDense(DocTable *t, size_t rows) {
-  if (!reserveDenseRows(t, rows)) return false;
-  // A bulk load can stop before filling its reservation, even without any deletion.
-  if (rows > DenseNumericColumns_Size(t->dense->columns)) {
-    __atomic_store_n(&t->denseTrimPending, true, __ATOMIC_RELAXED);
-  }
-  return true;
-}
-
 static void appendDenseRow(DocTable *t, RSDocumentMetadata *md) {
   struct DenseRows *d = t->dense;
   const size_t row = DenseNumericColumns_Size(d->columns);
-  if ((row == d->capacity && !reserveDenseRows(t, row + 1)) ||
+  if ((row == d->capacity && !DocTable_ReserveDense(t, row + 1)) ||
       !DenseNumericColumns_AppendMissing(d->columns)) {
     dropDenseColumns(t);
     return;
@@ -211,18 +201,15 @@ static void eraseDenseRow(DocTable *t, RSDocumentMetadata *md) {
     setDenseRow(d->owners[row], row);
   }
   d->owners[last] = NULL;
-  if (last % DENSE_NUMERIC_BLOCK_SIZE == 0) {
-    __atomic_store_n(&t->denseTrimPending, true, __ATOMIC_RELAXED);
-  }
 }
 
 bool DocTable_DenseTrimPending(const DocTable *t) {
-  return __atomic_load_n(&t->denseTrimPending, __ATOMIC_RELAXED);
+  const struct DenseRows *d = t->dense;
+  return d && d->columns && DenseNumericColumns_HasEmptyBlocks(d->columns);
 }
 
 size_t DocTable_TrimDense(DocTable *t) {
   // A later insert may already have reused some or all of the empty blocks.
-  __atomic_store_n(&t->denseTrimPending, false, __ATOMIC_RELAXED);
   return t->dense && t->dense->columns ? DenseNumericColumns_Trim(t->dense->columns) : 0;
 }
 

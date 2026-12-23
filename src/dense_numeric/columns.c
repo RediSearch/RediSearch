@@ -182,6 +182,10 @@ bool DenseNumericColumns_Erase(DenseNumericColumns *columns, size_t row) {
   return true;
 }
 
+bool DenseNumericColumns_HasEmptyBlocks(const DenseNumericColumns *columns) {
+  return columns->reservedBlocks > blocksFor(columns->size);
+}
+
 size_t DenseNumericColumns_Trim(DenseNumericColumns *columns) {
   size_t keep = blocksFor(columns->size);
   size_t freed = 0;

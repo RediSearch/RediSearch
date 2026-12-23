@@ -59,6 +59,23 @@ static bool belowCleanThreshold(IndexSpec *sp, size_t deleted) {
                                  settings->gcCleanRatioPpm);
 }
 
+// A periodic cycle can defer the check if a writer holds the spec. Recheck the
+// live row count under the write lock because inserts may have reused the blocks.
+static void trimDenseBlocks(IndexGC *gc, IndexSpec *sp, bool forced) {
+  if (forced) {
+    IndexSpec_LockRead(sp);
+  } else if (IndexSpec_TryLockRead(sp) != REDISMODULE_OK) {
+    return;
+  }
+  bool pending = DocTable_DenseTrimPending(&sp->docs);
+  IndexSpec_Unlock(sp);
+  if (pending) {
+    IndexSpec_LockWrite(sp);
+    gc->stats.totalCollected += DocTable_TrimDense(&sp->docs);
+    IndexSpec_Unlock(sp);
+  }
+}
+
 bool IndexGC_RunCycle(IndexGC *gc, GCForcedRun *forced, const IndexGCHook *hook) {
   // This check must be done first, because some values (like `deletedDocsFromLastRun`) that are used for
   // early termination might never change after index deletion and will cause periodicCb to always return true,
@@ -79,13 +96,8 @@ bool IndexGC_RunCycle(IndexGC *gc, GCForcedRun *forced, const IndexGCHook *hook)
   IndexSpec *sp = StrongRef_Get(early_check);
   IndexGC_TakeDeferredDeletes(gc, sp);
 
-  // Trim in the parent for both policies. Reclaim even below the posting GC
-  // threshold, but leave indexes with no newly empty blocks off the write lock.
-  if (DocTable_DenseTrimPending(&sp->docs)) {
-    IndexSpec_LockWrite(sp);
-    gc->stats.totalCollected += DocTable_TrimDense(&sp->docs);
-    IndexSpec_Unlock(sp);
-  }
+  // Both policies reclaim empty blocks in the parent even below the posting threshold.
+  trimDenseBlocks(gc, sp, forced != NULL);
 
   if (!forced && belowCleanThreshold(StrongRef_Get(early_check), gc->deletedOrUpdatedDocsFromLastRun)) {
     // A cycle sets the interval it re-arms with; a skipped one must too, or a CONFIG SET never

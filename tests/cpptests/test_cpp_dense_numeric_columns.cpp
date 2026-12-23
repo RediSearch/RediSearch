@@ -156,6 +156,7 @@ TEST_F(DenseDocTableTest, ReserveOwnersAndValuesWithoutPublishingRows) {
   const size_t bytes = DocTable_DenseMemoryUsage(&docs);
   for (size_t row = 0; row < rows; ++row) {
     ASSERT_EQ(DocTable_DenseRow(&docs, put()), row);
+    EXPECT_EQ(DocTable_DenseTrimPending(&docs), row < 3 * width);
   }
   EXPECT_EQ(DocTable_DenseMemoryUsage(&docs), bytes);
   EXPECT_FALSE(DocTable_ReserveDense(&docs, SIZE_MAX));
@@ -212,6 +213,7 @@ TEST_F(DenseDocTableTest, ReuseBeforeGcAndRepairMovedOwner) {
 
   const auto replacement = put();
   ASSERT_EQ(DocTable_DenseRow(&docs, replacement), width);
+  EXPECT_FALSE(DocTable_DenseTrimPending(&docs));
   EXPECT_TRUE(std::isnan(DenseNumericColumn_Get(DocTable_DenseColumn(&docs, 7), width)));
   EXPECT_EQ(DocTable_TrimDense(&docs), 0u);
   EXPECT_FALSE(DocTable_DenseTrimPending(&docs));
@@ -277,6 +279,34 @@ TEST(DenseIndexingTest, IngestAndUpdateBySchemaOrdinal) {
   EXPECT_DOUBLE_EQ(read(rating, docs->maxDocId), 4.5);
 }
 
+TEST(DenseIndexingTest, KeepTreePrecisionAfterConfigChange) {
+  RMCK::Context ctx;
+  Initialize_KeyspaceNotifications();
+  std::unique_ptr<RefManager, decltype(&freeSpec)> owner(createSpec(ctx), freeSpec);
+  ASSERT_NE(owner, nullptr);
+  auto *spec = get_spec(owner.get());
+  const auto field = RediSearch_CreateNumericField(owner.get(), "a");
+  spec->fields[field].options = (FieldSpecOptions)(spec->fields[field].options | FieldSpec_Dense);
+  spec->hasDenseNumeric = true;
+
+  // A tree keeps the compression mode selected at its first insertion.
+  const bool saved = RSGlobalConfig.numericCompress;
+  RSGlobalConfig.numericCompress = true;
+  const bool created = RS::addDocument(ctx, owner.get(), "first", "a", "1");
+  RSGlobalConfig.numericCompress = false;
+  const bool added = RS::addDocument(ctx, owner.get(), "next", "a", "1.234567890123");
+  RSGlobalConfig.numericCompress = saved;
+  ASSERT_TRUE(created);
+  ASSERT_TRUE(added);
+  const auto *docs = &spec->docs;
+  const auto *column = DocTable_DenseColumn(docs, field);
+  ASSERT_NE(column, nullptr);
+  const auto row = DocTable_DenseRow(docs, docs->maxDocId);
+  ASSERT_NE(row, SIZE_MAX);
+  // The numeric tree tests compare this lossy value with decoded postings.
+  EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(column, row), static_cast<double>(1.234567890123f));
+}
+
 TEST(DenseIndexingTest, RegisterAddedFieldWhenEmptyAndTrimBelowPostingThreshold) {
   RMCK::Context ctx;
   Initialize_KeyspaceNotifications();
@@ -291,10 +321,25 @@ TEST(DenseIndexingTest, RegisterAddedFieldWhenEmptyAndTrimBelowPostingThreshold)
   };
   const auto a = addDense("a");
   ASSERT_TRUE(RS::addDocument(ctx, owner.get(), "first", "a", "1"));
-  ASSERT_TRUE(RS::deleteDocument(ctx, owner.get(), "first"));
+  ASSERT_TRUE(RS::addDocument(ctx, owner.get(), "second", "a", "2"));
   const auto b = addDense("b");
-  ASSERT_TRUE(RS::addDocument(ctx, owner.get(), "next", "a", "2", "b", "3"));
   DocTable *docs = &spec->docs;
+  // Adding a field cannot expose an incomplete column, even after a replacement.
+  ASSERT_TRUE(RS::addDocument(ctx, owner.get(), "third", "a", "4", "b", "5"));
+  EXPECT_EQ(DocTable_DenseColumn(docs, b), nullptr);
+  RMCK::ArgvList update(ctx, "first", "a", "6", "b", "7");
+  RedisModuleString **args = update;
+  RedisModule_Call(ctx, "HSET", "!v", args, static_cast<size_t>(update.size()));
+  const auto row = DocTable_DenseRow(docs, docs->maxDocId);
+  ASSERT_NE(row, SIZE_MAX);
+  ASSERT_NE(DocTable_DenseColumn(docs, a), nullptr);
+  EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(DocTable_DenseColumn(docs, a), row), 6);
+  EXPECT_EQ(DocTable_DenseColumn(docs, b), nullptr);
+
+  for (auto key : {"first", "second", "third"}) {
+    ASSERT_TRUE(RS::deleteDocument(ctx, owner.get(), key));
+  }
+  ASSERT_TRUE(RS::addDocument(ctx, owner.get(), "next", "a", "2", "b", "3"));
   ASSERT_NE(DocTable_DenseColumn(docs, a), nullptr);
   ASSERT_NE(DocTable_DenseColumn(docs, b), nullptr);
   EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(DocTable_DenseColumn(docs, a), 0), 2);

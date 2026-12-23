@@ -49,6 +49,7 @@ bool DenseNumericColumns_Write(DenseNumericColumns *columns, size_t field, size_
 // Erase fills the hole from the last row. The owner updates the moved row's ID.
 // Trim releases only whole unused blocks and returns the number of bytes freed.
 bool DenseNumericColumns_Erase(DenseNumericColumns *columns, size_t row);
+bool DenseNumericColumns_HasEmptyBlocks(const DenseNumericColumns *columns);
 size_t DenseNumericColumns_Trim(DenseNumericColumns *columns);
 
 // Borrow until the next mutation. A missing numeric value reads as NaN.

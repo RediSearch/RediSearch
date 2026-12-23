@@ -13,6 +13,7 @@
 #include <string>
 #include <utility>
 
+#include "dense_numeric/columns.h"
 #include "doc_table.h"
 #include "rmalloc.h"
 #include "slots_tracker_ffi.h"
@@ -121,6 +122,27 @@ TEST_F(DocTableSlotsTest, PendingDeletionHidesOnlyOlderDocsInItsSlots) {
   EXPECT_FALSE(DocTable_HasPendingDeletions(&dt));
   EXPECT_EQ(dt.memsize, beforeRemove - pendingSize);
   EXPECT_TRUE(visible(inSlot));
+}
+
+TEST_F(DocTableSlotsTest, DenseRowRespectsSlotCutoffAndMovesOnUnlink) {
+  ASSERT_TRUE(DocTable_EnableDense(&dt, 1));
+  DocTable_RegisterDense(&dt, 0);
+  const auto old = put("{a}1");
+  const auto other = put("{b}1");
+  auto *pending = addPending({{SLOT_A, SLOT_A}});
+  const auto fresh = put("{a}2");
+  DocTable_SetDense(&dt, DocTable_DenseRow(&dt, fresh), 0, 19.5);
+  EXPECT_TRUE(DocTable_Exists(&dt, old));
+  EXPECT_EQ(DocTable_DenseRow(&dt, old), SIZE_MAX);
+  EXPECT_EQ(DocTable_DenseRow(&dt, other), 1u);
+  EXPECT_EQ(DocTable_DenseRow(&dt, fresh), 2u);
+
+  DMD_Return(DocTable_DeleteById(&dt, old));
+  DocTable_RemovePendingDeletion(&dt, pending);
+  EXPECT_EQ(DocTable_DenseRow(&dt, old), SIZE_MAX);
+  ASSERT_EQ(DocTable_DenseRow(&dt, fresh), 0u);
+  ASSERT_NE(DocTable_DenseColumn(&dt, 0), nullptr);
+  EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(DocTable_DenseColumn(&dt, 0), 0), 19.5);
 }
 
 TEST_F(DocTableSlotsTest, OverlappingDeletionsKeepTheirOwnCutoff) {

@@ -41,8 +41,9 @@ caller releases its write lock. Background scans see a database key count that
 includes unrelated keys, so they grow on demand. A block boundary check
 is shared across the columns. There is no separate DENSE memory limit.
 
-Empty value blocks remain available for reuse. The parent process checks
-for pending trims before either GC policy applies its posting threshold.
+Empty value blocks remain available for reuse. Before either GC policy
+applies its posting threshold, the parent checks for empty blocks under
+the spec read lock. Periodic checks skip a busy index until the next cycle.
 Under the spec write lock it frees only blocks beyond the current row
 count. Directory capacity is retained. With GC off, empty blocks remain
 available until reuse or index teardown. FT.INFO includes allocated DENSE

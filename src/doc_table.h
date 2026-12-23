@@ -81,8 +81,6 @@ typedef struct {
   // Allocated on first INKEYS use; disk indexes never activate it.
   DocKeyMap *keyMap;
   DocKeyMapState keyMapState;
-  // Accessed atomically. Only the GC uses this hint outside the spec lock.
-  bool denseTrimPending;
   // Holds field-level expirations only; created lazily on the first HEXPIRE
   // and destroyed when the last entry is removed. Iterators use a NULL check
   // on this pointer as their HFE gate, so a NULL `ttl` means no doc in this
@@ -108,7 +106,7 @@ bool DocTable_ReserveDense(DocTable *t, size_t rows);
 void DocTable_SetDense(DocTable *t, size_t row, size_t field, double value);
 size_t DocTable_DenseMemoryUsage(const DocTable *t);
 
-// GC checks the hint without a lock, then trims under the write lock.
+// Check for whole empty blocks under the spec lock. Trimming requires write access.
 bool DocTable_DenseTrimPending(const DocTable *t);
 size_t DocTable_TrimDense(DocTable *t);
 
