@@ -273,17 +273,8 @@ TEST_F(DiskSchemaOpenTest, CreateForwardsIndexFlags) {
   EXPECT_FALSE(sp->flags & Index_StoreFieldFlags);
 }
 
-TEST_F(DiskSchemaOpenTest, OnlyCompatibleFlexDefaultsToRamSlim) {
+TEST_F(DiskSchemaOpenTest, FlexDefaultsToRamSlim) {
   QueryError err = QueryError_Default();
-  Restore support{api.docTable.supportedModes};
-  ASSERT_NE(create("unsupported", {"title", "TEXT"}, &err), nullptr);
-  EXPECT_FALSE(flagsAtOpen.back() & Index_DiskDocTableRamSlim);
-  ASSERT_EQ(create("unsupported_slim", {"title", "TEXT"}, &err, {"DOCTABLE-MODE", "RAM_SLIM"}), nullptr);
-  ASSERT_TRUE(QueryError_HasError(&err));
-  EXPECT_NE(strstr(QueryError_GetUserError(&err), "compatible Flex backend"), nullptr);
-  QueryError_ClearError(&err);
-
-  api.docTable.supportedModes = Index_DiskDocTableRamSlim;
   ASSERT_NE(create("default_slim", {"title", "TEXT"}, &err), nullptr);
   EXPECT_TRUE(flagsAtOpen.back() & Index_DiskDocTableRamSlim);
   ASSERT_NE(create("explicit_disk", {"title", "TEXT"}, &err, {"DOCTABLE-MODE", "DISK"}), nullptr);
@@ -291,8 +282,6 @@ TEST_F(DiskSchemaOpenTest, OnlyCompatibleFlexDefaultsToRamSlim) {
 }
 
 TEST_F(DiskSchemaOpenTest, ReplicationMakesOnlyImplicitRamSlimExplicit) {
-  Restore support{api.docTable.supportedModes};
-  api.docTable.supportedModes = INDEX_RESIDENT_DOC_TABLE;
   auto &commands = RMCK_GetPropagatedCommands(RSDummyContext);
   Restore restoreCommands{commands};
   commands.clear();
@@ -317,10 +306,8 @@ TEST_F(DiskSchemaOpenTest, ReplicationMakesOnlyImplicitRamSlimExplicit) {
 }
 
 TEST_F(DiskSchemaOpenTest, ReplayUsesTheSameDefaultAndHonorsExplicitDisk) {
-  Restore support{api.docTable.supportedModes};
   Restore flags{RedisModule_GetContextFlags};
   Restore clientId{RedisModule_GetClientId};
-  api.docTable.supportedModes = Index_DiskDocTableRamSlim;
   RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
   QueryError err = QueryError_Default();
   ASSERT_NE(create("replicated_disk", {"title", "TEXT"}, &err, {"DOCTABLE-MODE", "DISK"}), nullptr);
@@ -337,11 +324,9 @@ TEST_F(DiskSchemaOpenTest, ReplayUsesTheSameDefaultAndHonorsExplicitDisk) {
   EXPECT_TRUE(flagsAtOpen.back() & Index_DiskDocTableRamSlim);
 }
 
-TEST_F(DiskSchemaOpenTest, FullRamRequiresOnlyBackendSupport) {
-  Restore support{api.docTable.supportedModes};
+TEST_F(DiskSchemaOpenTest, ExplicitFullRamSurvivesReplay) {
   Restore flags{RedisModule_GetContextFlags};
   Restore clientId{RedisModule_GetClientId};
-  api.docTable.supportedModes = INDEX_RESIDENT_DOC_TABLE;
   QueryError err = QueryError_Default();
   auto createFull = [&](const char *name) {
     return create(name, {"title", "TEXT"}, &err, {"DOCTABLE-MODE", "ram_full"});
@@ -358,11 +343,6 @@ TEST_F(DiskSchemaOpenTest, FullRamRequiresOnlyBackendSupport) {
   RedisModule_GetClientId = [](RedisModuleCtx *) -> unsigned long long { return UINT64_MAX; };
   ASSERT_NE(createFull("aof_full"), nullptr);
   EXPECT_EQ(flagsAtOpen.back() & INDEX_RESIDENT_DOC_TABLE, Index_DiskDocTableRamFull);
-  api.docTable.supportedModes = Index_DiskDocTableRamSlim;
-  ASSERT_EQ(createFull("aof_incompatible"), nullptr);
-  ASSERT_TRUE(QueryError_HasError(&err));
-  EXPECT_NE(strstr(QueryError_GetUserError(&err), "compatible Flex backend"), nullptr);
-  QueryError_ClearError(&err);
 }
 
 class DiskTurboQuantReplayTest : public DiskSchemaOpenTest,
@@ -736,8 +716,6 @@ const std::vector<Desc> kLoadedFields = {
 };
 
 TEST_F(DiskSchemaOpenLoadTest, PlainRebuildDefaultsOnlyPrePlacementDefinitionsToSlim) {
-  Restore support{api.docTable.supportedModes};
-  api.docTable.supportedModes = Index_DiskDocTableRamSlim;
   ASSERT_NO_FATAL_FAILURE(saveAndLoad("pre_placement", {"title", "TEXT"},
                                      {"DOCTABLE-MODE", "DISK"},
                                      INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION - 1));
@@ -745,8 +723,6 @@ TEST_F(DiskSchemaOpenLoadTest, PlainRebuildDefaultsOnlyPrePlacementDefinitionsTo
 }
 
 TEST_F(DiskSchemaOpenLoadTest, PlainRebuildPreservesExplicitDisk) {
-  Restore support{api.docTable.supportedModes};
-  api.docTable.supportedModes = Index_DiskDocTableRamSlim;
   ASSERT_NO_FATAL_FAILURE(saveAndLoad("explicit_disk", {"title", "TEXT"},
                                      {"DOCTABLE-MODE", "DISK"}));
   EXPECT_FALSE(loaded->flags & Index_DiskDocTableRamSlim);
@@ -796,15 +772,11 @@ TEST_F(DiskSchemaOpenLoadTest, RdbLoadFailsWhenOpeningFieldsFails) {
 }
 
 TEST_F(DiskSchemaOpenLoadTest, SavedFullRamModeOverridesNewDefault) {
-  Restore support{api.docTable.supportedModes};
-  api.docTable.supportedModes = INDEX_RESIDENT_DOC_TABLE;
   ASSERT_NO_FATAL_FAILURE(saveAndLoad("full_mode", {"title", "TEXT"}, {"DOCTABLE-MODE", "RAM_FULL"}));
   EXPECT_EQ(loaded->flags & INDEX_RESIDENT_DOC_TABLE, Index_DiskDocTableRamFull);
 }
 
 TEST_F(DiskSchemaOpenLoadTest, SavedDiskModeOverridesNewDefault) {
-  Restore support{api.docTable.supportedModes};
-  api.docTable.supportedModes = Index_DiskDocTableRamSlim;
   ASSERT_NO_FATAL_FAILURE(saveAndLoad("disk_mode", {"title", "TEXT"}, {"DOCTABLE-MODE", "DISK"}));
   EXPECT_FALSE(loaded->flags & Index_DiskDocTableRamSlim);
 }
@@ -1428,8 +1400,6 @@ TEST_F(DiskTagPersistenceTest, SstTagIndexWithoutDictionariesFailsTheSpecLoad) {
 }
 
 TEST_F(DiskTagPersistenceTest, PrePlacementSstKeepsDiskWithSlimSupport) {
-  Restore support{api.docTable.supportedModes};
-  api.docTable.supportedModes = Index_DiskDocTableRamSlim;
   ASSERT_NE(saveSource(), nullptr);
   discardSource();
   load(INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION - 1);

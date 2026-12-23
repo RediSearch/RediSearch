@@ -110,7 +110,8 @@ TEST_F(CreateOptionsTest, FlexDocTablePlacement) {
                QueryError_GetUserError(&error));
   EXPECT_EQ(REDISMODULE_ERR, parse({"DOCTABLE-MODE", "RAM_SLIM", "DOCTABLE-MODE", "RAM_FULL"}, true));
   EXPECT_STREQ("SEARCH_QUERY_BAD DOCTABLE-MODE may only be specified once", QueryError_GetUserError(&error));
-  EXPECT_EQ(REDISMODULE_ERR, parse({"DOCTABLE-MODE", "DISK", "DOCTABLE-MODE", "RAM_SLIM"}, true));
+  EXPECT_EQ(REDISMODULE_ERR, parse({"DOCTABLE-MODE", "DISK", "PREFIX", "1", "DOCTABLE-MODE",
+                                   "doctable-mode", "RAM_SLIM"}, true));
   EXPECT_STREQ("SEARCH_QUERY_BAD DOCTABLE-MODE may only be specified once", QueryError_GetUserError(&error));
 }
 

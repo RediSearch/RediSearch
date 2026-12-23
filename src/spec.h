@@ -214,6 +214,10 @@ extern bool isFlex;
 #define INDEX_DISK_DOC_TABLE_FULL_RAM_VERSION 36
 #define INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION 35
 
+/**
+ * Discard DocTable bits that had no defined meaning in the saved RDB version.
+ * The caller chooses the layout for a definition that predates placement.
+ */
 static inline IndexFlags IndexSpec_NormalizeDocTableMode(IndexFlags flags, int version) {
   if (version < INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION) {
     return (IndexFlags)(flags & ~INDEX_RESIDENT_DOC_TABLE);

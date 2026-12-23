@@ -759,10 +759,6 @@ bool SearchDisk_IsEnabled() {
   return isFlex;
 }
 
-bool SearchDisk_SupportsDocTableMode(IndexFlags mode) {
-  return SearchDisk_IsEnabled() && disk && (disk->docTable.supportedModes & mode) != 0;
-}
-
 bool SearchDisk_IsEnabledForValidation() {
   return isFlex || RSGlobalConfig.simulateInFlex;
 }

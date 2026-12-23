@@ -27,9 +27,6 @@ bool SearchDisk_HasAPI();
 __attribute__((weak))
 RedisSearchDiskAPI *SearchDisk_GetAPI();
 
-/// Whether the active disk backend supports the requested resident storage flag.
-bool SearchDisk_SupportsDocTableMode(IndexFlags mode);
-
 __attribute__((weak))
 void SearchDisk_SetAPI();
 

@@ -316,7 +316,8 @@ TEST_F(RdbMockTest, testIndexSpecRdbDocTableMode) {
   std::unique_ptr<IndexSpec, std::function<void(IndexSpec *)>> originalPtr(
       original, [](IndexSpec *spec) { StrongRef_Release(spec->own_ref); });
   const auto defaultFlags = original->flags;
-  for (auto placement : {Index_DiskDocTableRamSlim, Index_DiskDocTableRamFull}) {
+  for (auto placement : {Index_DiskDocTableRamSlim, Index_DiskDocTableRamFull,
+                         static_cast<IndexFlags>(INDEX_RESIDENT_DOC_TABLE)}) {
     SCOPED_TRACE(placement);
     original->flags = static_cast<IndexFlags>(defaultFlags | placement);
     std::unique_ptr<RedisModuleIO, decltype(&RMCK_FreeRdbIO)> io(RMCK_CreateRdbIO(), RMCK_FreeRdbIO);
@@ -324,12 +325,18 @@ TEST_F(RdbMockTest, testIndexSpecRdbDocTableMode) {
     ASSERT_EQ(RMCK_IsIOError(io.get()), 0);
 
     io->read_pos = 0;
-    EXPECT_EQ(nullptr, IndexSpec_RdbLoad(io.get(), INDEX_CURRENT_VERSION, false, &status));
-    ASSERT_TRUE(QueryError_HasError(&status));
-    EXPECT_NE(nullptr, strstr(QueryError_GetUserError(&status), "compatible Flex backend"));
-    EXPECT_NE(nullptr, strstr(QueryError_GetUserError(&status),
-                              placement == Index_DiskDocTableRamFull ? "RAM_FULL" : "RAM_SLIM"));
-    QueryError_ClearError(&status);
+    IndexSpec *loaded = IndexSpec_RdbLoad(io.get(), INDEX_CURRENT_VERSION, false, &status);
+    if (placement == INDEX_RESIDENT_DOC_TABLE) {
+      EXPECT_EQ(nullptr, loaded);
+      ASSERT_TRUE(QueryError_HasError(&status));
+      EXPECT_NE(nullptr, strstr(QueryError_GetUserError(&status), "Conflicting DocTable modes"));
+      QueryError_ClearError(&status);
+    } else {
+      ASSERT_NE(nullptr, loaded) << QueryError_GetUserError(&status);
+      EXPECT_EQ(nullptr, loaded->diskSpec);
+      EXPECT_EQ(placement, loaded->flags & INDEX_RESIDENT_DOC_TABLE);
+      IndexSpec_RdbLoadDiscard(loaded->own_ref);
+    }
   }
 }
 
