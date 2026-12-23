@@ -18,7 +18,7 @@ needs 2 and 3, and its Flex path needs 6. 9 needs 1–5 merged on master.
 - [ ] 0.5 Product sign-off on T5 (decision 13)
 - [x] 0.6 Note on MOD-20523 that a per-index policy is postponed, with the RDB and
       FT.INFO room this spec leaves for it
-- [ ] 0.7 Sync MOD-19815, T0–T7 and the Confluence page with the `CONFIG SET` syntax,
+- [x] 0.7 Sync MOD-19815, T0–T7 and the Confluence page with the `CONFIG SET` syntax,
       the allowlist, the `INT_MAX` cap and the release-line decision
 
 ## 1. Scheduler ([MOD-20260](https://redislabs.atlassian.net/browse/MOD-20260), [#12234](https://github.com/RediSearch/RediSearch/pull/12234) on [#12236](https://github.com/RediSearch/RediSearch/pull/12236))
@@ -73,8 +73,9 @@ needs 2 and 3, and its Flex path needs 6. 9 needs 1–5 merged on master.
       with one notice per load, and fail on a truncated block or a known id whose value
       has the wrong size, is outside its range or is given twice
 - [x] 2.5 Confirm what an old binary does with an RDB above its own encoding version
-      (checked at 32): it fails to load it; an older shard that receives an index by
-      slot migration drops its overrides (both seen on the bench VM)
+      (checked at 32, then with the GC block at 30 against an encoding-29 build): it
+      fails to load it; an older shard that receives an index by slot migration drops
+      its overrides (both seen on the bench VM)
 - [x] 2.6 C++ unit tests: the allowlist table and the name lookup; the threshold check
       with a per-index threshold under both policies, including 0, and an unset value
       following a changed global; the other policy's names having no effect; the ratio
