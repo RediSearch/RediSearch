@@ -622,11 +622,11 @@ int InfoReplyReducer(struct MRCtx *mc, int count, MRReply **replies) {
     size_t numElems = MRReply_Length(replies[ii]);
     RS_ASSERT(numElems % 2 == 0);
     processKvArray(&fields, replies[ii], fields.toplevelValues, toplevelSpecs_g, NUM_FIELDS_SPEC, 0, &error);
-    processKvArray(&fields, replies[ii], fields.wholeIndexResources, wholeIndexResourceSpecs,
-                   ARRAY_SIZE(wholeIndexResourceSpecs), 1, &error);
     if (QueryError_HasError(&error)) {
       break;
     }
+    processKvArray(&fields, replies[ii], fields.wholeIndexResources, wholeIndexResourceSpecs,
+                   ARRAY_SIZE(wholeIndexResourceSpecs), 1, &error);
   }
 
   // Now we've received all the replies.
