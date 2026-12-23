@@ -875,6 +875,14 @@ def testLoadAliasOfScoreCopiesTheScore(env):
                   'LOAD', 3, '@__score', 'AS', 's')
     env.assertContains('Key Copier', str(res))
 
+    # The alias carries the score after normalization.
+    res = env.cmd('FT.AGGREGATE', 'idx', 'hello', 'SCORER', 'BM25STD.NORM', 'ADDSCORES',
+                  'LOAD', 3, '@__score', 'AS', 's')
+    rows = [dict(zip(row[::2], row[1::2])) for row in res[1:]]
+    env.assertEqual(len(rows), 2, message=res)
+    for row in rows:
+        env.assertEqual(row.get('s'), row['__score'], message=res)
+
 def testLoadAliasOfTakenNameOrDocumentFieldLoadsAsBefore(env):
     """An alias keeps loading the document field when its name is already taken, or when its
     source is a document field that an APPLY result shadows: only the score and the yielded

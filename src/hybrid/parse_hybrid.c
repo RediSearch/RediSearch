@@ -723,8 +723,8 @@ static bool containsName(arrayof(const char *) names, const char *name) {
     return false;
 }
 
-// `seen` holds the names already taken in the tail; an alias of one of them keeps that key's
-// value, as it does for a repeated LOAD.
+// `seen` holds the names already taken in the tail, which `openComputedFieldAlias` would also
+// leave alone.
 static void collectScoreAliases(const PLN_LoadStep *loadStep, arrayof(const char *) *seen,
                                 arrayof(const char *) *scoreAliases) {
     // Malformed entries are reported when the subqueries process their copy of this step.

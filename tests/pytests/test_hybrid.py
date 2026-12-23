@@ -344,16 +344,43 @@ class testHybridSearch:
     def test_knn_load_score_alias_with_load_all(self):
         conn = self.env.getConnection()
 
-        def scores(name, *load):
+        def rows(*load):
             # LOAD * returns the binary vectors, so the reply cannot be decoded as a whole.
             res = conn.execute_command('FT.HYBRID', self.index_name, 'SEARCH', 'text',
                                        'VSIM', '@vector', '$BLOB', *load,
                                        'PARAMS', 2, 'BLOB', self.vector_blob, NEVER_DECODE=True)
-            rows = [dict(zip(row[::2], row[1::2])) for row in res[res.index(b'results') + 1]]
-            return sorted(row.get(name, b'') for row in rows)
+            return [dict(zip(row[::2], row[1::2])) for row in res[res.index(b'results') + 1]]
 
-        self.env.assertEqual(scores(b's', 'LOAD', '*', 'LOAD', 3, '@__score', 'AS', 's'),
-                             scores(b'__score', 'LOAD', 1, '@__score'))
+        aliased = rows('LOAD', '*', 'LOAD', 3, '@__score', 'AS', 's')
+        self.env.assertEqual(sorted(row.get(b's', b'') for row in aliased),
+                             sorted(row[b'__score'] for row in rows('LOAD', 1, '@__score')))
+        # The alias adds `s` and changes no other field.
+        self.env.assertEqual(sorted(sorted(set(row) - {b's'}) for row in aliased),
+                             sorted(sorted(row) for row in rows('LOAD', '*')))
+
+    def test_knn_load_score_alias_forms(self):
+        def scores(*args):
+            res = self.env.cmd('FT.HYBRID', self.index_name, *args,
+                               'PARAMS', 2, 'BLOB', self.vector_blob)
+            rows = [dict(zip(row[::2], row[1::2])) for row in res[res.index('results') + 1]]
+            self.env.assertTrue(rows, message=res)
+            return rows
+
+        vsim = ['VSIM', '@vector', '$BLOB']
+        merged = sorted(row['__score'] for row in scores('SEARCH', 'text', *vsim,
+                                                          'LOAD', 1, '@__score'))
+        # An `@` on the alias stays in its name.
+        rows = scores('SEARCH', 'text', *vsim, 'LOAD', 3, '@__score', 'AS', '@score_alias')
+        self.env.assertEqual(sorted(row.get('@score_alias') for row in rows), merged)
+        # The search subquery stores its score under its own name, not `__score`.
+        rows = scores('SEARCH', 'text', 'YIELD_SCORE_AS', 'x', *vsim,
+                      'LOAD', 4, '@x', '@__score', 'AS', 's')
+        self.env.assertEqual(sorted(row.get('s') for row in rows), merged)
+        # The tail sorts by the alias.
+        rows = scores('SEARCH', 'text', *vsim, 'LOAD', 3, '@__score', 'AS', 's',
+                      'SORTBY', 2, '@s', 'ASC')
+        values = [float(row['s']) for row in rows]
+        self.env.assertEqual(values, sorted(values))
 
     def test_knn_load_score_alias_profile(self):
         res = self.env.cmd('FT.PROFILE', self.index_name, 'HYBRID', 'QUERY', 'SEARCH', 'text',

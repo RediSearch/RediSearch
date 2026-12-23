@@ -475,7 +475,7 @@ typedef struct {
 static bool openComputedFieldAlias(RLookup *lookup, size_t numComputedKeys, const char *path,
                                    const char *name, size_t nameLen, uint32_t flags,
                                    ComputedFieldAliases *aliases) {
-  if (!strcmp(path, name)) {
+  if (!numComputedKeys || !strcmp(path, name)) {
     return false;
   }
   const RLookupKey *src = NULL;
