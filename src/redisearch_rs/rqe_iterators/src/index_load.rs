@@ -11,7 +11,7 @@
 //! matched on to the result pipeline as a yielded value, so the pipeline reads it
 //! as a field instead of loading it from the document.
 //!
-//! This is the iterator half of the `$as` query attribute, an unstable
+//! This is the iterator half of the `$yield_value_as` query attribute, an unstable
 //! feature. The value reaches the row the way a vector range query's distance
 //! does: through the hit's
 //! [`yielded_values`](RSIndexResult::yielded_values_mut), under the

@@ -42,7 +42,7 @@ struct RSQueryTerm *NewQueryTerm(const RSToken *tok, int id);
 
 /**
  * Like [`NewQueryTerm`], for the query term of a tag reader whose clause
- * loads the tag it matched (`$as`): `yield_request_idx` and `yield_tag_term_value_idx`
+ * loads the tag it matched (`$yield_value_as`): `yield_request_idx` and `yield_tag_term_value_idx`
  * are the [`YieldTarget`]'s fields of the same names, and a negative
  * `yield_request_idx` means none. See [`RSQueryTerm::yield_target`].
  *
