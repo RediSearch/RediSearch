@@ -2362,8 +2362,8 @@ TEST_F(RdbMockTest, ReqCapsNotWrittenForSingleValueVector) {
   EXPECT_TRUE(SaveReqCaps(true)->buffer.empty());
 }
 
-TEST_F(RdbMockTest, ReqCapsNotWrittenForFlatMultiVector) {
-  ScopedVectorSpec spec(kMulti, kFlat);
+TEST_F(RdbMockTest, ReqCapsNotWrittenForFlatSingleValueVector) {
+  ScopedVectorSpec spec(!kMulti, kFlat);
   EXPECT_TRUE(SaveReqCaps(true)->buffer.empty());
 }
 
@@ -2381,6 +2381,14 @@ TEST_F(RdbMockTest, ReqCapsWrittenForFlexMultiVectorAndAccepted) {
   EXPECT_EQ(REDISMODULE_OK,
             Indexes_ReqCapsAuxLoad(io.get(), REQCAPS_ENCVER, REDISMODULE_AUX_BEFORE_RDB));
   EXPECT_EQ(0, RMCK_IsIOError(io.get()));
+}
+
+TEST_F(RdbMockTest, ReqCapsWrittenForFlexFlatMultiVector) {
+  ScopedVectorSpec spec(kMulti, kFlat);
+  const IoPtr io = SaveReqCaps(true);
+  ASSERT_EQ(io->buffer.size(), sizeof(uint64_t));
+
+  EXPECT_EQ(RMCK_LoadUnsigned(io.get()), REQCAP_DISK_MULTI_VECTOR);
 }
 
 TEST_F(RdbMockTest, ReqCapsWrittenOnceForSeveralFlexMultiVectorIndexes) {
