@@ -40,6 +40,7 @@ extern bool isFlex;
 #include <limits>
 #include <algorithm>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -1406,25 +1407,41 @@ TEST_F(DiskTagPersistenceTest, InvalidSecondDictionaryDiscardsLoadedCountValues)
 class DiskSstFinishFallbackTest : public DiskSchemaOpenLoadTest {
  protected:
   static inline std::vector<const void *> markedForDeletion;
+  // Specs whose SST disk state opens; every other staged spec fails to open.
+  static inline std::set<uint64_t> openableIds;
+  static inline bool restoreHasOpenFiles = true;
+  std::vector<RedisModuleIO *> stagedIos;
 
   void SetUp() override {
     DiskSchemaOpenLoadTest::SetUp();
     markedForDeletion.clear();
+    openableIds.clear();
+    restoreHasOpenFiles = true;
     // The replacement spec is deserialized.
     openFromDummyCtx = false;
     api.slotMigration.forEachPendingTrim = [](RedisSearchDiskIndexSpec *,
                                               SearchDiskPendingSlotTrimCallback, void *) {};
-    api.basic.reserveRestoreOpenFiles = [](RedisSearchDisk *, size_t) { return true; };
+    api.basic.reserveRestoreOpenFiles = [](RedisSearchDisk *, size_t) {
+      return restoreHasOpenFiles;
+    };
     api.index.markToBeDeleted = [](RedisSearchDiskIndexSpec *index) {
       markedForDeletion.push_back(index);
     };
     api.basic.openIndexSpecWithRdbState =
         [](RedisModuleCtx *, RedisSearchDisk *, const HiddenString *, const char *, size_t,
-           uint64_t, DocumentType, RedisSearchDiskRdbState *, IndexFlags,
-           const SearchDiskField *, size_t, const SearchDiskCompactionCallbacks *, void *) {
+           uint64_t specId, DocumentType, RedisSearchDiskRdbState *, IndexFlags,
+           const SearchDiskField *, size_t, const SearchDiskCompactionCallbacks *,
+           void *privateData) {
           events.emplace_back("openIndexWithRdbState");
-          return static_cast<RedisSearchDiskIndexSpec *>(nullptr);
+          return openableIds.count(specId)
+                     ? reinterpret_cast<RedisSearchDiskIndexSpec *>(privateData)
+                     : nullptr;
         };
+  }
+
+  void TearDown() override {
+    for (auto *staged : stagedIos) RMCK_FreeRdbIO(staged);
+    DiskSchemaOpenLoadTest::TearDown();
   }
 
   void stage() {
@@ -1432,10 +1449,24 @@ class DiskSstFinishFallbackTest : public DiskSchemaOpenLoadTest {
     Spec_AddToDict(IndexSpec_GetStrongRefUnsafe(loaded).rm);
   }
 
+  // Stages `loaded` and makes room to load the next spec of the same load. Returns its id.
+  uint64_t stageAndKeepLoading() {
+    stage();
+    const uint64_t specId = loaded->specId;
+    stagedIos.push_back(io);
+    io = nullptr;
+    loaded = nullptr;
+    return specId;
+  }
+
   // Finishing releases the staged spec; returns the index then registered under `name`.
   IndexSpec *finish(const char *name) {
     loaded = nullptr;
     Indexes_FinishSSTReplication(RSDummyContext);
+    return registered(name);
+  }
+
+  IndexSpec *registered(const char *name) {
     auto *sp = static_cast<IndexSpec *>(StrongRef_Get(Indexes_LoadIndexSpecUnsafe(name)));
     if (sp) created.push_back(IndexSpec_GetStrongRefUnsafe(sp));
     return sp;
@@ -1466,13 +1497,7 @@ TEST_F(DiskSstFinishFallbackTest, FailedOpenRebuildsTheIndexUnderAFreshId) {
 
 TEST_F(DiskSstFinishFallbackTest, FailureAfterTheOpenDeletesTheOpenedIndex) {
   ASSERT_NO_FATAL_FAILURE(saveAndLoad("sst_rebuild_vector", withVector({"tags", "TAG"}, "v")));
-  api.basic.openIndexSpecWithRdbState =
-      [](RedisModuleCtx *, RedisSearchDisk *, const HiddenString *, const char *, size_t,
-         uint64_t, DocumentType, RedisSearchDiskRdbState *, IndexFlags, const SearchDiskField *,
-         size_t, const SearchDiskCompactionCallbacks *, void *privateData) {
-        events.emplace_back("openIndexWithRdbState");
-        return reinterpret_cast<RedisSearchDiskIndexSpec *>(privateData);
-      };
+  openableIds.insert(loaded->specId);
   api.vector.createVectorIndex = [](RedisModuleCtx *, RedisSearchDiskIndexSpec *,
                                     const VecSimParamsDisk *) -> void * {
     events.emplace_back("createVector");
@@ -1487,6 +1512,7 @@ TEST_F(DiskSstFinishFallbackTest, FailureAfterTheOpenDeletesTheOpenedIndex) {
   EXPECT_EQ(events,
             (std::vector<std::string>{"openIndexWithRdbState", "createVector", "openIndex"}));
   EXPECT_EQ(markedForDeletion, std::vector<const void *>{staged});
+  EXPECT_EQ(closeOnMainThreadCalls, 1);
 }
 
 TEST_F(DiskSstFinishFallbackTest, FailedOpenUnderTheSstFlagDropsTheIndex) {
@@ -1497,6 +1523,46 @@ TEST_F(DiskSstFinishFallbackTest, FailedOpenUnderTheSstFlagDropsTheIndex) {
 
   EXPECT_EQ(finish("sst_rebuild_flagged"), nullptr);
   EXPECT_EQ(events, (std::vector<std::string>{"openIndexWithRdbState"}));
+}
+
+TEST_F(DiskSstFinishFallbackTest, RebuildsOnlyTheFailedIndexesAfterOpeningTheOthers) {
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad("sst_opens", {"title", "TEXT"}));
+  const uint64_t opensId = stageAndKeepLoading();
+  openableIds.insert(opensId);
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad("sst_fails_a", {"title", "TEXT"}));
+  const uint64_t failsAId = stageAndKeepLoading();
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad("sst_fails_b", {"tags", "TAG"}));
+  const uint64_t failsBId = loaded->specId;
+  stage();
+
+  IndexSpec *failsB = finish("sst_fails_b");
+  IndexSpec *opens = registered("sst_opens");
+  IndexSpec *failsA = registered("sst_fails_a");
+
+  ASSERT_NE(opens, nullptr);
+  ASSERT_NE(failsA, nullptr);
+  ASSERT_NE(failsB, nullptr);
+  // Every staged spec is opened before any replacement, so the walk never visits a replacement.
+  EXPECT_EQ(events, (std::vector<std::string>{"openIndexWithRdbState", "openIndexWithRdbState",
+                                              "openIndexWithRdbState", "openIndex", "openIndex"}));
+  EXPECT_EQ(opens->specId, opensId);
+  EXPECT_EQ(opens->diskSpec, reinterpret_cast<RedisSearchDiskIndexSpec *>(opens));
+  EXPECT_GT(failsA->specId, std::max(failsAId, failsBId));
+  EXPECT_GT(failsB->specId, std::max(failsAId, failsBId));
+  EXPECT_NE(failsA->specId, failsB->specId);
+  EXPECT_EQ(dictFetchValue(specIdDict_g, (void *)(uintptr_t)failsAId), nullptr);
+  EXPECT_EQ(dictFetchValue(specIdDict_g, (void *)(uintptr_t)failsBId), nullptr);
+}
+
+TEST_F(DiskSstFinishFallbackTest, RebuildRefusedForOpenFilesDropsTheIndex) {
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad("sst_rebuild_refused", {"title", "TEXT"}));
+  const uint64_t stagedId = loaded->specId;
+  stage();
+  restoreHasOpenFiles = false;
+
+  EXPECT_EQ(finish("sst_rebuild_refused"), nullptr);
+  EXPECT_EQ(events, (std::vector<std::string>{"openIndexWithRdbState"}));
+  EXPECT_EQ(dictFetchValue(specIdDict_g, (void *)(uintptr_t)stagedId), nullptr);
 }
 
 TEST(DiskMultiValueSupport, OnlySupportedFieldTypes) {
