@@ -514,8 +514,13 @@ impl<S: SpecLockAccess, G: GcStatsSink> Driver<'_, '_, S, G> {
     /// deleted ones included, into nodes the walk never saw: the IDs those nodes span are
     /// retained, as for a NUMERIC field. So are the IDs of a posting list whose copy would not
     /// decode, and of a terminal whose last block was denied.
+    ///
+    /// A terminal created during the cycle may not be walked by it. That is safe: it holds only
+    /// IDs newer than the cycle's deleted set.
     fn nested(&mut self, clean_numeric_empty_nodes: bool) -> Result<(), GcError> {
-        // A field's terminals are found one at a time, under the hold that walks them.
+        // Terminals are found one at a time, under the hold that walks them. A hold that stops
+        // keeps the path of the next one as `current`, and every hold finds its terminal again
+        // by path under its own lock.
         let fields = self.read(compound_field_indexes)?;
         let live = self.deleted;
         let mut buffers = Buffers::new();
@@ -533,6 +538,7 @@ impl<S: SpecLockAccess, G: GcStatsSink> Driver<'_, '_, S, G> {
                 |guard: &IndexSpecReadGuard<'_>,
                  should_stop: StopCheck<'_>,
                  found: &mut Vec<NestedTerminalSnapshot>| {
+                    let mut stopped = false;
                     loop {
                         if current.is_none() {
                             current = next_nested_terminal(guard, field_index, after.as_deref());
@@ -540,7 +546,14 @@ impl<S: SpecLockAccess, G: GcStatsSink> Driver<'_, '_, S, G> {
                         let Some(path) = &current else {
                             return false;
                         };
-                        let (snapshot, stopped) = snapshot_nested_chunk(
+                        if stopped {
+                            // Another hold has work: `current`, the terminal being walked or the
+                            // one that follows the last walked, is found again by path under
+                            // that hold's own lock. A terminal created meanwhile that sorts
+                            // before `current` is not walked by this cycle.
+                            return true;
+                        }
+                        let (snapshot, now_stopped) = snapshot_nested_chunk(
                             guard,
                             field_index,
                             path,
@@ -548,6 +561,7 @@ impl<S: SpecLockAccess, G: GcStatsSink> Driver<'_, '_, S, G> {
                             &live,
                             &mut *should_stop,
                         );
+                        stopped = now_stopped;
                         found.extend(snapshot);
                         if cursor.is_done() {
                             if let Some(listing) = cursor.numeric_listing() {
@@ -555,18 +569,6 @@ impl<S: SpecLockAccess, G: GcStatsSink> Driver<'_, '_, S, G> {
                             }
                             after = current.take();
                             cursor = TerminalCursor::default();
-                        }
-                        if stopped {
-                            // Whether another hold has work: the terminal is not done, or another
-                            // follows it. The follower is kept as `current`, so the next hold
-                            // does not seek it again; that hold finds its terminal by path
-                            // under its own lock, so one dropped or replaced since is handled
-                            // as for a terminal the walk is part-way through.
-                            if current.is_none() {
-                                current =
-                                    next_nested_terminal(guard, field_index, after.as_deref());
-                            }
-                            return current.is_some();
                         }
                     }
                 };
