@@ -109,13 +109,35 @@ static inline bool isSpecValid(uint64_t specId) {
   return dictFetchValue(specIdDict_g, SPECID_TO_KEY(specId)) != NULL;
 }
 
-// The meta value stored on a key is a `dict*` (specId -> DocIdMetaEntry*) cast to `uint64_t`.
-// Version 1 persisted (specId, docId) pairs; version 2 appends the document length so that
-// replace and delete need no doc-table read; version 3 adds the key's import task stamp.
-// docIdMetaRDBLoad accepts all three.
-#define DOCID_META_VERSION 3
-// From version 3 the saved entry count is shifted left by one, and this low bit is set when the
-// key's import task stamp follows it.
+// The meta value stored on a key is a `dict*` cast to `uint64_t`:
+//
+//   key meta (uint64_t) --> dict
+//                           |-- privdata: import task stamp (DOCID_META_NO_STAMP if none)
+//                           |-- specId A --> DocIdMetaEntry { docId, docLen }
+//                           |-- specId B --> DocIdMetaEntry { docId, docLen }
+//                           `-- ...
+//
+// Saved payload, one unsigned per cell, by version:
+//
+//   v1:  +-------+--------+-------+-----+
+//        | count | specId | docId | ... |             (specId, docId) x count
+//        +-------+--------+-------+-----+
+//   v2:  +-------+--------+-------+--------+-----+
+//        | count | specId | docId | docLen | ... |    (specId, docId, docLen) x count
+//        +-------+--------+-------+--------+-----+
+//   v3:  +--------+---------+--------+-------+--------+-----+
+//        | header | [stamp] | specId | docId | docLen | ... |
+//        +--------+---------+--------+-------+--------+-----+
+//        header is (count << 1), with DOCID_META_HEADER_HAS_STAMP set when the stamp cell follows.
+//
+// docIdMetaRDBLoad accepts every version up to DOCID_META_VERSION.
+#define DOCID_META_VERSION_DOC_ID 1
+// Each entry also saves the document length, so replace and delete need no doc-table read.
+#define DOCID_META_VERSION_WITH_DOC_LEN 2
+// The header also says whether the key's import task stamp follows it.
+#define DOCID_META_VERSION_WITH_TASK_STAMP 3
+#define DOCID_META_VERSION DOCID_META_VERSION_WITH_TASK_STAMP
+// The low bit of a DOCID_META_VERSION_WITH_TASK_STAMP header, set when the stamp follows it.
 #define DOCID_META_HEADER_HAS_STAMP 1
 // FNV-1a's 64-bit offset basis, so DocIdMeta_TaskStamp is plain FNV-1a.
 #define DOCID_META_FNV64_OFFSET_BASIS 0xcbf29ce484222325ULL
@@ -252,7 +274,7 @@ static int docIdMetaPruneDeletedSpecsWithOpenKey(RedisModuleKey *key) {
 #define DOCID_META_RDB_LOAD_ERROR (-1)
 
 static int docIdMetaRDBLoad(RedisModuleIO *rdb, uint64_t *meta, int encver) {
-  if (encver < 1 || encver > DOCID_META_VERSION) {
+  if (encver < DOCID_META_VERSION_DOC_ID || encver > DOCID_META_VERSION) {
     // A reader is never older than its data (upgrades only), so this is corruption or a
     // downgrade; refuse rather than misparse the stream.
     RedisModule_Log(RSDummyContext, "warning",
@@ -275,9 +297,9 @@ static int docIdMetaRDBLoad(RedisModuleIO *rdb, uint64_t *meta, int encver) {
   size_t numEntries;
   uint64_t stamp = DOCID_META_NO_STAMP;
 
-  // Load the number of entries, and from version 3 the stamp it announces.
+  // Load the number of entries, and the stamp the header announces.
   const uint64_t header = LoadUnsigned_IOError(rdb, goto cleanup);
-  if (encver >= 3) {
+  if (encver >= DOCID_META_VERSION_WITH_TASK_STAMP) {
     numEntries = header >> 1;
     // A stamp of DOCID_META_NO_STAMP loads the key unstamped.
     if (header & DOCID_META_HEADER_HAS_STAMP) {
@@ -293,7 +315,7 @@ static int docIdMetaRDBLoad(RedisModuleIO *rdb, uint64_t *meta, int encver) {
     uint64_t docId = LoadUnsigned_IOError(rdb, goto cleanup);
     // Version 1 did not record the length, so the doc-table row stays its only source.
     uint32_t docLen = DOCID_META_DOCLEN_UNKNOWN;
-    if (encver >= 2) {
+    if (encver >= DOCID_META_VERSION_WITH_DOC_LEN) {
       uint64_t loadedLen = LoadUnsigned_IOError(rdb, goto cleanup);
       if (loadedLen > UINT32_MAX) {
         RedisModule_Log(RSDummyContext, "warning",
