@@ -245,6 +245,10 @@ void AGPLN_PopStep(PLN_BaseStep *step);
 
 /** Checks if a step with the given type is contained within the plan */
 int AGPLN_HasStep(const AGGPlan *pln, PLN_StepType t);
+
+/** True only for GROUPBY 0 with a single argument-free COUNT and no other non-root
+ * step. Additional steps or reducers may need the input values of each match. */
+bool AGPLN_IsGlobalCount(const AGGPlan *plan);
 /**
  * Gets the last arrange step for the current pipeline stage. If no arrange
  * step exists, return NULL.
