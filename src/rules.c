@@ -30,6 +30,7 @@
 #include "search_ctx.h"
 #include "util/dict/dict.h"
 #include "value_ffi.h"
+#include "obfuscation/obfuscation_api.h"
 
 
 TrieMap *SchemaPrefixes_g = NULL;
@@ -319,7 +320,9 @@ RSLanguage SchemaRule_HashLang(RedisModuleCtx *rctx, const SchemaRule *rule, Red
   lang_s = RedisModule_StringPtrLen(lang_rms, &len);
   lang = RSLanguage_Find(lang_s, len);
   if (lang == RS_LANG_UNSUPPORTED) {
-    RedisModule_Log(rctx, "warning", "invalid language for key %s", kname);
+    const bool hide = RSGlobalConfig.hideUserDataFromLog;
+    RedisModule_Log(rctx, "warning", "invalid language for key %s",
+                    hide ? Obfuscate_Key(kname) : kname);
     lang = rule->lang_default;
   }
 done:
@@ -354,13 +357,18 @@ RSLanguage SchemaRule_JsonLang(RedisModuleCtx *ctx, const SchemaRule *rule, Redi
 
   langJson = japi->next(jsonIter);
   if (!langJson || japi->getString(langJson, &langStr, &len) != REDISMODULE_OK) {
-    RedisModule_Log(ctx, "warning", "invalid field %s for key %s: not a string", rule->lang_field, kname);
+    const bool hide = RSGlobalConfig.hideUserDataFromLog;
+    RedisModule_Log(ctx, "warning", "invalid field %s for key %s: not a string",
+                    hide ? "LANGUAGE_FIELD" : rule->lang_field,
+                    hide ? Obfuscate_Key(kname) : kname);
     goto done;
   }
 
   lang = RSLanguage_Find(langStr, len);
   if (lang == RS_LANG_UNSUPPORTED) {
-    RedisModule_Log(ctx, "warning", "invalid language for key %s", kname);
+    const bool hide = RSGlobalConfig.hideUserDataFromLog;
+    RedisModule_Log(ctx, "warning", "invalid language for key %s",
+                    hide ? Obfuscate_Key(kname) : kname);
     lang = rule->lang_default;
     goto done;
   }
@@ -392,7 +400,9 @@ double SchemaRule_HashScore(RedisModuleCtx *rctx, const SchemaRule *rule, RedisM
 
   rv = RedisModule_StringToDouble(score_rms, &score);
   if (rv != REDISMODULE_OK) {
-    RedisModule_Log(rctx, "warning", "invalid score for key %s", kname);
+    const bool hide = RSGlobalConfig.hideUserDataFromLog;
+    RedisModule_Log(rctx, "warning", "invalid score for key %s",
+                    hide ? Obfuscate_Key(kname) : kname);
     score = rule->score_default;
   }
 done:
@@ -424,7 +434,9 @@ double SchemaRule_JsonScore(RedisModuleCtx *ctx, const SchemaRule *rule, RedisJS
 
   scoreJson = japi->next(jsonIter);
   if (!scoreJson || japi->getDouble(scoreJson, &score) != REDISMODULE_OK) {
-    RedisModule_Log(ctx, "warning", "invalid field %s for key %s", rule->score_field, kname);
+    const bool hide = RSGlobalConfig.hideUserDataFromLog;
+    RedisModule_Log(ctx, "warning", "invalid field %s for key %s",
+                    hide ? "SCORE_FIELD" : rule->score_field, hide ? Obfuscate_Key(kname) : kname);
   }
 
 done:

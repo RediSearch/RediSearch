@@ -57,6 +57,15 @@ impl SearchDiskHandle {
         unsafe { ffi::SearchDisk_GetMaxDocId(self.0.as_ptr()) }
     }
 
+    /// The index's maximum document score, as `IndexDiskAPI.maxDocScore` in `search_disk_api.h`
+    /// defines it.
+    pub fn max_doc_score(&self) -> f64 {
+        // SAFETY: by the invariant established in `new`, the wrapped pointer is
+        // a valid `RedisSearchDiskIndexSpec`, which is exactly what
+        // `SearchDisk_GetMaxDocScore` requires.
+        unsafe { ffi::SearchDisk_GetMaxDocScore(self.0.as_ptr()) }
+    }
+
     /// Whether the disk index has deleted `doc_id`. Reads the deletion set in
     /// RAM, not disk, and always reflects the current state rather than a
     /// query's read view.

@@ -1457,7 +1457,7 @@ HNSWIndex<DataType, DistType>::safeCollectAllNodeIncomingNeighbors(idType node_i
         lockNodeLinks(node_id);
         auto &node_level_data = getElementLevelData(element, level);
         // Store the deleted element's neighbours.
-        auto neighbors_copy = node_level_data.copyLinks();
+        const auto neighbors_copy = node_level_data.copyLinks(this->allocator);
         unlockNodeLinks(node_id);
 
         // Go over the neighbours and collect tho ones that also points back to the removed node.
@@ -1861,7 +1861,7 @@ void HNSWIndex<DataType, DistType>::isolateDeletedElement(idType internalId) {
         // job of another element may still remove an edge concurrently).
         lockNodeLinks(internalId);
         ElementLevelData &level_data = getElementLevelData(element, level);
-        auto others = level_data.copyLinks();
+        auto others = level_data.copyLinks(this->allocator);
         others.insert(others.end(), level_data.getIncomingEdges().begin(),
                       level_data.getIncomingEdges().end());
         unlockNodeLinks(internalId);

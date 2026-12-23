@@ -35,10 +35,12 @@ use query_types::scorers::BuiltInScorer;
 /// What [`RQEIterator::upcoming_doc_ids`] returns.
 pub type UpcomingDocIds = [DocId; ffi::ITERATOR_UPCOMING_DOC_IDS as usize];
 
+pub mod alive_token;
 pub mod boxed;
 pub mod c2rust;
 mod composite;
 pub mod config;
+pub mod constant_bound;
 pub mod deferred;
 pub mod disk_numeric_ranges;
 pub mod empty;
@@ -73,11 +75,13 @@ mod union_trimmed;
 pub mod utils;
 pub mod wildcard;
 
+pub use alive_token::AliveToken;
 pub use boxed::{
     RQEDynIterator, RQEDynSuspendedIterator, RQESuspendedIterator, TypeErasedRQEIterator,
     TypeErasedRQESuspendedIterator,
 };
 pub use config::IteratorsConfig;
+pub use constant_bound::ConstantBound;
 pub use empty::Empty;
 pub use expiration_checker::{ExpirationChecker, FieldExpirationChecker, NoOpChecker};
 pub use geo_shape::{GeoShape, MemTracker, NoTracker};
@@ -350,9 +354,9 @@ pub trait RQEIterator<'index>: profile_print::ProfilePrint + 'index {
     ///
     /// Only meaningful while the iterator is positioned on a result.
     ///
-    /// Composites build theirs from their children's: [`Intersection`] sums all of them,
-    /// [`Union`] sums those positioned on the current document, both scaled by
-    /// `max(weight, 1)`.
+    /// Composites build theirs from their children's, as their
+    /// [`BoundComposition`](score_bound::BoundComposition) combines them: [`Intersection`] from
+    /// all of them, [`Union`] from those positioned on the current document.
     fn current_max_score(&self) -> f64 {
         f64::INFINITY
     }
@@ -368,8 +372,8 @@ pub trait RQEIterator<'index>: profile_print::ProfilePrint + 'index {
     /// Composites build theirs from their children's, and only when every child they consult
     /// reports one: the block ends at the earliest
     /// [`last_doc_id`](score_bound::BlockBound::last_doc_id) among them and its
-    /// [`max_score`](score_bound::BlockBound::max_score) is the sum of theirs, scaled as in
-    /// [`current_max_score`](Self::current_max_score).
+    /// [`max_score`](score_bound::BlockBound::max_score) combines theirs as their
+    /// [`BoundComposition`](score_bound::BoundComposition) does.
     fn current_block_bound(&self) -> Option<score_bound::BlockBound> {
         None
     }
@@ -510,6 +514,10 @@ pub trait SearchEnterpriseIterators: Send + Sync {
     ///
     /// `num_docs` is the tag's document count from the TAG trie, reported as the iterator's
     /// estimate. Construction reads no postings from disk.
+    ///
+    /// A query can suspend the returned iterator without telling it, as it does the one
+    /// [`new_wildcard_on_disk`](Self::new_wildcard_on_disk) returns, so it must meet that
+    /// method's cached-state contract.
     #[expect(clippy::too_many_arguments)]
     fn new_tag_on_disk<'index>(
         &self,
@@ -534,6 +542,10 @@ pub trait SearchEnterpriseIterators: Send + Sync {
 
     /// Iterate over the entries of the numeric index at the given field index whose value
     /// matches `filter`.
+    ///
+    /// A query can suspend the returned iterator without telling it, as it does the one
+    /// [`new_wildcard_on_disk`](Self::new_wildcard_on_disk) returns, so it must meet that
+    /// method's cached-state contract.
     fn new_numeric_on_disk<'index>(
         &self,
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
@@ -551,6 +563,10 @@ pub trait SearchEnterpriseIterators: Send + Sync {
     /// stores them in `gf.numericFilters` (owned by `*gf`, freed by `GeoFilter_Free`).
     /// The disk path then runs each range through the numeric machinery and
     /// post-filters survivors by true great-circle distance.
+    ///
+    /// A query can suspend the returned iterator without telling it, as it does the one
+    /// [`new_wildcard_on_disk`](Self::new_wildcard_on_disk) returns, so it must meet that
+    /// method's cached-state contract.
     fn new_geo_on_disk<'index>(
         &self,
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
