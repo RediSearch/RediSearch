@@ -917,11 +917,17 @@ int Pipeline_BuildAggregationPart(Pipeline *pipeline, const AggregationPipelineP
     ResultProcessor *terminal = pipeline->qctx.endProc;
     const bool countOnly = root && terminal && terminal->upstream == root &&
         (terminal->type == RP_COUNTER || (terminal->type == RP_GROUP && isGlobalCount(pln)));
-    const bool sendsKeys = ((requestFlags & QEXEC_F_IS_SEARCH) && !(requestFlags & QEXEC_F_NOROWS)) ||
-        IsHybridSearchSubquery(&params->common) || IsHybridVectorSubquery(&params->common);
+    const bool hybridSubquery = IsHybridSearchSubquery(&params->common) ||
+                                IsHybridVectorSubquery(&params->common);
+    const bool sendsKeys = (IsSearch(&params->common) && !IsCount(&params->common)) || hybridSubquery;
     if (sctx) {
-      const bool allowDeferredKeys =
-          (requestFlags & (QEXEC_F_RUN_IN_BACKGROUND | QEXEC_F_IS_CURSOR)) == QEXEC_F_RUN_IN_BACKGROUND;
+      // HybridRequest_StartCursors releases the key view before parking a fully depleted
+      // shard pipeline. Profiling and partial replies can retain the upstream processors.
+      const bool releasesBeforePause = hybridSubquery && IsInternal(&params->common) &&
+          !IsProfile(&params->common) && pipeline->qctx.timeoutPolicy == TimeoutPolicy_Fail &&
+          pipeline->qctx.oomPolicy == OomPolicy_Fail;
+      const bool allowDeferredKeys = (requestFlags & QEXEC_F_RUN_IN_BACKGROUND) &&
+                                     (!IsCursor(&params->common) || releasesBeforePause);
       RPQueryIterator_ConfigureResidentRows(&pipeline->qctx, sctx, sendsKeys, countOnly, allowDeferredKeys);
     }
   }
