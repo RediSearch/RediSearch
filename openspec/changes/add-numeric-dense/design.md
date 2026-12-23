@@ -25,6 +25,13 @@ index or vector pointer escapes into the expression.
 
 ## Document storage
 
+The Rust `dense_numeric` crate implements `Column<T>` with fixed-size boxed
+blocks. The store uses it for numeric values and opaque document owners.
+It never dereferences an owner. Only the document table updates metadata.
+Schema ordinals map to a compact list of numeric columns, so row operations
+visit only registered fields. Callers must release borrowed column handles
+before mutation or unlocking the spec.
+
 An in-memory HASH index registers each selected column when its schema
 batch commits or loads from RDB. Each row number follows the full document
 metadata struct so compaction can update the row while a loader borrows the
@@ -55,7 +62,7 @@ old values missing until a later write or rebuild indexes the document.
 
 Live writes and background scans use the same append path. At each 512-row
 boundary, the owner and value columns each reuse their next block or allocate
-one. Only the block pointer directories double in capacity when full.
+one. The block pointer vectors retain their capacity across collection.
 There is no separate DENSE memory limit.
 
 Before either GC policy applies its posting threshold, the parent counts
@@ -63,6 +70,8 @@ empty DENSE blocks under the spec read lock. If the owner column has no
 empty blocks, the check ends immediately. Otherwise the initial count across
 columns bounds the work for this pass, even if more rows are deleted.
 
+When there is work, GC reserves a reusable Rust batch outside the spec
+lock. The batch has separate directories for value blocks and owner blocks.
 Each write lock acquisition rechecks the live row count and detaches at
 most 64 empty blocks across all columns. GC detaches owner blocks last so
 the owner column always has at least as many blocks as every value column,
@@ -70,6 +79,5 @@ even after a partial batch. The worker releases the spec lock before freeing
 the detached blocks and reacquires it for the next batch. Periodic GC defers
 remaining work if either lock is busy. Forced GC waits for the locks.
 
-GC retains the block pointer directories. With GC off, empty blocks remain
-available until reuse or index teardown. FT.INFO counts blocks while they
-belong to the document table. This stage leaves query execution unchanged.
+With GC off, empty blocks remain available until reuse or index teardown.
+FT.INFO counts blocks while they belong to the document table. This stage leaves query execution unchanged.

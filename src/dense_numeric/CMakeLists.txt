@@ -1,2 +1,0 @@
-add_library(rs_dense_numeric STATIC columns.c)
-set_target_properties(rs_dense_numeric PROPERTIES POSITION_INDEPENDENT_CODE ON)

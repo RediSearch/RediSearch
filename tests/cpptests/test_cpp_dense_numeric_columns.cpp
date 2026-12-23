@@ -6,7 +6,7 @@
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
  */
-#include "dense_numeric/columns.h"
+#include "dense_numeric_ffi.h"
 #include "doc_table.h"
 #include "common.h"
 #include "index_utils.h"
@@ -29,14 +29,20 @@ extern "C" {
 
 namespace {
 constexpr size_t width = DENSE_NUMERIC_BLOCK_SIZE;
+constexpr size_t blockBytes = width * sizeof(double);
+
+auto makeBatch(size_t limit) {
+  return std::unique_ptr<DenseNumericBatch, decltype(&DenseNumericBatch_Free)>(
+      DenseNumericBatch_New(limit), DenseNumericBatch_Free);
+}
 
 class DenseNumericColumnsTest : public ::testing::Test {
  protected:
-  DenseNumericColumns *store = nullptr;
+  DenseNumericColumns *store = DenseNumericColumns_New();
 
   void SetUp() override {
-    DenseNumericColumns_Register(&store, 19, 20);
-    DenseNumericColumns_Register(&store, 3, 20);
+    DenseNumericColumns_Register(store, 19, 20);
+    DenseNumericColumns_Register(store, 3, 20);
   }
   void TearDown() override {
     DenseNumericColumns_Free(store);
@@ -73,13 +79,13 @@ TEST_F(DenseNumericColumnsTest, ReclaimMultipleTailBlocksWithoutMovingLiveValues
     ASSERT_EQ(first, &owners[2 * width - i]);
   }
   EXPECT_EQ(DenseNumericColumns_MemoryUsage(store), before);
-  DenseNumericBlock *blocks[6];
+  auto batch = makeBatch(6);
   ASSERT_EQ(DenseNumericColumns_EmptyBlockCount(store), 6u);
-  const auto detached = DenseNumericColumns_DetachEmptyBlocks(store, blocks, std::size(blocks));
+  const auto detached = DenseNumericColumns_DetachEmptyBlocks(store, batch.get(), 6);
   EXPECT_EQ(detached, 6u);
   EXPECT_EQ(DenseNumericColumns_EmptyBlockCount(store), 0u);
-  DenseNumericColumns_FreeBlocks(blocks, detached);
-  EXPECT_EQ(DenseNumericColumns_MemoryUsage(store), before - 6 * DENSE_NUMERIC_BLOCK_BYTES);
+  DenseNumericBatch_Clear(batch.get());
+  EXPECT_EQ(DenseNumericColumns_MemoryUsage(store), before - 6 * blockBytes);
   EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(DenseNumericColumns_Find(store, 3), 0), width);
   EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(DenseNumericColumns_Find(store, 3), 1), 1.0);
 }
@@ -105,10 +111,9 @@ class DenseDocTableTest : public ::testing::Test {
   }
 
   size_t trim() {
-    DenseNumericBlock *blocks[64];
-    const auto count = DocTable_DetachDenseBlocks(&docs, blocks, std::size(blocks));
-    DenseNumericColumns_FreeBlocks(blocks, count);
-    return count * DENSE_NUMERIC_BLOCK_BYTES;
+    auto batch = makeBatch(64);
+    DocTable_DetachDenseBlocks(&docs, batch.get(), 64);
+    return DenseNumericBatch_Bytes(batch.get());
   }
 
   void erase(t_docId id) {
@@ -127,7 +132,7 @@ TEST_F(DenseDocTableTest, GrowOwnersAndColumnsOnDemand) {
     const auto growth = DocTable_DenseMemoryUsage(&docs) - bytes;
     if (row == 3 * width) {
       // The directories have room for a fourth block of owners and both values.
-      EXPECT_EQ(growth, 3 * DENSE_NUMERIC_BLOCK_BYTES);
+      EXPECT_EQ(growth, 3 * blockBytes);
     } else {
       EXPECT_EQ(growth > 0, row % width == 0);
     }
@@ -145,7 +150,7 @@ TEST_F(DenseDocTableTest, ExtendWithLiveAndReclaimableBlocks) {
   DocTable_RegisterDense(&docs, 10, 12);
   DocTable_RegisterDense(&docs, 11, 12);
   // Two live blocks per new column. Older columns still retain four each.
-  EXPECT_LT(DocTable_DenseMemoryUsage(&docs) - before, 5 * DENSE_NUMERIC_BLOCK_BYTES);
+  EXPECT_LT(DocTable_DenseMemoryUsage(&docs) - before, 5 * blockBytes);
   EXPECT_EQ(DocTable_DenseEmptyBlocks(&docs), 6u);
   EXPECT_EQ(DocTable_DenseColumn(&docs, 9), nullptr);
   EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(DocTable_DenseColumn(&docs, 1), width), 42);
@@ -159,11 +164,11 @@ TEST_F(DenseDocTableTest, ExtendWithLiveAndReclaimableBlocks) {
   // Grow past the second block. Only the new columns need more space.
   for (size_t i = 0; i < width; ++i) put();
   DocTable_SetDense(&docs, 2 * width, 11, 7);
-  EXPECT_EQ(trim(), 3 * DENSE_NUMERIC_BLOCK_BYTES);
+  EXPECT_EQ(trim(), 3 * blockBytes);
   EXPECT_EQ(DocTable_DenseEmptyBlocks(&docs), 0u);
   erase(1);
   EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(DocTable_DenseColumn(&docs, 11), 0), 7);
-  EXPECT_EQ(trim(), 5 * DENSE_NUMERIC_BLOCK_BYTES);
+  EXPECT_EQ(trim(), 5 * blockBytes);
 }
 
 TEST_F(DenseDocTableTest, ReuseBetweenBatchesKeepsAllLiveBlocks) {
@@ -171,11 +176,11 @@ TEST_F(DenseDocTableTest, ReuseBetweenBatchesKeepsAllLiveBlocks) {
   for (size_t i = 0; i <= 21 * width; ++i) put();
   for (t_docId id = docs.maxDocId; id > 0; --id) erase(id);
   ASSERT_EQ(DocTable_DenseEmptyBlocks(&docs), 66u);
-  DenseNumericBlock *blocks[64];
+  auto batch = makeBatch(64);
   const auto before = DocTable_DenseMemoryUsage(&docs);
-  const auto count = DocTable_DetachDenseBlocks(&docs, blocks, std::size(blocks));
+  const auto count = DocTable_DetachDenseBlocks(&docs, batch.get(), 64);
   EXPECT_EQ(count, 64u);
-  EXPECT_EQ(DocTable_DenseMemoryUsage(&docs), before - 64 * DENSE_NUMERIC_BLOCK_BYTES);
+  EXPECT_EQ(DocTable_DenseMemoryUsage(&docs), before - 64 * blockBytes);
   EXPECT_EQ(DocTable_DenseEmptyBlocks(&docs), 2u);
 
   // A writer can grow the directory and reuse a block while GC owns the detached ones.
@@ -184,14 +189,14 @@ TEST_F(DenseDocTableTest, ReuseBetweenBatchesKeepsAllLiveBlocks) {
   const auto row = DocTable_DenseRow(&docs, id);
   ASSERT_EQ(row, 0u);
   for (auto field : {1, 7, 8}) DocTable_SetDense(&docs, row, field, field + 0.5);
-  DenseNumericColumns_FreeBlocks(blocks, count);
+  DenseNumericBatch_Clear(batch.get());
   EXPECT_EQ(DocTable_DenseEmptyBlocks(&docs), 1u);
-  EXPECT_EQ(trim(), DENSE_NUMERIC_BLOCK_BYTES);
+  EXPECT_EQ(trim(), blockBytes);
   for (auto field : {1, 7, 8}) {
     EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(DocTable_DenseColumn(&docs, field), row), field + 0.5);
   }
   erase(id);
-  EXPECT_EQ(trim(), 4 * DENSE_NUMERIC_BLOCK_BYTES);
+  EXPECT_EQ(trim(), 4 * blockBytes);
 }
 
 TEST(DenseDocTableAlterTest, FirstColumnPreservesBorrowedDocumentsAndAccounting) {
@@ -214,7 +219,7 @@ TEST(DenseDocTableAlterTest, FirstColumnPreservesBorrowedDocumentsAndAccounting)
     DMD_Return(DocTable_DeleteById(&docs, md->id));
     DMD_Return(md);
   }
-  EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(col, 0), 17);
+  EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(DocTable_DenseColumn(&docs, 2), 0), 17);
   DMD_Return(DocTable_DeleteById(&docs, fresh->id));
   DMD_Return(fresh);
   EXPECT_EQ(docs.memsize, baseline);
@@ -268,8 +273,8 @@ TEST_F(DenseDocTableTest, ReuseBeforeGcAndRepairMovedOwner) {
   EXPECT_EQ(DocTable_DenseMemoryUsage(&docs), before);
 
   erase(replacement);
-  EXPECT_EQ(trim(), 3 * DENSE_NUMERIC_BLOCK_BYTES);
-  EXPECT_EQ(DocTable_DenseMemoryUsage(&docs), before - 3 * DENSE_NUMERIC_BLOCK_BYTES);
+  EXPECT_EQ(trim(), 3 * blockBytes);
+  EXPECT_EQ(DocTable_DenseMemoryUsage(&docs), before - 3 * blockBytes);
   EXPECT_EQ(trim(), 0u);
   EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(DocTable_DenseColumn(&docs, 7), 0), 19.5);
   erase(last);
@@ -280,7 +285,7 @@ TEST_F(DenseDocTableTest, TrimToEmptyAndAppendAgain) {
   const auto old = put(true);
   DocTable_SetDense(&docs, 0, 1, 101.0);
   erase(old);
-  EXPECT_EQ(trim(), 3 * DENSE_NUMERIC_BLOCK_BYTES);
+  EXPECT_EQ(trim(), 3 * blockBytes);
   const auto fresh = put();
   EXPECT_GT(fresh, old);
   EXPECT_EQ(DocTable_DenseRow(&docs, fresh), 0u);
@@ -298,19 +303,19 @@ TEST_F(DenseDocTableTest, RegrowOwnerBlockWhileGcHoldsDetachedBlocks) {
 
   // Detach the two value blocks and the owner block, then cross the same
   // boundary before the worker frees its batch.
-  DenseNumericBlock *blocks[3];
-  const auto count = DocTable_DetachDenseBlocks(&docs, blocks, std::size(blocks));
+  auto batch = makeBatch(3);
+  const auto count = DocTable_DetachDenseBlocks(&docs, batch.get(), 3);
   EXPECT_EQ(count, 3u);
-  EXPECT_EQ(DocTable_DenseMemoryUsage(&docs), full - 3 * DENSE_NUMERIC_BLOCK_BYTES);
+  EXPECT_EQ(DocTable_DenseMemoryUsage(&docs), full - 3 * blockBytes);
   const auto fresh = put();
-  DenseNumericColumns_FreeBlocks(blocks, count);
+  DenseNumericBatch_Clear(batch.get());
   ASSERT_EQ(DocTable_DenseRow(&docs, fresh), width);
   EXPECT_EQ(DocTable_DenseMemoryUsage(&docs), full);
   DocTable_SetDense(&docs, width, 1, 42);
   erase(tail);
   ASSERT_EQ(DocTable_DenseRow(&docs, fresh), 0u);
   EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(DocTable_DenseColumn(&docs, 1), 0), 42);
-  EXPECT_EQ(trim(), 3 * DENSE_NUMERIC_BLOCK_BYTES);
+  EXPECT_EQ(trim(), 3 * blockBytes);
   erase(fresh);
 }
 
@@ -394,7 +399,7 @@ TEST(DenseIndexingTest, PeriodicGcFreesBlocksOutsideLockInBatches) {
   active = &capture;
   RedisModule_Alloc = [](size_t size) {
     auto *p = alloc(size);
-    if (active && size == DENSE_NUMERIC_BLOCK_BYTES) active->blocks.insert(p);
+    if (active && size == blockBytes) active->blocks.insert(p);
     return p;
   };
   auto *md =
@@ -426,7 +431,7 @@ TEST(DenseIndexingTest, PeriodicGcFreesBlocksOutsideLockInBatches) {
   EXPECT_FALSE(capture.locked);
   EXPECT_TRUE(capture.blocks.empty());
   EXPECT_EQ(capture.remaining, (std::vector<size_t>{65, 1, 0}));
-  EXPECT_EQ(gc->stats.totalCollected - collected, (fields + 1) * DENSE_NUMERIC_BLOCK_BYTES);
+  EXPECT_EQ(gc->stats.totalCollected - collected, (fields + 1) * blockBytes);
   EXPECT_EQ(DocTable_DenseEmptyBlocks(docs), 0u);
 }
 
@@ -585,18 +590,20 @@ TEST(DenseIndexingTest, SelectiveBackfillAndFailedAlter) {
   ASSERT_FALSE(addFields(ctx, owner.get(), {"b", "NUMERIC", "DENSE", "bad", "TAG", "DENSE"}));
   EXPECT_EQ(DocTable_DenseMemoryUsage(docs), 0u);
   ASSERT_TRUE(addFields(ctx, owner.get(), {"b", "NUMERIC", "DENSE"}));
-  const auto *b = DocTable_DenseColumn(docs, 1);
-  ASSERT_NE(b, nullptr);
+  ASSERT_NE(DocTable_DenseColumn(docs, 1), nullptr);
+  auto readB = [docs](t_docId id) {
+    return DenseNumericColumn_Get(DocTable_DenseColumn(docs, 1), DocTable_DenseRow(docs, id));
+  };
   EXPECT_EQ(docs->memsize, bytes);
-  EXPECT_TRUE(std::isnan(DenseNumericColumn_Get(b, DocTable_DenseRow(docs, before))));
+  EXPECT_TRUE(std::isnan(readB(before)));
   ASSERT_EQ(IndexSpec_UpdateDocForAlter(spec, ctx, RMCK::RString("first"), DocumentType_Hash, 1),
             REDISMODULE_OK);
   ASSERT_GT(docs->maxDocId, skipped);
-  EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(b, DocTable_DenseRow(docs, docs->maxDocId)), 6);
+  EXPECT_DOUBLE_EQ(readB(docs->maxDocId), 6);
   EXPECT_TRUE(DocTable_Exists(docs, skipped));
-  EXPECT_TRUE(std::isnan(DenseNumericColumn_Get(b, DocTable_DenseRow(docs, skipped))));
+  EXPECT_TRUE(std::isnan(readB(skipped)));
   ASSERT_TRUE(RS::addDocument(ctx, owner.get(), "second", "a", "2", "b", "7"));
-  EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(b, DocTable_DenseRow(docs, docs->maxDocId)), 7);
+  EXPECT_DOUBLE_EQ(readB(docs->maxDocId), 7);
 }
 
 TEST(DenseIndexingTest, AddColumnToLiveRowsAndTrimBelowPostingThreshold) {
@@ -654,8 +661,8 @@ TEST(DenseIndexingTest, AddColumnToLiveRowsAndTrimBelowPostingThreshold) {
   settings = saved;
   ASSERT_TRUE(alive);
   EXPECT_EQ(gc->stats.numCycles, cycles);
-  EXPECT_EQ(gc->stats.totalCollected - collected, 3 * DENSE_NUMERIC_BLOCK_BYTES);
-  EXPECT_EQ(bytes - DocTable_DenseMemoryUsage(docs), 3 * DENSE_NUMERIC_BLOCK_BYTES);
+  EXPECT_EQ(gc->stats.totalCollected - collected, 3 * blockBytes);
+  EXPECT_EQ(bytes - DocTable_DenseMemoryUsage(docs), 3 * blockBytes);
   EXPECT_EQ(DocTable_DenseEmptyBlocks(docs), 0u);
 }
 

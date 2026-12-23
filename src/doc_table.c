@@ -18,7 +18,7 @@
 #include "redismodule.h"
 #include "sorting_vector_ffi.h"
 #include "rmalloc.h"
-#include "dense_numeric/columns.h"
+#include "dense_numeric_ffi.h"
 #include "spec.h"
 #include "config.h"
 #include "rules.h"
@@ -137,9 +137,10 @@ static void freeDenseRows(struct DenseRows *d) {
 void DocTable_RegisterDense(DocTable *t, size_t field, size_t fieldCount) {
   if (!t->dense) {
     t->dense = rm_calloc(1, sizeof(*t->dense));
+    t->dense->columns = DenseNumericColumns_New();
     t->dense->lastIdWithoutRow = t->maxDocId;
   }
-  DenseNumericColumns_Register(&t->dense->columns, field, fieldCount);
+  DenseNumericColumns_Register(t->dense->columns, field, fieldCount);
 }
 
 static void appendDenseRow(DocTable *t, RSDocumentMetadata *md) {
@@ -159,8 +160,8 @@ size_t DocTable_DenseEmptyBlocks(const DocTable *t) {
   return t->dense ? DenseNumericColumns_EmptyBlockCount(t->dense->columns) : 0;
 }
 
-size_t DocTable_DetachDenseBlocks(DocTable *t, DenseNumericBlock **out, size_t limit) {
-  return t->dense ? DenseNumericColumns_DetachEmptyBlocks(t->dense->columns, out, limit) : 0;
+size_t DocTable_DetachDenseBlocks(DocTable *t, DenseNumericBatch *batch, size_t limit) {
+  return t->dense ? DenseNumericColumns_DetachEmptyBlocks(t->dense->columns, batch, limit) : 0;
 }
 
 void DocTable_SetDense(DocTable *t, size_t row, size_t field, double value) {

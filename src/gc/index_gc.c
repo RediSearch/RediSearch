@@ -20,7 +20,7 @@
 #include "info/global_stats.h"
 #include "config.h"
 #include "debug_commands.h"
-#include "dense_numeric/columns.h"
+#include "dense_numeric_ffi.h"
 #include "index_gc.h"
 #include "gc.h"
 #include "redismodule.h"
@@ -78,26 +78,30 @@ static void trimDenseBlocks(IndexGC *gc, IndexSpec *sp, bool forced) {
   size_t remaining = DocTable_DenseEmptyBlocks(&sp->docs);
   IndexSpec_Unlock(sp);
 
-  DenseNumericBlock *detached[DENSE_TRIM_BATCH_SIZE];
+  if (!remaining) return;
+
+  // Reserve both block directories once per pass, outside either spec lock.
+  DenseNumericBatch *batch = DenseNumericBatch_New(DENSE_TRIM_BATCH_SIZE);
   while (remaining) {
     const size_t limit = remaining < DENSE_TRIM_BATCH_SIZE ? remaining : DENSE_TRIM_BATCH_SIZE;
     if (forced) {
       IndexSpec_LockWrite(sp);
     } else if (IndexSpec_TryLockWrite(sp) != REDISMODULE_OK) {
-      return;
+      break;
     }
     // Detach rechecks the live row count under this write lock. Account for
     // the bytes as soon as the blocks leave the document table.
-    const size_t count = DocTable_DetachDenseBlocks(&sp->docs, detached, limit);
-    gc->stats.totalCollected += count * DENSE_NUMERIC_BLOCK_BYTES;
+    const size_t count = DocTable_DetachDenseBlocks(&sp->docs, batch, limit);
+    gc->stats.totalCollected += DenseNumericBatch_Bytes(batch);
     IndexSpec_Unlock(sp);
 
     // The worker now owns these blocks exclusively. Freeing them outside the
     // lock lets readers and writers use the index between batches.
-    DenseNumericColumns_FreeBlocks(detached, count);
-    if (count < limit) return;  // A writer reused some of the empty blocks.
+    DenseNumericBatch_Clear(batch);
+    if (count < limit) break;  // A writer reused some of the empty blocks.
     remaining -= count;
   }
+  DenseNumericBatch_Free(batch);
 }
 
 bool IndexGC_RunCycle(IndexGC *gc, GCForcedRun *forced, const IndexGCHook *hook) {

@@ -13,7 +13,7 @@
 #include <string>
 #include <utility>
 
-#include "dense_numeric/columns.h"
+#include "dense_numeric_ffi.h"
 #include "doc_table.h"
 #include "rmalloc.h"
 #include "slots_tracker_ffi.h"
