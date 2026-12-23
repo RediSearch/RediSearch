@@ -166,14 +166,12 @@ static void eraseDenseRow(DocTable *t, RSDocumentMetadata *md) {
   d->owners[last] = NULL;
 }
 
-bool DocTable_DenseTrimPending(const DocTable *t) {
-  const struct DenseRows *d = t->dense;
-  return d && DenseNumericColumns_HasEmptyBlocks(d->columns);
+size_t DocTable_DenseEmptyBlocks(const DocTable *t) {
+  return t->dense ? DenseNumericColumns_EmptyBlockCount(t->dense->columns) : 0;
 }
 
-size_t DocTable_TrimDense(DocTable *t) {
-  // A later insert may already have reused some or all of the empty blocks.
-  return t->dense ? DenseNumericColumns_Trim(t->dense->columns) : 0;
+size_t DocTable_DetachDenseBlocks(DocTable *t, double **out, size_t limit) {
+  return t->dense ? DenseNumericColumns_DetachEmptyBlocks(t->dense->columns, out, limit) : 0;
 }
 
 void DocTable_SetDense(DocTable *t, size_t row, size_t field, double value) {

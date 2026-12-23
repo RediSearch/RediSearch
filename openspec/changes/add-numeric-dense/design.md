@@ -54,12 +54,18 @@ Live writes and background scans use the same append path. The owner
 directory doubles when full. At each 512-row boundary, each column reuses
 its next block or allocates one. There is no separate DENSE memory limit.
 
-Empty value blocks remain available for reuse. Before either GC policy
-applies its posting threshold, the parent checks for empty blocks under
-the spec read lock. Periodic trims try both locks without waiting and retry
-on the next cycle if either is busy. Forced cycles wait for the locks.
-Under the spec write lock it frees only blocks beyond the current row
-count. Directory capacity is retained. With GC off, empty blocks remain
-available until reuse or index teardown. FT.INFO includes
-allocated DENSE storage in document table memory. This stage leaves query
-execution unchanged.
+Before either GC policy applies its posting threshold, the parent counts
+empty DENSE blocks under the spec read lock. If the oldest column has no
+empty blocks, the check ends immediately. Otherwise the initial count across
+columns bounds the work for this pass, even if more rows are deleted.
+
+Each write lock acquisition rechecks the live row count and detaches at
+most 64 empty blocks across all columns. GC detaches from the oldest column
+last to preserve the fast check after a partial batch. The worker releases
+the spec lock before freeing the detached blocks and reacquires it for the
+next batch. Periodic GC defers remaining work if either lock is busy.
+Forced GC waits for the locks.
+
+Directory capacity is retained. With GC off, empty blocks remain available
+until reuse or index teardown. FT.INFO counts blocks while they belong to
+the document table. This stage leaves query execution unchanged.

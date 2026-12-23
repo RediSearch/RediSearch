@@ -29,9 +29,9 @@ struct DenseNumericColumns {
   DenseNumericColumn *byField[];
 };
 
-static void releaseBlocks(DenseNumericColumn *col, size_t keep) {
-  while (col->allocated > keep) {
-    rm_free(col->blocks[--col->allocated]);
+void DenseNumericColumns_FreeBlocks(double **blocks, size_t count) {
+  for (size_t i = 0; i < count; ++i) {
+    rm_free(blocks[i]);
   }
 }
 
@@ -39,7 +39,7 @@ void DenseNumericColumns_Free(DenseNumericColumns *columns) {
   while (columns->first) {
     DenseNumericColumn *col = columns->first;
     columns->first = col->next;
-    releaseBlocks(col, 0);
+    DenseNumericColumns_FreeBlocks(col->blocks, col->allocated);
     rm_free(col->blocks);
     rm_free(col);
   }
@@ -98,7 +98,7 @@ void DenseNumericColumns_Register(DenseNumericColumns **store, size_t field, siz
   columns->byField[field] = col;
 
   // The oldest column always has the most blocks, including any awaiting GC.
-  // Keep it first for the constant-time check in DenseNumericColumns_HasEmptyBlocks.
+  // Keep it first so an idle GC can rule out empty blocks in constant time.
   if (columns->first) {
     col->next = columns->first->next;
     columns->first->next = col;
@@ -157,16 +157,36 @@ void DenseNumericColumns_Erase(DenseNumericColumns *columns, size_t row) {
   }
 }
 
-bool DenseNumericColumns_HasEmptyBlocks(const DenseNumericColumns *columns) {
-  return columns->first && columns->first->allocated > blocksFor(columns->size);
+size_t DenseNumericColumns_EmptyBlockCount(const DenseNumericColumns *columns) {
+  const size_t keep = blocksFor(columns->size);
+  if (columns->first->allocated == keep) return 0;
+
+  size_t empty = 0;
+  for (const DenseNumericColumn *col = columns->first; col; col = col->next) {
+    empty += col->allocated - keep;
+  }
+  return empty;
 }
 
-size_t DenseNumericColumns_Trim(DenseNumericColumns *columns) {
-  size_t keep = blocksFor(columns->size);
-  size_t freed = 0;
-  for (DenseNumericColumn *col = columns->first; col; col = col->next) {
-    freed += (col->allocated - keep) * DENSE_NUMERIC_BLOCK_BYTES;
-    releaseBlocks(col, keep);
+static size_t detachBlocks(DenseNumericColumn *col, size_t keep, double **out, size_t limit) {
+  size_t count = 0;
+  while (col->allocated > keep && count < limit) {
+    out[count++] = col->blocks[--col->allocated];
+    col->blocks[col->allocated] = NULL;
   }
-  return freed;
+  return count;
+}
+
+size_t DenseNumericColumns_DetachEmptyBlocks(DenseNumericColumns *columns, double **out,
+                                             size_t limit) {
+  // A writer may have reused blocks since the last batch.
+  const size_t keep = blocksFor(columns->size);
+  size_t count = 0;
+  // Detach from the oldest column last so it still has the most blocks if we
+  // stop mid-batch. EmptyBlockCount relies on this even after an interrupted GC.
+  for (DenseNumericColumn *col = columns->first->next; col; col = col->next) {
+    count += detachBlocks(col, keep, out + count, limit - count);
+    if (count == limit) return count;
+  }
+  return count + detachBlocks(columns->first, keep, out + count, limit - count);
 }

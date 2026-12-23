@@ -37,10 +37,14 @@ bool DenseNumericColumns_Write(DenseNumericColumns *columns, size_t field, size_
                                double value);
 
 // Erase a live row, filling the hole from the last row. The owner updates the moved row's ID.
-// Trim releases only whole unused blocks and returns the number of bytes freed.
 void DenseNumericColumns_Erase(DenseNumericColumns *columns, size_t row);
-bool DenseNumericColumns_HasEmptyBlocks(const DenseNumericColumns *columns);
-size_t DenseNumericColumns_Trim(DenseNumericColumns *columns);
+
+// Count whole unused blocks. Detach transfers up to limit blocks to the caller.
+// Only the returned pointers may outlive the lock. Free them once after unlocking.
+size_t DenseNumericColumns_EmptyBlockCount(const DenseNumericColumns *columns);
+size_t DenseNumericColumns_DetachEmptyBlocks(DenseNumericColumns *columns, double **out,
+                                             size_t limit);
+void DenseNumericColumns_FreeBlocks(double **blocks, size_t count);
 
 // Borrow until the next mutation. A missing numeric value reads as NaN.
 // Pass a registered column and a live row, or SIZE_MAX for a document without a row.

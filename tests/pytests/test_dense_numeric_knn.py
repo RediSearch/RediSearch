@@ -131,7 +131,7 @@ def test_dense_alter_skipinitialscan_registers_column(env):
 
 
 def _check_dense_gc(policy):
-    """Only GC releases the empty trailing value block of each numeric column."""
+    """A forced cycle reclaims more than one batch of empty blocks and preserves live rows."""
     from common import debug_cmd, forceInvokeGC, waitForIndex
 
     env = Env(env="oss", decodeResponses=True, moduleArgs=f"GC_POLICY {policy}")
@@ -144,10 +144,13 @@ def _check_dense_gc(policy):
             pipe.hset(f"other:{i}", mapping={"price": i})
         pipe.execute()
 
+    # One empty block per field forces a second lock acquisition. The extra fields
+    # are absent in every hash but still have a missing value in each DENSE row.
+    fields = ["price", "rating"] + [f"extra{i}" for i in range(63)]
     # Use an otherwise identical index to subtract GC changes to the deleted ID set.
     for name, flags in (("dense", ["DENSE"]), ("plain", [])):
-        env.expect("FT.CREATE", name, "ON", "HASH", "PREFIX", 1, "product:", "SCHEMA",
-                   "price", "NUMERIC", *flags, "rating", "NUMERIC", *flags).ok()
+        schema = [arg for field in fields for arg in (field, "NUMERIC", *flags)]
+        env.expect("FT.CREATE", name, "ON", "HASH", "PREFIX", 1, "product:", "SCHEMA", *schema).ok()
         waitForIndex(env, name)
         env.assertEqual(int(index_info(env, name)["num_docs"]), width + 1)
 
@@ -156,9 +159,9 @@ def _check_dense_gc(policy):
         return {field: round((float(dense[field]) - float(plain[field])) * 1024 * 1024)
                 for field in ("doc_table_size_mb", "total_index_memory_sz_mb")}
 
-    # Four value blocks, two blocks' worth of owner pointers and two metadata
+    # Two blocks per field, two blocks' worth of owner pointers and two metadata
     # words per document on 64-bit systems. Directory overhead adds to this minimum.
-    storage = (4 * width + 2 * width + 2 * (width + 1)) * 8
+    storage = (2 * width * len(fields) + 2 * width + 2 * (width + 1)) * 8
     initial = extra_bytes()["doc_table_size_mb"]
     env.assertGreater(initial, storage)
     env.dumpAndReload()
@@ -175,7 +178,7 @@ def _check_dense_gc(policy):
         forceInvokeGC(env, name)
     after = extra_bytes()
     for field in before:
-        env.assertEqual(before[field] - after[field], 2 * width * 8, message=field)
+        env.assertEqual(before[field] - after[field], len(fields) * width * 8, message=field)
     conn.hset("product:new", mapping={"price": 7})
     env.assertEqual(extra_bytes()["doc_table_size_mb"], initial)
     env.expect("FT.SEARCH", "dense", "@price:[7 7] @rating:[5 5]", "NOCONTENT",

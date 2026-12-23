@@ -20,6 +20,7 @@
 #include "info/global_stats.h"
 #include "config.h"
 #include "debug_commands.h"
+#include "dense_numeric/columns.h"
 #include "index_gc.h"
 #include "gc.h"
 #include "redismodule.h"
@@ -49,7 +50,7 @@ static size_t runIntervalSec(void) {
 }
 
 // Whether a scheduled cycle should wait for more deletions; under THREAD the wait grows with the
-// index. The absolute threshold is checked first, so an idle index never takes the lock.
+// index. Check the absolute threshold before taking a lock for the ratio test.
 static bool belowCleanThreshold(IndexSpec *sp, size_t deleted) {
   const GCSettings *settings = &RSGlobalConfig.gcConfigParams.gcSettings;
   if (!threadPolicyEnabled()) {
@@ -59,25 +60,35 @@ static bool belowCleanThreshold(IndexSpec *sp, size_t deleted) {
                                  settings->gcCleanRatioPpm);
 }
 
-// A periodic trim never queues behind a reader or writer. Recheck the
-// live row count under the write lock because inserts may have reused the blocks.
+// Limit each write lock to 256 KiB of detached value blocks across all columns.
+#define DENSE_TRIM_BATCH_SIZE 64u
+
 static void trimDenseBlocks(IndexGC *gc, IndexSpec *sp, bool forced) {
   if (forced) {
     IndexSpec_LockRead(sp);
   } else if (IndexSpec_TryLockRead(sp) != REDISMODULE_OK) {
     return;
   }
-  const bool pending = DocTable_DenseTrimPending(&sp->docs);
+  // Bound this pass by the initial backlog so ongoing deletes cannot prolong it.
+  size_t remaining = DocTable_DenseEmptyBlocks(&sp->docs);
   IndexSpec_Unlock(sp);
-  if (!pending) return;
 
-  if (forced) {
-    IndexSpec_LockWrite(sp);
-  } else if (IndexSpec_TryLockWrite(sp) != REDISMODULE_OK) {
-    return;
+  double *detached[DENSE_TRIM_BATCH_SIZE];
+  while (remaining) {
+    const size_t limit = remaining < DENSE_TRIM_BATCH_SIZE ? remaining : DENSE_TRIM_BATCH_SIZE;
+    if (forced) {
+      IndexSpec_LockWrite(sp);
+    } else if (IndexSpec_TryLockWrite(sp) != REDISMODULE_OK) {
+      return;
+    }
+    const size_t count = DocTable_DetachDenseBlocks(&sp->docs, detached, limit);
+    gc->stats.totalCollected += count * DENSE_NUMERIC_BLOCK_BYTES;
+    IndexSpec_Unlock(sp);
+
+    DenseNumericColumns_FreeBlocks(detached, count);
+    if (count < limit) return;  // A writer reused some of the empty blocks.
+    remaining -= count;
   }
-  gc->stats.totalCollected += DocTable_TrimDense(&sp->docs);
-  IndexSpec_Unlock(sp);
 }
 
 bool IndexGC_RunCycle(IndexGC *gc, GCForcedRun *forced, const IndexGCHook *hook) {

@@ -101,9 +101,10 @@ void DocTable_RegisterDense(DocTable *t, size_t field, size_t fieldCount);
 void DocTable_SetDense(DocTable *t, size_t row, size_t field, double value);
 size_t DocTable_DenseMemoryUsage(const DocTable *t);
 
-// Check for whole empty blocks under the spec lock. Trimming requires write access.
-bool DocTable_DenseTrimPending(const DocTable *t);
-size_t DocTable_TrimDense(DocTable *t);
+// Count reclaimable blocks under the spec lock. Detach under the write lock,
+// then release the returned blocks with DenseNumericColumns_FreeBlocks after unlocking.
+size_t DocTable_DenseEmptyBlocks(const DocTable *t);
+size_t DocTable_DetachDenseBlocks(DocTable *t, double **out, size_t limit);
 
 // Borrow a column and resolve visible IDs under the same spec lock.
 // Missing documents and documents predating the first DENSE field return SIZE_MAX

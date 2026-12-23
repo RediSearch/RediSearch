@@ -35,3 +35,8 @@ and absent fields SHALL read as missing until indexed.
 #### Scenario: Reclaim unused blocks
 - **WHEN** index GC runs after rows have been removed
 - **THEN** only fully unused value blocks are freed and document table memory reflects the release
+
+#### Scenario: Reclaim a backlog across several batches
+- **WHEN** more than 64 empty blocks are eligible
+- **THEN** GC detaches at most 64 blocks per acquisition of the spec write lock and releases that lock before freeing them
+- **AND** each subsequent batch preserves any blocks reused by intervening writes
