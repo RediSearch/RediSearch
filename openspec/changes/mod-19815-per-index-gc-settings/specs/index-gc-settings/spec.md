@@ -130,9 +130,9 @@ ratio SHALL be the global `search-gc-clean-ratio-ppm` for every index.
 
 #### Scenario: A threshold override does not lower the bar below the ratio
 - **WHEN** the node runs THREAD with `search-gc-clean-ratio-ppm` 1000
-- **AND** `idx` has 1,000,000 live documents and its own
-  `search-thread-gc-clean-threshold` 10
-- **AND** 500 documents were deleted since its last cycle
+- **AND** `idx` has its own `search-thread-gc-clean-threshold` 10
+- **AND** 500 documents were deleted since its last cycle, leaving 1,000,000 live
+  documents
 - **THEN** the next scheduled cycle SHALL NOT clean, because 500 is below 1000 ppm of
   1,000,000
 - **AND** once 1000 documents are deleted, the next scheduled cycle SHALL clean
@@ -142,7 +142,9 @@ A scheduled GC cycle SHALL be skipped while the number of documents deleted or u
 since the last cycle is below the effective clean threshold, or below the effective
 clean ratio where one applies. So with a clean threshold of 0 and no ratio, every
 scheduled cycle cleans. GC SHALL arm no timer for longer than `INT_MAX` milliseconds: a
-longer interval, global or per index, SHALL be armed for `INT_MAX` milliseconds.
+longer interval, global or per index, SHALL be armed for `INT_MAX` milliseconds, and when
+that timer fires GC SHALL run the scheduled cycle, so such an index is checked every
+`INT_MAX` milliseconds.
 
 #### Scenario: Interval longer than one module timer can wait
 - **WHEN** the run-interval timer of `idx` is waiting
@@ -163,9 +165,10 @@ longer interval, global or per index, SHALL be armed for `INT_MAX` milliseconds.
 ### Requirement: The clean ratio can be set per index (T5)
 With `N` the effective clean threshold and `r` the effective clean ratio, in parts per
 million, a scheduled cycle SHALL clean only when the index's deletes and updates not yet
-collected reach `N` and, when `r` is not 0, also `r × live / 1,000,000`, where `live` is
-the index's live-document count at the check. This rule SHALL apply under both
-policies. Under THREAD `r` SHALL be the index's `search-gc-clean-ratio-ppm`, under FORK
+collected reach `N` and, when `r` is not 0, also `⌊r × live / 1,000,000⌋`, computed
+without overflow, where `live` is the number of documents the index holds when the cycle
+checks, after the deletions it counts. `N` and `r` SHALL be the values in effect when the
+run was queued. This rule SHALL apply under both policies. Under THREAD `r` SHALL be the index's `search-gc-clean-ratio-ppm`, under FORK
 its `search-fork-gc-clean-ratio-ppm`, each falling back to that global.
 `search-fork-gc-clean-ratio-ppm` SHALL be a new global config, 0 to 1,000,000, default 0,
 and `search-gc-clean-ratio-ppm` SHALL keep its default of 1000.
@@ -173,22 +176,23 @@ and `search-gc-clean-ratio-ppm` SHALL keep its default of 1000.
 #### Scenario: A ratio override lowers the bar on a large index
 - **WHEN** the node runs THREAD with a clean threshold of 100 and
   `search-gc-clean-ratio-ppm` 1000
-- **AND** `idx` has 1,000,000 live documents and its own `search-gc-clean-ratio-ppm` 200
-- **AND** 300 documents were deleted since its last cycle
+- **AND** `idx` has its own `search-gc-clean-ratio-ppm` 200
+- **AND** 300 documents were deleted since its last cycle, leaving 1,000,000 live
+  documents
 - **THEN** the next scheduled cycle SHALL clean, because 300 reaches both 100 and 200 ppm
   of 1,000,000
 
 #### Scenario: Ratio 0 leaves the clean threshold alone
 - **WHEN** the node runs THREAD and `idx` has its own `search-gc-clean-ratio-ppm` 0 and a
   clean threshold of 100
-- **AND** `idx` has 1,000,000 live documents and 100 were deleted since its last cycle
+- **AND** 100 documents were deleted since its last cycle, leaving 1,000,000 live
+  documents
 - **THEN** the next scheduled cycle SHALL clean
 
 #### Scenario: Ratio under FORK
 - **WHEN** the node runs FORK with a clean threshold of 100
-- **AND** `idx` has 20,000 live documents and its own `search-fork-gc-clean-ratio-ppm`
-  10000
-- **AND** 150 documents were deleted since its last cycle
+- **AND** `idx` has its own `search-fork-gc-clean-ratio-ppm` 10000
+- **AND** 150 documents were deleted since its last cycle, leaving 20,000 live documents
 - **THEN** the next scheduled cycle SHALL NOT fork, because 150 is below 10000 ppm of
   20,000
 - **AND** once 200 documents are deleted, the next scheduled cycle SHALL fork
@@ -208,10 +212,12 @@ and `search-gc-clean-ratio-ppm` SHALL keep its default of 1000.
 - **THEN** the next scheduled cycle SHALL clean, whatever its ratio
 
 ### Requirement: Interval changes restart a waiting timer
-When `FT.ALTER ... CONFIG` sets or clears the index's value of the run interval its
-policy reads, while its run-interval timer is waiting, and the new effective interval
+When `FT.ALTER ... CONFIG` sets or clears a run-interval name of the index while its
+run-interval timer is waiting, and the effective run interval of the node's policy
 differs from the interval that timer was armed with, the timer SHALL restart from the
-command with the new interval, and new jitter where the policy draws one. When the new
+command with the new interval, and new jitter where the policy draws one. So setting the
+other policy's run interval restarts the timer only when a global `CONFIG SET` changed the
+interval it was armed with. When the new
 effective interval equals the armed one (the same value again, or `DEFAULT` when the
 global value equals it), the timer SHALL NOT restart. The command SHALL NOT start a GC
 run. When no run-interval timer is waiting (a cycle queued or running, GC stopped or
@@ -258,7 +264,8 @@ clears that name for it.
 - **THEN** the timer of `idx` SHALL NOT restart
 
 #### Scenario: The other policy's interval leaves the timer alone
-- **WHEN** the node runs THREAD and the run-interval timer of `idx` is waiting
+- **WHEN** the node runs THREAD and the run-interval timer of `idx` is waiting, armed with
+  the index's current effective `search-thread-gc-run-interval`
 - **AND** the user executes `FT.ALTER idx CONFIG SET search-fork-gc-run-interval 10`
 - **THEN** the timer of `idx` SHALL NOT restart
 
@@ -342,11 +349,12 @@ by slot migration, and an older binary can't load the RDB.
   with a value of any size
 - **THEN** the load SHALL succeed
 - **AND** the index SHALL keep every override the node knows, ignoring the unknown one
-- **AND** the node SHALL log one notice for the whole load
+- **AND** the node SHALL log one notice for the whole load (for an index received by slot
+  migration, one notice for that index)
 
 #### Scenario: Known setting with an invalid value
-- **WHEN** a node loads an RDB whose override block holds a known setting with a value
-  of the wrong size, or outside its name's range, such as a run interval of 0
+- **WHEN** a node loads an RDB whose override block ends early, or holds a known setting
+  with a value of the wrong size or outside its name's range, such as a run interval of 0
 - **THEN** the load SHALL fail as corrupt
 
 #### Scenario: Setting given twice
@@ -375,11 +383,15 @@ index, `search-thread-gc-run-interval`, `search-thread-gc-clean-threshold` and (
 `search-gc-clean-ratio-ppm`), and every
 other allowlisted name the index has a value for. Each SHALL be a map with `override`
 (the index's own value, or null when it follows the global) and `effective` (the value
-in use: the index's value or the global's), both integers, intervals in seconds. A name
-this node's GC doesn't read SHALL have a null `effective`. A null SHALL be a RESP3 null
+in use: the index's value or the global's), both integers, intervals in seconds and as
+set, before the timer caps them. A name this node's GC doesn't read SHALL have a null
+`effective`. On a disk index, `effective` SHALL be the global value of each name disk GC
+reads, even when the index has its own value, because disk GC does not read per-index
+values. A null SHALL be a RESP3 null
 and a RESP2 nil bulk string. The section SHALL be present for every index except
 TEMPORARY indexes, in RESP2 and RESP3, standalone and through the coordinator, which
-SHALL report the section of whichever shard replies first. On a node started with
+SHALL report the section from the first shard reply that has one and SHALL omit it when
+no shard sends one. On a node started with
 `search-no-gc`, the names SHALL be those of its `search-gc-policy`.
 
 #### Scenario: Inherited setting
@@ -403,3 +415,9 @@ SHALL report the section of whichever shard replies first. On a node started wit
 - **THEN** FT.INFO of a disk index SHALL report `search-gc-clean-ratio-ppm` with
   `override` null and `effective` the global value
 - **AND** it SHALL have no `search-fork-gc-clean-ratio-ppm`
+
+#### Scenario: Disk index with its own value
+- **WHEN** the node runs Redis Flex and a disk index has its own
+  `search-thread-gc-clean-threshold` 0, loaded from an RDB
+- **THEN** FT.INFO SHALL report it with `override` 0 and `effective` the global
+  `search-thread-gc-clean-threshold`

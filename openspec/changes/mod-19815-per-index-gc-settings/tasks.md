@@ -23,49 +23,49 @@ needs 2 and 3, and its Flex path needs 6. 9 needs 1–5 merged on master.
 
 ## 1. Scheduler ([MOD-20260](https://redislabs.atlassian.net/browse/MOD-20260), [#12234](https://github.com/RediSearch/RediSearch/pull/12234) on [#12236](https://github.com/RediSearch/RediSearch/pull/12236))
 
-- [ ] 1.1 Replace the dual use of `IndexGC.retryIntervalMs` with `IndexGCSchedState`,
+- [x] 1.1 Replace the dual use of `IndexGC.retryIntervalMs` with `IndexGCSchedState`,
       changed only by scheduled cycles: a failed fork sets it; a successful fork, a
       THREAD cycle and a cycle skipped by the threshold clear it
-- [ ] 1.2 Compute the next delay on the main thread when arming, from a `nextTimer`
+- [x] 1.2 Compute the next delay on the main thread when arming, from a `nextTimer`
       plan; remove `pendingIntervalMs`
-- [ ] 1.3 Keep today's jitter rules, drawn on each arm (none for in-memory THREAD);
+- [x] 1.3 Keep today's jitter rules, drawn on each arm (none for in-memory THREAD);
       saturate delays and arm no GC timer for longer than `INT_MAX` ms; keep stepped
       re-arming for TEMPORARY expiry only; record in `GCContext` the plan each timer was
       armed with
-- [ ] 1.4 Add `GCContext_OnIntervalChanged`: when a run-interval timer is waiting and the
+- [x] 1.4 Add `GCContext_OnIntervalChanged`: when a run-interval timer is waiting and the
       effective interval differs from its armed interval, disarm it and arm it again
       from now; never queue a run; no-op otherwise and for a NULL context
-- [ ] 1.5 C++ unit tests: saturation, the `INT_MAX` ms cap with and without jitter,
+- [x] 1.5 C++ unit tests: saturation, the `INT_MAX` ms cap with and without jitter,
       restart when the effective interval differs from the armed one and no restart when
       it doesn't, the restart as a no-op in each no-timer state, on a retry timer and for
       NULL, forced runs leaving the scheduling state alone, a threshold-skipped cycle
       after a failed fork and a THREAD cycle arming with the run interval; run under
-      UBSan if practical
-- [ ] 1.6 Flow tests: an idle index below the threshold picks up a new global interval
+      UBSan if practical (not run)
+- [x] 1.6 Flow tests: an idle index below the threshold picks up a new global interval
       within one old period; a change in the capture-to-drain window
       (`SYNC_POINT_GC_BEFORE_REARM_POST`) takes effect on the next arm; a forced fork
       that fails leaves the run-interval timer; fork-failure retry still uses
       `search-fork-gc-retry-interval`; an interval above the cap arms for `INT_MAX` ms
-- [ ] 1.7 The existing `test_gc.py`, `test_gc_thread.py` scheduling tests and the disk GC
+- [x] 1.7 The existing `test_gc.py`, `test_gc_thread.py` scheduling tests and the disk GC
       tests pass unchanged
 
 ## 2. Storage, queue-time threshold copy, RDB ([MOD-20261](https://redislabs.atlassian.net/browse/MOD-20261), [#12345](https://github.com/RediSearch/RediSearch/pull/12345))
 
-- [ ] 2.1 Add the allowlist table (name, range, RDB id, the global it falls back to,
+- [x] 2.1 Add the allowlist table (name, range, RDB id, the global it falls back to,
       which GC reads it), `IndexSpec.gcSettings` (`IndexGCSettings`) with one override
       per row, a lookup that returns the index's value of a name or the global's, and
       the `IndexGC.cleanThreshold` field that holds the queue-time copy;
       `IndexGC_RunIntervalSec` returns the global value when the index is gone
-- [ ] 2.2 Route every read of the scheduling interval and the clean threshold, under
+- [x] 2.2 Route every read of the scheduling interval and the clean threshold, under
       both policies, through the lookup by the name the policy reads; under THREAD keep
       the global clean ratio on top of the effective threshold; disk GC keeps its own
       reads of the THREAD globals, and the other settings, including the retry
       interval and the `reap_child_blocking` timeout, stay global
-- [ ] 2.3 New `GCCallbacks.onQueueRun` hook, called in `GCContext_QueueRun` after it
+- [x] 2.3 New `GCCallbacks.onQueueRun` hook, called in `GCContext_QueueRun` after it
       claims `GC_SCHED_RUN_PENDING` and before `add_work`, that copies the effective
       threshold into `IndexGC` and leaves the copy as it is when the index is gone;
       `IndexGC_RunCycle` checks only the copy
-- [ ] 2.4 Save the override block as `INDEX_GC_SETTINGS_VERSION` 30 (reserved by
+- [x] 2.4 Save the override block as `INDEX_GC_SETTINGS_VERSION` 30 (reserved by
       [#12965](https://github.com/RediSearch/RediSearch/pull/12965));
       `INDEX_CURRENT_VERSION` stays 33. The block is a count plus `(setting id,
       string-buffer value)` pairs, with the table's ids (1 and 2 for the FORK interval
@@ -75,7 +75,7 @@ needs 2 and 3, and its Flex path needs 6. 9 needs 1–5 merged on master.
 - [x] 2.5 Confirm what an old binary does with an RDB above its own encoding version
       (checked at 32): it fails to load it; an older shard that receives an index by
       slot migration drops its overrides (both seen on the bench VM)
-- [ ] 2.6 C++ unit tests: the allowlist table and the name lookup; the threshold check
+- [x] 2.6 C++ unit tests: the allowlist table and the name lookup; the threshold check
       with a per-index threshold under both policies, including 0, and an unset value
       following a changed global; the other policy's names having no effect; the ratio
       still applying on top of a threshold override under THREAD; the queue-time copy,
@@ -86,29 +86,29 @@ needs 2 and 3, and its Flex path needs 6. 9 needs 1–5 merged on master.
       a spec without a GC context; a load of version 29; a block with an
       unknown setting id; each load failure in 2.4; the unset state on every
       construction path (create, RDB load, legacy load, deserialize)
-- [ ] 2.7 Flow test (`ENABLE_ASSERT`): park a run at `SYNC_POINT_GC_TASK_START`, change
+- [x] 2.7 Flow test (`ENABLE_ASSERT`): park a run at `SYNC_POINT_GC_TASK_START`, change
       the threshold, and check that the parked run uses the old value and the next
       queued run uses the new one
 
 ## 3. `FT.ALTER ... CONFIG SET` ([MOD-20263](https://redislabs.atlassian.net/browse/MOD-20263), [#12526](https://github.com/RediSearch/RediSearch/pull/12526))
 
-- [ ] 3.1 Parse and validate `CONFIG SET <name> <value|DEFAULT> ...` in
+- [x] 3.1 Parse and validate `CONFIG SET <name> <value|DEFAULT> ...` in
       `AlterIndexInternalCommand`, all-or-nothing, with `IndexGCSettings_IsValid`:
       names from the allowlist, matched without regard to case; an error naming the
       setting for any other name; each name at most once; each value in its name's range
-- [ ] 3.2 Reject TEMPORARY indexes and `SKIPINITIALSCAN CONFIG`; store on indexes without
+- [x] 3.2 Reject TEMPORARY indexes and `SKIPINITIALSCAN CONFIG`; store on indexes without
       a `GCContext` and for names the node's policy doesn't read
-- [ ] 3.3 Call `GCContext_OnIntervalChanged` when the command sets or clears a run
+- [x] 3.3 Call `GCContext_OnIntervalChanged` when the command sets or clears a run
       interval; it restarts only when the effective interval differs from the armed one
-- [ ] 3.4 Replicate through `_FT._ALTERIFNX`; new unknown-action error text naming
+- [x] 3.4 Replicate through `_FT._ALTERIFNX`; new unknown-action error text naming
       `SCHEMA` and `CONFIG`
-- [ ] 3.5 `commands.json`: `oneof` between `[SKIPINITIALSCAN] SCHEMA ADD` and
+- [x] 3.5 `commands.json`: `oneof` between `[SKIPINITIALSCAN] SCHEMA ADD` and
       `CONFIG SET` with a repeated `name value` block, a summary covering both actions,
       and per-action complexity; pin `FT.ALTER` at arity `-6` in
       `COMMAND_ARITY_OVERRIDES`; regenerate `src/command_info/command_info.c` with
       `srcutil/gen_command_info.py` and check `COMMAND DOCS`
-- [ ] 3.6 `FT.DEBUG` hook that reports the time left and the type of an index's GC timer
-- [ ] 3.7 Flow tests under both policies: two indexes making progress with different
+- [x] 3.6 `FT.DEBUG GC_TIMER_INFO` hook that reports the time left and the type of an index's GC timer
+- [x] 3.7 Flow tests under both policies: two indexes making progress with different
       values, syntax, the six-word form, a missing `SET`, arity and validation, names
       outside the allowlist and legacy `FT.CONFIG` names, name case, aliases, ACL,
       unknown index, inheritance and `DEFAULT`, the other policy's names stored with no
@@ -119,46 +119,47 @@ needs 2 and 3, and its Flex path needs 6. 9 needs 1–5 merged on master.
       interval override overtaking a pending re-arm still tearing down (as
       `testGCTeardownWhenDropOvertakesPendingRearm_MOD_17309` does without one),
       TEMPORARY, `search-no-gc` master and replica, cluster fan-out
-- [ ] 3.8 Recovery flow tests: `DEBUG RELOAD`, full sync, failover, AOF,
+- [x] 3.8 Recovery flow tests: `DEBUG RELOAD`, full sync, failover, AOF,
       `BGREWRITEAOF`, slot migration of an index the target doesn't have
 
 ## 4. FT.INFO and release notes ([MOD-20264](https://redislabs.atlassian.net/browse/MOD-20264), [#12648](https://github.com/RediSearch/RediSearch/pull/12648) on [#12526](https://github.com/RediSearch/RediSearch/pull/12526))
 
-- [ ] 4.1 `gc_settings` in FT.INFO, RESP2 and RESP3, keyed by config name: the names the
+- [x] 4.1 `gc_settings` in FT.INFO, RESP2 and RESP3, keyed by config name: the names the
       node's GC reads for the index, plus any other name the index has a value for, with
       a null `effective`
-- [ ] 4.2 Add `gc_settings` to the coordinator's FT.INFO merge (first shard to reply),
+- [x] 4.2 Add `gc_settings` to the coordinator's FT.INFO merge (first shard to reply),
       tolerating shard replies without it
-- [ ] 4.3 Flow tests for both protocols and both policies, standalone and through the
+- [x] 4.3 Flow tests for both protocols and both policies, standalone and through the
       coordinator
 - [ ] 4.4 Release notes: the command and its allowlist, the GC block at encoding version
       30, that an older binary can't load the RDB and an older shard drops migrated
       overrides, so the command is for fully upgraded clusters only, and the `INT_MAX`
       ms cap on GC intervals
-- [ ] 4.5 Update the delta spec to match what shipped
+- [x] 4.5 Update the delta spec to match what shipped
 
 ## 5. Per-index clean ratio ([MOD-20691](https://redislabs.atlassian.net/browse/MOD-20691), [#12620](https://github.com/RediSearch/RediSearch/pull/12620), merge pending 0.5)
 
-- [ ] 5.1 Global module config `search-fork-gc-clean-ratio-ppm`, 0 to 1,000,000,
+- [x] 5.1 Global module config `search-fork-gc-clean-ratio-ppm`, 0 to 1,000,000,
       default 0, no `FT.CONFIG` alias, read only under FORK; `search-gc-clean-ratio-ppm`
       keeps its default of 1000 and stays THREAD's
-- [ ] 5.2 Allowlist rows for `search-gc-clean-ratio-ppm` (RDB id 5) and
+- [x] 5.2 Allowlist rows for `search-gc-clean-ratio-ppm` (RDB id 5) and
       `search-fork-gc-clean-ratio-ppm` (RDB id 6); add them to the `CONFIG SET` branch's
       documentation in `commands.json`, regenerate `src/command_info/command_info.c` and
       check `COMMAND DOCS`
-- [ ] 5.3 The queue-time copy holds the effective ratio, read by the name the policy
+- [x] 5.3 The queue-time copy holds the effective ratio, read by the name the policy
       reads, next to the threshold; the check applies the ratio rule from the copy under
       both policies, so FORK gains it and THREAD stops reading the global at the check
-- [ ] 5.4 The ratio names in FT.INFO `gc_settings`; on a disk index,
+- [x] 5.4 The ratio names in FT.INFO `gc_settings`; on a disk index,
       `search-gc-clean-ratio-ppm`, which disk GC reads
-- [ ] 5.5 C++ unit tests: the ratio rule under both policies, each policy reading only its
+- [x] 5.5 C++ unit tests: the ratio rule under both policies, each policy reading only its
       own ratio name, a ratio of 0, an empty index, threshold 0 with a ratio, values near
       the overflow limit, a ratio change applying to the next queued run; RDB round trip
       with the ratio set and cleared with `DEFAULT`, and a stored ratio above 1,000,000
       failing the load
-- [ ] 5.6 Flow tests: the T5 scenarios in the spec delta under both policies, global
+- [x] 5.6 Flow tests: the T5 scenarios in the spec delta under both policies, global
       inheritance, `DEFAULT`, range errors, FT.INFO in RESP2 and RESP3, and
-      `search-gc-clean-ratio-ppm` on a disk index
+      `search-gc-clean-ratio-ppm` on a disk index (a C++ test: OSS flow tests can't create a
+      disk index)
 
 ## 6. Flex: `FT.ALTER ... CONFIG` on disk indexes, phase 2 ([MOD-21052](https://redislabs.atlassian.net/browse/MOD-21052))
 
