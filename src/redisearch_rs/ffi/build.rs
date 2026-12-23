@@ -217,6 +217,8 @@ const HEADERS: &[HeaderAllowlist] = &[
             "DocTable_AddPendingDeletion",
             "DocTable_BuildKeyMapBatch",
             "DocTable_DeleteById",
+            "DocTable_DenseColumn",
+            "DocTable_DenseRow",
             "DocTable_Exists",
             "DocTable_ForEachLiveId",
             "DocTable_Free",

@@ -40,3 +40,27 @@ and absent fields SHALL read as missing until indexed.
 - **WHEN** more than 64 empty blocks are eligible across owner and value columns combined
 - **THEN** GC detaches at most 64 blocks per acquisition of the spec write lock and releases that lock before freeing them
 - **AND** each subsequent batch preserves any blocks reused by intervening writes
+
+### Requirement: Filter KNN using document columns
+With both query switches enabled an eligible KNN filter SHALL read the
+numeric values maintained by the document table.
+
+#### Scenario: Resume after a write
+- **WHEN** the iterator is suspended before its first read
+- **THEN** it releases its borrowed columns and uses the posting child after resuming
+
+#### Scenario: Reject an entire batch
+- **WHEN** no labels in a batch match the predicate
+- **THEN** the next batch can still yield matches in the original traversal order
+
+#### Scenario: Preserve loaded values
+- **WHEN** a numeric clause yields a value via an alias
+- **THEN** the query uses postings and returns the loaded value alongside the distance
+
+#### Scenario: Missing compact row
+- **WHEN** a visible vector predates the first DENSE field added with SKIPINITIALSCAN
+- **THEN** its numeric value is missing and a negated range can match it
+
+#### Scenario: Profile a filtered query
+- **WHEN** a query uses DENSE
+- **THEN** FT.PROFILE reports exact scans or candidate probes for the paths actually used

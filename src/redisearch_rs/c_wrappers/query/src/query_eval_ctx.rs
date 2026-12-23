@@ -119,6 +119,10 @@ impl QueryEvalContext {
     ///    and their keys alive and unmodified.
     ///    Evaluation of deferred INKEYS nodes also requires the GIL until the
     ///    document key map is ready.
+    ///    With DENSE KNN enabled, hold the spec read lock continuously from
+    ///    binding through the last possible probe. Suspend the iterator tree
+    ///    before unlocking if it may be used again. An unused plan can be
+    ///    destroyed after unlocking without reading its column pointers.
     /// 3. The caller must have exclusive access to the pointer for the
     ///    lifetime of the returned [`QueryEvalContext`].
     /// 4. Raw KNN blobs evaluated in this context must stay [valid] for reads

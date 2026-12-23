@@ -103,6 +103,8 @@ pub struct MockScoreSource {
     /// calls after which they start reporting a memory stop. `None` (default)
     /// never stops.
     memory_stop_after_n_checks: Option<usize>,
+    /// True when every supplied batch has already passed the filter.
+    filtered_batches: bool,
     /// Count of memory checks so far.
     n_memory_checks: usize,
     /// Returned by [`ScoreSource::yields_child_record`]. `true` by default.
@@ -149,6 +151,7 @@ impl MockScoreSource {
             timeout_once_at: None,
             n_timeout_checks: 0,
             memory_stop_after_n_checks: None,
+            filtered_batches: false,
             n_memory_checks: 0,
             yields_child_record: true,
             can_collect_after_lock_release: false,
@@ -216,6 +219,12 @@ impl MockScoreSource {
         self
     }
 
+    /// Supply batches that already satisfy the complete child filter.
+    pub fn with_filtered_batches(mut self) -> Self {
+        self.filtered_batches = true;
+        self
+    }
+
     /// Make [`ScoreSource::check_memory`] and [`ScoreSource::check_memory_now`]
     /// report a memory stop from their `n`-th call onward (1-based), counted
     /// together.
@@ -247,6 +256,10 @@ impl crate::TopKSourceProfile for MockScoreSource {
 
 impl ScoreSource for MockScoreSource {
     type Batch = MockScoreBatch;
+
+    fn batch_is_filtered(&self) -> bool {
+        self.filtered_batches
+    }
 
     fn next_batch(&mut self) -> Result<Option<Self::Batch>, RQEIteratorError> {
         let batch = self

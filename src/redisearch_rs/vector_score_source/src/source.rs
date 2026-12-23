@@ -93,6 +93,12 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     /// request-owned timeout referenced by [`VecSimQueryParams::stopCtx`]. The
     /// [`VectorScoreSource::new`] contract guarantees that both outlive this iterator.
     batch_iter: Option<BatchIterator<'index, 'index>>,
+    /// Optional complete membership predicate, dropped before the specification unlocks.
+    label_predicate: Option<Box<dyn Fn(usize) -> bool + Send>>,
+    /// Labels checked after merging vector batches.
+    pub(crate) predicate_probes: usize,
+    /// Exact scans started, including stopped scans and excluding unsupported requests.
+    pub(crate) predicate_scans: usize,
     /// Number of batches consumed over the whole evaluation.
     pub num_iterations: usize,
     /// Largest batch size used over the whole evaluation; only ever grows. Read
@@ -142,6 +148,22 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
 unsafe impl<E: ExpirationChecker + Send> Send for VectorScoreSource<'_, E> {}
 
 impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
+    /// Install a document predicate on a newly constructed hybrid iterator.
+    ///
+    /// # Safety
+    /// 1. The predicate covers the entire child, which has no yielded values
+    ///    or scoring records to preserve.
+    /// 2. Keep the spec read lock from binding through the last possible probe.
+    ///    Suspend before unlocking if the iterator may be used again. Dropping
+    ///    an unused plan after unlock must not access the borrowed data. The
+    ///    predicate may only read data protected by the lock and must not
+    ///    unwind, reenter VecSim or touch the stop context.
+    pub unsafe fn set_label_predicate(&mut self, predicate: impl Fn(usize) -> bool + Send + 'static) {
+        if self.index.supports_label_filter() {
+            self.label_predicate = Some(Box::new(predicate));
+        }
+    }
+
     /// Create a new `VectorScoreSource`.
     ///
     /// `timeout` points to request-owned state that is consulted dynamically, so a cursor may
@@ -192,6 +214,9 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
             adhoc_state,
             should_rerank,
             batch_iter: None,
+            label_predicate: None,
+            predicate_probes: 0,
+            predicate_scans: 0,
             fixed_batch_size,
             num_iterations: 0,
             max_batch_size: 0,
@@ -409,9 +434,20 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         }
 
         let batch_iter = self.batch_iter.as_mut().expect("just initialised above");
-        let reply = batch_iter
-            .next(batch_size, ReplyOrder::ById)
-            .map_err(|QueryError::Stopped| RQEIteratorError::Stopped)?;
+        let reply = if let Some(matches) = &self.label_predicate {
+            let probes = &mut self.predicate_probes;
+            // SAFETY: (1) The installer restricts the predicate to read-only
+            // document access. Only this closure updates the probe counter.
+            unsafe {
+                batch_iter.next_filtered(batch_size, ReplyOrder::ById, |label| {
+                    *probes += 1;
+                    matches(label)
+                })
+            }
+        } else {
+            batch_iter.next(batch_size, ReplyOrder::ById)
+        }
+        .map_err(|QueryError::Stopped| RQEIteratorError::Stopped)?;
         Ok(reply
             .and_then(|r| r.into_results())
             .map(VecSimScoreBatch::new))
@@ -663,7 +699,62 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         true
     }
 
+    fn try_filtered_top_k(
+        &mut self,
+        mode: top_k::TopKMode,
+    ) -> Result<Option<Self::Batch>, RQEIteratorError> {
+        let Some(matches) = &self.label_predicate else {
+            return Ok(None);
+        };
+        // A caller already in an ad-hoc scope owns the tier guards. Never
+        // reacquire them recursively or disturb that caller's active scope.
+        if !matches!(&self.adhoc_state, AdhocPathState::Ram { guard: None }) {
+            return Ok(None);
+        }
+        // Preserve forced batches and the planner's HNSW traversal decision.
+        // FLAT AUTO can reject labels before computing any distances.
+        if mode != top_k::TopKMode::AdhocBF
+            && !(mode == top_k::TopKMode::Batches
+                && self.fixed_batch_size == 0
+                && self.index.is_flat())
+        {
+            return Ok(None);
+        }
+        // An AUTO switch can leave a tier guard in the batch iterator. Drop it
+        // before the exact scan acquires all guards in ad-hoc order.
+        let after_batches = self.batch_iter.take().is_some();
+        let stop_ctx = self.stop_ctx_ptr();
+        // SAFETY: (1) The caller holds the spec lock and the iterator above
+        // released any tier guards. (2, 3) The constructor pins this index's
+        // query and request stop context. (4) The installer forbids reentrancy,
+        // unwinding and stop-context access during the synchronous predicate.
+        let reply = unsafe {
+            self.index.filtered_knn(
+                &self.query_vector,
+                self.k,
+                self.max_doc_id,
+                stop_ctx,
+                after_batches,
+                matches,
+            )
+        };
+        // A stopped scan entered VecSim's exact path. Only a declined scan
+        // leaves the original strategy in effect.
+        if !matches!(&reply, Ok(None)) {
+            self.predicate_scans += 1;
+        }
+        Ok(reply
+            .map_err(|QueryError::Stopped| RQEIteratorError::Stopped)?
+            .and_then(|r| r.into_results())
+            .map(VecSimScoreBatch::new))
+    }
+
+    fn batch_is_filtered(&self) -> bool {
+        self.label_predicate.is_some()
+    }
+
     fn release_index_handles(&mut self) {
+        self.label_predicate = None;
         // The batch iterator is the one thing here that outlives its guarantee:
         // it stores a raw VecSim index pointer and dereferences it on `next`
         // *and* on `Drop`, so carrying it across a lock release makes even

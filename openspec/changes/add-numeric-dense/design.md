@@ -97,3 +97,24 @@ Exact scans test each eligible external label before computing its distance.
 The tiered scan uses the ad-hoc lock order and gives the buffer precedence
 when a label is also present in the graph. Unsupported indexes can decline
 the scan before touching the posting child.
+
+## Document predicates for hybrid KNN
+
+Prepare the resolved numeric filter before evaluating the child. Keep the
+child for estimates, unsupported execution paths and resumption. Bind each
+field to its document column under the spec lock. Simple ranges, pairs and
+Boolean expressions all resolve the candidate label to a row once. A visible
+document without a row reads as missing, including under negation. The source
+drops every binding before suspension releases the spec lock.
+
+Both query switches must be enabled. The fast path requires a single-value
+RAM FLOAT32 FLAT or tiered HNSW index, K from 1 through 128 and a complete
+scalar DENSE child. Use postings if a clause yields a value, scoring needs
+the child records, or the table tracks expirations or pending slot deletions.
+
+FLAT AUTO can filter before scoring. Forced batches preserve their requested
+size and HNSW AUTO retains the planner's policy and switching heuristic.
+An exact scan after a switch releases the batch iterator first. A quantized
+backend can filter batches but declines the exact scan. The regular posting
+child remains available for that case. An exact DENSE scan examines all
+vector labels, which may cost more than postings on a selective filter.

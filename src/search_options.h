@@ -99,6 +99,7 @@ typedef struct {
   uint32_t flags;
   t_fieldMask fieldmask;
   int slop;
+  bool denseNumericKnn;  // Snapshot of both DENSE query switches for this request.
 
   /* Borrowed from the request's held argv (see QueryRequestArgs.argv) */
   RedisModuleString **inkeys;

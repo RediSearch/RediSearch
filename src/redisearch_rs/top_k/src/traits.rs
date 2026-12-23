@@ -86,6 +86,25 @@ pub trait ScoreSource {
     /// [`TopKIterator`]: crate::TopKIterator
     fn next_batch(&mut self) -> Result<Option<Self::Batch>, RQEIteratorError>;
 
+    /// Try a complete, score-ordered top-k under the current child predicate.
+    /// Return a batch (even when empty) on success. Returning [`None`] declines
+    /// the scan without consuming the child or changing the collection strategy.
+    ///
+    /// Like [`Self::all_results_unfiltered_batch`], the returned batch must own
+    /// its results. Iteration and drop must remain safe after the index lock
+    /// is released, as the iterator retains this batch across suspension.
+    fn try_filtered_top_k(
+        &mut self,
+        _mode: crate::TopKMode,
+    ) -> Result<Option<Self::Batch>, RQEIteratorError> {
+        Ok(None)
+    }
+
+    /// Whether the returned batch already satisfies the entire filter child.
+    fn batch_is_filtered(&self) -> bool {
+        false
+    }
+
     /// Single-shot query returning all results directly, without a heap.
     ///
     /// Called exactly once by [`TopKIterator`] in [`Unfiltered`](crate::TopKMode::Unfiltered)

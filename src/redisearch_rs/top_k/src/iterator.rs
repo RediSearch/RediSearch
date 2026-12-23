@@ -134,7 +134,7 @@ enum Phase {
     Collecting,
     /// Collection is done; yielding results from `results` in order.
     Yielding,
-    /// Unfiltered path: yielding directly from `direct_batch` without a heap.
+    /// Yielding an unfiltered or source-filtered top-k directly from `direct_batch`.
     YieldingDirect,
 }
 
@@ -203,7 +203,7 @@ pub struct RawTopK<'query, Rf: Ref, S: ScoreSource, I, O: ScoreOrdering = Ascend
     /// Preserved so [`rewind`](RQEIterator::rewind) can restore the original mode.
     initial_mode: TopKMode,
     heap: TopKHeap<'query, O>,
-    /// Holds the in-progress batch for the Unfiltered path.
+    /// Holds the ordered reply when the source computed the full top-k.
     direct_batch: Option<S::Batch>,
     k: NonZeroUsize,
     /// When `true`, filtered modes skip deep-copying the child's rich result
@@ -574,8 +574,26 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
         Ok(())
     }
 
+    /// A complete source-side scan can stream its sorted result directly.
+    /// Keep the child available if the source declines or releases its bindings.
+    fn try_filtered_scan(&mut self) -> Result<bool, RQEIteratorError> {
+        if self.can_trim_deep_results
+            && self.child.is_some()
+            && let Some(batch) = self.source.try_filtered_top_k(self.mode)?
+        {
+            self.source.check_memory_now()?;
+            self.direct_batch = Some(batch);
+            self.phase = Phase::YieldingDirect;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Collect results by intersecting score-ordered batches with the child filter.
     fn collect_batches(&mut self) -> Result<(), RQEIteratorError> {
+        if self.try_filtered_scan()? {
+            return Ok(());
+        }
         loop {
             let Some(mut batch) = self.source.next_batch()? else {
                 break;
@@ -585,7 +603,10 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
             // Borrow-checker split: we can't hold `&mut self.child` and call
             // `self.heap.push` at the same time.  Pass fields explicitly.
             let capture = self.child_capture();
-            if let Some(child) = self.child.as_mut() {
+            let filtered = self.can_trim_deep_results && self.source.batch_is_filtered();
+            if let Some(child) = self.child.as_mut()
+                && !filtered
+            {
                 intersect_batch_with_child(
                     child,
                     &mut batch,
@@ -594,7 +615,7 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
                     capture,
                 )?;
             } else {
-                // No filter child: every source batch record is a candidate, so feed
+                // Unfiltered or already filtered by the source. Feed
                 // the whole batch through the heap, which retains the top k.
                 // Keep decoding and heap updates in separate hot loops: fusing them
                 // regresses some numeric top-k benchmarks.
@@ -625,6 +646,12 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
                     read_result?;
                     if len < chunk.len() {
                         break;
+                    }
+                    // VecSim finished polling when it handed over the batch.
+                    // Bound the work between checks for a large user-pinned batch.
+                    if filtered {
+                        self.source.check_timeout()?;
+                        self.source.check_memory()?;
                     }
                 }
             }
@@ -681,6 +708,9 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
     /// wrap the adhoc code. This allows [`ScoreSource::lookup_score`]
     /// to reuse expensive resources.
     fn collect_adhoc(&mut self) -> Result<(), RQEIteratorError> {
+        if self.try_filtered_scan()? {
+            return Ok(());
+        }
         let capture = self.child_capture();
         let child = self
             .child
@@ -736,7 +766,7 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
         self.phase = Phase::Yielding;
     }
 
-    /// Yield the next result from the unfiltered direct batch.
+    /// Yield the next result from a complete source reply.
     ///
     /// Results whose document expired ([`ScoreSource::is_expired`]) are dropped
     /// without replacement: the batch holds at most k entries, so skipping

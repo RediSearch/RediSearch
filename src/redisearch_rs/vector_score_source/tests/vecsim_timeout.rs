@@ -156,3 +156,20 @@ fn filtered_scan_reports_stop_instead_of_no_matches() {
     };
     assert!(matches!(result, Err(vecsim::QueryError::Stopped)));
 }
+
+#[test]
+#[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+fn stopped_flat_auto_scan_does_not_open_a_batch() {
+    let _serial = serialize();
+    let index = TestIndex::flat(8, 4);
+    let mut source = index.source(uniform_blob(0.0, 4), 8, 1, 8);
+    // SAFETY: (1) all eight documents match and yield no child values.
+    // (2) The fixture is private and the predicate is pure.
+    unsafe { source.set_label_predicate(|_| true) };
+    let _mock = MockTimeout::enable();
+    assert!(matches!(
+        source.try_filtered_top_k(TopKMode::Batches),
+        Err(RQEIteratorError::Stopped)
+    ));
+    assert_eq!(source.num_iterations, 0);
+}

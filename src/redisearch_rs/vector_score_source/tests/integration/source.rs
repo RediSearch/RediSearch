@@ -785,3 +785,50 @@ fn filtered_scan_distinguishes_empty_reply_from_unsupported_index() {
         assert_eq!(calls, if supported { 2 } else { 0 });
     }
 }
+
+#[test]
+#[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+fn suspend_drops_the_document_predicate_before_collection() {
+    use std::sync::Arc;
+
+    let index = TestIndex::flat(5, DIM);
+    let ctx = MockContext::new(0, 0);
+    let mut source = make_source(&index, 5, 2, 2);
+    let binding = Arc::new([2usize, 4]);
+    let observer = Arc::downgrade(&binding);
+    // SAFETY: (1) the predicate covers the ID list exactly. (2) only this test
+    // accesses the fixture and the closure reads its own immutable array.
+    unsafe { source.set_label_predicate(move |id| binding.contains(&id)) };
+    let it = Box::new(
+        TopKIterator::new_with_mode(
+            source,
+            Some(IdList::<true>::new(vec![2, 4])),
+            NonZeroUsize::new(2).unwrap(),
+            asc(),
+            TopKMode::ForcedBatches,
+        )
+        .with_trim_deep_results(true),
+    );
+    let suspended = it.suspend();
+    assert!(observer.upgrade().is_none());
+    index.add(6, &[5.0; DIM]);
+    let mut resumed = resume_ok(suspended, &ctx);
+    assert_eq!(collect_ids(&mut *resumed), vec![4, 2]);
+    resumed.rewind();
+    assert_eq!(collect_ids(&mut *resumed), vec![4, 2]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+fn filtered_scan_declines_inside_an_active_adhoc_scope() {
+    let index = TestIndex::flat(5, DIM);
+    let mut source = make_source(&index, 5, 2, 5);
+    // SAFETY: (1) All five fixture documents match and yield no child values.
+    // (2) The private fixture outlives the source. The predicate is pure.
+    unsafe { source.set_label_predicate(|_| true) };
+    source.begin_adhoc();
+    assert!(source.try_filtered_top_k(TopKMode::AdhocBF).unwrap().is_none());
+    assert!(source.lookup_score(1).is_some());
+    source.end_adhoc();
+    assert!(source.try_filtered_top_k(TopKMode::AdhocBF).unwrap().is_some());
+}

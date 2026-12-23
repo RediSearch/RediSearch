@@ -75,6 +75,12 @@ pub(crate) fn eval<'index>(
         node.num_children() <= 1,
         "a vector node has at most one (filter) child"
     );
+    // The child may be rewritten by evaluation. Copy resolved bounds first.
+    let predicate = if ctx.opts().denseNumericKnn && node.num_children() == 1 {
+        crate::dense_numeric_knn::DocumentPredicate::prepare(ctx, &node.as_ref().child(0), vq)
+    } else {
+        None
+    };
     let child = if node.num_children() == 0 {
         None
     } else {
@@ -106,6 +112,28 @@ pub(crate) fn eval<'index>(
         }
         return None;
     };
+
+    if let Some(plan) = predicate {
+        // SAFETY: NewVectorIterator returned a live, exclusively held header.
+        if unsafe { it.as_ref() }.type_ == IteratorType::Hybrid {
+            // SAFETY: (1, 2) NewVectorIterator builds a boxed RQEIteratorWrapper
+            // for Hybrid KNN with VectorTopKIterator's default checker and C child.
+            // (3) Nothing else holds the new wrapper yet. (4) The wrapper borrow
+            // ends here, within the index lifetime guaranteed by QueryEvalContext.
+            let wrapper = unsafe {
+                RQEIteratorWrapper::<VectorTopKIterator<'_>>::mut_ref_from_header_ptr(it)
+            };
+            // SAFETY: (1) The callback runs synchronously under the binding's
+            // spec lock. Suspension discards it before releasing that lock.
+            let matches = move |id| unsafe { plan.matches(id) };
+            // SAFETY: (1) Preparation accepted the complete child and ruled out
+            // yielded values. (2) QueryEvalContext guarantees the spec lock
+            // through every probe before suspension. Bound rows and ordinals
+            // are valid throughout. The callback only reads them and cannot
+            // unwind, touch the stop context or reenter VecSim.
+            unsafe { wrapper.inner_mut().source_mut().set_label_predicate(matches) };
+        }
+    }
 
     if let Some(id) = request_id {
         bind_yield_request(ctx, id, it);

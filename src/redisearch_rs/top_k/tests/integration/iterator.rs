@@ -1013,6 +1013,29 @@ fn batches_memory_stop_mid_intersection_serves_the_hits_so_far() {
     assert_eq!(doc_ids, vec![1, 2]);
 }
 
+/// A source-filtered batch must still poll when it bypasses the child.
+#[test]
+fn filtered_batch_checks_memory_before_reading_row_65() {
+    let ids: Vec<DocId> = (1..=65).collect();
+    let rows = ids.iter().map(|&id| (id, id as f64)).collect();
+    let source = MockScoreSource::new(vec![rows], vec![], |_, _| BatchStrategy::Continue)
+        .with_filtered_batches()
+        .with_memory_stop_after(1);
+    let mut it = ContractChecker::new_unordered(
+        TopKIterator::new_with_mode(
+            source,
+            Some(make_child(ids)),
+            NonZeroUsize::new(65).unwrap(),
+            Ascending,
+            TopKMode::ForcedBatches,
+        )
+        .with_trim_deep_results(true),
+    );
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
+    let retained: Vec<_> = std::iter::from_fn(|| it.read().unwrap().map(|r| r.doc_id)).collect();
+    assert_eq!(retained, (1..=64).collect::<Vec<DocId>>());
+}
+
 /// Collection that ends before the amortized checks fire still reads memory once more as it ends.
 #[test]
 fn batches_read_memory_once_more_when_collection_ends() {

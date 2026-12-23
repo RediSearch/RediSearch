@@ -79,6 +79,9 @@ fn eval_config(iterators: &IteratorsConfig) -> Config {
 ///    The caller must hold the spec read lock throughout deferred INKEYS
 ///    evaluation, as required by [`QueryEvalContext::new`]. Until the document
 ///    key map is ready, the caller must also hold the GIL for metadata lookup.
+///    With DENSE KNN enabled, hold the spec read lock from binding through
+///    the last possible probe. Suspend before unlocking if the tree may be
+///    used again. Destruction of an unused plan needs no column access.
 /// 4. `status` must be a non-null pointer to a valid [`QueryError`].
 /// 5. The raw blobs of KNN nodes must meet the lifetime requirement of
 ///    [`QueryEvalContext::new`].

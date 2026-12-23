@@ -217,6 +217,12 @@ impl<'index> IndexRef<'index> {
         unsafe { QueryReply::from_raw_checked(reply, ReplyOrder::ByScore) }
     }
 
+    /// Whether the search algorithm is brute force.
+    pub fn is_flat(&self) -> bool {
+        // SAFETY: the index reference pins the immutable metadata.
+        unsafe { VecSimIndex_BasicInfo(self.inner.as_ptr()) }.algo == VecSimAlgo_VecSimAlgo_BF
+    }
+
     /// Whether VecSim stores this index's vectors on disk.
     pub fn is_disk(&self) -> bool {
         // SAFETY: `self.inner` upholds its invariant.

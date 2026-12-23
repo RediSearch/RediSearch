@@ -5,10 +5,14 @@
 # (RSALv2); or (b) the Server Side Public License v1 (SSPLv1), version 1; or (c) the
 # GNU Affero General Public License v3 (AGPLv3).
 
+import random
+import struct
 import time
 
 from RLTest import Env
-from common import getConnectionByEnv, get_internal_id, index_info, skip, waitForIndexFinishScan
+from common import (debug_cmd, getConnectionByEnv, get_internal_id, index_info, paused_workers,
+                    skip, to_dict, waitForIndex, waitForIndexFinishScan)
+from vecsim_utils import get_tiered_frontend_debug_info
 
 
 def test_dense_field_schema_and_reload():
@@ -132,7 +136,7 @@ def test_dense_alter_skipinitialscan_registers_column(env):
 
 def _check_dense_gc(policy):
     """A forced cycle reclaims more than one batch of empty blocks and preserves live rows."""
-    from common import debug_cmd, forceInvokeGC, waitForIndex
+    from common import debug_cmd, forceInvokeGC
 
     env = Env(env="oss", decodeResponses=True, moduleArgs=f"GC_POLICY {policy}")
     conn = env.getConnection()
@@ -192,3 +196,402 @@ def test_dense_gc_fork():
 
 def test_dense_gc_thread():
     _check_dense_gc("THREAD")
+
+
+@skip(cluster=True)
+def test_flat_dense_shared_document_rows():
+    """Compare both vector fields with the postings plan after their slot orders diverge."""
+    env = Env(env="oss", decodeResponses=True, moduleArgs="WORKERS 2")
+    settings = ("search-enable-unstable-features", "search-_dense-numeric-knn")
+    previous = {key: env.cmd("CONFIG", "GET", key)[1] for key in settings}
+    try:
+        _check_shared_rows(env)
+        _check_nan_distances(env)
+        _check_flat_auto_ties(env)
+        _check_first_flat_alter(env)
+    finally:
+        for key in reversed(settings):
+            env.expect("CONFIG", "SET", key, previous[key]).ok()
+
+
+def _check_shared_rows(env):
+    conn = env.getConnection()
+    ex = conn.execute_command
+    flag = "search-_dense-numeric-knn"
+    ex("CONFIG", "SET", "search-enable-unstable-features", "yes")
+    vector = ["VECTOR", "FLAT", 6, "TYPE", "FLOAT32", "DIM", 4, "DISTANCE_METRIC", "COSINE"]
+    env.expect("FT.CREATE", "idx", "ON", "HASH", "PREFIX", 1, "d:", "SCHEMA",
+       "v", *vector, "a", "NUMERIC", "DENSE", "w", *vector,
+       "b", "NUMERIC", "SORTABLE", "DENSE", "plain", "NUMERIC").ok()
+    rng = random.Random(20500)
+
+    def vec():
+        return struct.pack("<4f", *(rng.random() for _ in range(4)))
+
+    blob = vec()
+
+    def put(i):
+        values = {"plain": i, "b": i % 17}
+        if i % 3:
+            values["w"] = vec()
+        if i % 5:
+            values["v"] = vec()
+        if i % 7:
+            values["a"] = i % 31
+        conn.hset(f"d:{i}", mapping=values)
+
+    def compare(field, shape, policy="", fast=True):
+        query = f"({shape})=>[KNN 25 @{field} $q {policy} AS dist]"
+        args = (query, "SORTBY", "dist", "RETURN", 1, "dist", "LIMIT", 0, 25,
+                "PARAMS", 2, "q", blob, "DIALECT", 4, "TIMEOUT", 10000)
+        ex("CONFIG", "SET", flag, "no")
+        expected = ex("FT.SEARCH", "idx", *args)
+        ex("CONFIG", "SET", flag, "yes")
+        actual, plan = ex("FT.PROFILE", "idx", "SEARCH", "QUERY", *args)
+        env.assertEqual(actual, expected)
+        marker = "DENSE callback probes" if "BATCHES" in policy else "DENSE exact scans"
+        env.assertEqual(marker in repr(plan), fast, message=plan)
+        if not fast:
+            env.assertFalse("DENSE " in repr(plan), message=plan)
+
+    def verify():
+        for field in ("v", "w"):
+            for shape in ("@a:[(4 15]", "@a:[0 (19] @b:[(3 9]",
+                          "@a:[0 4] | @a:[(24 +inf]", "@a:[13 16] | @b:[5 5]",
+                          "@a:[0 3] @b:[0 3]"):
+                compare(field, shape)
+            nested = "(@a:[(4 15] | @b:[0 6]) -(@a:[10 11] @b:[2 4])"
+            compare(field, nested)
+            compare(field, "-@a:[0 +inf]")  # Includes documents missing a.
+            compare(field, nested + " @plain:[10 20]", fast=False)
+            compare(field, nested, "HYBRID_POLICY ADHOC_BF")
+            compare(field, nested, "HYBRID_POLICY BATCHES BATCH_SIZE 8")
+            compare(field, "@b:[100 101]", fast=False)  # Empty child reduced before KNN.
+            compare(field, "@plain:[1 200]", fast=False)
+            compare(field, "@a:[0 20] @plain:[1 200]", fast=False)
+            compare(field, "@a:[4 15]", "HYBRID_POLICY ADHOC_BF")
+            compare(field, "@a:[4 15]", "HYBRID_POLICY BATCHES BATCH_SIZE 32")
+            compare(field, "@b:[1 10]", "HYBRID_POLICY BATCHES BATCH_SIZE 32")
+
+    # Cross a document block boundary while each vector index omits different documents.
+    rows = 800
+    for i in range(rows):
+        put(i)
+    ex("CONFIG", "SET", "search-enable-unstable-features", "no")
+    compare("v", "@a:[(4 15]", fast=False)
+    ex("CONFIG", "SET", "search-enable-unstable-features", "yes")
+    verify()
+    # Both request switches must coexist with the unrelated INDEXEMPTY field option.
+    env.expect("FT.CREATE", "empty", "PREFIX", 1, "empty:", "SCHEMA",
+               "good", "TEXT", "INDEXEMPTY", "other", "TEXT").ok()
+    conn.hset("empty:1", "good", "")
+    env.expect("FT.SEARCH", "empty", '@good:""', "NOCONTENT", "DIALECT", 2).equal([1, "empty:1"])
+    env.expect("FT.SEARCH", "empty", '@other:""', "NOCONTENT", "DIALECT", 2).error().contains("INDEXEMPTY")
+    for i in rng.sample(range(rows), 160):
+        conn.delete(f"d:{i}")
+        put(rows + i)
+    for i in range(1, 450, 7):
+        conn.hset(f"d:{i}", "a", 14)
+        conn.hdel(f"d:{i+1}", "b")
+        conn.hdel(f"d:{i+2}", "w")
+        conn.hset(f"d:{i+3}", "v", vec())
+    verify()
+    env.dumpAndReload()
+    waitForIndex(env, "idx")
+    verify()
+    conn.hset("d:no_vector", "a", 1000)
+    env.expect("FT.SEARCH", "idx", "@a:[1000 1000]", "NOCONTENT", "DIALECT", 4).equal(
+        [1, "d:no_vector"]
+    )
+
+
+def _check_nan_distances(env):
+    """A NaN distance must never occupy a result slot, regardless of insertion order."""
+    conn = env.getConnection()
+    ex = conn.execute_command
+    good = struct.pack("<4f", 0, 0, 0, 0)
+    bad = struct.pack("<4f", float("nan"), 0, 0, 0)
+    for i, order in enumerate(((bad, good), (good, bad))):
+        name = f"nan{i}"
+        env.expect("FT.CREATE", name, "ON", "HASH", "PREFIX", 1, name + ":", "SCHEMA",
+           "n", "NUMERIC", "DENSE", "v", "VECTOR", "FLAT", 6, "TYPE", "FLOAT32",
+           "DIM", 4, "DISTANCE_METRIC", "L2").ok()
+        for vector in order:
+            suffix = "good" if vector == good else "bad"
+            conn.hset(f"{name}:{suffix}", mapping={"n": 7, "v": vector})
+        for k in (1, 2):
+            args = (f"(@n:[7 7])=>[KNN {k} @v $q AS d]", "SORTBY", "d", "NOCONTENT",
+                    "PARAMS", 2, "q", good, "DIALECT", 4)
+            ex("CONFIG", "SET", "search-_dense-numeric-knn", "yes")
+            result, plan = ex("FT.PROFILE", name, "SEARCH", "QUERY", *args)
+            env.assertContains("DENSE exact scans", repr(plan))
+            env.assertEqual(result, [1, f"{name}:good"])
+            ex("CONFIG", "SET", "search-_dense-numeric-knn", "no")
+            env.assertEqual(result, ex("FT.SEARCH", name, *args))
+
+
+def _check_flat_auto_ties(env):
+    """A broad filter on a large FLAT index normally starts in batches."""
+    conn = env.getConnection()
+    flag = "search-_dense-numeric-knn"
+    env.expect("FT.CREATE", "ties", "ON", "HASH", "PREFIX", 1, "tie:", "SCHEMA",
+               "n", "NUMERIC", "DENSE", "v", "VECTOR", "FLAT", 6, "TYPE", "FLOAT32",
+               "DIM", 2, "DISTANCE_METRIC", "L2").ok()
+    blob = struct.pack("<2f", 1, 0)
+    with conn.pipeline(transaction=False) as pipe:
+        for i in range(1, 6003):
+            pipe.hset(f"tie:{i}", mapping={"n": 7, "v": blob})
+        pipe.execute()
+    # Deletion brings high-numbered labels to the front of the FLAT buffer.
+    conn.delete("tie:1", "tie:2")
+    args = ("(@n:[7 7])=>[KNN 1 @v $q AS d]", "SORTBY", "d", "NOCONTENT",
+            "PARAMS", 2, "q", blob, "DIALECT", 4)
+    env.expect("CONFIG", "SET", flag, "no").ok()
+    expected, baseline = env.cmd("FT.PROFILE", "ties", "SEARCH", "QUERY", *args)
+    env.assertContains("HYBRID_BATCHES", repr(baseline))
+    env.expect("CONFIG", "SET", flag, "yes").ok()
+    actual, plan = env.cmd("FT.PROFILE", "ties", "SEARCH", "QUERY", *args)
+    env.assertEqual(actual, expected)
+    env.assertEqual(actual, [1, "tie:3"])
+    env.assertContains("DENSE exact scans", repr(plan))
+    env.assertContains("HYBRID_ADHOC_BF", repr(plan))
+    env.assertFalse("Batches number" in repr(plan), message=plan)
+    debug = to_dict(env.cmd(debug_cmd(), "VECSIM_INFO", "ties", "v"))
+    env.assertEqual(debug["LAST_SEARCH_MODE"], "HYBRID_ADHOC_BF")
+
+
+def _check_first_flat_alter(env):
+    # A failed ALTER must leave the existing schema usable for a later backfill.
+    conn = env.getConnection()
+    ex = conn.execute_command
+    ex("CONFIG", "SET", "search-_dense-numeric-knn", "yes")
+    env.expect("FT.CREATE", "transition", "ON", "HASH", "PREFIX", 1, "alt:", "SCHEMA",
+       "n", "NUMERIC", "DENSE").ok()
+    blob = struct.pack("<4f", 1, 0, 0, 0)
+    conn.hset("alt:1", mapping={"n": 7, "v": blob})
+    vector = ("v", "VECTOR", "FLAT", 6, "TYPE", "FLOAT32", "DIM", 4, "DISTANCE_METRIC", "L2")
+
+    env.expect("FT.ALTER", "transition", "SCHEMA", "ADD", *vector, "n", "NUMERIC").error()
+    env.expect("FT.ALTER", "transition", "SCHEMA", "ADD", *vector).ok()
+    waitForIndex(env, "transition")
+    for n in (7, 9):
+        conn.hset("alt:1", "n", n)
+        result, plan = ex("FT.PROFILE", "transition", "SEARCH", "QUERY",
+                          f"(@n:[{n} {n}])=>[KNN 1 @v $q AS d]", "SORTBY", "d",
+                          "NOCONTENT", "PARAMS", 2, "q", blob, "DIALECT", 4)
+        env.assertEqual(result, [1, "alt:1"])
+        env.assertContains("DENSE exact scans", repr(plan))
+
+
+@skip(cluster=True, redis_less_than="7.4")
+def test_dense_query_after_skipinitialscan(env):
+    """A visible vector without a compact row can match negation. A loaded alias needs postings."""
+    flag = "search-_dense-numeric-knn"
+    unstable = "search-enable-unstable-features"
+    previous = {name: env.cmd("CONFIG", "GET", name)[1] for name in (flag, unstable)}
+    try:
+        env.expect("CONFIG", "SET", unstable, "yes").ok()
+        env.expect("FT.CREATE", "idx", "ON", "HASH", "SCHEMA",
+                   "v", "VECTOR", "FLAT", 6, "TYPE", "FLOAT32", "DIM", 2,
+                   "DISTANCE_METRIC", "L2").ok()
+        conn = getConnectionByEnv(env)
+        origin = struct.pack("<2f", 0, 0)
+        conn.hset("old", mapping={"v": origin, "n": 7})
+        env.expect("FT.ALTER", "idx", "SKIPINITIALSCAN", "SCHEMA", "ADD",
+                   "n", "NUMERIC", "DENSE").ok()
+        conn.hset("new", mapping={"v": struct.pack("<2f", 2, 0), "n": 7})
+        for policy in ("BATCHES", "ADHOC_BF"):
+            def compare(expr, *fields, scores=False):
+                args = (f"({expr})=>[KNN 3 @v $q HYBRID_POLICY {policy} AS dist]",
+                        "SORTBY", "dist", *(("WITHSCORES",) if scores else ()),
+                        "RETURN", len(fields), *fields,
+                        "PARAMS", 2, "q", origin, "DIALECT", 4)
+                env.expect("CONFIG", "SET", flag, "no").ok()
+                expected = env.cmd("FT.SEARCH", "idx", *args)
+                env.expect("CONFIG", "SET", flag, "yes").ok()
+                actual, profile = env.cmd("FT.PROFILE", "idx", "SEARCH", "QUERY", *args)
+                env.assertEqual(actual, expected)
+                return actual, repr(profile)
+
+            result, plan = compare("-@n:[7 7]", "dist")
+            env.assertEqual(result[1::2], ["old"], message=result)
+            env.assertContains("DENSE ", plan)
+            result, plan = compare("@n:[7 7]", "dist", scores=True)
+            env.assertEqual(result[1], "new", message=result)
+            env.assertFalse("DENSE " in plan, message=plan)
+            result, plan = compare("@n:[7 7] => {$as: num}", "num", "dist")
+            env.assertEqual(result[1::2], ["new"], message=result)
+            fields = to_dict(result[2])
+            env.assertEqual(float(fields["num"]), 7.0)
+            env.assertEqual(float(fields["dist"]), 4.0)
+            env.assertFalse("DENSE " in plan, message=plan)
+            if policy == "ADHOC_BF":
+                # A field-level expiration makes the posting child authoritative.
+                env.expect("HEXPIRE", "new", 3600, "FIELDS", 1, "n").equal([1])
+                result, plan = compare("@n:[7 7]", "dist")
+                env.assertEqual(result[1::2], ["new"], message=result)
+                env.assertFalse("DENSE " in plan, message=plan)
+    finally:
+        for name, value in previous.items():
+            env.expect("CONFIG", "SET", name, value).ok()
+
+
+@skip(cluster=True)
+def test_hnsw_dense_document_predicates():
+    """Compare each policy to its own postings run on the same stationary tiers."""
+    # Foreground queries must run while worker migration is paused.
+    env = Env(env="oss", decodeResponses=True, moduleArgs="WORKERS 0 MIN_OPERATION_WORKERS 0")
+    flag = "search-_dense-numeric-knn"
+    unstable = "search-enable-unstable-features"
+    previous = {name: env.cmd("CONFIG", "GET", name)[1] for name in (flag, unstable)}
+    try:
+        env.expect("CONFIG", "SET", unstable, "yes").ok()
+        _check_hnsw_document_predicates(env, flag)
+        _check_hnsw_auto_switch(env, flag)
+        _check_hnsw_quantized(env, flag)
+    finally:
+        for name, value in previous.items():
+            env.expect("CONFIG", "SET", name, value).ok()
+
+
+def _check_hnsw_document_predicates(env, flag):
+    conn = env.getConnection()
+    env.expect("FT.CREATE", "idx", "ON", "HASH", "PREFIX", 2, "d:", "no_vector", "SCHEMA",
+               "a", "NUMERIC", "DENSE", "b", "NUMERIC", "DENSE", "c", "NUMERIC", "DENSE",
+               "plain", "NUMERIC", "v", "VECTOR", "HNSW", 6,
+               "TYPE", "FLOAT32", "DIM", 2, "DISTANCE_METRIC", "L2").ok()
+    origin = struct.pack("<2f", 0, 0)
+    nested = "(@a:[($min 108] | @b:[99 115]) -(@a:[104 108] @c:[0 3])"
+    batches = "HYBRID_POLICY BATCHES BATCH_SIZE 3"
+    exact = "HYBRID_POLICY ADHOC_BF"
+
+    def compare(expr, policy, dense=True, k=4):
+        params = ["q", origin]
+        if "$min" in expr:
+            params.extend(["min", 100])
+        args = (f"({expr})=>[KNN {k} @v $q {policy} AS dist]", "SORTBY", "dist",
+                "RETURN", 1, "dist", "LIMIT", 0, k,
+                "PARAMS", len(params), *params, "DIALECT", 4)
+        env.expect("CONFIG", "SET", flag, "no").ok()
+        expected = conn.execute_command("FT.SEARCH", "idx", *args)
+        env.expect("CONFIG", "SET", flag, "yes").ok()
+        result, profile = conn.execute_command("FT.PROFILE", "idx", "SEARCH", "QUERY", *args)
+        env.assertEqual(result, expected, message=(expr, policy, result, expected))
+        plan = repr(profile)
+        if not dense:
+            env.assertFalse("DENSE " in plan, message=plan)
+        elif policy == batches:
+            env.assertContains("DENSE callback probes", plan)
+        elif policy == exact:
+            env.assertContains("DENSE exact scans", plan)
+        else:
+            env.assertContains("DENSE ", plan)
+        return result
+
+    def check_policies():
+        for policy in (batches, exact, ""):
+            compare(nested, policy)
+            compare("@a:[0 149] @b:[(0 120]", policy)
+            compare("@a:[0 10] | @b:[(60 +inf]", policy)
+            compare("@a:[0 10] | @a:[(60 +inf]", policy)
+            compare(nested + " @plain:[101 114]", policy, dense=False)
+            compare("-@a:[-inf +inf]", policy)
+
+    with paused_workers(env):
+        for i in range(150):
+            fields = {"v": struct.pack("<2f", i, 0), "plain": i, "c": i % 7}
+            if i % 2 == 0:
+                fields["a"] = i
+            if i % 3 == 0:
+                fields["b"] = i
+            conn.hset(f"d:{i}", mapping=fields)
+        conn.hset("no_vector", "a", 999)
+        frontend = get_tiered_frontend_debug_info(env, "idx", "v")
+        env.assertEqual(frontend["INDEX_SIZE"], 150, message=frontend)
+        # Several empty batches precede the first hit. All vectors are still in FLAT.
+        result = compare("@a:[(100 108]", batches)
+        env.assertEqual(result[1::2], ["d:102", "d:104", "d:106", "d:108"], message=result)
+        check_policies()
+
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    frontend = get_tiered_frontend_debug_info(env, "idx", "v")
+    env.assertEqual(frontend["INDEX_SIZE"], 0, message=frontend)
+    check_policies()
+    compare("@a:[0 149]", exact, k=128)
+    compare("@a:[0 149]", exact, dense=False, k=129)
+    env.assertEqual(compare("@a:[999 999]", exact), [0])
+    for expr in (" ".join(f"@a:[{i} +inf]" for i in range(64)),
+                 " | ".join(f"@a:[{i} {i}]" for i in range(64))):
+        compare(expr, batches)
+        compare(expr, exact)
+
+    with paused_workers(env):
+        conn.hset("d:102", "a", 0)
+        conn.hdel("d:104", "a")
+        conn.delete("d:106")
+        conn.hset("d:108", "v", struct.pack("<2f", 0.5, 0))
+        conn.hset("d:101", mapping={"a": 103, "v": struct.pack("<2f", 0.25, 0)})
+        check_policies()
+        result = compare("@a:[(100 108]", exact)
+        env.assertEqual(result[1::2], ["d:101", "d:108"], message=result)
+        env.assertEqual([float(fields[1]) for fields in result[2::2]], [0.0625, 0.25])
+
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    check_policies()
+    result = compare("@a:[(100 108]", exact)
+    env.assertEqual(result[1::2], ["d:101", "d:108"], message=result)
+    env.assertEqual([float(fields[1]) for fields in result[2::2]], [0.0625, 0.25])
+
+
+def _check_hnsw_auto_switch(env, flag):
+    """The postings match no vector, so AUTO must revise its initial broad estimate."""
+    env.expect("FT.CREATE", "switch", "ON", "HASH", "PREFIX", 1, "sw:", "SCHEMA",
+               "n", "NUMERIC", "DENSE", "v", "VECTOR", "HNSW", 10, "TYPE", "FLOAT32",
+               "DIM", 2, "DISTANCE_METRIC", "L2", "M", 4, "EF_CONSTRUCTION", 16,
+               "f", "VECTOR", "FLAT", 6, "TYPE", "FLOAT32", "DIM", 2, "DISTANCE_METRIC", "L2").ok()
+    conn = env.getConnection()
+    with conn.pipeline(transaction=False) as pipe:
+        for i in range(6000):
+            blob = struct.pack("<2f", i, 0)
+            pipe.hset(f"sw:{i}", mapping={"v": blob, "f": blob})
+        for i in range(1500):
+            pipe.hset(f"sw:missing:{i}", "n", 9)
+        pipe.execute()
+    env.expect(debug_cmd(), "WORKERS", "DRAIN").ok()
+    # An explicit batch size lets FLAT take the initial batch before switching.
+    for field, params in (("v", ""), ("f", "BATCH_SIZE 100")):
+        args = (f"(@n:[9 9])=>[KNN 4 @{field} $q {params} AS d]", "SORTBY", "d", "NOCONTENT",
+                "PARAMS", 2, "q", struct.pack("<2f", 0, 0), "DIALECT", 4, "TIMEOUT", 10000)
+        env.expect("CONFIG", "SET", flag, "no").ok()
+        expected = env.cmd("FT.SEARCH", "switch", *args)
+        env.expect("CONFIG", "SET", flag, "yes").ok()
+        actual, profile = env.cmd("FT.PROFILE", "switch", "SEARCH", "QUERY", *args)
+        env.assertEqual(actual, expected)
+        env.assertEqual(actual, [0])
+        mode = "HYBRID_BATCHES_TO_ADHOC_BF"
+        for marker in (mode, "DENSE callback probes", "DENSE exact scans"):
+            env.assertContains(marker, repr(profile))
+        debug = to_dict(env.cmd(debug_cmd(), "VECSIM_INFO", "switch", field))
+        env.assertEqual(debug["LAST_SEARCH_MODE"], mode)
+
+
+def _check_hnsw_quantized(env, flag):
+    """SQ8 supports label filtering in batches and falls back to postings for exact scans."""
+    env.expect("FT.CREATE", "sq", "ON", "HASH", "PREFIX", 1, "sq:", "SCHEMA",
+               "n", "NUMERIC", "DENSE", "v", "VECTOR", "HNSW", 10,
+               "TYPE", "FLOAT32", "DIM", 16, "DISTANCE_METRIC", "L2",
+               "COMPRESSION", "SQ8", "TRAINING_THRESHOLD", 0).ok()
+    conn = env.getConnection()
+    for i in range(8):
+        conn.hset(f"sq:{i}", mapping={"n": i, "v": struct.pack("<16f", *([i] * 16))})
+    env.expect(debug_cmd(), "WORKERS", "DRAIN").ok()
+    for policy in ("ADHOC_BF", "BATCHES"):
+        args = (f"(@n:[2 6])=>[KNN 2 @v $q HYBRID_POLICY {policy} AS d]",
+                "SORTBY", "d", "RETURN", 1, "d", "PARAMS", 2, "q", bytes(64), "DIALECT", 4)
+        env.expect("CONFIG", "SET", flag, "no").ok()
+        expected = env.cmd("FT.SEARCH", "sq", *args)
+        env.expect("CONFIG", "SET", flag, "yes").ok()
+        actual, plan = env.cmd("FT.PROFILE", "sq", "SEARCH", "QUERY", *args)
+        env.assertEqual(actual, expected)
+        env.assertFalse("DENSE exact scans" in repr(plan), message=plan)
+        env.assertEqual("DENSE callback probes" in repr(plan), policy == "BATCHES", message=plan)
