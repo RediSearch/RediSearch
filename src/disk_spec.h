@@ -26,7 +26,9 @@ void DiskSpec_BindFieldsStorage(IndexSpec *sp);
 
 // Replica-side SST replication completion.
 //
-// Upon SST and RDB replication ending, complete the binding
+// Upon SST and RDB replication ending, complete the binding. A spec whose disk
+// index cannot be opened is replaced by one rebuilt from the keyspace, or
+// dropped if that fails too; the load itself never fails here.
 void Indexes_FinishSSTReplication(RedisModuleCtx *ctx);
 
 // Replica-side SST replication abort.

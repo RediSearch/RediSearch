@@ -13,6 +13,8 @@
 #include "gc/gc.h"
 #include "indexes.h"
 #include "indexes_scan.h"
+#include "module.h"
+#include "spec.h"
 #include "tag_index.h"
 #include "util/dict/dict.h"
 #include "util/references.h"
@@ -56,6 +58,32 @@ void DiskSpec_BindFieldsStorage(IndexSpec *sp) {
   IndexSpec_RefreshSpecCache(sp);
 }
 
+// Replace a spec whose disk index could not be opened from its SST state with one built from the
+// same schema, as a load without SST builds it: a fresh spec id, so no key's DocIdMeta matches it,
+// and an empty disk index that a keyspace scan fills. Neither aborting nor failing the load would
+// help: LOADING_ENDED cannot report an error, and the same image fails the same way on restart.
+static void rebuildSpecFromKeyspace(RedisModuleCtx *ctx, StrongRef spec_ref) {
+  IndexSpec *sp = StrongRef_Get(spec_ref);
+  char *name = rm_strdup(IndexSpec_FormatName(sp, RSGlobalConfig.hideUserDataFromLog));
+  // Saved under the SST flag, the schema would carry the disk state that just failed to open.
+  RedisModuleString *schema = IS_SST_RDB_IN_PROCESS(ctx) ? NULL : IndexSpec_Serialize(sp);
+  SearchDisk_CloseSpec(ctx, sp, true);
+  Indexes_RemoveSpecFromGlobals(spec_ref, false);
+
+  IndexSpec *rebuilt = NULL;
+  if (schema) {
+    rebuilt = IndexSpec_Deserialize(schema, INDEX_CURRENT_VERSION);
+    RedisModule_FreeString(NULL, schema);
+  }
+  if (!rebuilt || Indexes_StoreSpecAfterRdbLoad(rebuilt) != REDISMODULE_OK) {
+    RedisModule_Log(ctx, "warning", "SST load: dropped index %s, whose disk index could not be opened or rebuilt", name);
+  } else {
+    RedisModule_Log(ctx, "warning", "SST load: rebuilding index %s from the keyspace, as its disk index could not be opened", name);
+    IndexSpec_ScanAndReindex(ctx, rebuilt->own_ref);
+  }
+  rm_free(name);
+}
+
 // Replica-side SST replication: Open with the pending RDB State every spec
 // that was staged in this round.
 void Indexes_FinishSSTReplication(RedisModuleCtx *ctx) {
@@ -65,6 +93,8 @@ void Indexes_FinishSSTReplication(RedisModuleCtx *ctx) {
   // iterator skip specs or return them twice.
   dictIterator *iter = dictGetSafeIterator(specDict_g);
   dictEntry *entry = NULL;
+  // Rebuilt after the walk, which would otherwise visit the replacement specs it adds.
+  arrayof(StrongRef) failed = array_new(StrongRef, 0);
   while ((entry = dictNext(iter))) {
     StrongRef spec_ref = dictGetRef(entry);
     IndexSpec *sp = StrongRef_Get(spec_ref);
@@ -72,8 +102,10 @@ void Indexes_FinishSSTReplication(RedisModuleCtx *ctx) {
     RS_ASSERT(sp->pendingDiskRdbState);
     RS_ASSERT(sp->diskSpec == NULL);
     RS_ASSERT(!sp->diskRegistered);
-    bool ok = IndexSpec_SSTRdbOpenAndApply(ctx, sp);
-    RS_LOG_ASSERT_ALWAYS(ok, "SST replication: failed to open disk index for spec during LOADING_ENDED");
+    if (!IndexSpec_SSTRdbOpenAndApply(ctx, sp)) {
+      array_append(failed, spec_ref);
+      continue;
+    }
     // The spec was published while diskSpec was still NULL, so its usage was
     // not activated then.
     SearchDisk_ActivateUsage(sp);
@@ -96,6 +128,11 @@ void Indexes_FinishSSTReplication(RedisModuleCtx *ctx) {
     }
   }
   dictReleaseIterator(iter);
+
+  for (size_t i = 0; i < array_len(failed); ++i) {
+    rebuildSpecFromKeyspace(ctx, failed[i]);
+  }
+  array_free(failed);
 }
 
 // Replica-side SST replication: abort the in-progress replication round.
