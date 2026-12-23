@@ -22,7 +22,7 @@ struct DenseNumericColumn {
 struct DenseNumericColumns {
   DenseNumericAllocator allocator;
   size_t size;
-  size_t reservedBlocks;
+  size_t reservedBlocks;  // Capacity guaranteed across all registered columns.
   size_t fieldCount;
   // Walk only registered columns for row operations. Index directly by schema ID on writes.
   DenseNumericColumn *first;
@@ -63,8 +63,19 @@ void DenseNumericColumns_Free(DenseNumericColumns *columns) {
   a->deallocate(a->ctx, columns);
 }
 
-size_t DenseNumericColumns_FieldCount(const DenseNumericColumns *columns) {
-  return columns->fieldCount;
+bool DenseNumericColumns_ExtendSchema(DenseNumericColumns **columns, size_t fieldCount) {
+  DenseNumericColumns *old = *columns;
+  if (old->size || fieldCount <= old->fieldCount) return false;
+  DenseNumericColumns *extended = DenseNumericColumns_New(old->allocator, fieldCount);
+  if (!extended) return false;
+
+  // An added field starts with no blocks. The first append reuses existing
+  // blocks without requiring the new field to allocate their peak capacity.
+  memcpy(extended->byField, old->byField, old->fieldCount * sizeof(*old->byField));
+  extended->first = old->first;
+  old->allocator.deallocate(old->allocator.ctx, old);
+  *columns = extended;
+  return true;
 }
 
 size_t DenseNumericColumns_Size(const DenseNumericColumns *columns) {
@@ -183,7 +194,11 @@ bool DenseNumericColumns_Erase(DenseNumericColumns *columns, size_t row) {
 }
 
 bool DenseNumericColumns_HasEmptyBlocks(const DenseNumericColumns *columns) {
-  return columns->reservedBlocks > blocksFor(columns->size);
+  const size_t keep = blocksFor(columns->size);
+  for (const DenseNumericColumn *col = columns->first; col; col = col->next) {
+    if (col->allocated > keep) return true;
+  }
+  return false;
 }
 
 size_t DenseNumericColumns_Trim(DenseNumericColumns *columns) {

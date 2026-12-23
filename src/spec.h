@@ -971,6 +971,7 @@ void IndexSpecRef_Release(StrongRef ref);
 void IndexSpec_LockRead(IndexSpec *sp);
 int IndexSpec_TryLockRead(IndexSpec *sp);
 void IndexSpec_LockWrite(IndexSpec *sp);
+int IndexSpec_TryLockWrite(IndexSpec *sp);
 // Idempotent when this thread holds no lock; never releases another thread's lock.
 void IndexSpec_Unlock(IndexSpec *sp);
 bool IndexSpec_IsLocked(const IndexSpec *sp);

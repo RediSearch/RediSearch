@@ -129,15 +129,10 @@ static void denseFree(void *ctx, void *p) {
 
 bool DocTable_EnableDense(DocTable *t, size_t fieldCount) {
   RS_ASSERT(DocTable_IsEmpty(t));
-  if (t->dense) {
-    if (t->dense->columns && DenseNumericColumns_FieldCount(t->dense->columns) == fieldCount) {
-      return false;
-    }
-    // ALTER can extend the schema after the last document leaves. At zero
-    // rows every field can start complete again. Keep the owner directory.
-    DenseNumericColumns_Free(t->dense->columns);
-  } else {
+  if (!t->dense) {
     t->dense = rm_calloc(1, sizeof(*t->dense));
+  } else if (t->dense->columns) {
+    return DenseNumericColumns_ExtendSchema(&t->dense->columns, fieldCount);
   }
   t->dense->columns = DenseNumericColumns_New(
       (DenseNumericAllocator){.allocate = denseAlloc, .deallocate = denseFree}, fieldCount);

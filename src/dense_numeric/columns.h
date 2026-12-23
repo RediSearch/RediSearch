@@ -35,7 +35,9 @@ typedef struct {
 DenseNumericColumns *DenseNumericColumns_New(DenseNumericAllocator allocator, size_t fieldCount);
 void DenseNumericColumns_Free(DenseNumericColumns *columns);
 bool DenseNumericColumns_Register(DenseNumericColumns *columns, size_t field);
-size_t DenseNumericColumns_FieldCount(const DenseNumericColumns *columns);
+// Extend an empty table after ALTER. Return true if new fields can be registered.
+// Existing columns keep their blocks until trim, regardless of the new schema size.
+bool DenseNumericColumns_ExtendSchema(DenseNumericColumns **columns, size_t fieldCount);
 size_t DenseNumericColumns_Size(const DenseNumericColumns *columns);
 size_t DenseNumericColumns_MemoryUsage(const DenseNumericColumns *columns);
 

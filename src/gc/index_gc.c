@@ -59,7 +59,7 @@ static bool belowCleanThreshold(IndexSpec *sp, size_t deleted) {
                                  settings->gcCleanRatioPpm);
 }
 
-// A periodic cycle can defer the check if a writer holds the spec. Recheck the
+// A periodic trim never queues behind a reader or writer. Recheck the
 // live row count under the write lock because inserts may have reused the blocks.
 static void trimDenseBlocks(IndexGC *gc, IndexSpec *sp, bool forced) {
   if (forced) {
@@ -67,13 +67,17 @@ static void trimDenseBlocks(IndexGC *gc, IndexSpec *sp, bool forced) {
   } else if (IndexSpec_TryLockRead(sp) != REDISMODULE_OK) {
     return;
   }
-  bool pending = DocTable_DenseTrimPending(&sp->docs);
+  const bool pending = DocTable_DenseTrimPending(&sp->docs);
   IndexSpec_Unlock(sp);
-  if (pending) {
+  if (!pending) return;
+
+  if (forced) {
     IndexSpec_LockWrite(sp);
-    gc->stats.totalCollected += DocTable_TrimDense(&sp->docs);
-    IndexSpec_Unlock(sp);
+  } else if (IndexSpec_TryLockWrite(sp) != REDISMODULE_OK) {
+    return;
   }
+  gc->stats.totalCollected += DocTable_TrimDense(&sp->docs);
+  IndexSpec_Unlock(sp);
 }
 
 bool IndexGC_RunCycle(IndexGC *gc, GCForcedRun *forced, const IndexGCHook *hook) {

@@ -4779,6 +4779,16 @@ void IndexSpec_LockWrite(IndexSpec *sp) {
   lock_state.state = SPEC_LOCK_WRITE;
 }
 
+int IndexSpec_TryLockWrite(IndexSpec *sp) {
+  RS_ASSERT_ALWAYS(sp && lock_state.state == SPEC_LOCK_UNSET);
+  if (pthread_rwlock_trywrlock(&sp->rwlock) != 0) {
+    return REDISMODULE_ERR;
+  }
+  lock_state.spec = sp;
+  lock_state.state = SPEC_LOCK_WRITE;
+  return REDISMODULE_OK;
+}
+
 void IndexSpec_SuppressUnlock(IndexSpec *sp) {
   RS_ASSERT_ALWAYS(IndexSpec_IsReadLocked(sp) && !lock_state.unlock_suppressed);
   lock_state.unlock_suppressed = true;

@@ -14,7 +14,9 @@
 #include "gc/gc.h"
 #include "gc/index_gc.h"
 #include <gtest/gtest.h>
+#include <chrono>
 #include <cmath>
+#include <future>
 #include <memory>
 #include <new>
 #include <string>
@@ -173,6 +175,29 @@ TEST_F(DenseDocTableTest, ReclaimUnusedReservationWithoutDeletes) {
   EXPECT_FALSE(DocTable_DenseTrimPending(&docs));
 }
 
+TEST_F(DenseDocTableTest, SchemaGrowthPreservesExistingBlocksUntilGc) {
+  ASSERT_TRUE(DocTable_ReserveDense(&docs, 2 * width + 1));
+  erase(put());
+  const auto before = DocTable_DenseMemoryUsage(&docs);
+  // Appending an ordinary field grows only the schema directory.
+  ASSERT_TRUE(DocTable_EnableDense(&docs, 9));
+  EXPECT_EQ(DocTable_DenseMemoryUsage(&docs), before + sizeof(DenseNumericColumn *));
+  ASSERT_TRUE(DocTable_EnableDense(&docs, 10));
+  DocTable_RegisterDense(&docs, 9);
+  const auto id = put();
+  const size_t row = DocTable_DenseRow(&docs, id);
+  ASSERT_EQ(row, 0u);
+  DocTable_SetDense(&docs, row, 9, 17.5);
+  // Only the two original columns have two extra blocks each.
+  EXPECT_TRUE(DocTable_DenseTrimPending(&docs));
+  EXPECT_EQ(DocTable_TrimDense(&docs), 4 * DENSE_NUMERIC_BLOCK_BYTES);
+  for (auto field : {1, 7, 9}) {
+    ASSERT_NE(DocTable_DenseColumn(&docs, field), nullptr);
+  }
+  EXPECT_DOUBLE_EQ(DenseNumericColumn_Get(DocTable_DenseColumn(&docs, 9), row), 17.5);
+  EXPECT_FALSE(DocTable_DenseTrimPending(&docs));
+}
+
 TEST_F(DenseDocTableTest, CompactOutsideBorrowedMetadata) {
   const auto first = put();
   const auto last = put();
@@ -277,6 +302,37 @@ TEST(DenseIndexingTest, IngestAndUpdateBySchemaOrdinal) {
   EXPECT_DOUBLE_EQ(read(price, other), 12);
   EXPECT_DOUBLE_EQ(read(price, docs->maxDocId), 7.25);
   EXPECT_DOUBLE_EQ(read(rating, docs->maxDocId), 4.5);
+}
+
+TEST(DenseIndexingTest, PeriodicTrimDefersWhileSpecIsBusy) {
+  RMCK::Context ctx;
+  Initialize_KeyspaceNotifications();
+  std::unique_ptr<RefManager, decltype(&freeSpec)> owner(createSpec(ctx), freeSpec);
+  ASSERT_NE(owner, nullptr);
+  auto *spec = get_spec(owner.get());
+  auto *gc = static_cast<IndexGC *>(spec->gc->gcCtx);
+  auto *docs = &spec->docs;
+  ASSERT_TRUE(DocTable_EnableDense(docs, 1));
+  DocTable_RegisterDense(docs, 0);
+  ASSERT_TRUE(DocTable_ReserveDense(docs, width + 1));
+
+  auto &settings = RSGlobalConfig.gcConfigParams.gcSettings;
+  const auto saved = settings;
+  settings.forkGcCleanThreshold = settings.threadGcCleanThreshold = 100;
+  for (auto lock : {IndexSpec_LockRead, IndexSpec_LockWrite}) {
+    lock(spec);
+    auto cycle =
+        std::async(std::launch::async, [gc] { return IndexGC_RunCycle(gc, nullptr, nullptr); });
+    // Release the lock even on a timeout so a regression cannot hang teardown.
+    const auto status = cycle.wait_for(std::chrono::seconds(5));
+    IndexSpec_Unlock(spec);
+    EXPECT_TRUE(cycle.get());
+    EXPECT_EQ(status, std::future_status::ready);
+    EXPECT_TRUE(DocTable_DenseTrimPending(docs));
+  }
+  EXPECT_TRUE(IndexGC_RunCycle(gc, nullptr, nullptr));
+  settings = saved;
+  EXPECT_FALSE(DocTable_DenseTrimPending(docs));
 }
 
 TEST(DenseIndexingTest, KeepTreePrecisionAfterConfigChange) {
