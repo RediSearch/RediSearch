@@ -192,9 +192,11 @@ static inline void DocTable_PrefetchBucket(const DocTable *t, t_docId docId) {
     return;
   }
   const uint32_t bucketIndex = DocTable_GetBucket(t, docId);
-  if (bucketIndex < t->cap) {
-    __builtin_prefetch(&t->buckets[bucketIndex]);
-  }
+  // DocTable_Set grows `cap` past the bucket of every id it assigns, and `cap` never shrinks. A
+  // table loaded from a legacy RDB file can lack some buckets, but it is replaced before any query
+  // runs (Indexes_UpgradeLegacyIndexes).
+  RS_ASSERT(bucketIndex < t->cap);
+  __builtin_prefetch(&t->buckets[bucketIndex]);
 }
 
 /* Put a new document into the table, assign it an incremental id and store the metadata in the
