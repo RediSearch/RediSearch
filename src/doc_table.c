@@ -116,10 +116,15 @@ static size_t metadataSize(const DocTable *t, t_docId id, RSDocumentFlags flags)
   return sizeof(RSDocumentMetadata) - ((flags & Document_HasPayloadSlot) ? 0 : sizeof(RSPayload *));
 }
 
+// For DENSE documents, metadataSize reserves a size_t immediately after the full
+// struct. md + 1 points to those bytes. Use memcpy so the slot needs no size_t
+// alignment. Only writers may assign or move a row.
 static void setDenseRow(RSDocumentMetadata *md, size_t row) {
   memcpy(md + 1, &row, sizeof(row));
 }
 
+// Only call after hasDenseRow succeeds. Keep the spec lock while using the row
+// because deleting another document can move this one into the vacated row.
 static size_t getDenseRow(const RSDocumentMetadata *md) {
   size_t row;
   memcpy(&row, md + 1, sizeof(row));
