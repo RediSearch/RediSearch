@@ -515,8 +515,10 @@ impl<S: SpecLockAccess, G: GcStatsSink> Driver<'_, '_, S, G> {
     /// retained, as for a NUMERIC field. So are the IDs of a posting list whose copy would not
     /// decode, and of a terminal whose last block was denied.
     ///
-    /// A terminal created during the cycle may not be walked by it. That is safe: it holds only
-    /// IDs newer than the cycle's deleted set.
+    /// A terminal created during the cycle may not be walked by it. That is safe: it holds no ID
+    /// of the cycle's deleted set, since a document deleted before the cycle began is never
+    /// indexed again. It may still hold older IDs, as when `FT.ALTER` adds a NESTED field and the
+    /// existing documents are indexed into it.
     fn nested(&mut self, clean_numeric_empty_nodes: bool) -> Result<(), GcError> {
         // Terminals are found one at a time, under the hold that walks them. A hold that stops
         // keeps the path of the next one as `current`, and every hold finds its terminal again
