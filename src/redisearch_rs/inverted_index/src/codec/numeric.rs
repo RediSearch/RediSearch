@@ -524,10 +524,7 @@ fn decode<'index>(
             let mut header = [0; 1];
             cursor.read_exact(&mut header)?;
 
-            let header = header[0];
-            let delta_bytes = (header & 0b111) as usize;
-            let type_bits = (header >> 3) & 0b11;
-            let upper_bits = header >> 5;
+            let (delta_bytes, type_bits, upper_bits) = split_header(header[0]);
 
             match type_bits {
                 Numeric::TINY_TYPE => {
@@ -607,10 +604,18 @@ fn next_is_decimal(cursor: &Cursor<&[u8]>) -> bool {
     let header = usize::try_from(cursor.position())
         .ok()
         .and_then(|at| cursor.get_ref().get(at));
-    header.is_some_and(|header| {
-        (header >> 3) & 0b11 == Numeric::FLOAT_TYPE
-            && matches!(header >> 5, DECIMAL_POSITIVE | DECIMAL_NEGATIVE)
+    header.is_some_and(|&header| {
+        let (_, type_bits, upper_bits) = split_header(header);
+        type_bits == Numeric::FLOAT_TYPE
+            && matches!(upper_bits, DECIMAL_POSITIVE | DECIMAL_NEGATIVE)
     })
+}
+
+/// Splits a record [header](self#header-layout) into the length of its delta in bytes, its
+/// type bits and its upper bits.
+#[inline(always)]
+const fn split_header(header: u8) -> (usize, u8, u8) {
+    ((header & 0b111) as usize, (header >> 3) & 0b11, header >> 5)
 }
 
 /// The bytes [`decode_fixed_width`] loads: the header, a 7-byte delta and an 8-byte value.
@@ -633,10 +638,7 @@ fn decode_fixed_width(cursor: &mut Cursor<&[u8]>) -> Option<(u64, f64)> {
         .get(start..)?
         .first_chunk::<FIXED_WIDTH_WINDOW>()?;
 
-    let header = window[0];
-    let delta_bytes = (header & 0b111) as usize;
-    let type_bits = (header >> 3) & 0b11;
-    let upper_bits = header >> 5;
+    let (delta_bytes, type_bits, upper_bits) = split_header(window[0]);
 
     let load = |at: usize| window[at..].first_chunk().copied().map(u64::from_le_bytes);
     // `delta_bytes` is at most 7, so the shift stays below the width of a `u64`.
@@ -650,15 +652,17 @@ fn decode_fixed_width(cursor: &mut Cursor<&[u8]>) -> Option<(u64, f64)> {
         Numeric::TINY_TYPE => (upper_bits as f64, 0),
         Numeric::INT_POS_TYPE => (int, int_bytes),
         Numeric::INT_NEG_TYPE => (int.copysign(-1.0), int_bytes),
-        _ => match upper_bits {
+        Numeric::FLOAT_TYPE => match upper_bits {
             FLOAT32_POSITIVE => (f32::from_bits(raw as u32) as f64, 4),
             FLOAT32_NEGATIVE => (f32::from_bits(raw as u32).copysign(-1.0) as f64, 4),
             FLOAT64_POSITIVE => (f64::from_bits(raw), 8),
             FLOAT64_NEGATIVE => (f64::from_bits(raw).copysign(-1.0), 8),
             FLOAT_INFINITE => (f64::INFINITY, 0),
             FLOAT_NEGATIVE_INFINITE => (f64::NEG_INFINITY, 0),
-            _ => return None,
+            DECIMAL_POSITIVE | DECIMAL_NEGATIVE => return None,
+            _ => unreachable!("All upper bits combinations are covered"),
         },
+        _ => unreachable!("All four possible combinations are covered"),
     };
 
     cursor.set_position((start + 1 + delta_bytes + value_bytes) as u64);
@@ -991,9 +995,11 @@ impl Value {
 
     /// The `f64` a reader decodes for this representation.
     ///
-    /// Mirrors [`decode`] arm for arm rather than sharing code with it: `decode` is on
-    /// the read hot path and rebuilds the number straight from the bytes. The
-    /// `numeric_stored_value_matches_encode_decode` proptest keeps the two in step.
+    /// Mirrors both paths of [`decode`] arm for arm rather than sharing code with them:
+    /// `decode` is on the read hot path and rebuilds the number straight from the bytes,
+    /// with fixed-width loads when enough bytes follow the record and with length-dependent
+    /// reads otherwise. The `numeric_stored_value_matches_encode_decode` proptest decodes
+    /// each value both ways and keeps all three in step.
     const fn to_f64(self) -> f64 {
         match self {
             Value::TinyInteger(i) => i as f64,
