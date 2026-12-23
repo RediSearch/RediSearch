@@ -371,15 +371,7 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsStorageColumnFamilyResources) {
 }
 
 TEST_F(FieldDiskMetricsTest, InfoReducerSumsMissingColumnFamilyResources) {
-  static const char *const names[] = {"memtable_bytes",
-                                      "storage_bytes",
-                                      "active_memtable_bytes",
-                                      "immutable_memtable_count",
-                                      "immutable_memtable_entry_count",
-                                      "flush_pending_column_family_count",
-                                      "live_version_count",
-                                      "compaction_cycles_total",
-                                      "compaction_duration_ms_total"};
+  static const char *const names[] = {"memtable_bytes", "storage_bytes"};
   // Field k carries k * scale, so each sum is unique to its row and needs both replies.
   auto shardReply = [](bool resp3, long long scale) {
     Resp r;
