@@ -24,6 +24,7 @@
 #include "redismodule.h"
 #include "result_processor.h"
 #include "spec.h"
+#include "util/redis_mem_info.h"
 
 // aggregate_exec_common.h is not C++-clean; the signature is restated here.
 extern "C" int ApplyOomStop(const QueryRequestLimits *limits, RSOomPolicy oomPolicy,
@@ -148,14 +149,14 @@ TEST(QueryMemoryOomThresholdTest, ComputesTheThreshold) {
 
 TEST(QueryMemoryOomThresholdTest, ReplicaIgnoresMaxmemory) {
   // A master never ignores maxmemory, whatever the configs say.
-  EXPECT_FALSE(QueryMemory_IgnoresMaxmemory(true, 1, true));
-  EXPECT_FALSE(QueryMemory_IgnoresMaxmemory(true, -1, true));
+  EXPECT_FALSE(RedisMemory_IgnoresMaxmemory(true, 1, true));
+  EXPECT_FALSE(RedisMemory_IgnoresMaxmemory(true, -1, true));
   // Redis Enterprise: slave-ignore-maxmemory-rl decides, even against replica-ignore-maxmemory.
-  EXPECT_TRUE(QueryMemory_IgnoresMaxmemory(false, 1, false));
-  EXPECT_FALSE(QueryMemory_IgnoresMaxmemory(false, 0, true));
+  EXPECT_TRUE(RedisMemory_IgnoresMaxmemory(false, 1, false));
+  EXPECT_FALSE(RedisMemory_IgnoresMaxmemory(false, 0, true));
   // Without it: replica-ignore-maxmemory decides.
-  EXPECT_TRUE(QueryMemory_IgnoresMaxmemory(false, -1, true));
-  EXPECT_FALSE(QueryMemory_IgnoresMaxmemory(false, -1, false));
+  EXPECT_TRUE(RedisMemory_IgnoresMaxmemory(false, -1, true));
+  EXPECT_FALSE(RedisMemory_IgnoresMaxmemory(false, -1, false));
 }
 
 TEST(QueryMemoryOomThresholdTest, RoundsOnce) {

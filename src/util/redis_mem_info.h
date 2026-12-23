@@ -11,6 +11,11 @@
 
 #include "redismodule.h"
 #include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 /** Unified Memory Consumption Checker
  *
@@ -59,3 +64,28 @@ typedef struct {
 // divide by it, so an absent bigredis section cannot report pressure.
 // GIL must be held before calling this function.
 RedisMemoryFlexRatios RedisMemory_GetFlexRatios(RedisModuleCtx *ctx);
+
+// The limits behind the denominator of RedisMemory_GetUsedMemoryRatioEstimate, which Redis divides
+// by the smaller one that is set. 0 means not set.
+typedef struct {
+  uint64_t ram;         // maxmemory, or bigredis-max-ram on Flex
+  uint64_t processMem;  // max-process-mem, the per-node cap Redis Enterprise sets
+} RedisMemoryLimits;
+
+// Reads the limits as Redis applies them to that denominator. On Flex the RAM limit is
+// bigredis-max-ram. Otherwise it is maxmemory: none on a replica that ignores it, and 10% more
+// while loading or importing, as Redis Enterprise counts it. A config Redis does not have reads as
+// 0. Main thread only.
+RedisMemoryLimits RedisMemory_GetRatioLimits(RedisModuleCtx *ctx, bool flex);
+
+// Whether a change of the Redis config `name` can change RedisMemory_GetRatioLimits.
+bool RedisMemory_IsRatioLimitConfig(const char *name);
+
+// Whether Redis ignores maxmemory: never on a master; on a replica by slave-ignore-maxmemory-rl
+// when Redis Enterprise has it (`rlIgnore` 0 or 1, negative when missing), else by
+// replica-ignore-maxmemory (`ossIgnore`). Pure.
+bool RedisMemory_IgnoresMaxmemory(bool isMaster, int rlIgnore, bool ossIgnore);
+
+#ifdef __cplusplus
+}
+#endif

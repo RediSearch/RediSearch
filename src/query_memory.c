@@ -108,51 +108,6 @@ void QueryMemory_GetOomLimits(uint64_t* ramLimit, uint64_t* processMemLimit) {
   *processMemLimit = atomic_load_explicit(&cachedProcessMemLimit, memory_order_relaxed);
 }
 
-static uint64_t readLimit(const char* name) {
-  long long value = 0;
-  // A missing config (OSS has no max-process-mem or bigredis-max-ram) reads as no limit.
-  if (!RedisModule_ConfigGetNumeric ||
-      RedisModule_ConfigGetNumeric(RSDummyContext, name, &value) != REDISMODULE_OK || value < 0) {
-    return 0;
-  }
-  return (uint64_t)value;
-}
-
-bool QueryMemory_IgnoresMaxmemory(bool isMaster, int rlIgnore, bool ossIgnore) {
-  if (isMaster) {
-    return false;
-  }
-  return rlIgnore >= 0 ? rlIgnore != 0 : ossIgnore;
-}
-
-// Whether Redis ignores maxmemory on this node. Redis Enterprise zeroes maxmemory on a replica by
-// slave-ignore-maxmemory-rl and leaves replica-ignore-maxmemory at its own default, so the
-// Enterprise config wins when it exists.
-static bool ignoresMaxmemory(void) {
-  if (!RedisModule_GetContextFlags) {
-    return false;
-  }
-  const bool isMaster = RedisModule_GetContextFlags(RSDummyContext) & REDISMODULE_CTX_FLAGS_MASTER;
-  int rlIgnore = -1;
-  if (RedisModule_ConfigGetBool(RSDummyContext, "slave-ignore-maxmemory-rl", &rlIgnore) !=
-      REDISMODULE_OK) {
-    rlIgnore = -1;
-  }
-  return QueryMemory_IgnoresMaxmemory(
-      isMaster, rlIgnore, getRedisConfigBool(RSDummyContext, "replica-ignore-maxmemory", true));
-}
-
-// Whether Redis is loading a dataset or has the Redis Enterprise importing config on.
-static bool loadingOrImporting(void) {
-  if (RedisModule_GetContextFlags &&
-      (RedisModule_GetContextFlags(RSDummyContext) & REDISMODULE_CTX_FLAGS_LOADING)) {
-    return true;
-  }
-  int importing = 0;
-  return RedisModule_ConfigGetBool(RSDummyContext, "importing", &importing) == REDISMODULE_OK &&
-         importing;
-}
-
 void QueryMemory_RecomputeOomThreshold(void) {
   // Atomic because CONFIG SET on the main thread writes them while queries read the threshold.
   const uint32_t headroomPct =
@@ -169,24 +124,10 @@ void QueryMemory_UpdateOomThreshold(void) {
   if (!RSDummyContext) {
     return;
   }
-  // Mirrors the denominator Redis picks for the used-memory ratio estimate: the RAM limit
-  // (bigredis-max-ram on Flex, maxmemory otherwise) or max-process-mem, whichever is smaller and
-  // set. maxmemory counts as unset on a replica that ignores it (see ignoresMaxmemory), and Flex is
-  // unaffected by the role. Redis Enterprise counts maxmemory 10% higher while loading or
-  // importing; bigredis-max-ram gets no such grace.
-  uint64_t ramLimit;
-  if (SearchDisk_IsEnabled()) {
-    ramLimit = readLimit("bigredis-max-ram");
-  } else if (ignoresMaxmemory()) {
-    ramLimit = 0;
-  } else {
-    ramLimit = readLimit("maxmemory");
-    if (loadingOrImporting()) {
-      ramLimit = (uint64_t)(ramLimit * 1.1);  // Truncated, as Redis does.
-    }
-  }
-  atomic_store_explicit(&cachedRamLimit, ramLimit, memory_order_relaxed);
-  atomic_store_explicit(&cachedProcessMemLimit, readLimit("max-process-mem"), memory_order_relaxed);
+  const RedisMemoryLimits limits =
+      RedisMemory_GetRatioLimits(RSDummyContext, SearchDisk_IsEnabled());
+  atomic_store_explicit(&cachedRamLimit, limits.ram, memory_order_relaxed);
+  atomic_store_explicit(&cachedProcessMemLimit, limits.processMem, memory_order_relaxed);
   QueryMemory_RecomputeOomThreshold();
 }
 

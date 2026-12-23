@@ -18,6 +18,7 @@
 #include "config.h"
 #include "notifications.h"
 #include "query_memory.h"
+#include "util/redis_mem_info.h"
 #include "disk_events.h"
 #include "doc_id_meta.h"
 #include "spec.h"
@@ -676,12 +677,7 @@ void ConfigChangedCallback(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t e
   bool queryOomLimitChanged = false;
   for (unsigned int i = 0; i < ei->num_changes; i++) {
     const char *conf = ei->config_names[i];
-    // The limits behind the query OOM threshold (see QueryMemory_UpdateOomThreshold).
-    queryOomLimitChanged |=
-        !strcmp(conf, "maxmemory") || !strcmp(conf, "bigredis-max-ram") ||
-        !strcmp(conf, "max-process-mem") || !strcmp(conf, "replica-ignore-maxmemory") ||
-        !strcmp(conf, "slave-ignore-maxmemory") || !strcmp(conf, "slave-ignore-maxmemory-rl") ||
-        !strcmp(conf, "importing");
+    queryOomLimitChanged |= RedisMemory_IsRatioLimitConfig(conf);
     if (!strcmp(conf, HIDE_USER_DATA_FROM_LOGS)) {
       onUpdatedHideUserDataFromLogs(ctx);
     }
