@@ -856,6 +856,52 @@ fn truncated_decimal_is_unexpected_eof() {
     }
 }
 
+/// A record of any non-decimal type cut short anywhere is an error rather than a value read
+/// from the zeroes that pad a record near the end of the buffer.
+#[test]
+fn truncated_non_decimal_is_unexpected_eof() {
+    fn check<E: Encoder<Delta = NumericDelta> + Decoder>() {
+        let third = 1.0 / 3.0;
+        let values = [
+            3.0,
+            1000.0,
+            -1000.0,
+            third,
+            -third,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for value in values {
+            for delta in [0, 0x1_0203, 0x01_0203_0405_0607] {
+                let mut buf = Cursor::new(Vec::new());
+                let record = RSIndexResult::build_numeric(value).build();
+                E::encode(&mut buf, NumericDelta::from_u64(delta).unwrap(), &record)
+                    .expect("to encode");
+                let record = buf.into_inner();
+                assert!(!is_decimal_header(record[0]));
+
+                for len in 0..record.len() {
+                    let mut cursor = Cursor::new(&record[..len]);
+
+                    let kind = E::decode_new(&mut cursor, 1)
+                        .expect_err("a truncated record must not decode")
+                        .kind();
+
+                    assert_eq!(
+                        kind,
+                        std::io::ErrorKind::UnexpectedEof,
+                        "value: {value}, delta: {delta}, length: {len}"
+                    );
+                }
+            }
+        }
+    }
+
+    // The compressing encoder stores a third as an `f32`, the other one as an `f64`.
+    check::<Numeric>();
+    check::<NumericFloatCompression>();
+}
+
 /// A fraction too large to scale by any power of ten without leaving the exact integer range
 /// of an `f64` has no decimal form the codec can store, so it keeps the `f64`.
 #[test]
