@@ -17,7 +17,7 @@ New Flex indexes SHALL default to `RAM_SLIM`. A caller MAY select either layout 
 #### Scenario: Simulated Flex
 
 - **WHEN** a validation-only environment accepts a Flex placement option
-- **THEN** Search creates an ordinary memory index and saves it without a resident disk layout
+- **THEN** Search uses its ordinary in-memory index and retains the parsed placement flags in the saved definition
 
 #### Scenario: Restore outside Flex
 
