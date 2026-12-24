@@ -528,6 +528,48 @@ fn thresholded_skip_through_the_default_reader_method_decodes_the_target_block()
 }
 
 #[test]
+fn thresholded_skip_ends_without_reading_when_its_list_bound_is_below_the_threshold() {
+    let reader = BlockedReader::new(weak_strong_weak()).with_list_bound(5.0);
+    let log = reader.log();
+    let mut it = iterator(reader);
+
+    assert_eq!(
+        skip_outcome(it.skip_to_with_threshold(2, threshold(5.5)).unwrap()),
+        None
+    );
+    assert!(it.at_eof());
+    let log = log.borrow();
+    assert!(log.decoded.is_empty());
+    assert_eq!(log.blocks_skipped, 0);
+
+    // A bound equal to the threshold may still be reached.
+    let reader = BlockedReader::new(weak_strong_weak()).with_list_bound(5.0);
+    let mut it = iterator(reader);
+    assert_eq!(
+        skip_outcome(it.skip_to_with_threshold(2, threshold(5.0)).unwrap()),
+        Some((3, false))
+    );
+}
+
+#[test]
+fn thresholded_skip_with_expiration_checks_ends_when_its_list_bound_is_below_the_threshold() {
+    let reader = BlockedReader::new(weak_strong_weak()).with_list_bound(5.0);
+    let log = reader.log();
+    let mut it = InvIndIterator::new(
+        reader,
+        RSIndexResult::build_virt().build(),
+        ExpiringDocs(vec![2]),
+    );
+
+    assert_eq!(
+        skip_outcome(it.skip_to_with_threshold(2, threshold(5.5)).unwrap()),
+        None
+    );
+    assert!(it.at_eof());
+    assert!(log.borrow().decoded.is_empty());
+}
+
+#[test]
 fn thresholded_skip_past_the_last_competitive_record_ends_the_iterator() {
     let mut it = iterator(BlockedReader::new(weak_strong_weak()));
 
