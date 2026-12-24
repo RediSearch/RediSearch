@@ -12,81 +12,97 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cstdint>
 #include <cstdlib>
 #include <new>
+#include <thread>
 
 namespace {
-std::atomic<AllocationProbe *> active_probe{nullptr};
-} // namespace
+// Static rather than owned by the probe: a worker that loaded the backend just before the probe
+// was destroyed may still be reading this.
+struct ProbeState {
+    std::atomic<bool> active{false};
+    std::atomic<std::thread::id> owner{};
+    // Touched only by the owner thread.
+    size_t backend_allocations = 0;
+    size_t backend_frees = 0;
+    size_t default_allocations = 0;
+    std::atomic<size_t> reject_from{SIZE_MAX};
+    std::atomic<size_t> rejected{0};
 
-AllocationProbe *AllocationProbe::current() {
-    auto *probe = active_probe.load(std::memory_order_acquire);
-    return probe && probe->owner_ == std::this_thread::get_id() ? probe : nullptr;
-}
+    bool countsThisThread() const {
+        return active.load(std::memory_order_acquire) &&
+               owner.load(std::memory_order_relaxed) == std::this_thread::get_id();
+    }
 
-struct AllocationProbeAccess {
     // Rejection applies on every thread, so a request made by a worker cannot slip past it.
-    static void checkRequest(size_t bytes) {
-        auto *probe = active_probe.load(std::memory_order_acquire);
-        if (probe && bytes >= probe->reject_from_.load(std::memory_order_relaxed)) {
-            probe->rejected_.fetch_add(1, std::memory_order_relaxed);
-            throw std::bad_alloc();
+    bool rejects(size_t bytes) {
+        if (active.load(std::memory_order_acquire) &&
+            bytes >= reject_from.load(std::memory_order_relaxed)) {
+            rejected.fetch_add(1, std::memory_order_relaxed);
+            return true;
         }
+        return false;
     }
 
-    // The probe forwards to libc, the backend's default, so memory allocated before the probe was
-    // installed can be released while it is active, and the other way around.
-    static void *allocate(size_t n) {
-        checkRequest(n);
-        void *p = std::malloc(n);
-        countBackendAllocation(p);
-        return p;
-    }
-
-    static void *callocate(size_t nelem, size_t elemsz) {
-        size_t bytes;
-        checkRequest(__builtin_mul_overflow(nelem, elemsz, &bytes) ? SIZE_MAX : bytes);
-        void *p = std::calloc(nelem, elemsz);
-        countBackendAllocation(p);
-        return p;
-    }
-
-    static void *reallocate(void *p, size_t n) {
-        checkRequest(n);
-        void *resized = std::realloc(p, n);
-        countBackendAllocation(resized);
-        return resized;
-    }
-
-    static void release(void *p) {
-        auto *probe = AllocationProbe::current();
-        if (probe && p) {
-            ++probe->backend_frees_;
-        }
-        std::free(p);
-    }
-
-    static void countBackendAllocation(void *p) {
-        auto *probe = AllocationProbe::current();
-        if (probe && p) {
-            ++probe->backend_allocations_;
-        }
-    }
-
-    static void countDefaultAllocation() {
-        if (auto *probe = AllocationProbe::current()) {
-            ++probe->default_allocations_;
+    void countBackendAllocation(void *p) {
+        if (p && countsThisThread()) {
+            ++backend_allocations;
         }
     }
 };
 
-namespace {
-constexpr VecSimTestAllocationBackend probe_backend{
-    AllocationProbeAccess::allocate, AllocationProbeAccess::callocate,
-    AllocationProbeAccess::reallocate, AllocationProbeAccess::release};
+ProbeState state;
+
+// The probe forwards to libc, the backend's default, so memory allocated before the probe was
+// installed can be released while it is active, and the other way around.
+void *probeAllocate(size_t n) {
+    if (state.rejects(n)) {
+        return nullptr;
+    }
+    void *p = std::malloc(n);
+    state.countBackendAllocation(p);
+    return p;
+}
+
+void *probeCallocate(size_t nelem, size_t elemsz) {
+    size_t bytes;
+    if (state.rejects(__builtin_mul_overflow(nelem, elemsz, &bytes) ? SIZE_MAX : bytes)) {
+        return nullptr;
+    }
+    void *p = std::calloc(nelem, elemsz);
+    state.countBackendAllocation(p);
+    return p;
+}
+
+// A rejected realloc leaves p allocated, as realloc does on failure.
+void *probeReallocate(void *p, size_t n) {
+    if (state.rejects(n)) {
+        return nullptr;
+    }
+    void *resized = std::realloc(p, n);
+    state.countBackendAllocation(resized);
+    return resized;
+}
+
+void probeRelease(void *p) {
+    if (p && state.countsThisThread()) {
+        ++state.backend_frees;
+    }
+    std::free(p);
+}
+
+constexpr VecSimTestAllocationBackend probe_backend{probeAllocate, probeCallocate, probeReallocate,
+                                                    probeRelease};
+
+void countDefaultAllocation() {
+    if (state.countsThisThread()) {
+        ++state.default_allocations;
+    }
+}
 
 void *defaultAllocate(size_t size) {
-    AllocationProbeAccess::countDefaultAllocation();
+    countDefaultAllocation();
     if (void *p = std::malloc(size ? size : 1)) {
         return p;
     }
@@ -94,7 +110,7 @@ void *defaultAllocate(size_t size) {
 }
 
 void *defaultAllocateAligned(size_t size, std::align_val_t alignment) {
-    AllocationProbeAccess::countDefaultAllocation();
+    countDefaultAllocation();
     void *p = nullptr;
     const auto align = std::max(static_cast<size_t>(alignment), sizeof(void *));
     if (posix_memalign(&p, align, size ? size : 1) == 0) {
@@ -104,18 +120,33 @@ void *defaultAllocateAligned(size_t size, std::align_val_t alignment) {
 }
 } // namespace
 
-AllocationProbe::AllocationProbe() : owner_(std::this_thread::get_id()) {
-    AllocationProbe *expected = nullptr;
-    [[maybe_unused]] const bool installed =
-        active_probe.compare_exchange_strong(expected, this, std::memory_order_acq_rel);
-    assert(installed && "Only one AllocationProbe may exist at a time");
+AllocationProbe::AllocationProbe() {
+    [[maybe_unused]] const bool was_active = state.active.load(std::memory_order_relaxed);
+    assert(!was_active && "Only one AllocationProbe may exist at a time");
+    state.backend_allocations = 0;
+    state.backend_frees = 0;
+    state.default_allocations = 0;
+    state.reject_from.store(SIZE_MAX, std::memory_order_relaxed);
+    state.rejected.store(0, std::memory_order_relaxed);
+    state.owner.store(std::this_thread::get_id(), std::memory_order_relaxed);
+    state.active.store(true, std::memory_order_release);
     [[maybe_unused]] auto *previous = VecSim_SetTestAllocationBackend(&probe_backend);
     assert(!previous && "The allocation backend is already replaced");
 }
 
 AllocationProbe::~AllocationProbe() {
     VecSim_SetTestAllocationBackend(nullptr);
-    active_probe.store(nullptr, std::memory_order_release);
+    state.active.store(false, std::memory_order_release);
+}
+
+size_t AllocationProbe::backendAllocations() const { return state.backend_allocations; }
+size_t AllocationProbe::backendFrees() const { return state.backend_frees; }
+size_t AllocationProbe::defaultAllocations() const { return state.default_allocations; }
+void AllocationProbe::rejectBackendRequestsFrom(size_t bytes) {
+    state.reject_from.store(bytes, std::memory_order_relaxed);
+}
+size_t AllocationProbe::rejectedBackendRequests() const {
+    return state.rejected.load(std::memory_order_relaxed);
 }
 
 // Replacing every form keeps allocation and release paired under sanitizers, which would

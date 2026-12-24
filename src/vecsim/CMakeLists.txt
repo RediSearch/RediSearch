@@ -148,6 +148,9 @@ target_link_libraries(VectorSimilarity VectorSimilaritySpaces fast_float_strtod)
 # the backend that defines them by setting its VECSIM_ALLOCATION_BACKEND property to one of these
 # libraries; targets that leave it unset get VECSIM_DEFAULT_ALLOCATION_BACKEND. A single build can
 # then produce both the Redis module and tools that run without Redis.
+# Where the default is Redis, a tool that runs without Redis must select libc: unless it links the
+# Redis module API table (redisearch_c or its bundle), it fails to link, and if it does, its first
+# allocation calls an unset RedisModule_Alloc.
 add_library(VectorSimilarityRedisAllocation STATIC memory/allocation_backend_redis.cpp)
 target_compile_definitions(VectorSimilarityRedisAllocation PRIVATE REDIS_MODULE_TARGET)
 target_include_directories(VectorSimilarityRedisAllocation PRIVATE ${SEARCH_ROOT}/deps/rmalloc)

@@ -115,6 +115,7 @@ TEST_F(AllocatorTest, ControlBlockUsesBackendAndOutlivesLastOwner) {
 
 TEST_F(AllocatorTest, ControlBlockAllocationFailureThrows) {
     AllocationProbe probe;
+    // The backend returns null, as malloc does when memory runs out.
     probe.rejectBackendRequestsFrom(1);
     EXPECT_THROW(VecSimAllocator::newVecsimAllocator(), std::bad_alloc);
     EXPECT_EQ(probe.rejectedBackendRequests(), 1);

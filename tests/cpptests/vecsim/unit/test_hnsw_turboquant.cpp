@@ -550,7 +550,7 @@ TEST_P(TurboQuantTest, OversizedDimensionIsRejectedBeforeAllocation) {
     }
 
     AllocationProbe probe;
-    // Reject instead of allocating a mean sized by the dimension.
+    // Fail instead of allocating a mean sized by the dimension.
     probe.rejectBackendRequestsFrom(1024 * 1024);
 
     auto hnsw = CreateParams(parameters(GetParam(), static_cast<size_t>(oversized_dim)));
