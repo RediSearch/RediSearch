@@ -1049,6 +1049,78 @@ TEST(CommonAPITest, MergeResultListsWithCrossTierDedup) {
     }
 }
 
+TEST(CommonAPITest, MergeResultsWithSetSkipsSeenIds) {
+    const auto allocator = VecSimAllocator::newVecsimAllocator();
+    const size_t baseline = allocator->getAllocationSize();
+    const size_t large_limit = 10;
+    const size_t small_limit = 4;
+    const auto expected_small_consumed = std::make_pair(size_t{3}, size_t{3});
+    const std::vector<VecSimQueryResult> first_input = {
+        {.id = 1, .score = 0.1}, {.id = 2, .score = 0.3}, {.id = 3, .score = 0.3},
+        {.id = 5, .score = 0.6}, {.id = 4, .score = 0.9},
+    };
+    const std::vector<VecSimQueryResult> second_input = {
+        {.id = 2, .score = 0.2}, {.id = 3, .score = 0.3}, {.id = 6, .score = 0.3},
+        {.id = 4, .score = 0.5}, {.id = 7, .score = 0.7},
+    };
+    const std::vector<VecSimQueryResult> expected_large_limit = {
+        {.id = 1, .score = 0.1}, {.id = 2, .score = 0.2}, {.id = 3, .score = 0.3},
+        {.id = 6, .score = 0.3}, {.id = 4, .score = 0.5}, {.id = 5, .score = 0.6},
+        {.id = 7, .score = 0.7},
+    };
+    const std::vector<VecSimQueryResult> expected_small_limit = {
+        {.id = 1, .score = 0.1},
+        {.id = 2, .score = 0.2},
+        {.id = 3, .score = 0.3},
+        {.id = 6, .score = 0.3},
+    };
+    const std::vector<VecSimQueryResult> expected_without_set = {
+        {.id = 1, .score = 0.1}, {.id = 2, .score = 0.2}, {.id = 2, .score = 0.3},
+        {.id = 3, .score = 0.3}, {.id = 6, .score = 0.3}, {.id = 4, .score = 0.5},
+        {.id = 5, .score = 0.6}, {.id = 7, .score = 0.7}, {.id = 4, .score = 0.9},
+    };
+
+    {
+        VecSimQueryResultContainer first(allocator);
+        first.insert(first.end(), first_input.begin(), first_input.end());
+        VecSimQueryResultContainer second(allocator);
+        second.insert(second.end(), second_input.begin(), second_input.end());
+
+        const auto verify = [](const VecSimQueryResultContainer &merged,
+                               const std::vector<VecSimQueryResult> &expected) {
+            ASSERT_EQ(merged.size(), expected.size());
+            for (size_t i = 0; i < expected.size(); ++i) {
+                EXPECT_EQ(merged[i].id, expected[i].id) << "result index " << i;
+                EXPECT_DOUBLE_EQ(merged[i].score, expected[i].score) << "result index " << i;
+            }
+        };
+
+        {
+            SCOPED_TRACE("withSet, large limit");
+            VecSimQueryResultContainer merged(allocator);
+            const auto consumed = merge_results<true>(merged, first, second, large_limit);
+            EXPECT_EQ(consumed, std::make_pair(first_input.size(), second_input.size()));
+            verify(merged, expected_large_limit);
+        }
+        {
+            SCOPED_TRACE("withSet, small limit");
+            VecSimQueryResultContainer merged(allocator);
+            const auto consumed = merge_results<true>(merged, first, second, small_limit);
+            EXPECT_EQ(consumed, expected_small_consumed);
+            verify(merged, expected_small_limit);
+        }
+        {
+            SCOPED_TRACE("without set, large limit");
+            VecSimQueryResultContainer merged(allocator);
+            const auto consumed = merge_results<false>(merged, first, second, large_limit);
+            EXPECT_EQ(consumed, std::make_pair(first_input.size(), second_input.size()));
+            verify(merged, expected_without_set);
+        }
+    }
+
+    ASSERT_EQ(allocator->getAllocationSize(), baseline);
+}
+
 class CommonTypeMetricTests : public testing::TestWithParam<std::tuple<VecSimType, VecSimMetric>> {
 protected:
     template <typename algo_params>

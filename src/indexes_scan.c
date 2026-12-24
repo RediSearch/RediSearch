@@ -77,6 +77,128 @@ void ReindexPool_UnlockGIL(RedisModuleCtx *ctx) {
   GilGate_Unlock(&reindexGilGate, ctx);
 }
 
+// Backoff between checks while a backfill waits for the imports in progress to end.
+#define REINDEX_IMPORT_WAIT_US 10000
+
+// The task IDs of the slot-migration imports in progress. Main thread only.
+static arrayof(char *) importTasks = NULL;
+// The number of entries in importTasks. Written on the main thread, read by reindex threads.
+static uint32_t importsInProgress = 0;
+
+static void publishImportsInProgress(void) {
+  __atomic_store_n(&importsInProgress, (uint32_t)array_len(importTasks), __ATOMIC_RELEASE);
+}
+
+static void forgetImportTask(uint32_t i) {
+  rm_free(importTasks[i]);
+  array_del_fast(importTasks, i);
+}
+
+static int findImportTask(const char *task_id) {
+  for (uint32_t i = 0; i < array_len(importTasks); i++) {
+    if (!strcmp(importTasks[i], task_id)) {
+      return (int)i;
+    }
+  }
+  return -1;
+}
+
+void Indexes_OnImportStarted(const char *task_id) {
+  if (!importTasks) {
+    importTasks = array_new(char *, 1);
+  }
+  // A replica follows its master's import task, one at a time: a start of another task means the
+  // previous one ended while the replica could not hear it, for example during a full sync.
+  if (RedisModule_GetContextFlags(RSDummyContext) & REDISMODULE_CTX_FLAGS_SLAVE) {
+    while (array_len(importTasks) > 0) {
+      forgetImportTask(0);
+    }
+  }
+  if (findImportTask(task_id) < 0) {
+    array_append(importTasks, rm_strdup(task_id));
+  }
+  publishImportsInProgress();
+}
+
+void Indexes_OnImportEnded(const char *task_id) {
+  // An end with no start in this process, after a restart during an import, releases nothing.
+  const int i = importTasks ? findImportTask(task_id) : -1;
+  if (i >= 0) {
+    forgetImportTask((uint32_t)i);
+    publishImportsInProgress();
+  }
+}
+
+// Logs the task IDs of the imports in progress that the queued scanner will wait for. Runs on the
+// main thread, which owns importTasks: the reindex thread only sees their count.
+static void logImportsToWaitFor(const IndexesScanner *scanner) {
+  const uint32_t n = importTasks ? array_len(importTasks) : 0;
+  if (n == 0) {
+    return;
+  }
+  size_t len = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    len += strlen(importTasks[i]) + 2;
+  }
+  char *ids = rm_malloc(len + 1);
+  char *end = ids;
+  for (uint32_t i = 0; i < n; i++) {
+    end += sprintf(end, "%s%s", i ? ", " : "", importTasks[i]);
+  }
+  if (scanner->global) {
+    RedisModule_Log(RSDummyContext, "notice",
+                    "Scanning indexes in background: will wait for slot-migration import task(s) "
+                    "%s to end",
+                    ids);
+  } else {
+    RedisModule_Log(RSDummyContext, "notice",
+                    "Scanning index %s in background: will wait for slot-migration import task(s) "
+                    "%s to end",
+                    scanner->spec_name_for_logs, ids);
+  }
+  rm_free(ids);
+}
+
+static bool ReindexPool_IndexDropped(IndexesScanner *scanner) {
+  StrongRef ref = IndexSpecRef_Promote(scanner->spec_ref);
+  const bool dropped = StrongRef_Get(ref) == NULL;
+  if (!dropped) {
+    IndexSpecRef_Release(ref);
+  }
+  return dropped;
+}
+
+void ReindexPool_WaitForImports(IndexesScanner *scanner) {
+  if (__atomic_load_n(&importsInProgress, __ATOMIC_ACQUIRE) == 0) {
+    return;
+  }
+  if (scanner->global) {
+    RedisModule_Log(RSDummyContext, "notice",
+                    "Scanning indexes in background: waiting for the slot-migration imports in "
+                    "progress to end");
+  } else {
+    RedisModule_Log(RSDummyContext, "notice",
+                    "Scanning index %s in background: waiting for the slot-migration imports in "
+                    "progress to end",
+                    scanner->spec_name_for_logs);
+  }
+  while (__atomic_load_n(&importsInProgress, __ATOMIC_ACQUIRE) > 0) {
+    if (IndexesScanner_IsCancelled(scanner) || GilGate_IsJoining(&reindexGilGate) ||
+        (!scanner->global && ReindexPool_IndexDropped(scanner))) {
+      return;
+    }
+    usleep(REINDEX_IMPORT_WAIT_US);
+  }
+  if (scanner->global) {
+    RedisModule_Log(RSDummyContext, "notice",
+                    "Scanning indexes in background: the slot-migration imports ended");
+  } else {
+    RedisModule_Log(RSDummyContext, "notice",
+                    "Scanning index %s in background: the slot-migration imports ended",
+                    scanner->spec_name_for_logs);
+  }
+}
+
 // This function should be called after the first background scan OOM error
 // It will wait for resource manager to allocate more memory to the process if possible
 // and after the function returns, the scan will continue
@@ -396,6 +518,7 @@ static ScanStep IndexScanner_HandleScanState(RedisModuleCtx *ctx, IndexesScanner
 
 static void Indexes_ScanAndReindexTask(IndexesScanner *scanner) {
   RS_LOG_ASSERT(scanner, "invalid IndexesScanner");
+  ReindexPool_WaitForImports(scanner);
 
   size_t counter = 0;
   RedisModuleScanCB scanner_func = (RedisModuleScanCB)Indexes_ScanProc;
@@ -527,6 +650,7 @@ static void IndexSpec_ScanAndReindexAsync(StrongRef spec_ref, AddedFieldsRange a
       ? (redisearch_thpool_proc)Indexes_AsyncScanAndReindexTask
       : (redisearch_thpool_proc)Indexes_ScanAndReindexTask;
 
+  logImportsToWaitFor(scanner);
   redisearch_thpool_add_work(reindexPool, reindexTask, scanner, THPOOL_PRIORITY_HIGH);
 }
 
@@ -553,10 +677,17 @@ void ReindexPool_ThreadPoolDrain() {
   }
 }
 
+// Whether a backfill would find no key. DbSize leaves out the keys of the slots being imported,
+// so it is 0 on a destination that holds nothing else; the backfill must still run, to index
+// those keys once the imports end. Main thread only, as importTasks.
+static bool ReindexPool_NothingToScan(RedisModuleCtx *ctx) {
+  const bool importing = importTasks && array_len(importTasks) > 0;
+  return !importing && RedisModule_DbSize(ctx) == 0;
+}
+
 // Assumes that the spec is in a safe state to set a scanner on it (write lock or main thread)
 void IndexSpec_ScanAndReindex(RedisModuleCtx *ctx, StrongRef spec_ref) {
-  size_t nkeys = RedisModule_DbSize(ctx);
-  if (nkeys > 0) {
+  if (!ReindexPool_NothingToScan(ctx)) {
     IndexSpec_ScanAndReindexAsync(spec_ref, (AddedFieldsRange){0});
   }
 }
@@ -574,8 +705,7 @@ void IndexSpec_ScanAndReindexForAlter(RedisModuleCtx *ctx, StrongRef spec_ref,
   RS_LOG_ASSERT(sp, "caller must hold a strong ref to the spec being scanned");
   RS_ASSERT(addedFieldsStart < sp->numFields);
 
-  size_t nkeys = RedisModule_DbSize(ctx);
-  if (nkeys == 0) {
+  if (ReindexPool_NothingToScan(ctx)) {
     return;
   }
 
@@ -671,6 +801,7 @@ void Indexes_ScanAndReindex() {
   IndexesScanner *scanner = IndexesScanner_NewGlobal();
   // check no global scan is in progress
   if (scanner) {
+    logImportsToWaitFor(scanner);
     redisearch_thpool_add_work(reindexPool, (redisearch_thpool_proc)Indexes_ScanAndReindexTask, scanner, THPOOL_PRIORITY_HIGH);
   }
 }

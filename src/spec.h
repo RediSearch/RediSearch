@@ -62,6 +62,10 @@ struct IndexesScanner;
   "SPARSEVECTOR is unavailable when `ENABLE_UNSTABLE_FEATURES` is off. Enable it " \
   "with `CONFIG SET search-enable-unstable-features yes`"
 
+#define SPEC_NESTED_STR "NESTED"
+// A NESTED sub-field that takes the name of an object member.
+#define SPEC_NESTED_KEY_STR "KEY"
+
 #define SPEC_NOOFFSETS_STR "NOOFFSETS"
 #define SPEC_NOFIELDS_STR "NOFIELDS"
 #define SPEC_NOFREQS_STR "NOFREQS"
@@ -199,17 +203,15 @@ extern bool isCrdt;
 extern bool isTrimming; // TODO: remove this when redis deprecates sharding trimming events
 extern bool isFlex;
 
-/**
- * This "ID" type is independent of the field mask, and is used to distinguish
- * between one field and another field. For now, the ID is the position in
- * the array of fields - a detail we'll try to hide.
- */
-typedef uint16_t FieldSpecDedupeArray[SPEC_MAX_FIELDS];
-
 #define INDEX_DEFAULT_FLAGS \
   Index_StoreFreqs | Index_StoreTermOffsets | Index_StoreFieldFlags | Index_StoreByteOffsets
 
-#define INDEX_CURRENT_VERSION 33
+#define INDEX_CURRENT_VERSION 34
+// The first version with NESTED fields. Only a NESTED field writes its block, so other indexes
+// are unaffected.
+#define INDEX_NESTED_VERSION 34
+// The layout of a NESTED field's RDB definition, saved first so it can change on its own.
+#define NESTED_RDB_FORMAT 1
 #define INDEX_VECTOR_ALPHA_VERSION 33
 #define INDEX_SPARSE_VECTOR_VERSION 32
 #define INDEX_SST_TAG_VALUES_VERSION 31
@@ -565,16 +567,6 @@ size_t IndexSpec_GetIndexErrorCount(const IndexSpec *sp);
 /* Get the count of total blocks*/
 size_t IndexSpec_TotalBlockCount(const IndexSpec *sp);
 
-/*
- * Parse an index spec from redis command arguments.
- * Returns REDISMODULE_ERR if there's a parsing error.
- * The command only receives the relevant part of argv.
- *
- * The format currently is <field> <weight>, <field> <weight> ...
- */
-StrongRef IndexSpec_ParseRedisArgs(RedisModuleCtx *ctx, const HiddenString *name,
-                                   RedisModuleString **argv, int argc, QueryError *status);
-
 arrayof(FieldSpec *) getFieldsByType(IndexSpec *spec, FieldType type);
 int isRdbLoading(RedisModuleCtx *ctx);
 
@@ -731,6 +723,12 @@ const RSDocumentMetadata *IndexSpec_BorrowDocByKeyR(IndexSpec *sp, RedisModuleCt
 int IndexSpec_UpdateDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleString *key,
                         DocumentType type, RedisModuleKey *openKey,
                         RedisModuleString **changedFields, size_t numChangedFields);
+
+// Takes ownership of the optional read handle and closes it after loading, before metadata writes.
+int IndexSpec_UpdateDocFromNotification(IndexSpec *spec, RedisModuleCtx *ctx,
+                                        RedisModuleString *key, DocumentType type,
+                                        RedisModuleKey *readKey, RedisModuleString **changedFields,
+                                        size_t numChangedFields);
 
 // IndexSpec_UpdateDoc for a document an FT.ALTER backfill replaces while its scan is selective.
 // Schema fields at or past `addedFieldsStart` were added by that ALTER, so their VECTOR or
@@ -952,7 +950,9 @@ char *IndexSpec_FormatObfuscatedName(const HiddenString *specName);
 
 void CleanPool_ThreadPoolStart();
 void CleanPool_ThreadPoolDestroy();
-// Queue high-priority background work, ahead of queued low-priority jobs. Returns 0 on success.
+// Queue high-priority background work, ahead of queued low-priority jobs. Returns 0 on success,
+// and nonzero if the work was not queued: no pool is running (before start, after destroy, or in a
+// fork child), or the pool rejected it. The caller must then run the work itself.
 int CleanPool_AddWork(void (*work)(void *), void *arg);
 // Block until every queued clean-pool job has finished.
 void CleanPool_Wait();

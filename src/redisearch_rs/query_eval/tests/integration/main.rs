@@ -11,12 +11,14 @@
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
 extern crate redisearch_rs;
 
+mod constant_leaf_bound;
 mod fuzzy;
 mod geo;
 mod geometry;
 mod ids;
 mod iterator_tree;
 mod missing;
+mod nested;
 mod not;
 mod null;
 mod numeric;

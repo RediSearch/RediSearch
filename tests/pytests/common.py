@@ -382,6 +382,10 @@ def _redis_config_file(settings):
             f.write(f'{name} {value}\n')
     return path
 
+def log_file_path(env):
+    """Path of the server's log file. Needs a live server."""
+    return os.path.join(env.cmd('CONFIG', 'GET', 'dir')[1], env.cmd('CONFIG', 'GET', 'logfile')[1])
+
 def min_maintenance_workers_conf(workers):
     """A config file setting search-min-maintenance-workers; see redis_config_file."""
     return redis_config_file({'search-min-maintenance-workers': workers})
@@ -660,6 +664,20 @@ def _seed_single_shard_topology(conn, port, attempts=50, sleep_interval=0.1):
 
 def debug_cmd():
     return '_FT.DEBUG'
+
+def restore_index_with_hnsw_m_1(env, name, *schema):
+    """Creates index `name` with an HNSW field whose vector index fails to build.
+
+    FT.CREATE rejects M 1, but a schema saved by an older version can hold it, so this creates
+    `schema` (whose one HNSW field must set M 61) and restores it with M 1. Single-shard only.
+    """
+    env.cmd('DEBUG', 'MARK-INTERNAL-CLIENT')
+    env.expect('FT.CREATE', name, 'SCHEMA', *schema).ok()
+    dump, encver = env.cmd(debug_cmd(), 'DUMP_SCHEMA', name, NEVER_DECODE=True)
+    # The schema saves M as a module unsigned: opcode 2, then the value as a one-byte length.
+    env.assertEqual(dump.count(b'\x02\x3d'), 1)
+    env.expect('FT.DROPINDEX', name).ok()
+    env.expect('_FT._RESTOREIFNX', 'SCHEMA', encver, dump.replace(b'\x02\x3d', b'\x02\x01')).ok()
 
 def config_cmd():
     return '_FT.CONFIG'

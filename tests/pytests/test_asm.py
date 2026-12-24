@@ -959,6 +959,155 @@ def test_migrate_no_indexes():
     env.debugPrint(f"Migration time: {migration_time}")
     env.assertLess(migration_time, 300.0)
 
+@skip(cluster=False, min_shards=2)
+def test_index_created_during_import_indexes_every_key():
+    """An index created while a shard imports slots indexes the keys the import brought before
+    the index existed: the destination's backfill skips slots it does not serve yet, so it waits
+    for the import to end before scanning."""
+    env = Env(clusterNodeTimeout=cluster_node_timeout)
+    n_docs = CLUSTER_SLOTS
+    with env.getClusterConnectionIfNeeded() as con:
+        pipe = con.pipeline(transaction=False)
+        for i in range(n_docs):
+            pipe.execute_command('HSET', f'doc-{i}:{{{i}}}', 'n', i)
+        pipe.execute()
+
+    dest, source = env.getConnection(1), env.getConnection(2)
+    # Slow the source's slot snapshot so the import is still open when the index is created. The
+    # snapshot child keeps the delay it was forked with.
+    source.execute_command('CONFIG', 'SET', 'rdb-key-save-delay', 2000)
+    try:
+        task_id = import_middle_slot_range(dest, source)
+        # Let part of the snapshot reach the destination first.
+        time.sleep(1)
+        env.assertFalse(is_migration_complete(dest, task_id))
+        env.expect('FT.CREATE', 'idx', 'SCHEMA', 'n', 'NUMERIC').ok()
+        env.assertFalse(is_migration_complete(dest, task_id),
+                        message='the import ended before the index was created')
+    finally:
+        source.execute_command('CONFIG', 'SET', 'rdb-key-save-delay', 0)
+    with TimeLimit(120, 'the import did not complete'):
+        while not is_migration_complete(dest, task_id) or not is_migration_complete(source, task_id):
+            time.sleep(0.1)
+
+    waitForIndex(env, 'idx')
+    env.assertEqual(env.cmd('FT.SEARCH', 'idx', '*', 'LIMIT', 0, 0), [n_docs])
+
+@skip(cluster=False, min_shards=2)
+def test_index_created_during_import_into_an_empty_shard_indexes_every_key():
+    """An index created on a shard that holds nothing but the slots it imports still backfills:
+    DBSIZE leaves out the importing slots, so it is 0 there, yet the keys imported before the
+    index existed must be indexed once the import ends."""
+    env = Env(clusterNodeTimeout=cluster_node_timeout, enableDebugCommand=True)
+    with env.getClusterConnectionIfNeeded() as con:
+        pipe = con.pipeline(transaction=False)
+        for i in range(CLUSTER_SLOTS):
+            pipe.execute_command('HSET', f'doc-{i}:{{{i}}}', 'n', i)
+        pipe.execute()
+
+    source = env.getConnection(1)
+    # A new node joins the cluster with no slots and no keys, and imports from the source.
+    initial_shards_count = env.shardsCount
+    env.addShardToClusterIfExists()
+    dest = env.getConnection(shardId=initial_shards_count + 1)
+
+    def keys_held(conn):
+        # INFO keyspace counts every key, the importing slots' too.
+        return conn.info('keyspace').get('db0', {}).get('keys', 0)
+
+    def dest_docs():
+        return dest.execute_command('INFO', 'MODULES')['search_total_num_docs_in_indexes']
+
+    # Slow the source's slot snapshot so the import is still open when the index is created. The
+    # snapshot child keeps the delay it was forked with.
+    source.execute_command('CONFIG', 'SET', 'rdb-key-save-delay', 2000)
+    try:
+        task_id = import_middle_slot_range(dest, source)
+        # Enough keys before the index that a missed backfill shows.
+        wait_for_condition(lambda: (keys_held(dest) >= 100, {'keys': keys_held(dest)}),
+                           'the imported keys did not reach the destination')
+        env.assertEqual(dest.execute_command('DBSIZE'), 0)
+        # Created on the destination alone, so that the test does not depend on when the
+        # coordinator learns of the new shard.
+        dest.execute_command('DEBUG', 'MARK-INTERNAL-CLIENT')
+        dest.execute_command('_FT.CREATE', 'idx', 'SCHEMA', 'n', 'NUMERIC')
+        env.assertFalse(is_migration_complete(dest, task_id),
+                        message='the import ended before the index was created')
+    finally:
+        source.execute_command('CONFIG', 'SET', 'rdb-key-save-delay', 0)
+    with TimeLimit(120, 'the import did not complete'):
+        while not is_migration_complete(dest, task_id) or not is_migration_complete(source, task_id):
+            time.sleep(0.1)
+
+    imported = dest.execute_command('DBSIZE')
+    env.assertGreater(imported, 0)
+    wait_for_condition(lambda: (dest_docs() == imported, {'docs': dest_docs(), 'keys': imported}),
+                       'the destination did not index every imported key', timeout=60)
+
+@skip(cluster=False, min_shards=2)
+def test_replica_full_synced_during_import_indexes_an_index_created_after():
+    """A replica of the destination full-syncs mid-import, then an index created on the cluster
+    reaches it while the import is still open. The replica learns of the import from the RDB it
+    loads, so its backfill also waits for the import to end and indexes every key its master has."""
+    env = Env(clusterNodeTimeout=cluster_node_timeout, enableDebugCommand=True)
+    n_docs = CLUSTER_SLOTS
+    with env.getClusterConnectionIfNeeded() as con:
+        pipe = con.pipeline(transaction=False)
+        for i in range(n_docs):
+            pipe.execute_command('HSET', f'doc-{i}:{{{i}}}', 'n', i)
+        pipe.execute()
+
+    dest, source = env.getConnection(1), env.getConnection(2)
+    # A new node joins the cluster with no slots, then follows the destination.
+    initial_shards_count = env.shardsCount
+    env.addShardToClusterIfExists()
+    replica = env.getConnection(shardId=initial_shards_count + 1)
+    replica.execute_command('CLUSTER', 'REPLICATE', dest.execute_command('CLUSTER', 'MYID'))
+
+    def replica_synced():
+        info = replica.info('replication')
+        return (info.get('master_link_status') == 'up' and
+                not info.get('master_sync_in_progress')), info
+    wait_for_condition(replica_synced, 'the replica did not sync with the destination')
+
+    def shard_docs(conn):
+        # The node's own count: FT.INFO would sum the whole cluster's.
+        return conn.execute_command('INFO', 'MODULES')['search_total_num_docs_in_indexes']
+
+    def full_syncs():
+        return dest.info('stats')['sync_full']
+
+    source.execute_command('CONFIG', 'SET', 'rdb-key-save-delay', 2000)
+    try:
+        task_id = import_middle_slot_range(dest, source)
+        time.sleep(1)
+        env.assertFalse(is_migration_complete(dest, task_id))
+        # Full-sync the replica now: its PSYNC names a replication ID the master no longer has.
+        syncs = full_syncs()
+        dest.execute_command('DEBUG', 'CHANGE-REPL-ID')
+        replica.execute_command('CLIENT', 'KILL', 'TYPE', 'master')
+        wait_for_condition(lambda: (full_syncs() > syncs, {}),
+                           'the replica did not full-sync from the destination')
+        wait_for_condition(replica_synced, 'the replica did not load the snapshot')
+        env.assertFalse(is_migration_complete(dest, task_id),
+                        message='the import ended before the replica full-synced')
+        env.expect('FT.CREATE', 'idx', 'SCHEMA', 'n', 'NUMERIC').ok()
+        wait_for_condition(lambda: ('idx' in replica.execute_command('FT._LIST'), {}),
+                           'the index did not reach the replica')
+        env.assertFalse(is_migration_complete(dest, task_id),
+                        message='the import ended before the index was created')
+    finally:
+        source.execute_command('CONFIG', 'SET', 'rdb-key-save-delay', 0)
+    with TimeLimit(120, 'the import did not complete'):
+        while not is_migration_complete(dest, task_id) or not is_migration_complete(source, task_id):
+            time.sleep(0.1)
+
+    waitForIndex(env, 'idx')
+    dest_docs = shard_docs(dest)
+    env.assertEqual(dest_docs, dest.execute_command('DBSIZE'))
+    wait_for_condition(lambda: (shard_docs(replica) == dest_docs, {'replica': shard_docs(replica)}),
+                       'the replica did not index every key of its master', timeout=60)
+
 # Constant value for _COORD_DISPATCH_TIME argument in internal commands
 ASM_COORD_DISPATCH_TIME = '1000000'  # 1ms in nanoseconds
 
