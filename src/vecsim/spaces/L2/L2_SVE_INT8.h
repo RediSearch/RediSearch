@@ -42,12 +42,8 @@ float INT8_L2SqrSIMD_SVE(const void *pVect1v, const void *pVect2v, size_t dimens
     const size_t chunk_size = 4 * vl;
     svbool_t all = svptrue_b8();
 
-    // Each L2SquareStep adds maximum (2^8)^2 = 2^16
-    // Therefor, on a single accumulator, we can perform 2^16 steps before overflowing
-    // That scenario will happen only is the dimension of the vector is larger than 16*4*2^16 = 2^22
-    // (16 uint8 in 1 SVE register) * (4 accumulators) * (2^16 steps)
-    // We can safely assume that the dimension is smaller than that
-    // So using uint32_t is safe
+    // The chooser hands out this kernel up to spaces::INT8_MAX_EXACT_L2_SIMD_DIM, where the whole
+    // total fits in 32 bits.
 
     svuint32_t sum0 = svdup_u32(0);
     svuint32_t sum1 = svdup_u32(0);
