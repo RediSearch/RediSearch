@@ -797,6 +797,21 @@ def testNegativeZeroBoundIsTheSameBoundAsZero(env):
                     ['doc:1', 'doc:3'])
 
 
+@skip(no_json=True)
+def testAnEmptyRangeInAGroupMatchesNothing(env):
+    """A range no number satisfies reaches the group without an error and opens no reader."""
+    conn = getConnectionByEnv(env)
+    create(env).ok()
+    for key, price in [('doc:1', 0), ('doc:2', 1), ('doc:3', 3), ('doc:4', 5)]:
+        put(conn, key, [{'color': 'red', 'size': 'M', 'price': price}])
+    for empty in ['[5 1]', '[3 (3]', '[(3 3]', '[(3 (3]', '[(0 -0]', '[(inf +inf]', '[-inf (-inf]']:
+        env.assertEqual(ids(env, '@items:( @price:%s )' % empty), [], message=empty)
+        env.assertEqual(ids(env, '@items:( @price:%s | @price:[1 3] )' % empty),
+                        ['doc:2', 'doc:3'], message=empty)
+    # `[0 -0]` is the single value 0.
+    env.assertEqual(ids(env, '@items:( @price:[0 -0] )'), ['doc:1'])
+
+
 @skip(no_json=True, cluster=True)
 def testProfileShowsOneChildPerTerminalWhenBranchesOverlap(env):
     """Branches of an OR that reach the same terminal open it once, so the profile lists it once."""
