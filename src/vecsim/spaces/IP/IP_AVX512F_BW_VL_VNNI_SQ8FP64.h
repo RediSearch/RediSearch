@@ -15,11 +15,13 @@ namespace spaces {
 
 struct SQ8FP64IntAcc_AVX512F_BW_VL_VNNI {
     // The low and high byte halves feed separate dot accumulators, which breaks the vpdpwssd
-    // dependency chain.
+    // dependency chains.
     __m512i ab0 = _mm512_setzero_si512();
     __m512i ab1 = _mm512_setzero_si512();
-    __m512i aa = _mm512_setzero_si512();
-    __m512i dd = _mm512_setzero_si512();
+    __m512i aa0 = _mm512_setzero_si512();
+    __m512i aa1 = _mm512_setzero_si512();
+    __m512i dd0 = _mm512_setzero_si512();
+    __m512i dd1 = _mm512_setzero_si512();
     __m512i sum_a = _mm512_setzero_si512();
     __m512i sum_b = _mm512_setzero_si512();
 };
@@ -37,10 +39,12 @@ static inline void SQ8FP64_INT_Accumulate_AVX512F_BW_VL_VNNI(SQ8FP64IntAcc_AVX51
     acc.sum_a = _mm512_add_epi64(acc.sum_a, _mm512_sad_epu8(va, zero));
     acc.sum_b = _mm512_add_epi64(acc.sum_b, _mm512_sad_epu8(vb, zero));
     if constexpr (Kernel == SQ8FP64Kernel::L2) {
-        acc.aa = _mm512_dpwssd_epi32(_mm512_dpwssd_epi32(acc.aa, a_lo, a_lo), a_hi, a_hi);
+        acc.aa0 = _mm512_dpwssd_epi32(acc.aa0, a_lo, a_lo);
+        acc.aa1 = _mm512_dpwssd_epi32(acc.aa1, a_hi, a_hi);
         const __m512i d_lo = _mm512_sub_epi16(a_lo, b_lo);
         const __m512i d_hi = _mm512_sub_epi16(a_hi, b_hi);
-        acc.dd = _mm512_dpwssd_epi32(_mm512_dpwssd_epi32(acc.dd, d_lo, d_lo), d_hi, d_hi);
+        acc.dd0 = _mm512_dpwssd_epi32(acc.dd0, d_lo, d_lo);
+        acc.dd1 = _mm512_dpwssd_epi32(acc.dd1, d_hi, d_hi);
     }
 }
 
@@ -83,11 +87,11 @@ double SQ8FP64_INT_DistanceImp_AVX512F_BW_VL_VNNI(const void *pVect1v, const voi
     SQ8FP64CodeSums s;
     s.a = _mm512_reduce_add_epi64(acc.sum_a);
     s.b = _mm512_reduce_add_epi64(acc.sum_b);
-    // Each int32 reduction is at most 255^2 * UINT8_MAX_EXACT_SIMD_DIM, so it cannot wrap.
-    s.ab =
-        static_cast<int64_t>(_mm512_reduce_add_epi32(acc.ab0)) + _mm512_reduce_add_epi32(acc.ab1);
-    s.aa = _mm512_reduce_add_epi32(acc.aa);
-    s.dd = _mm512_reduce_add_epi32(acc.dd);
+    // Each sum is at most 255^2 * UINT8_MAX_EXACT_SIMD_DIM, so the int32 lanes and reductions
+    // cannot wrap.
+    s.ab = _mm512_reduce_add_epi32(_mm512_add_epi32(acc.ab0, acc.ab1));
+    s.aa = _mm512_reduce_add_epi32(_mm512_add_epi32(acc.aa0, acc.aa1));
+    s.dd = _mm512_reduce_add_epi32(_mm512_add_epi32(acc.dd0, acc.dd1));
     return SQ8FP64_CombineCodeSums<Kernel>(op, dimension, s);
 }
 

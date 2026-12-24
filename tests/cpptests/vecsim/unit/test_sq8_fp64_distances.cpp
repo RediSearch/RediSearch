@@ -441,6 +441,29 @@ TEST_P(SQ8FP64SIMDDistances, MatchScalarOnUnalignedBlobs) {
     }
 }
 
+// delta^2 overflows double, so a kernel that multiplies the deltas before a zero code sum returns
+// NaN (inf * 0) instead of the exact result.
+TEST_P(SQ8FP64SIMDDistances, ZeroCodeSumsStayExactWhenTheDeltaSquaredOverflows) {
+    const size_t dim = GetParam();
+    const double delta = 1e155;
+    ASSERT_TRUE(std::isinf(delta * delta));
+    const RandomInputs in = randomInputs(dim);
+    const UnalignedBlob a = storedBlob(in.codes_a, 0.0, delta);
+    const UnalignedBlob same = storedBlob(in.codes_a, 0.0, delta);
+    const UnalignedBlob zeros = storedBlob(std::vector<uint8_t>(dim, 0), 0.0, delta);
+    for (const auto &kernel : kernelsUnderTest()) {
+        if (kernel.query) {
+            continue;
+        }
+        // L2 of identical vectors is 0; IP against all-zero codes with a zero minimum is 1 - 0.
+        const void *right = kernel.l2 ? same.data() : zeros.data();
+        const double expected = kernel.l2 ? 0.0 : 1.0;
+        EXPECT_EQ(kernel.scalar(a.data(), right, dim), expected) << kernel.name;
+        expectEveryTierMatchesScalar(kernel, dim, a.data(), right, 0.0);
+        expectEveryTierMatchesScalar(kernel, dim, right, a.data(), 0.0);
+    }
+}
+
 TEST_P(SQ8FP64SIMDDistances, L2KeepsSmallResidualsUnderLargeOffset) {
     const size_t dim = GetParam();
     // At 1e15 the spacing of doubles is 2^-3, coarser than the quantization steps, so a kernel
