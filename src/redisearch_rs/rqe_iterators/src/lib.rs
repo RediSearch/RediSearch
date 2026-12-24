@@ -358,11 +358,13 @@ pub trait RQEIterator<'index>: profile_print::ProfilePrint + 'index {
     ///
     /// Unlike [`current_max_score`](Self::current_max_score) and
     /// [`current_block_bound`](Self::current_block_bound), it holds whether or not the iterator
-    /// is positioned, and never rises until the iterator is rewound. It must not cost I/O.
+    /// is positioned, and never rises until the iterator is rewound or resumed. It must not cost
+    /// I/O.
     ///
     /// Composites build theirs from their children's as their
     /// [`BoundComposition`](score_bound::BoundComposition) combines them: [`Intersection`] from
-    /// all of them, [`Union`] from those that can still yield.
+    /// all of them, [`Union`] from those live when it last refolded the bound, a superset of those
+    /// that can still yield.
     fn max_score(&self) -> f64 {
         f64::INFINITY
     }
