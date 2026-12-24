@@ -20,14 +20,12 @@ extern "C" {
 #include "query_eval_ffi.h"
 
 extern "C" {
-#include "commands.h"
 #include "info/info_command.h"
 #include "rules.h"
 #include "search_disk.h"
 #include "search_disk_api.h"
 #include "tag_index.h"
 #include "triemap_ffi.h"
-int CreateIndexCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 int RegisterDebugCommands(RedisModuleCommand *debugCommand);
 int TagValsCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 extern RedisSearchDiskAPI *disk;
@@ -279,30 +277,6 @@ TEST_F(DiskSchemaOpenTest, FlexDefaultsToRamSlim) {
   EXPECT_TRUE(flagsAtOpen.back() & Index_DiskDocTableRamSlim);
   ASSERT_NE(create("explicit_disk", {"title", "TEXT"}, &err, {"DOCTABLE-MODE", "DISK"}), nullptr);
   EXPECT_FALSE(flagsAtOpen.back() & Index_DiskDocTableRamSlim);
-}
-
-TEST_F(DiskSchemaOpenTest, ReplicationMakesOnlyImplicitRamSlimExplicit) {
-  auto &commands = RMCK_GetPropagatedCommands(RSDummyContext);
-  Restore restoreCommands{commands};
-  commands.clear();
-  for (const auto *mode : {"", "DISK", "ram_slim", "ram_full"}) {
-    SCOPED_TRACE(mode);
-    const char *name = *mode ? mode : "implicit";
-    std::vector<const char *> argv{"FT.CREATE", name, "SKIPINITIALSCAN"};
-    if (*mode) argv.insert(argv.end(), {"DOCTABLE-MODE", mode});
-    argv.insert(argv.end(), {"PREFIX", "1", "DOCTABLE-MODE", "SCHEMA", "DOCTABLE-MODE", "TEXT"});
-    RMCK::ArgvList args(RSDummyContext, argv.data(), argv.size());
-    ASSERT_EQ(CreateIndexCommand(RSDummyContext, args, args.size()), REDISMODULE_OK);
-    auto ref = Indexes_LoadIndexSpecUnsafe(name);
-    ASSERT_NE(StrongRef_Get(ref), nullptr) << RMCK_GetLastError(RSDummyContext);
-    created.push_back(ref);
-    std::vector<std::string> expected(argv.begin(), argv.end());
-    expected[0] = CMD_FOR_COORDINATOR(RS_CREATE_IF_NX_CMD);
-    if (!*mode) expected.insert(expected.begin() + 2, {"DOCTABLE-MODE", "RAM_SLIM"});
-    ASSERT_EQ(commands.size(), 1u);
-    EXPECT_EQ(commands.front(), expected);
-    commands.clear();
-  }
 }
 
 TEST_F(DiskSchemaOpenTest, ReplayUsesTheSameDefaultAndHonorsExplicitDisk) {

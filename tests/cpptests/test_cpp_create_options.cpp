@@ -33,8 +33,8 @@ class CreateOptionsTest : public ::testing::Test {
 TEST_F(CreateOptionsTest, DefaultsAndSchemaBoundary) {
   for (bool flex : {false, true}) {
     ASSERT_EQ(REDISMODULE_OK, parse({"SCHEMA", "TEMPORARY", "TEXT"}, flex));
-    EXPECT_EQ(INDEX_DEFAULT_FLAGS | (flex ? Index_DiskScoreSkipping : 0), options.flags);
-    EXPECT_FALSE(options.hasDocTableMode);
+    EXPECT_EQ(INDEX_DEFAULT_FLAGS | (flex ? (Index_DiskScoreSkipping | Index_DiskDocTableRamSlim) : 0),
+              options.flags);
     EXPECT_EQ(-1000, options.timeout);
     EXPECT_FALSE(AC_IsInitialized(&options.prefixes));
     EXPECT_FALSE(AC_IsInitialized(&options.stopwords));
@@ -99,7 +99,6 @@ TEST_F(CreateOptionsTest, FlexDocTablePlacement) {
   ASSERT_EQ(REDISMODULE_OK,
             parse({"DOCTABLE-MODE", "DISK", "SCORE_SKIPPING", "NO", "SCHEMA"}, true));
   EXPECT_EQ(INDEX_DEFAULT_FLAGS, options.flags);
-  EXPECT_TRUE(options.hasDocTableMode);
   EXPECT_EQ(REDISMODULE_OK, parse({"DOCTABLE-MODE", "DISK"}));
   EXPECT_STREQ("DOCTABLE-MODE", AC_GetStringNC(&cursor, nullptr));
   EXPECT_EQ(REDISMODULE_ERR, parse({"DOCTABLE-MODE"}, true));

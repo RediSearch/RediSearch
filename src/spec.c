@@ -272,7 +272,7 @@ arrayof(FieldSpec *) IndexSpec_GetFieldsByMask(const IndexSpec *sp, t_fieldMask 
 
 static IndexSpec *IndexSpec_NewSpec(const HiddenString *name);
 static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, IndexSpec *spec, ArgsCursor *ac,
-                                              bool *defaultedToRamSlim, QueryError *status);
+                                              QueryError *status);
 
 arrayof(FieldSpec *) getFieldsByType(IndexSpec *spec, FieldType type) {
 #define FIELDS_ARRAY_CAP 2
@@ -481,7 +481,7 @@ char *IndexSpec_FormatObfuscatedName(const HiddenString *specName) {
  * schedules the initial scan around this call. */
 // TODO: multithreaded: use global metadata locks to protect global data structures
 IndexSpec *IndexSpec_CreateNew(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
-                               bool *defaultedToRamSlim, QueryError *status) {
+                               QueryError *status) {
   setMemoryInfo(ctx);
   size_t nameLen;
   const char *rawName = RedisModule_StringPtrLen(argv[1], &nameLen);
@@ -489,7 +489,7 @@ IndexSpec *IndexSpec_CreateNew(RedisModuleCtx *ctx, RedisModuleString **argv, in
   ArgsCursor ac = {0};
   ArgsCursor_InitRString(&ac, &argv[2], argc - 2);
   IndexSpec *sp = IndexSpec_NewSpec(name);
-  StrongRef spec_ref = IndexSpec_ParseFromArgCursor(ctx, sp, &ac, defaultedToRamSlim, status);
+  StrongRef spec_ref = IndexSpec_ParseFromArgCursor(ctx, sp, &ac, status);
   if (StrongRef_Get(spec_ref) == NULL) {
     return NULL;
   }
@@ -2319,7 +2319,6 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
     }
   }
   if (docTableMode) {
-    options->hasDocTableMode = true;
     if (STR_EQCASE(docTableMode, docTableModeLen, "RAM_SLIM")) {
       options->flags |= Index_DiskDocTableRamSlim;
     } else if (STR_EQCASE(docTableMode, docTableModeLen, "RAM_FULL")) {
@@ -2328,6 +2327,8 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
       QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, modeError);
       return REDISMODULE_ERR;
     }
+  } else if (flex) {
+    options->flags |= Index_DiskDocTableRamSlim;
   }
   if (scoreSkipping) {
     if (!strcasecmp(scoreSkipping, "YES")) {
@@ -2363,7 +2364,7 @@ static IndexSpec *IndexSpec_NewSpec(const HiddenString *name) {
 }
 
 static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, IndexSpec *spec, ArgsCursor *ac,
-                                              bool *defaultedToRamSlim, QueryError *status) {
+                                              QueryError *status) {
   StrongRef spec_ref = spec->own_ref;
 
   IndexSpecOptions options;
@@ -2376,10 +2377,7 @@ static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, IndexSpec *sp
   if (rc != REDISMODULE_OK) {
     goto failure;
   }
-  *defaultedToRamSlim = onDisk && !options.hasDocTableMode;
-  if (*defaultedToRamSlim) {
-    spec->flags |= Index_DiskDocTableRamSlim;
-  } else if (!onDisk) {
+  if (!onDisk) {
     // Simulated Flex validates the syntax but must never persist a disk layout.
     spec->flags &= ~INDEX_RESIDENT_DOC_TABLE;
   }
@@ -2465,8 +2463,7 @@ StrongRef IndexSpec_ParseC(RedisModuleCtx *ctx, const char *name, const char **a
   IndexSpec *spec = IndexSpec_NewSpec(hidden);
   // IndexSpec_ParseFromArgCursor returns a valid spec, or sets the error and
   // returns INVALID_STRONG_REF after tearing down its partial state.
-  bool defaultedToRamSlim;
-  return IndexSpec_ParseFromArgCursor(ctx, spec, &ac, &defaultedToRamSlim, status);
+  return IndexSpec_ParseFromArgCursor(ctx, spec, &ac, status);
 }
 
 static void RSIndexStats_FromScoringStats(const ScoringIndexStats *scoring, RSIndexStats *stats) {

@@ -31,8 +31,9 @@ New Flex indexes SHALL default to `RAM_SLIM`. A caller MAY explicitly select `DI
 
 #### Scenario: Replication or AOF replay
 
-- **WHEN** Search replays a create command
-- **THEN** an omitted mode uses the normal create default and a new defaulted index replays with explicit `DOCTABLE-MODE RAM_SLIM`
+- **WHEN** Search propagates a create command to replicas or the incremental AOF
+- **THEN** it preserves the original arguments, including any explicit mode
+- **AND** replay of a command without a mode uses the receiving server's creation default
 
 ### Requirement: Full residency
 
