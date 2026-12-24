@@ -678,8 +678,7 @@ int CreateIndexCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) 
   }
   QueryError status = QueryError_Default();
 
-  bool defaultedToRamSlim;
-  IndexSpec *sp = Indexes_CreateNewSpecEx(ctx, argv, argc, &defaultedToRamSlim, &status);
+  IndexSpec *sp = Indexes_CreateNewSpec(ctx, argv, argc, &status);
   if (sp == NULL) {
     RedisModule_ReplyWithError(ctx, QueryError_GetUserError(&status));
     QueryError_ClearError(&status);
@@ -690,14 +689,12 @@ int CreateIndexCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) 
   RedisModule_Log(ctx, "notice", "Successfully created index %s",
                   IndexSpec_FormatName(sp, RSGlobalConfig.hideUserDataFromLog));
 
-  // Several source shards can send the same index to one replica.
-  const char *cmd = CMD_FOR_COORDINATOR(RS_CREATE_IF_NX_CMD);
-  if (defaultedToRamSlim) {
-    RedisModule_Replicate(ctx, cmd, "sccv", argv[1], SPEC_DOCTABLE_MODE_STR, "RAM_SLIM",
-                          argv + 2, (size_t)argc - 2);
-  } else {
-    RedisModule_Replicate(ctx, cmd, "v", argv + 1, (size_t)argc - 1);
-  }
+  /*
+   * We replicate CreateIfNotExists command for replica of support.
+   * On replica of the destination will get the ft.create command from
+   * all the src shards and not need to recreate it.
+   */
+  RedisModule_Replicate(ctx, CMD_FOR_COORDINATOR(RS_CREATE_IF_NX_CMD), "v", argv + 1, (size_t)argc - 1);
 
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }

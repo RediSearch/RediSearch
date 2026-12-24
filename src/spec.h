@@ -598,7 +598,8 @@ bool IsReplayedCommand(RedisModuleCtx *ctx);
  * If an error occurred - we set an error string in err and return NULL.
  */
 IndexSpec *IndexSpec_CreateNew(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
-                               bool *defaultedToRamSlim, QueryError *status);
+                               QueryError *status);
+
 
 /**
  * Convert an IndexSpec to its RDB serialized form, by calling the `IndexSpecType` rdb_save function.
@@ -638,7 +639,6 @@ typedef struct {
   SchemaRuleArgs rule;
   ArgsCursor prefixes;
   ArgsCursor stopwords;
-  bool hasDocTableMode;  // Explicit DISK and an omitted mode both leave the resident bits clear.
   bool unsupportedOption;  // The stopping token is a known option unsupported by Flex.
 } IndexSpecOptions;
 
@@ -1011,8 +1011,10 @@ void IndexSpec_AssertLockNotHeld(void);
 void IndexSpec_SuppressUnlock(IndexSpec *sp);
 void IndexSpec_AllowUnlock(IndexSpec *sp);
 
-// ======================================================================// Compaction FFI Functions (called by Rust during GC)
-// ======================================================================
+// =============================================================================
+// Compaction FFI Functions (called by Rust during GC)
+// =============================================================================
+
 /**
  * @brief Acquire the IndexSpec write lock
  * @param sp Pointer to the IndexSpec
