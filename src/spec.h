@@ -212,6 +212,7 @@ extern bool isFlex;
   Index_StoreFreqs | Index_StoreTermOffsets | Index_StoreFieldFlags | Index_StoreByteOffsets
 
 #define INDEX_CURRENT_VERSION 35
+// First encoding where clear placement bits explicitly select DISK on Flex.
 #define INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION 35
 
 // The first version with NESTED fields. Only a NESTED field writes its block, so other indexes

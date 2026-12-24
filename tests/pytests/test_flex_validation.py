@@ -1339,6 +1339,7 @@ def test_ram_float64_ignores_disk_admission(env):
 
 @with_simulate_in_flex(True)
 def test_doc_table_mode_keyword_is_length_checked(env):
+    # Redis arguments are binary. A NUL must not hide a suffix on either token.
     env.expect('FT.CREATE', 'idx', b'DOCTABLE-MODE\x00extra', 'DISK',
                'SCHEMA', 'value', 'TEXT').error().contains('Unknown argument')
     env.expect('FT.CREATE', 'idx', 'DOCTABLE-MODE', b'DISK\x00extra',
@@ -1349,6 +1350,7 @@ def test_doc_table_mode_keyword_is_length_checked(env):
 @with_simulate_in_flex(True)
 def test_simulated_flex_accepts_doc_table_modes(env):
     env.expect('FT.CREATE', 'default', 'SCHEMA', 'value', 'TEXT').ok()
+    # Simulation validates Flex syntax while the index still uses ordinary Redis storage.
     env.expect('FT.CREATE', 'obsolete', 'DOCTABLE', 'DISK', 'SCHEMA', 'value', 'TEXT').error()
     modes = ('DISK', 'RAM_SLIM')
     for mode in modes:
