@@ -10,7 +10,7 @@
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 
 use compound_field_index::query::{
-    Branch, Clause, Expr, PlanError, Predicate, TerminalFilter, plan,
+    Branch, Clause, Expr, PlanError, Predicate, Range, TerminalFilter, merge_ranges, plan,
 };
 use compound_field_index::{
     CompoundFieldIndex, Constraint, FloatCompression, TagLevel, TagSet, TerminalKind,
@@ -139,6 +139,14 @@ fn contradictory_branches_are_dropped() {
         Expr::And(vec![tags(COLOR, &["red"]), not(tags(COLOR, &["red"]))]),
         Expr::And(vec![prefix(COLOR, "re"), prefix(COLOR, "bl")]),
         range(PRICE, Excluded(5.0), Excluded(5.0)),
+        // The parser lets these through; none holds a value, so no branch reaches a terminal.
+        range(PRICE, Included(5.0), Included(1.0)),
+        range(PRICE, Included(3.0), Excluded(3.0)),
+        range(PRICE, Excluded(3.0), Included(3.0)),
+        range(PRICE, Excluded(0.0), Included(-0.0)),
+        // An unbounded end includes its infinity, so nothing lies past it.
+        range(PRICE, Excluded(f64::INFINITY), Unbounded),
+        range(PRICE, Unbounded, Excluded(f64::NEG_INFINITY)),
         Expr::And(vec![
             range(PRICE, Included(1.0), Included(2.0)),
             range(PRICE, Included(3.0), Unbounded),
@@ -189,6 +197,19 @@ fn not_is_pushed_down_to_the_clauses() {
     assert_eq!(
         plan_priced(&not(not(tags(COLOR, &["red"])))),
         plan_priced(&tags(COLOR, &["red"]))
+    );
+}
+
+#[test]
+fn a_range_between_the_two_zeros_holds_zero_unless_one_end_excludes_it() {
+    let kept = plan_priced(&range(PRICE, Included(0.0), Included(-0.0)));
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        kept[0].terminal,
+        TerminalFilter::Numeric {
+            start: Included(0.0),
+            end: Included(-0.0)
+        }
     );
 }
 
@@ -361,11 +382,18 @@ fn element() -> impl Strategy<Value = Element> {
         .prop_map(|(color, size, price)| Element { color, size, price })
 }
 
+/// A bound's value: small integers on both sides of zero, with both zeros.
+fn bound_value() -> impl Strategy<Value = f64> {
+    prop_oneof![(-3..4).prop_map(f64::from), Just(-0.0),]
+}
+
 fn bound() -> impl Strategy<Value = Bound<f64>> {
     prop_oneof![
         Just(Unbounded),
-        (0..4).prop_map(|v| Included(f64::from(v))),
-        (0..4).prop_map(|v| Excluded(f64::from(v))),
+        Just(Included(f64::NEG_INFINITY)),
+        Just(Included(f64::INFINITY)),
+        bound_value().prop_map(Included),
+        bound_value().prop_map(Excluded),
     ]
 }
 
@@ -489,4 +517,141 @@ fn an_unconstrained_group_is_one_open_branch() {
             terminal: ANY_PRICE,
         }]
     );
+}
+
+fn merged(ranges: &[Range]) -> Vec<Range> {
+    let mut ranges = ranges.to_vec();
+    merge_ranges(&mut ranges);
+    ranges
+}
+
+#[test]
+fn overlapping_and_touching_ranges_merge() {
+    assert_eq!(
+        merged(&[
+            (Included(10.0), Included(30.0)),
+            (Included(0.0), Included(20.0))
+        ]),
+        [(Included(0.0), Included(30.0))]
+    );
+    // 10 is in the first range, so nothing lies between them.
+    assert_eq!(
+        merged(&[
+            (Included(0.0), Included(10.0)),
+            (Excluded(10.0), Included(20.0))
+        ]),
+        [(Included(0.0), Included(20.0))]
+    );
+    assert_eq!(
+        merged(&[
+            (Included(0.0), Excluded(10.0)),
+            (Included(10.0), Excluded(20.0))
+        ]),
+        [(Included(0.0), Excluded(20.0))]
+    );
+    assert_eq!(
+        merged(&[(Unbounded, Included(5.0)), (Included(1.0), Unbounded)]),
+        [(Unbounded, Unbounded)]
+    );
+}
+
+#[test]
+fn ranges_leaving_a_value_out_stay_apart() {
+    // 10 belongs to neither.
+    let apart = [
+        (Included(0.0), Excluded(10.0)),
+        (Excluded(10.0), Included(20.0)),
+    ];
+    assert_eq!(merged(&apart), apart);
+    let apart = [
+        (Included(0.0), Included(1.0)),
+        (Included(2.0), Included(3.0)),
+    ];
+    assert_eq!(merged(&apart), apart);
+}
+
+#[test]
+fn a_negative_zero_bound_is_the_same_bound_as_zero() {
+    // Neither range holds 0, whichever zero spells the bound.
+    let apart = [(Unbounded, Excluded(0.0)), (Excluded(-0.0), Unbounded)];
+    assert_eq!(merged(&apart), apart);
+    let apart = [(Unbounded, Excluded(-0.0)), (Excluded(0.0), Unbounded)];
+    assert_eq!(merged(&apart), apart);
+    // `[.. -0]` holds 0, so `(0 ..` follows it without a gap.
+    assert_eq!(
+        merged(&[(Unbounded, Included(-0.0)), (Excluded(0.0), Unbounded)]),
+        [(Unbounded, Unbounded)]
+    );
+    assert_eq!(
+        merged(&[(Included(-0.0), Unbounded), (Unbounded, Excluded(0.0))]),
+        [(Unbounded, Unbounded)]
+    );
+}
+
+#[test]
+fn a_range_inside_another_is_absorbed_with_the_wider_end_kept() {
+    assert_eq!(
+        merged(&[
+            (Included(0.0), Excluded(20.0)),
+            (Included(5.0), Included(6.0)),
+            (Excluded(0.0), Excluded(20.0))
+        ]),
+        [(Included(0.0), Excluded(20.0))]
+    );
+    assert_eq!(
+        merged(&[
+            (Included(0.0), Excluded(20.0)),
+            (Included(5.0), Included(20.0))
+        ]),
+        [(Included(0.0), Included(20.0))]
+    );
+}
+
+/// Whether no number lies between `start` and `end`, as the numeric filters compare: `-0` is `0`.
+const fn holds_no_value(start: Bound<f64>, end: Bound<f64>) -> bool {
+    match (start, end) {
+        (Unbounded, _) | (_, Unbounded) => false,
+        (Included(lo), Included(hi)) => lo > hi,
+        (Included(lo) | Excluded(lo), Included(hi) | Excluded(hi)) => lo >= hi,
+    }
+}
+
+/// Whether a range ending at `end` is followed by a range starting at `start` with a value left
+/// out between them: the first ends below the second's start, or they meet at a value both ends
+/// exclude.
+fn leaves_a_gap(end: Bound<f64>, start: Bound<f64>) -> bool {
+    match (end, start) {
+        (Unbounded, _) | (_, Unbounded) => false,
+        (Excluded(hi), Excluded(lo)) => hi <= lo,
+        (Included(hi) | Excluded(hi), Included(lo) | Excluded(lo)) => hi < lo,
+    }
+}
+
+proptest! {
+    /// The merged ranges hold exactly the values the originals hold, are sorted, and none
+    /// overlap or touch: each leaves a value out between itself and the next.
+    #[test]
+    fn merging_ranges_keeps_their_union(
+        ranges in prop::collection::vec(
+            (bound(), bound()).prop_filter("a range holds a value", |&(s, e)| !holds_no_value(s, e)),
+            0..6,
+        ),
+        probes in prop::collection::vec(-6.0f64..6.0, 24),
+    ) {
+        let merged = merged(&ranges);
+        let edges = [-0.0, f64::NEG_INFINITY, f64::INFINITY];
+        let probes = probes.into_iter().chain((-6..=6).map(f64::from)).chain(edges);
+        for value in probes {
+            let before = ranges.iter().any(|&(s, e)| in_range(value, s, e));
+            let after = merged.iter().any(|&(s, e)| in_range(value, s, e));
+            prop_assert_eq!(before, after, "{} in {:?} merged to {:?}", value, ranges, merged);
+        }
+        prop_assert!(merged.len() <= ranges.len());
+        for pair in merged.windows(2) {
+            prop_assert!(
+                leaves_a_gap(pair[0].1, pair[1].0),
+                "{:?} and {:?} overlap or touch, merged from {:?}", pair[0], pair[1], ranges
+            );
+        }
+    }
 }

@@ -131,6 +131,81 @@ fn a_prefix_on_the_terminal_follows_the_prefix_settings() {
 }
 
 #[test]
+fn a_prefix_spends_only_its_own_branchs_budget_on_a_shared_terminal() {
+    // One terminal, red, holding three `ab` values and two `x` values.
+    let docs = vec![
+        (1, vec![tags(&["red", "ab1"])]),
+        (2, vec![tags(&["red", "ab2"])]),
+        (3, vec![tags(&["red", "ab3"])]),
+        (4, vec![tags(&["red", "x1"])]),
+        (5, vec![tags(&["red", "x2"])]),
+    ];
+    let mut fixture = NestedFixture::new(&[COLOR, MATERIAL], &docs);
+    let field = fixture.field_index;
+    let mut q = Query::default();
+    let ab = q.affix("ab", true, false);
+    let abs = q.tag(field, 1, &[ab]);
+    let x = q.affix("x", true, false);
+    let xs = q.tag(field, 1, &[x]);
+    let or = q.combine(QueryNodeType::Union, &[abs, xs]);
+    q.group(field, or);
+    let config = Config {
+        min_term_prefix: 1,
+        max_prefix_expansions: 2,
+        ..Config::default()
+    };
+
+    // `ab*` uses up its two on red, and stops before `ab3`; `x*` still has its own two, which
+    // read both `x` values on the same terminal.
+    assert_eq!(fixture.eval_with(&mut q, config), Some(vec![1, 2, 4, 5]));
+    assert!(
+        fixture
+            .ctx
+            .status()
+            .warnings()
+            .reached_max_prefix_expansions()
+    );
+}
+
+#[test]
+fn the_same_prefix_in_two_branches_opens_each_value_once_and_spends_a_budget_each() {
+    let docs = vec![
+        (1, vec![tags(&["red", "steel"])]),
+        (2, vec![tags(&["red", "stone"])]),
+    ];
+    let mut fixture = NestedFixture::new(&[COLOR, MATERIAL], &docs);
+    let field = fixture.field_index;
+    let or_of = |q: &mut Query| {
+        let first = q.affix("st", true, false);
+        let first = q.tag(field, 1, &[first]);
+        let second = q.affix("st", true, false);
+        let second = q.tag(field, 1, &[second]);
+        let or = q.combine(QueryNodeType::Union, &[first, second]);
+        q.group(field, or);
+    };
+    // Two values per branch fit a cap of two. A budget shared by the branches would run out in
+    // the second one, which would reach the cap.
+    let config = Config {
+        min_term_prefix: 2,
+        max_prefix_expansions: 2,
+        ..Config::default()
+    };
+    let mut q = Query::default();
+    or_of(&mut q);
+    assert_eq!(fixture.num_estimated_with(&mut q, config), 2);
+    assert!(
+        !fixture
+            .ctx
+            .status()
+            .warnings()
+            .reached_max_prefix_expansions()
+    );
+    let mut q = Query::default();
+    or_of(&mut q);
+    assert_eq!(fixture.eval_with(&mut q, config), Some(vec![1, 2]));
+}
+
+#[test]
 fn a_multi_word_tag_value_is_one_value() {
     let docs = vec![
         (1, vec![priced("dark red", "m", 1.0)]),
@@ -202,6 +277,240 @@ fn a_group_reads_every_terminal_it_reaches() {
 }
 
 #[test]
+fn a_terminal_reached_by_two_branches_is_opened_once() {
+    let mut fixture = NestedFixture::priced(&paired());
+    let field = fixture.field_index;
+    // `red` reaches the terminals red/m and red/l, `m` reaches red/m and blue/m: red/m is shared.
+    let or_of = |q: &mut Query| {
+        let red = q.tag_values(field, 0, &["red"]);
+        let m = q.tag_values(field, 1, &["m"]);
+        let or = q.combine(QueryNodeType::Union, &[red, m]);
+        q.group(field, or);
+    };
+    let mut q = Query::default();
+    or_of(&mut q);
+    assert_eq!(fixture.eval(&mut q), Some(vec![1, 2]));
+    // One document per terminal: three distinct terminals, not four readers.
+    let mut q = Query::default();
+    or_of(&mut q);
+    assert_eq!(fixture.num_estimated(&mut q), 3);
+}
+
+#[test]
+fn overlapping_ranges_on_the_terminal_open_the_merged_range_once() {
+    let docs = (1..=30_u32)
+        .map(|n| (u64::from(n), vec![priced("red", "m", f64::from(n))]))
+        .collect::<Vec<_>>();
+    let mut fixture = NestedFixture::priced(&docs);
+    let field = fixture.field_index;
+    let mut or_of = Query::default();
+    let low = or_of.range(field, 2, 0.0, 20.0);
+    let high = or_of.range(field, 2, 10.0, 30.0);
+    let or = or_of.combine(QueryNodeType::Union, &[low, high]);
+    or_of.group(field, or);
+    let mut merged = Query::default();
+    let all = merged.range(field, 2, 0.0, 30.0);
+    merged.group(field, all);
+
+    assert_eq!(
+        fixture.eval(&mut or_of),
+        Some((1..=30_u64).collect::<Vec<_>>())
+    );
+    assert_eq!(
+        fixture.num_estimated(&mut or_of),
+        fixture.num_estimated(&mut merged)
+    );
+}
+
+#[test]
+fn branches_that_route_differently_keep_their_own_ranges_on_the_terminals_only_they_reach() {
+    // `(red AND price in [0 20]) OR (m AND price in [10 30])`: red/m is reached by both branches
+    // and opens over [0 30], red/l only by the first and keeps [0 20], blue/m only by the second
+    // and keeps [10 30]. A merge that ignored which branch reached which terminal would widen the
+    // single-branch terminals and match documents 3 and 4.
+    let docs = vec![
+        (1, vec![priced("red", "m", 5.0)]),
+        (2, vec![priced("red", "m", 25.0)]),
+        (3, vec![priced("red", "l", 25.0)]),
+        (4, vec![priced("blue", "m", 5.0)]),
+        (5, vec![priced("red", "l", 15.0)]),
+        (6, vec![priced("blue", "m", 15.0)]),
+    ];
+    let mut fixture = NestedFixture::priced(&docs);
+    let field = fixture.field_index;
+    let mut q = Query::default();
+    let red = q.tag_values(field, 0, &["red"]);
+    let low = q.range(field, 2, 0.0, 20.0);
+    let red_and_low = q.combine(QueryNodeType::Phrase, &[red, low]);
+    let m = q.tag_values(field, 1, &["m"]);
+    let high = q.range(field, 2, 10.0, 30.0);
+    let m_and_high = q.combine(QueryNodeType::Phrase, &[m, high]);
+    let or = q.combine(QueryNodeType::Union, &[red_and_low, m_and_high]);
+    q.group(field, or);
+    assert_eq!(fixture.eval(&mut q), Some(vec![1, 2, 5, 6]));
+}
+
+#[test]
+fn identical_ranges_from_two_branches_open_one_reader() {
+    let docs = (1..=30_u32)
+        .map(|n| (u64::from(n), vec![priced("red", "m", f64::from(n))]))
+        .collect::<Vec<_>>();
+    let mut fixture = NestedFixture::priced(&docs);
+    let field = fixture.field_index;
+    let mut twice = Query::default();
+    let first = twice.range(field, 2, 0.0, 10.0);
+    let second = twice.range(field, 2, 0.0, 10.0);
+    let or = twice.combine(QueryNodeType::Union, &[first, second]);
+    twice.group(field, or);
+    let mut once = Query::default();
+    let only = once.range(field, 2, 0.0, 10.0);
+    once.group(field, only);
+
+    assert_eq!(
+        fixture.eval(&mut twice),
+        Some((1..=10_u64).collect::<Vec<_>>())
+    );
+    assert_eq!(
+        fixture.num_estimated(&mut twice),
+        fixture.num_estimated(&mut once)
+    );
+}
+
+#[test]
+fn empty_ranges_open_nothing() {
+    let docs = vec![
+        (1, vec![priced("red", "m", 1.0)]),
+        (2, vec![priced("red", "m", 3.0)]),
+        (3, vec![priced("red", "l", 5.0)]),
+    ];
+    let mut fixture = NestedFixture::priced(&docs);
+    let field = fixture.field_index;
+    let empty_ranges = |q: &mut Query| {
+        [
+            q.range_with(field, 2, (5.0, true), (1.0, true)),
+            q.range_with(field, 2, (3.0, true), (3.0, false)),
+            q.range_with(field, 2, (3.0, false), (3.0, true)),
+            q.range_with(field, 2, (3.0, false), (3.0, false)),
+            q.range_with(field, 2, (0.0, false), (-0.0, true)),
+        ]
+    };
+
+    // Every branch is empty: no terminal is reached.
+    let mut q = Query::default();
+    let empty = empty_ranges(&mut q);
+    let or = q.combine(QueryNodeType::Union, &empty);
+    q.group(field, or);
+    assert_eq!(fixture.eval(&mut q), None);
+    assert_eq!(fixture.ctx.status().code(), QueryErrorCode::Ok);
+
+    // An empty branch next to one that holds values, on the same terminals and on others.
+    let mut q = Query::default();
+    let mut alternatives = empty_ranges(&mut q).to_vec();
+    alternatives.push(q.range(field, 2, 1.0, 3.0));
+    let or = q.combine(QueryNodeType::Union, &alternatives);
+    q.group(field, or);
+    assert_eq!(fixture.eval(&mut q), Some(vec![1, 2]));
+
+    // An empty range under one color leaves the other branch's terminals alone.
+    let mut q = Query::default();
+    let red = q.tag_values(field, 0, &["red"]);
+    let empty = q.range_with(field, 2, (3.0, false), (3.0, true));
+    let red_and_empty = q.combine(QueryNodeType::Phrase, &[red, empty]);
+    let large = q.tag_values(field, 1, &["l"]);
+    let or = q.combine(QueryNodeType::Union, &[red_and_empty, large]);
+    q.group(field, or);
+    assert_eq!(fixture.eval(&mut q), Some(vec![3]));
+}
+
+#[test]
+fn a_range_between_the_two_zeros_holds_zero_unless_one_end_excludes_it() {
+    let docs = vec![
+        (1, vec![priced("red", "m", 0.0)]),
+        (2, vec![priced("red", "m", 1.0)]),
+    ];
+    let mut fixture = NestedFixture::priced(&docs);
+    let field = fixture.field_index;
+    for (start, end, expected) in [
+        ((0.0, true), (-0.0, true), Some(vec![1])),
+        ((-0.0, true), (0.0, true), Some(vec![1])),
+        ((0.0, false), (-0.0, true), None),
+        ((0.0, true), (-0.0, false), None),
+    ] {
+        let mut q = Query::default();
+        let price = q.range_with(field, 2, start, end);
+        q.group(field, price);
+        assert_eq!(fixture.eval(&mut q), expected, "{start:?} {end:?}");
+    }
+}
+
+#[test]
+fn disjoint_ranges_on_the_terminal_stay_apart() {
+    let docs = (1..=30_u32)
+        .map(|n| (u64::from(n), vec![priced("red", "m", f64::from(n))]))
+        .collect::<Vec<_>>();
+    let mut fixture = NestedFixture::priced(&docs);
+    let field = fixture.field_index;
+    let mut q = Query::default();
+    let low = q.range(field, 2, 1.0, 3.0);
+    let high = q.range(field, 2, 20.0, 22.0);
+    let or = q.combine(QueryNodeType::Union, &[low, high]);
+    q.group(field, or);
+    assert_eq!(fixture.eval(&mut q), Some(vec![1, 2, 3, 20, 21, 22]));
+}
+
+#[test]
+fn a_tag_value_admitted_by_two_branches_is_opened_once() {
+    let docs = vec![
+        (1, vec![tags(&["red", "steel"]), tags(&["blue", "wood"])]),
+        (2, vec![tags(&["red", "wood"]), tags(&["red", "stone"])]),
+    ];
+    let mut fixture = NestedFixture::new(&[COLOR, MATERIAL], &docs);
+    let field = fixture.field_index;
+    // `steel` and `not wood` both admit steel; the negation also admits stone, never wood.
+    let or_of = |q: &mut Query| {
+        let steel = q.tag_values(field, 1, &["steel"]);
+        let wood = q.tag_values(field, 1, &["wood"]);
+        let not_wood = q.combine(QueryNodeType::Not, &[wood]);
+        let or = q.combine(QueryNodeType::Union, &[steel, not_wood]);
+        q.group(field, or);
+    };
+    let mut q = Query::default();
+    or_of(&mut q);
+    assert_eq!(fixture.eval(&mut q), Some(vec![1, 2]));
+    // red/steel and red/stone: two readers, not three.
+    let mut q = Query::default();
+    or_of(&mut q);
+    assert_eq!(fixture.num_estimated(&mut q), 2);
+}
+
+#[test]
+fn a_prefix_and_a_listed_value_admitting_the_same_tag_open_it_once() {
+    let docs = vec![
+        (1, vec![tags(&["red", "steel"]), tags(&["blue", "wood"])]),
+        (2, vec![tags(&["red", "wood"]), tags(&["red", "stone"])]),
+    ];
+    let mut fixture = NestedFixture::new(&[COLOR, MATERIAL], &docs);
+    let field = fixture.field_index;
+    // `st*` admits steel and stone, `steel` and a second `st*` admit steel again: red/steel and
+    // red/stone are opened once each.
+    let or_of = |q: &mut Query| {
+        let st = q.affix("st", true, false);
+        let prefixed = q.tag(field, 1, &[st]);
+        let steel = q.tag_values(field, 1, &["steel"]);
+        let st_again = q.affix("st", true, false);
+        let prefixed_again = q.tag(field, 1, &[st_again]);
+        let or = q.combine(QueryNodeType::Union, &[prefixed, steel, prefixed_again]);
+        q.group(field, or);
+    };
+    let mut q = Query::default();
+    or_of(&mut q);
+    assert_eq!(fixture.eval(&mut q), Some(vec![1, 2]));
+    let mut q = Query::default();
+    or_of(&mut q);
+    assert_eq!(fixture.num_estimated(&mut q), 2);
+}
+
+#[test]
 fn a_walk_past_the_deadline_fails_the_query_with_a_timeout() {
     // An open color level over more colors than the walk enters between two clock reads, and a
     // size no element has: the walk enters every color and reaches no terminal, so only the
@@ -224,6 +533,37 @@ fn a_walk_past_the_deadline_fails_the_query_with_a_timeout() {
     let mut q = Query::default();
     group(&mut q);
     let (code, message) = fixture.error_with(&mut q, Config::default());
+    assert_eq!(code, QueryErrorCode::TimedOut);
+    assert!(message.contains("timed out"), "{message}");
+}
+
+#[test]
+fn a_deadline_passing_in_a_later_branchs_walk_fails_the_query_with_a_timeout() {
+    // The first branch reaches one terminal after entering too few nodes to read the clock, so it
+    // completes even past the deadline; the second walks every color and reads it. Everything is
+    // gathered before any reader opens, so the timeout leaves no partial result.
+    let docs: Vec<_> = (0..500)
+        .map(|doc| (doc + 1, vec![priced(&format!("c{doc}"), "m", 1.0)]))
+        .collect();
+    let mut fixture = NestedFixture::priced(&docs);
+    let field = fixture.field_index;
+    fixture.expire_deadline();
+
+    let mut q = Query::default();
+    let first = q.tag_values(field, 0, &["c0"]);
+    q.group(field, first);
+    assert_eq!(
+        fixture.eval(&mut q),
+        Some(vec![1]),
+        "the first walk alone is within budget"
+    );
+
+    let mut q = Query::default();
+    let first = q.tag_values(field, 0, &["c0"]);
+    let xl = q.tag_values(field, 1, &["xl"]);
+    let or = q.combine(QueryNodeType::Union, &[first, xl]);
+    q.group(field, or);
+    let (code, message) = fixture.error(&mut q);
     assert_eq!(code, QueryErrorCode::TimedOut);
     assert!(message.contains("timed out"), "{message}");
 }

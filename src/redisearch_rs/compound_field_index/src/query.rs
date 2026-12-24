@@ -73,6 +73,104 @@ pub enum TerminalFilter<'a> {
     },
 }
 
+/// A numeric range, each end inclusive, exclusive or unbounded.
+pub type Range = (Bound<f64>, Bound<f64>);
+
+/// Replaces `ranges` with disjoint ranges covering exactly the same values, sorted by their lower
+/// end.
+///
+/// Two ranges are joined when they overlap or touch with no value between them, as
+/// `[0 10]` and `(10 20]` do; `[0 10)` and `(10 20]` leave 10 out, so they stay apart. Ends keep
+/// their inclusive or exclusive form.
+///
+/// Every range must hold a value: [`plan`] drops a branch whose range is empty, such as `[5 1]`,
+/// `[3 3)` or `(0 -0]`, so none reaches a terminal's conditions. An empty range is rejected by a
+/// debug assertion because it would be kept as it is and open a reader that can never match.
+pub fn merge_ranges(ranges: &mut Vec<Range>) {
+    debug_assert!(
+        ranges.iter().all(|&(start, end)| !is_empty(start, end)),
+        "every range holds a value: {ranges:?}"
+    );
+    ranges.sort_by(|a, b| cmp_start(a.0, b.0));
+    let mut merged: Vec<Range> = Vec::with_capacity(ranges.len());
+    for &(start, end) in ranges.iter() {
+        match merged.last_mut() {
+            Some(last) if joins(last.1, start) => {
+                if cmp_end(end, last.1).is_gt() {
+                    last.1 = end;
+                }
+            }
+            _ => merged.push((start, end)),
+        }
+    }
+    *ranges = merged;
+}
+
+/// Maps `-0.0` to `0.0` and leaves every other value unchanged.
+///
+/// The numeric filters compare with IEEE semantics, where `-0` equals `0`, but
+/// [`f64::total_cmp`] orders `-0.0` first. The lexer accepts `-0`, so `(0` and `(-0` must compare
+/// as the same bound, or two ranges that both leave 0 out would be merged into one that holds it.
+/// A NaN bound cannot arrive here: the lexer has no NaN literal, and terminals reject NaN values.
+/// If one did, `total_cmp` still gives a total order, so sorting stays well defined.
+fn zero_sign_free(v: f64) -> f64 {
+    // Adding `+0.0` turns `-0.0` into `0.0` and changes nothing else.
+    v + 0.0
+}
+
+/// Orders lower ends by the first value they admit: unbounded, then by value with an included end
+/// before an excluded one.
+fn cmp_start(a: Bound<f64>, b: Bound<f64>) -> std::cmp::Ordering {
+    let key = |bound: Bound<f64>| match bound {
+        Bound::Unbounded => (f64::NEG_INFINITY, 0),
+        Bound::Included(v) => (zero_sign_free(v), 1),
+        Bound::Excluded(v) => (zero_sign_free(v), 2),
+    };
+    let ((va, ka), (vb, kb)) = (key(a), key(b));
+    // An unbounded end sorts before even an included `-inf`.
+    match (a, b) {
+        (Bound::Unbounded, Bound::Unbounded) => std::cmp::Ordering::Equal,
+        (Bound::Unbounded, _) => std::cmp::Ordering::Less,
+        (_, Bound::Unbounded) => std::cmp::Ordering::Greater,
+        _ => va.total_cmp(&vb).then(ka.cmp(&kb)),
+    }
+}
+
+/// Orders upper ends by the last value they admit: by value with an excluded end before an
+/// included one, then unbounded.
+fn cmp_end(a: Bound<f64>, b: Bound<f64>) -> std::cmp::Ordering {
+    let key = |bound: Bound<f64>| match bound {
+        Bound::Excluded(v) => (zero_sign_free(v), 0),
+        Bound::Included(v) => (zero_sign_free(v), 1),
+        Bound::Unbounded => (f64::INFINITY, 2),
+    };
+    let ((va, ka), (vb, kb)) = (key(a), key(b));
+    match (a, b) {
+        (Bound::Unbounded, Bound::Unbounded) => std::cmp::Ordering::Equal,
+        (Bound::Unbounded, _) => std::cmp::Ordering::Greater,
+        (_, Bound::Unbounded) => std::cmp::Ordering::Less,
+        _ => va.total_cmp(&vb).then(ka.cmp(&kb)),
+    }
+}
+
+/// Whether a range ending at `end` and a range starting at `start`, which sorts no earlier than
+/// the first, together leave no value out between them.
+fn joins(end: Bound<f64>, start: Bound<f64>) -> bool {
+    match (end, start) {
+        (Bound::Unbounded, _) | (_, Bound::Unbounded) => true,
+        (Bound::Included(e) | Bound::Excluded(e), Bound::Included(s) | Bound::Excluded(s)) => {
+            match zero_sign_free(s).total_cmp(&zero_sign_free(e)) {
+                std::cmp::Ordering::Less => true,
+                // At the same value, one of the two must hold it.
+                std::cmp::Ordering::Equal => {
+                    matches!(end, Bound::Included(_)) || matches!(start, Bound::Included(_))
+                }
+                std::cmp::Ordering::Greater => false,
+            }
+        }
+    }
+}
+
 /// One conjunction of a group, ready to walk.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Branch<'a> {
@@ -413,12 +511,23 @@ fn min_end(a: Bound<f64>, b: Bound<f64>) -> Bound<f64> {
 }
 
 /// Whether no number lies between `start` and `end`.
+///
+/// An unbounded end holds every value up to its infinity, that infinity included, so
+/// `(+inf` to an unbounded end, or an unbounded start to `-inf)`, holds no value.
 fn is_empty(start: Bound<f64>, end: Bound<f64>) -> bool {
-    match (start, end) {
-        (Bound::Unbounded, _) | (_, Bound::Unbounded) => false,
-        (Bound::Included(lo), Bound::Included(hi)) => lo > hi,
-        (Bound::Included(lo) | Bound::Excluded(lo), Bound::Included(hi) | Bound::Excluded(hi)) => {
-            lo >= hi
-        }
+    let (lo, lo_included) = match start {
+        Bound::Unbounded => (f64::NEG_INFINITY, true),
+        Bound::Included(lo) => (lo, true),
+        Bound::Excluded(lo) => (lo, false),
+    };
+    let (hi, hi_included) = match end {
+        Bound::Unbounded => (f64::INFINITY, true),
+        Bound::Included(hi) => (hi, true),
+        Bound::Excluded(hi) => (hi, false),
+    };
+    if lo_included && hi_included {
+        lo > hi
+    } else {
+        lo >= hi
     }
 }
