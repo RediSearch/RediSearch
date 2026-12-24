@@ -652,6 +652,12 @@ where
     ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
         // As for `skip_to`, the target is past the last document returned.
         debug_assert!(self.last_doc_id() < doc_id);
+        // As a thresholded read does: when no posting of the list can reach the threshold,
+        // end without reading, rather than passing over every remaining block.
+        if can_drop(self.reader.max_score(), min_competitive_score) {
+            self.at_eos = true;
+            return Ok(None);
+        }
         (self.skip_to_with_threshold_impl)(self, doc_id, min_competitive_score)
     }
 }
