@@ -533,11 +533,18 @@ bool SearchDisk_GetDocumentMetadata(RedisSearchDiskIndexSpec *handle, const Redi
  */
 bool SearchDisk_GetResidentVisibility(const RedisSearchCtx *sctx, t_docId docId, bool *visible);
 
-/** Admits from resident scalars or requests an ordinary disk read by returning false. */
+/**
+ * On success, visible says whether the ID passed the query's visibility checks.
+ * Only a visible ID fills the scalar fields of dmd. On failure, retry with a
+ * complete row. Set pinKey on a worker if the key will be resolved later.
+ */
 bool SearchDisk_GetResidentMetadata(const RedisSearchCtx *sctx, t_docId docId, bool pinKey,
                                     RSDocumentMetadata *dmd, bool *visible);
 
-/** Materializes keys for rows admitted through SearchDisk_GetResidentMetadata. */
+/**
+ * Install keys on exclusively owned rows admitted with pinKey in this query.
+ * On failure, discard the batch and release every row, including any keys installed.
+ */
 bool SearchDisk_ResolveDocumentKeys(const RedisSearchCtx *sctx, RSDocumentMetadata *const *rows,
                                     size_t count);
 

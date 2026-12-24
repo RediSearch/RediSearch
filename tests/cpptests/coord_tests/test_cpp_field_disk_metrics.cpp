@@ -511,7 +511,7 @@ TEST_F(FieldDiskMetricsTest, InfoReducerAggregatesTopLevelDocStatsAndColumnFamil
       .integer(20)
       .str("storage_bytes")
       .integer(1000)
-      .str("resident_metadata_bytes")
+      .str("resident_doc_metadata_bytes")
       .integer(4096)
       .str("resident_documents")
       .integer(3);
@@ -541,7 +541,7 @@ TEST_F(FieldDiskMetricsTest, InfoReducerAggregatesTopLevelDocStatsAndColumnFamil
       .integer(50)
       .str("storage_bytes")
       .integer(4000)
-      .str("resident_metadata_bytes")
+      .str("resident_doc_metadata_bytes")
       .integer(8192)
       .str("resident_documents")
       .integer(5);
@@ -576,7 +576,7 @@ TEST_F(FieldDiskMetricsTest, InfoReducerAggregatesTopLevelDocStatsAndColumnFamil
                                               "integer:70",
                                               "string:storage_bytes",
                                               "integer:5000",
-                                              "string:resident_metadata_bytes",
+                                              "string:resident_doc_metadata_bytes",
                                               "integer:12288",
                                               "string:resident_documents",
                                               "integer:8",

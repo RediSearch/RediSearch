@@ -108,7 +108,7 @@ void IndexResultAsyncRead_Free(IndexResultAsyncReadState *state);
  */
 uint16_t IndexResultAsyncRead_RefillPool(IndexResultAsyncReadState *state);
 
-// Drain completed rows before polling again, including when mixing disk and resident counts.
+/** True while the last poll still has unread rows. A new poll would overwrite them. */
 bool IndexResultAsyncRead_HasReadyResults(const IndexResultAsyncReadState *state);
 
 /**

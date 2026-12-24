@@ -289,12 +289,13 @@ static bool querySlotsNeedValidation(const RPQueryIterator *self) {
          __atomic_load_n(&key_space_version, __ATOMIC_RELAXED) != self->keySpaceVersion;
 }
 
+// Either ownership check can force a key read before a candidate is admitted.
 enum KeySlotValidation {
-  ValidateShardingRange = 1 << 0,
-  ValidateQuerySlots = 1 << 1,
+  ValidateShardingRange = 1 << 0,  // Check current shard ownership during a trim.
+  ValidateQuerySlots = 1 << 1,     // Recheck the query's slot set after a keyspace change.
 };
 
-// Identify which ownership checks require the actual key at admission.
+// Use the trim state sampled before the lookup so a racing transition is detectable.
 static unsigned keySlotValidation(const RPQueryIterator *self, uint64_t trim) {
   return ((trim & 1) && RedisModule_ShardingGetKeySlot ? ValidateShardingRange : 0) |
          (querySlotsNeedValidation(self) ? ValidateQuerySlots : 0);
@@ -337,6 +338,7 @@ static bool tryResidentRow(RPQueryIterator *self, t_docId docId, const RSDocumen
   return true;
 }
 
+// A refill may produce a resident match while earlier disk reads are still pending.
 typedef struct {
   t_docId id;                     // Zero when the refill produced no resident result.
   const RSDocumentMetadata *dmd;  // Owned by the result, absent for visibility-only counts.
@@ -1023,8 +1025,9 @@ static void rpscoreFree(ResultProcessor *rp) {
 
 enum { DOCUMENT_KEY_BATCH_SIZE = 32 };
 
+// Holds selected rows until their keys can be handed to the first key consumer in order.
 typedef struct {
-  ResultProcessor base;
+  ResultProcessor base;  // Must be first for the processor callbacks to recover the resolver.
   RedisSearchCtx *sctx;  // Borrows the query view used at admission.
   SearchResult *rows;    // Buffered in upstream order, including already resolved rows.
   size_t read;           // First row still owned by the resolver.
@@ -1038,7 +1041,6 @@ static RSDocumentMetadata *missingDocumentKey(SearchResult *result) {
   if (!dmd || dmd->keyPtr) {
     return NULL;
   }
-  // Only an unshared, query-owned row can receive a deferred key.
   RS_LOG_ASSERT(__atomic_load_n(&dmd->ref_count, __ATOMIC_ACQUIRE) == 1,
                 "cannot install a key on shared metadata");
   return (RSDocumentMetadata *)dmd;

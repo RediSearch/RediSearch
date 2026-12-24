@@ -217,7 +217,13 @@ void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp);
  */
 void RPQueryIterator_EnableResidentCount(ResultProcessor *rp);
 
-/** Select RAM admission and place a resolver before the first key consumer. */
+/**
+ * Configure the finished chain before profiling wraps its processors.
+ * countOnly requires a direct consumer that needs only visibility. Otherwise
+ * needsKeyAtOutput includes the reply itself among possible key consumers.
+ * Set allowDeferredKeys only when a worker can release the key view before
+ * pausing. If keys cannot be deferred safely, admission reads complete rows.
+ */
 void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearchCtx *sctx,
                                            bool needsKeyAtOutput, bool countOnly, bool allowDeferredKeys);
 
