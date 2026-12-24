@@ -97,10 +97,22 @@ impl BoundFold {
         self.folded = self.fold.apply(self.folded, bound);
     }
 
-    /// Adds every child `other` folded, which must fold the same way.
-    fn merge(&mut self, other: Self) {
-        debug_assert_eq!(self.fold, other.fold, "folds that combine differently");
-        self.folded = self.fold.apply(self.folded, other.folded);
+    /// The fold bounding a document that the children in `self` match ([`Matching::Every`]) and
+    /// the children in `possible` may match too ([`Matching::Some`]).
+    ///
+    /// A sum adds every child that may contribute. Under
+    /// [`BoundComposition::DocumentScore`] each child that matches bounds the document's score,
+    /// so one in `possible` can only lower what `self` gives, and `self` alone is the bound;
+    /// with no child in `self` it is `+∞`.
+    fn with_possible(mut self, possible: Self) -> Self {
+        match self.fold {
+            Fold::Min => self,
+            Fold::Sum | Fold::Max => {
+                debug_assert_eq!(self.fold, possible.fold, "folds that combine differently");
+                self.folded = self.fold.apply(self.folded, possible.folded);
+                self
+            }
+        }
     }
 
     /// The bound on a composite of weight `weight` over the children added. Scaling a `0` fold
@@ -621,6 +633,30 @@ where
     }
 }
 
+/// [`union_read_with_threshold`] without the skipping: plain reads, dropping each document
+/// whose bound cannot reach `min_competitive_score`, for a union that must pick the record a
+/// plain read would. It still ends at once when its list bound cannot reach the threshold.
+pub(crate) fn union_read_plainly_with_threshold<'index, U>(
+    union: &mut U,
+    min_competitive_score: MinCompetitiveScore,
+) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError>
+where
+    U: PivotingUnion<'index>,
+{
+    if !union.at_eof() && score_bound::can_drop(union.max_score(), min_competitive_score) {
+        union.finish();
+        return Ok(None);
+    }
+    loop {
+        if union.read()?.is_none() {
+            return Ok(None);
+        }
+        if !score_bound::can_drop(union.current_max_score(), min_competitive_score) {
+            return Ok(union.current());
+        }
+    }
+}
+
 /// A live child of a union, as a MaxScore step sees it.
 #[derive(Debug, Clone, Copy)]
 struct Lane {
@@ -1058,7 +1094,9 @@ where
             return Ok(None);
         };
 
-        let mut known = BoundFold::new(composition, Matching::Some);
+        // Every child folded here stands on the candidate, so it folds as the settled union's
+        // `current_max_score` does.
+        let mut known = BoundFold::new(composition, Matching::Every);
         if U::STABLE_SLOTS
             && union.live_count() >= HEAP_WALK_MIN_CHILDREN
             && let Some(entries) = union.ordered_entries()
@@ -1116,9 +1154,8 @@ where
         }
 
         let reaches = |known: BoundFold, unprobed: BoundFold| {
-            let mut fold = known;
-            fold.merge(unprobed);
-            !score_bound::can_drop(fold.bound(weight), min_competitive_score)
+            let bound = known.with_possible(unprobed).bound(weight);
+            !score_bound::can_drop(bound, min_competitive_score)
         };
         let mut kept = reaches(known, scratch.unprobed[0]);
         let mut k = 0;
