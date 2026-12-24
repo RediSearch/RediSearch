@@ -10,7 +10,6 @@
 
 #include "brute_force.h"
 #include "bfm_batch_iterator.h"
-#include <cmath>
 #include "vecsim/utils/updatable_heap.h"
 #include "vecsim/utils/vec_utils.h"
 
@@ -273,12 +272,10 @@ BruteForceIndex_Multi<DataType, DistType>::getDistanceFrom_Unsafe(labelType labe
         return INVALID_SCORE;
     }
 
-    // Match HNSW multi-value lookups and FLAT batches. A valid sibling
-    // wins over a NaN, while a label with no rankable distance stays invalid.
-    DistType dist = INVALID_SCORE;
+    DistType dist = std::numeric_limits<DistType>::infinity();
     for (auto id : IDs->second) {
         DistType d = this->calcDistance(this->getDataByInternalId(id), vector_data);
-        dist = std::fmin(dist, d);
+        dist = (dist < d) ? dist : d;
     }
 
     return dist;

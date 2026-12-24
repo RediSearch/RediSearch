@@ -33,11 +33,7 @@ private:
                 return VecSim_QueryReply_Stopped;
             }
             auto score = this->index->calcDistance(vector, this->getQueryBlob());
-            // NaN has no rank. It can hide a closer candidate at the top of
-            // the heap and breaks the strict weak ordering used by nth_element.
-            if (!std::isnan(score)) {
-                this->scores.emplace_back(score, this->index->getVectorLabel(curr_id));
-            }
+            this->scores.emplace_back(score, this->index->getVectorLabel(curr_id));
             ++curr_id;
         }
         assert(curr_id == this->index->indexSize());

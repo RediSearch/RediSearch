@@ -219,8 +219,15 @@ HNSW_BatchIterator<DataType, DistType>::getNextFiltered(size_t n_res, VecSimQuer
                                                         VecSimBatchFilter filter) {
 
     auto batch = new VecSimQueryReply(this->allocator);
-    if (isDepleted()) {
+    if (filter.matches && isDepleted()) {
         return batch;
+    }
+
+    // If ef_runtime lower than the number of results to return, increase it. Therefore, we assume
+    // that the number of results that return from the graph scan is at least n_res (if exist).
+    size_t orig_ef = this->ef;
+    if (orig_ef < n_res) {
+        this->ef = n_res;
     }
 
     // In the first iteration, we search the graph from top bottom to find the initial entry point,
@@ -235,10 +242,7 @@ HNSW_BatchIterator<DataType, DistType>::getNextFiltered(size_t n_res, VecSimQuer
     }
     // We ask for at least n_res candidate from the scan. In fact, at most ef results will return,
     // and it could be that ef > n_res.
-    const auto orig_ef = this->ef;
-    this->ef = std::max(orig_ef, n_res);
     auto *top_candidates = this->scanGraph(&batch->code, filter);
-    this->ef = orig_ef;
     if (filter.matches && VECSIM_STOP(this->getStopCtx())) {
         batch->code = VecSim_QueryReply_Stopped;
     }
@@ -258,6 +262,7 @@ HNSW_BatchIterator<DataType, DistType>::getNextFiltered(size_t n_res, VecSimQuer
     if (order == BY_ID) {
         sort_results_by_id(batch);
     }
+    this->ef = orig_ef;
     return batch;
 }
 

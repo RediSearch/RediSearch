@@ -89,15 +89,9 @@ retains the callback or stores document values. HNSW tests external labels
 at layer zero before heap admission. Rejected nodes remain traversable but
 do not count toward ef. A selective query can visit the whole reachable graph.
 The FLAT buffer supplies matching candidates before the tier merge, so a
-migrating label can be tested twice but returned once. Eligibility must remain
+migrating label can be tested twice before deduplication. Eligibility must remain
 stable until reset. Standalone FLAT still filters after batch selection.
 Cancellation discards the partial reply.
-
-All FLAT batch queries, including those without a callback, discard NaN
-distances before ranking. Both heap and partition selection break score ties
-by label. This can change which tied result survives a batch boundary after
-swap deletion. It keeps both tiers ordered consistently during migration.
-A multi-value FLAT lookup uses the minimum valid distance.
 
 Exact scans test each eligible external label before computing its distance.
 The tiered scan uses the ad-hoc lock order and gives the buffer precedence
