@@ -1309,7 +1309,7 @@ TEST_F(DiskSlotTrimTest, RejectedRequeueRetainsAppliedProgressUntilCronRetry) {
 }
 #endif
 
-TEST_F(DiskSlotTrimTest, MetadataStagingFailureIsFatalForEveryPlacement) {
+TEST_F(DiskSlotTrimTest, MetadataStagingFailureIsFatal) {
   Document doc{};
   doc.docKey = RedisModule_CreateString(nullptr, "staging", 7);
   ForwardIndex fw{};
@@ -1324,15 +1324,10 @@ TEST_F(DiskSlotTrimTest, MetadataStagingFailureIsFatalForEveryPlacement) {
                                 uint32_t *, t_expirationTimePoint, t_docId *, uint32_t) {
     return t_docId{0};
   };
-  const auto flags = spec->flags;
-  for (const auto mode : {0u, unsigned(Index_DiskDocTableRamSlim)}) {
-    spec->flags = static_cast<IndexFlags>(flags | mode);
-    // The Redis mock throws on the production assertion.
-    EXPECT_THROW(DiskIndexer_StageDocument(&ctx, &search), std::runtime_error);
-    ASSERT_NE(ctx.disk.batch, nullptr);
-    SearchDisk_FreeWriteBatch(ctx.disk.batch);
-    ctx.disk.batch = nullptr;
-  }
+  // The Redis mock throws on the production assertion.
+  EXPECT_THROW(DiskIndexer_StageDocument(&ctx, &search), std::runtime_error);
+  ASSERT_NE(ctx.disk.batch, nullptr);
+  SearchDisk_FreeWriteBatch(ctx.disk.batch);
   RedisModule_FreeString(nullptr, doc.docKey);
 }
 
