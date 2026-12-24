@@ -263,6 +263,8 @@ where
                 ReadWithThreshold: Some(read_with_threshold::<I>),
                 IntersectionSortWeight: Some(intersection_sort_weight::<I>),
                 MaxScore: Some(max_score::<I>),
+                BoundIsConstant: Some(bound_is_constant::<I>),
+                SkipToWithThreshold: Some(skip_to_with_threshold::<'index, I>),
             },
             state: WrapperState::Active(Box::new(inner)),
         });
@@ -456,15 +458,47 @@ where
     // SAFETY: 1. by invariant 1. of [`RQEIteratorWrapper`]. 2. C runs one callback at a time on
     // an iterator it owns. 3. C frees the iterator before the index data it borrows.
     let wrapper = unsafe { wrapper_from_callback::<'_, 'index, I>(base) };
-    match wrapper.state.active_mut().skip_to(doc_id) {
+    let outcome = wrapper.state.active_mut().skip_to(doc_id);
+    publish_skip(&mut wrapper.header, outcome)
+}
+
+extern "C" fn skip_to_with_threshold<'index, I>(
+    base: *mut QueryIterator,
+    doc_id: DocId,
+    min_competitive_score: f64,
+) -> IteratorStatus
+where
+    I: RQEIterator<'index> + 'index,
+{
+    debug_assert!(base.is_aligned());
+    // SAFETY: 1. by invariant 1. of [`RQEIteratorWrapper`]. 2. C runs one callback at a time on
+    // an iterator it owns. 3. C frees the iterator before the index data it borrows.
+    let wrapper = unsafe { wrapper_from_callback::<'_, 'index, I>(base) };
+    // As in `read_with_threshold`: a threshold that does not apply asks for a plain skip.
+    let outcome = match MinCompetitiveScore::new(min_competitive_score) {
+        Some(min_competitive_score) => wrapper
+            .state
+            .active_mut()
+            .skip_to_with_threshold(doc_id, min_competitive_score),
+        None => wrapper.state.active_mut().skip_to(doc_id),
+    };
+    publish_skip(&mut wrapper.header, outcome)
+}
+
+/// Report the outcome of a skip in the C header, as `SkipTo` and `SkipToWithThreshold` require.
+fn publish_skip(
+    header: &mut QueryIterator,
+    outcome: Result<Option<SkipToOutcome<'_, '_>>, RQEIteratorError>,
+) -> IteratorStatus {
+    match outcome {
         Ok(Some(SkipToOutcome::Found(result))) => {
-            wrapper.header.current = result as *mut RSIndexResult as *mut ffi::RSIndexResult;
-            wrapper.header.lastDocId = result.doc_id;
+            header.current = result as *mut RSIndexResult as *mut ffi::RSIndexResult;
+            header.lastDocId = result.doc_id;
             IteratorStatus_ITERATOR_OK
         }
         Ok(Some(SkipToOutcome::NotFound(result))) => {
-            wrapper.header.current = result as *mut RSIndexResult as *mut ffi::RSIndexResult;
-            wrapper.header.lastDocId = result.doc_id;
+            header.current = result as *mut RSIndexResult as *mut ffi::RSIndexResult;
+            header.lastDocId = result.doc_id;
             IteratorStatus_ITERATOR_NOTFOUND
         }
         Err(RQEIteratorError::Stopped) => IteratorStatus_ITERATOR_STOPPED,
@@ -474,8 +508,8 @@ where
             )
         }
         Ok(None) => {
-            wrapper.header.atEOF = true;
-            wrapper.header.current = std::ptr::null_mut();
+            header.atEOF = true;
+            header.current = std::ptr::null_mut();
             IteratorStatus_ITERATOR_EOF
         }
     }
@@ -663,6 +697,20 @@ extern "C" fn max_score<'index, I: RQEIterator<'index> + 'index>(
     wrapper.state.active_ref().max_score()
 }
 
+extern "C" fn bound_is_constant<'index, I: RQEIterator<'index> + 'index>(
+    base: *const QueryIterator,
+) -> bool {
+    debug_assert!(base.is_aligned());
+    // SAFETY: 1. and 2. by invariant 1. of [`RQEIteratorWrapper`]. 3. C frees the iterator
+    // before the index data it borrows.
+    let wrapper = unsafe {
+        RQEIteratorWrapper::<'index, I>::ref_from_header_ptr(
+            NonNull::new(base.cast_mut()).expect("`base` must not be null"),
+        )
+    };
+    wrapper.state.active_ref().bound_is_constant()
+}
+
 /// Panics while the iterator is suspended, like [`num_estimated`]: an intersection reads its
 /// children's weights only while it is being built, and a child being built into a tree is active.
 extern "C" fn intersection_sort_weight<'index, I: RQEIterator<'index> + 'index>(
@@ -759,7 +807,12 @@ where
         // Preserve a root-only iterator's cleared `SkipTo` (top_k is the only
         // user today) across this rebox.
         // SAFETY: `ptr` was just produced above and has no other alias yet.
-        unsafe { patch_vtable(ptr, |h| h.SkipTo = None) };
+        unsafe {
+            patch_vtable(ptr, |h| {
+                h.SkipTo = None;
+                h.SkipToWithThreshold = None;
+            })
+        };
     }
     ptr.as_ptr()
 }

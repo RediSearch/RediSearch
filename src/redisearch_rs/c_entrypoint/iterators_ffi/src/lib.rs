@@ -39,6 +39,11 @@ use rqe_iterators::interop::patch_vtable;
 /// and has no other alias.
 unsafe fn without_skip_to(ptr: NonNull<QueryIterator>) -> *mut QueryIterator {
     // SAFETY: forwarded from this function's contract.
-    unsafe { patch_vtable(ptr, |h| h.SkipTo = None) };
+    unsafe {
+        patch_vtable(ptr, |h| {
+            h.SkipTo = None;
+            h.SkipToWithThreshold = None;
+        })
+    };
     ptr.as_ptr()
 }
