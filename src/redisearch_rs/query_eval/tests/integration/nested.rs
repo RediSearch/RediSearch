@@ -131,6 +131,81 @@ fn a_prefix_on_the_terminal_follows_the_prefix_settings() {
 }
 
 #[test]
+fn a_prefix_spends_only_its_own_branchs_budget_on_a_shared_terminal() {
+    // One terminal, red, holding three `ab` values and two `x` values.
+    let docs = vec![
+        (1, vec![tags(&["red", "ab1"])]),
+        (2, vec![tags(&["red", "ab2"])]),
+        (3, vec![tags(&["red", "ab3"])]),
+        (4, vec![tags(&["red", "x1"])]),
+        (5, vec![tags(&["red", "x2"])]),
+    ];
+    let mut fixture = NestedFixture::new(&[COLOR, MATERIAL], &docs);
+    let field = fixture.field_index;
+    let mut q = Query::default();
+    let ab = q.affix("ab", true, false);
+    let abs = q.tag(field, 1, &[ab]);
+    let x = q.affix("x", true, false);
+    let xs = q.tag(field, 1, &[x]);
+    let or = q.combine(QueryNodeType::Union, &[abs, xs]);
+    q.group(field, or);
+    let config = Config {
+        min_term_prefix: 1,
+        max_prefix_expansions: 2,
+        ..Config::default()
+    };
+
+    // `ab*` uses up its two on red, and stops before `ab3`; `x*` still has its own two, which
+    // read both `x` values on the same terminal.
+    assert_eq!(fixture.eval_with(&mut q, config), Some(vec![1, 2, 4, 5]));
+    assert!(
+        fixture
+            .ctx
+            .status()
+            .warnings()
+            .reached_max_prefix_expansions()
+    );
+}
+
+#[test]
+fn the_same_prefix_in_two_branches_opens_each_value_once_and_spends_a_budget_each() {
+    let docs = vec![
+        (1, vec![tags(&["red", "steel"])]),
+        (2, vec![tags(&["red", "stone"])]),
+    ];
+    let mut fixture = NestedFixture::new(&[COLOR, MATERIAL], &docs);
+    let field = fixture.field_index;
+    let or_of = |q: &mut Query| {
+        let first = q.affix("st", true, false);
+        let first = q.tag(field, 1, &[first]);
+        let second = q.affix("st", true, false);
+        let second = q.tag(field, 1, &[second]);
+        let or = q.combine(QueryNodeType::Union, &[first, second]);
+        q.group(field, or);
+    };
+    // Two values per branch fit a cap of two. A budget shared by the branches would run out in
+    // the second one, which would reach the cap.
+    let config = Config {
+        min_term_prefix: 2,
+        max_prefix_expansions: 2,
+        ..Config::default()
+    };
+    let mut q = Query::default();
+    or_of(&mut q);
+    assert_eq!(fixture.num_estimated_with(&mut q, config), 2);
+    assert!(
+        !fixture
+            .ctx
+            .status()
+            .warnings()
+            .reached_max_prefix_expansions()
+    );
+    let mut q = Query::default();
+    or_of(&mut q);
+    assert_eq!(fixture.eval_with(&mut q, config), Some(vec![1, 2]));
+}
+
+#[test]
 fn a_multi_word_tag_value_is_one_value() {
     let docs = vec![
         (1, vec![priced("dark red", "m", 1.0)]),
@@ -276,6 +351,99 @@ fn branches_that_route_differently_keep_their_own_ranges_on_the_terminals_only_t
 }
 
 #[test]
+fn identical_ranges_from_two_branches_open_one_reader() {
+    let docs = (1..=30_u32)
+        .map(|n| (u64::from(n), vec![priced("red", "m", f64::from(n))]))
+        .collect::<Vec<_>>();
+    let mut fixture = NestedFixture::priced(&docs);
+    let field = fixture.field_index;
+    let mut twice = Query::default();
+    let first = twice.range(field, 2, 0.0, 10.0);
+    let second = twice.range(field, 2, 0.0, 10.0);
+    let or = twice.combine(QueryNodeType::Union, &[first, second]);
+    twice.group(field, or);
+    let mut once = Query::default();
+    let only = once.range(field, 2, 0.0, 10.0);
+    once.group(field, only);
+
+    assert_eq!(
+        fixture.eval(&mut twice),
+        Some((1..=10_u64).collect::<Vec<_>>())
+    );
+    assert_eq!(
+        fixture.num_estimated(&mut twice),
+        fixture.num_estimated(&mut once)
+    );
+}
+
+#[test]
+fn empty_ranges_open_nothing() {
+    let docs = vec![
+        (1, vec![priced("red", "m", 1.0)]),
+        (2, vec![priced("red", "m", 3.0)]),
+        (3, vec![priced("red", "l", 5.0)]),
+    ];
+    let mut fixture = NestedFixture::priced(&docs);
+    let field = fixture.field_index;
+    let empty_ranges = |q: &mut Query| {
+        [
+            q.range_with(field, 2, (5.0, true), (1.0, true)),
+            q.range_with(field, 2, (3.0, true), (3.0, false)),
+            q.range_with(field, 2, (3.0, false), (3.0, true)),
+            q.range_with(field, 2, (3.0, false), (3.0, false)),
+            q.range_with(field, 2, (0.0, false), (-0.0, true)),
+        ]
+    };
+
+    // Every branch is empty: no terminal is reached.
+    let mut q = Query::default();
+    let empty = empty_ranges(&mut q);
+    let or = q.combine(QueryNodeType::Union, &empty);
+    q.group(field, or);
+    assert_eq!(fixture.eval(&mut q), None);
+    assert_eq!(fixture.ctx.status().code(), QueryErrorCode::Ok);
+
+    // An empty branch next to one that holds values, on the same terminals and on others.
+    let mut q = Query::default();
+    let mut alternatives = empty_ranges(&mut q).to_vec();
+    alternatives.push(q.range(field, 2, 1.0, 3.0));
+    let or = q.combine(QueryNodeType::Union, &alternatives);
+    q.group(field, or);
+    assert_eq!(fixture.eval(&mut q), Some(vec![1, 2]));
+
+    // An empty range under one color leaves the other branch's terminals alone.
+    let mut q = Query::default();
+    let red = q.tag_values(field, 0, &["red"]);
+    let empty = q.range_with(field, 2, (3.0, false), (3.0, true));
+    let red_and_empty = q.combine(QueryNodeType::Phrase, &[red, empty]);
+    let large = q.tag_values(field, 1, &["l"]);
+    let or = q.combine(QueryNodeType::Union, &[red_and_empty, large]);
+    q.group(field, or);
+    assert_eq!(fixture.eval(&mut q), Some(vec![3]));
+}
+
+#[test]
+fn a_range_between_the_two_zeros_holds_zero_unless_one_end_excludes_it() {
+    let docs = vec![
+        (1, vec![priced("red", "m", 0.0)]),
+        (2, vec![priced("red", "m", 1.0)]),
+    ];
+    let mut fixture = NestedFixture::priced(&docs);
+    let field = fixture.field_index;
+    for (start, end, expected) in [
+        ((0.0, true), (-0.0, true), Some(vec![1])),
+        ((-0.0, true), (0.0, true), Some(vec![1])),
+        ((0.0, false), (-0.0, true), None),
+        ((0.0, true), (-0.0, false), None),
+    ] {
+        let mut q = Query::default();
+        let price = q.range_with(field, 2, start, end);
+        q.group(field, price);
+        assert_eq!(fixture.eval(&mut q), expected, "{start:?} {end:?}");
+    }
+}
+
+#[test]
 fn disjoint_ranges_on_the_terminal_stay_apart() {
     let docs = (1..=30_u32)
         .map(|n| (u64::from(n), vec![priced("red", "m", f64::from(n))]))
@@ -365,6 +533,37 @@ fn a_walk_past_the_deadline_fails_the_query_with_a_timeout() {
     let mut q = Query::default();
     group(&mut q);
     let (code, message) = fixture.error_with(&mut q, Config::default());
+    assert_eq!(code, QueryErrorCode::TimedOut);
+    assert!(message.contains("timed out"), "{message}");
+}
+
+#[test]
+fn a_deadline_passing_in_a_later_branchs_walk_fails_the_query_with_a_timeout() {
+    // The first branch reaches one terminal after entering too few nodes to read the clock, so it
+    // completes even past the deadline; the second walks every color and reads it. Everything is
+    // gathered before any reader opens, so the timeout leaves no partial result.
+    let docs: Vec<_> = (0..500)
+        .map(|doc| (doc + 1, vec![priced(&format!("c{doc}"), "m", 1.0)]))
+        .collect();
+    let mut fixture = NestedFixture::priced(&docs);
+    let field = fixture.field_index;
+    fixture.expire_deadline();
+
+    let mut q = Query::default();
+    let first = q.tag_values(field, 0, &["c0"]);
+    q.group(field, first);
+    assert_eq!(
+        fixture.eval(&mut q),
+        Some(vec![1]),
+        "the first walk alone is within budget"
+    );
+
+    let mut q = Query::default();
+    let first = q.tag_values(field, 0, &["c0"]);
+    let xl = q.tag_values(field, 1, &["xl"]);
+    let or = q.combine(QueryNodeType::Union, &[first, xl]);
+    q.group(field, or);
+    let (code, message) = fixture.error(&mut q);
     assert_eq!(code, QueryErrorCode::TimedOut);
     assert!(message.contains("timed out"), "{message}");
 }
