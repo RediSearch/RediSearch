@@ -959,6 +959,40 @@ def test_migrate_no_indexes():
     env.debugPrint(f"Migration time: {migration_time}")
     env.assertLess(migration_time, 300.0)
 
+@skip(cluster=False, min_shards=2)
+def test_index_created_during_import_indexes_every_key():
+    """An index created while a shard imports slots indexes the keys the import brought before
+    the index existed: the destination's backfill skips slots it does not serve yet, so it waits
+    for the import to end before scanning."""
+    env = Env(clusterNodeTimeout=cluster_node_timeout)
+    n_docs = CLUSTER_SLOTS
+    with env.getClusterConnectionIfNeeded() as con:
+        pipe = con.pipeline(transaction=False)
+        for i in range(n_docs):
+            pipe.execute_command('HSET', f'doc-{i}:{{{i}}}', 'n', i)
+        pipe.execute()
+
+    dest, source = env.getConnection(1), env.getConnection(2)
+    # Slow the source's slot snapshot so the import is still open when the index is created. The
+    # snapshot child keeps the delay it was forked with.
+    source.execute_command('CONFIG', 'SET', 'rdb-key-save-delay', 2000)
+    try:
+        task_id = import_middle_slot_range(dest, source)
+        # Let part of the snapshot reach the destination first.
+        time.sleep(1)
+        env.assertFalse(is_migration_complete(dest, task_id))
+        env.expect('FT.CREATE', 'idx', 'SCHEMA', 'n', 'NUMERIC').ok()
+        env.assertFalse(is_migration_complete(dest, task_id),
+                        message='the import ended before the index was created')
+    finally:
+        source.execute_command('CONFIG', 'SET', 'rdb-key-save-delay', 0)
+    with TimeLimit(120, 'the import did not complete'):
+        while not is_migration_complete(dest, task_id) or not is_migration_complete(source, task_id):
+            time.sleep(0.1)
+
+    waitForIndex(env, 'idx')
+    env.assertEqual(env.cmd('FT.SEARCH', 'idx', '*', 'LIMIT', 0, 0), [n_docs])
+
 # Constant value for _COORD_DISPATCH_TIME argument in internal commands
 ASM_COORD_DISPATCH_TIME = '1000000'  # 1ms in nanoseconds
 

@@ -48,6 +48,21 @@ void IndexSpec_ActivateKeyMap(IndexSpec *spec);
 void ReindexPool_ThreadPoolDestroy();
 void ReindexPool_ThreadPoolDrain();
 
+// Track the slot-migration imports in progress on this node, from its import events. Main thread.
+//
+// A backfill that starts during an import waits until every import has ended: both the keyspace
+// scan and AsyncScan skip the slots a node does not serve yet, so a backfill would never see the
+// keys imported before its index was created, and nothing scans those slots once the import
+// completes. Keys that arrive while it waits are indexed by their keyspace notifications, as for
+// any existing index.
+void Indexes_OnImportStarted(void);
+void Indexes_OnImportEnded(void);
+
+// Called by a backfill on its reindex thread, without the GIL, before it scans: waits while an
+// import is in progress (see Indexes_OnImportStarted). Returns early when the scan is cancelled,
+// its index is dropped or the reindex pool shuts down; the scan then ends as it would have.
+void ReindexPool_WaitForImports(IndexesScanner *scanner);
+
 ///////////////////////////////////////////////////////////////////////////////////////////////
 
 #ifdef __cplusplus

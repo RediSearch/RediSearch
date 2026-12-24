@@ -77,6 +77,57 @@ void ReindexPool_UnlockGIL(RedisModuleCtx *ctx) {
   GilGate_Unlock(&reindexGilGate, ctx);
 }
 
+// Backoff between checks while a backfill waits for the imports in progress to end.
+#define REINDEX_IMPORT_WAIT_US 10000
+
+// Slot-migration imports in progress. Written on the main thread, read by reindex threads.
+static uint32_t importsInProgress = 0;
+
+void Indexes_OnImportStarted(void) {
+  __atomic_add_fetch(&importsInProgress, 1, __ATOMIC_RELEASE);
+}
+
+void Indexes_OnImportEnded(void) {
+  // Only the main thread writes the count, so a load and a store do not race. An end with no start
+  // in this process, after a restart during an import, leaves no wait to release.
+  const uint32_t imports = __atomic_load_n(&importsInProgress, __ATOMIC_RELAXED);
+  if (imports > 0) {
+    __atomic_store_n(&importsInProgress, imports - 1, __ATOMIC_RELEASE);
+  }
+}
+
+static bool ReindexPool_IndexDropped(IndexesScanner *scanner) {
+  StrongRef ref = IndexSpecRef_Promote(scanner->spec_ref);
+  const bool dropped = StrongRef_Get(ref) == NULL;
+  if (!dropped) {
+    IndexSpecRef_Release(ref);
+  }
+  return dropped;
+}
+
+void ReindexPool_WaitForImports(IndexesScanner *scanner) {
+  if (__atomic_load_n(&importsInProgress, __ATOMIC_ACQUIRE) == 0) {
+    return;
+  }
+  if (scanner->global) {
+    RedisModule_Log(RSDummyContext, "notice",
+                    "Scanning indexes in background: waiting for the slot-migration imports in "
+                    "progress to end");
+  } else {
+    RedisModule_Log(RSDummyContext, "notice",
+                    "Scanning index %s in background: waiting for the slot-migration imports in "
+                    "progress to end",
+                    scanner->spec_name_for_logs);
+  }
+  while (__atomic_load_n(&importsInProgress, __ATOMIC_ACQUIRE) > 0) {
+    if (IndexesScanner_IsCancelled(scanner) || GilGate_IsJoining(&reindexGilGate) ||
+        (!scanner->global && ReindexPool_IndexDropped(scanner))) {
+      return;
+    }
+    usleep(REINDEX_IMPORT_WAIT_US);
+  }
+}
+
 // This function should be called after the first background scan OOM error
 // It will wait for resource manager to allocate more memory to the process if possible
 // and after the function returns, the scan will continue
@@ -396,6 +447,7 @@ static ScanStep IndexScanner_HandleScanState(RedisModuleCtx *ctx, IndexesScanner
 
 static void Indexes_ScanAndReindexTask(IndexesScanner *scanner) {
   RS_LOG_ASSERT(scanner, "invalid IndexesScanner");
+  ReindexPool_WaitForImports(scanner);
 
   size_t counter = 0;
   RedisModuleScanCB scanner_func = (RedisModuleScanCB)Indexes_ScanProc;
