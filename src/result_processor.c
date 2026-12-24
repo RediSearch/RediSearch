@@ -713,8 +713,9 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
     // Step 1: Refill the IndexResult queue if needed (cheap iterator reads)
     ResidentRow resident = {0};
     const bool hasReady = self->residentCount && IndexResultAsyncRead_HasReadyResults(&self->async);
-    // A resident row must never overtake the outstanding fallback read.
-    const bool draining = self->retryResidentRow && self->residentRows &&
+    // A fallback stays in pendingResults until popped, even after the poll reports it
+    // ready. Consume it before admitting another resident row.
+    const bool draining = self->residentRows &&
         (self->async.iteratorResultCount || !DLLIST_IS_EMPTY(&self->async.pendingResults));
     if (!hasReady && !draining) {
       int refillResult = refillQueueUsingIterator(self, withThreshold, isProfiled, &resident);

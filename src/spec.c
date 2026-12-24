@@ -2370,7 +2370,6 @@ static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, IndexSpec *sp
   spec->flags = options.flags;
   SchemaRuleArgs *rule_args = &options.rule;
   ArgsCursor *rule_prefixes = &options.prefixes;
-  const bool onDisk = isSpecOnDisk(spec);
   ArgsCursor *acStopwords = &options.stopwords;
   if (rc != REDISMODULE_OK) {
     goto failure;
@@ -2415,7 +2414,7 @@ static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, IndexSpec *sp
   }
 
   // Store on disk if we're on Flex.
-  if (onDisk) {
+  if (isSpecOnDisk(spec)) {
     RS_ASSERT(disk_db);
     if (!SearchDisk_CanCreateIndex(status)) {
       goto failure;
