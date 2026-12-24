@@ -82,7 +82,15 @@ pub type Range = (Bound<f64>, Bound<f64>);
 /// Two ranges are joined when they overlap or touch with no value between them, as
 /// `[0 10]` and `(10 20]` do; `[0 10)` and `(10 20]` leave 10 out, so they stay apart. Ends keep
 /// their inclusive or exclusive form.
+///
+/// Every range must hold a value: [`plan`] drops a branch whose range is empty, such as `[5 1]`,
+/// `[3 3)` or `(0 -0]`, so none reaches a terminal's conditions. An empty range is rejected by a
+/// debug assertion because it would be kept as it is and open a reader that can never match.
 pub fn merge_ranges(ranges: &mut Vec<Range>) {
+    debug_assert!(
+        ranges.iter().all(|&(start, end)| !is_empty(start, end)),
+        "every range holds a value: {ranges:?}"
+    );
     ranges.sort_by(|a, b| cmp_start(a.0, b.0));
     let mut merged: Vec<Range> = Vec::with_capacity(ranges.len());
     for &(start, end) in ranges.iter() {
@@ -503,12 +511,23 @@ fn min_end(a: Bound<f64>, b: Bound<f64>) -> Bound<f64> {
 }
 
 /// Whether no number lies between `start` and `end`.
+///
+/// An unbounded end holds every value up to its infinity, that infinity included, so
+/// `(+inf` to an unbounded end, or an unbounded start to `-inf)`, holds no value.
 fn is_empty(start: Bound<f64>, end: Bound<f64>) -> bool {
-    match (start, end) {
-        (Bound::Unbounded, _) | (_, Bound::Unbounded) => false,
-        (Bound::Included(lo), Bound::Included(hi)) => lo > hi,
-        (Bound::Included(lo) | Bound::Excluded(lo), Bound::Included(hi) | Bound::Excluded(hi)) => {
-            lo >= hi
-        }
+    let (lo, lo_included) = match start {
+        Bound::Unbounded => (f64::NEG_INFINITY, true),
+        Bound::Included(lo) => (lo, true),
+        Bound::Excluded(lo) => (lo, false),
+    };
+    let (hi, hi_included) = match end {
+        Bound::Unbounded => (f64::INFINITY, true),
+        Bound::Included(hi) => (hi, true),
+        Bound::Excluded(hi) => (hi, false),
+    };
+    if lo_included && hi_included {
+        lo > hi
+    } else {
+        lo >= hi
     }
 }
