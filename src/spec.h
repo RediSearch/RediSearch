@@ -19,6 +19,7 @@
 #include "sorting_vector.h"
 #include "stopwords.h"
 #include "gc/gc.h"
+#include "gc/index_gc_settings.h"
 #include "synonym_map.h"
 #include "field_spec.h"
 #include "util/dict.h"
@@ -215,8 +216,7 @@ extern bool isFlex;
 #define INDEX_VECTOR_ALPHA_VERSION 33
 #define INDEX_SPARSE_VECTOR_VERSION 32
 #define INDEX_SST_TAG_VALUES_VERSION 31
-// 30 is reserved for per-index GC settings. Keeping it directly above 29 lets a release branch at
-// 29 adopt it without also taking on the formats above it.
+#define INDEX_GC_SETTINGS_VERSION 30
 #define INDEX_SST_SPEC_ID_VERSION 29
 #define INDEX_HNSW_QUANT_VERSION 28
 #define INDEX_VECTOR_RERANK_VERSION 27
@@ -335,6 +335,9 @@ typedef struct IndexSpec {
   StopWordList *stopwords;        // List of stopwords for TEXT fields
 
   GCContext *gc;                  // Garbage collection
+  // Stored whether or not this node runs GC for the index, so a node without GC keeps and
+  // saves what it was told. Operational tuning, not schema: not part of schemaFingerprint.
+  IndexGCSettings gcSettings;
 
   SynonymMap *smap;               // List of synonym
   HiddenString **aliases;         // Aliases to self-remove when the index is deleted
