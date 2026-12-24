@@ -24,6 +24,7 @@
 #include "redisearch.h"
 #include "result_processor.h"
 #include "debug_commands.h"
+#include "util/module_timer.h"
 #include "spec.h"
 
 static redisearch_thpool_t *gcThreadpool_g = NULL;
@@ -83,6 +84,21 @@ static bool GCContext_IsSchedulingPaused(GCContext* gc) {
   return (RS_AtomicUintLoadRelaxed(&gc->schedFlags) & GC_SCHED_PAUSED) != 0;
 }
 
+long long GC_TimerDelayMs(long long intervalMs, unsigned long draw) {
+  if (intervalMs <= 0) {
+    return 0;
+  }
+  // A longer timer cannot be armed, so the cycle runs early. That costs little: a cycle that finds
+  // nothing to collect is skipped cheaply.
+  if (intervalMs >= RS_MAX_TIMER_DELAY_MS) {
+    return RS_MAX_TIMER_DELAY_MS;
+  }
+  // Randomness avoids congestion by GCs from different shards. Both terms are below INT_MAX, so
+  // the sum cannot overflow.
+  const long long delayMs = intervalMs + (long long)(draw % (unsigned long)intervalMs);
+  return delayMs < RS_MAX_TIMER_DELAY_MS ? delayMs : RS_MAX_TIMER_DELAY_MS;
+}
+
 bool GC_MeetsCleanThreshold(IndexSpec* sp, size_t changes, size_t threshold, size_t ppm) {
   if (changes < threshold) return false;
   if (ppm == 0) return true;
@@ -98,9 +114,16 @@ bool GC_MeetsCleanThreshold(IndexSpec* sp, size_t changes, size_t threshold, siz
 }
 
 long long GCContext_NextPeriodMs(const GCContext* gc, long long intervalMs) {
-  // Disk GC bounds its jitter in its interval callback.
-  if (gc->diskGC || RSGlobalConfig.gcConfigParams.gcPolicy == GCPolicy_Thread) return intervalMs;
-  return intervalMs > 0 ? intervalMs + rand() % intervalMs : intervalMs;
+  // Disk GC bounds its jitter in its interval callback. In-memory thread cycles fork nothing, and
+  // the pool already bounds how many run at once.
+  if (gc->diskGC || RSGlobalConfig.gcConfigParams.gcPolicy == GCPolicy_Thread) {
+    return GC_TimerDelayMs(intervalMs, 0);
+  }
+  // Spread forks of indexes and shards that would otherwise start together. The jitter needs no
+  // strong randomness; Redis's generator is just the one at hand.
+  unsigned long draw;
+  RedisModule_GetRandomBytes((unsigned char*)&draw, sizeof(draw));
+  return GC_TimerDelayMs(intervalMs, draw);
 }
 
 static RedisModuleTimerID scheduleNextIn(GCContext* gc, long long intervalMs) {
