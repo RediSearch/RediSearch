@@ -119,8 +119,7 @@ double SQ8FP64_FP64_InnerProductImp_AVX2(const void *pVect1v, const void *pVect2
     }
 
     const double dot = SQ8FP64_ReduceAdd_AVX2(_mm256_add_pd(sum0, sum1));
-    const double y_sum = load_unaligned<double>(static_cast<const double *>(pVect2v) + dimension);
-    return op.min_a * y_sum + op.delta_a * dot;
+    return SQ8FP64_Finish<SQ8FP64Kernel::IPQuery>(op, dimension, dot);
 }
 
 template <unsigned char residual> // 0..7
@@ -131,7 +130,7 @@ double SQ8FP64_InnerProductSIMD8_AVX2(const void *pVect1v, const void *pVect2v, 
 template <unsigned char residual> // 0..7
 double SQ8FP64_FP64_InnerProductSIMD8_AVX2(const void *pVect1v, const void *pVect2v,
                                            size_t dimension) {
-    return 1.0 - SQ8FP64_FP64_InnerProductImp_AVX2<residual>(pVect1v, pVect2v, dimension);
+    return SQ8FP64_FP64_InnerProductImp_AVX2<residual>(pVect1v, pVect2v, dimension);
 }
 
 } // namespace spaces

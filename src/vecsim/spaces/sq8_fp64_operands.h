@@ -8,8 +8,10 @@
  */
 #pragma once
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include "vecsim/spaces/sq8_fp64.h"
 #include "vecsim/types/sq8_fp64.h"
 #include "vecsim/utils/alignment.h"
 
@@ -74,7 +76,13 @@ template <SQ8FP64Kernel Kernel>
 static inline double SQ8FP64_Finish(const SQ8FP64Operands &op, size_t dim, double sum) {
     if constexpr (Kernel == SQ8FP64Kernel::IPQuery) {
         const double y_sum = load_unaligned<double>(op.b + dim * sizeof(double));
-        return 1.0 - (op.min_a * y_sum + op.delta_a * sum);
+        const double result = 1.0 - (op.min_a * y_sum + op.delta_a * sum);
+        // delta_a * sum or min_a * sum(y) can overflow where the per-element products of the
+        // scalar kernel do not, so a non-finite result is recomputed by it.
+        if (__builtin_expect(!std::isfinite(result), 0)) {
+            return IP_SQ8FP64_FP64(op.a, op.b, dim);
+        }
+        return result;
     } else if constexpr (Kernel == SQ8FP64Kernel::IP) {
         return 1.0 - sum;
     } else {

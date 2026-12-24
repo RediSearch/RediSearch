@@ -479,11 +479,12 @@ TEST(SQ8FP64Dispatch, EveryTierMatchesScalarWhenTheCodeSumCombinationOverflows) 
     };
     const double inf = std::numeric_limits<double>::infinity();
     const std::vector<Case> cases = {
-        // delta_b * sum(b) overflows while min_a is 0.
-        {"IP zero min times overflowing sum", false, 32, 0, 0.0, 1.0, 255, 0.0, 1e305, 1.0},
+        // min_b * delta_a (or min_a * delta_b, swapped) overflows and meets a code sum of 0.
+        {"IP overflowing min-delta product times zero sum", false, 32, 0, 0.0, 1e200, 0, 1e200, 1.0,
+         1.0},
         // dim * min_b overflows while min_a is 0.
         {"IP zero min times overflowing min", false, 1000, 0, 0.0, 1.0, 0, 1e306, 1.0, 1.0},
-        // The offset difference alone overflows the distance.
+        // A distance that is truly infinite stays infinite.
         {"L2 overflowing offset", true, 32, 7, 1e306, 1.0, 7, 0.0, 1.0, inf},
         // Equal values from different deltas: the delta terms overflow and cancel as inf - inf.
         {"L2 equal values, different deltas", true, 32, 1, 0.0, 2e155, 2, 0.0, 1e155, 0.0},
@@ -505,6 +506,38 @@ TEST(SQ8FP64Dispatch, EveryTierMatchesScalarWhenTheCodeSumCombinationOverflows) 
                         << c.name << " " << tier.name;
                     EXPECT_EQ(tier.choose(c.dim)(b.data(), a.data(), c.dim), c.expected)
                         << c.name << " " << tier.name << " swapped";
+                }
+            }
+        }
+    }
+}
+
+TEST(SQ8FP64Dispatch, EveryTierMatchesScalarWhenTheQueryIPCombinationOverflows) {
+    // Every stored value is +-1e305 and every query value 125, but delta_a * sum(x * y) overflows.
+    const double min = -1e305;
+    const double delta = 2e305 / 255;
+    std::vector<uint8_t> alternating(16);
+    for (size_t i = 0; i < alternating.size(); ++i) {
+        alternating[i] = i % 2 ? 255 : 0;
+    }
+    // All 255: the sum is a finite 1e308, but the combination is -inf.
+    // Alternating: the sum is about 0, but the combination is inf - inf.
+    const std::vector<std::vector<uint8_t>> codes = {std::vector<uint8_t>(8, 255), alternating};
+    const auto features = spaces::getCpuOptimizationFeatures();
+    for (const auto &kernel : kernelsUnderTest()) {
+        if (!kernel.query || kernel.l2) {
+            continue;
+        }
+        for (const auto &c : codes) {
+            const size_t dim = c.size();
+            const UnalignedBlob blob = storedBlob(c, min, delta);
+            const UnalignedBlob query = queryBlob(std::vector<double>(dim, 125.0));
+            const double expected = kernel.scalar(blob.data(), query.data(), dim);
+            ASSERT_TRUE(std::isfinite(expected)) << kernel.name;
+            for (const auto &tier : kernel.tiers) {
+                if (tier.supported(features) && inRange(tier, dim)) {
+                    EXPECT_EQ(tier.choose(dim)(blob.data(), query.data(), dim), expected)
+                        << kernel.name << " " << tier.name;
                 }
             }
         }
