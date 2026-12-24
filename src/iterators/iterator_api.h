@@ -212,8 +212,8 @@ typedef struct QueryIterator {
 
   /* Upper bound on the final score, under the query's scorer, of the document the iterator stands
    * on and of every one it can still yield. Unlike `CurrentMaxScore` and `CurrentBlockBound` it
-   * holds whether or not the iterator is positioned, never rises until the iterator is rewound,
-   * and must not cost I/O. NULL means `+INFINITY`, which is always correct. */
+   * holds whether or not the iterator is positioned, never rises until the iterator is rewound or
+   * revalidated, and must not cost I/O. NULL means `+INFINITY`, which is always correct. */
   double (*MaxScore)(const struct QueryIterator *self);
 } QueryIterator;
 

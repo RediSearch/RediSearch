@@ -14,12 +14,15 @@ use std::{cell::RefCell, rc::Rc};
 use query_types::QueryNodeType;
 use rqe_core::DocId;
 use rqe_iterators::{
-    Intersection, RQEIterator, TypeErasedRQEIterator, UnionFullFlat, UnionFullHeap,
+    Intersection, RQEIterator, RQESuspendedIterator, ResumeOutcome, TypeErasedRQEIterator,
+    UnionFullFlat, UnionFullHeap,
     c2rust::CRQEIterator,
     interop::{RQEIteratorWrapper, patch_vtable},
     score_bound::{BoundComposition, MinCompetitiveScore},
     union_opaque::build_union,
 };
+
+use rqe_iterators_test_utils::MockContext;
 
 use crate::utils::blocked::{Block, Blocked, BlockedLog, drain_above};
 
@@ -230,16 +233,97 @@ fn an_intersection_asks_its_children_for_their_list_bounds_a_few_times_per_read(
 }
 
 #[test]
-fn a_union_drops_the_list_bound_of_a_child_at_its_end() {
+fn a_union_keeps_its_list_bound_until_half_its_children_end() {
     for case in FULL_UNIONS {
         let (a, _) = leaf(vec![Block::uniform([1], 3.0)]);
-        let (b, _) = leaf(vec![Block::uniform(1..=4, 1.0)]);
-        let mut it = (case.build)(vec![a, b]);
+        let (b, _) = leaf(vec![Block::uniform(1..=2, 1.0)]);
+        let (c, _) = leaf(vec![Block::uniform(1..=4, 1.0)]);
+        let mut it = (case.build)(vec![a, b, c]);
         it.read().unwrap();
-        assert_eq!(it.max_score(), 4.0, "{}", case.name);
-        // Moving past 1 runs `a` off its end.
+        assert_eq!(it.max_score(), 5.0, "{}", case.name);
+        // Moving past 1 runs `a` off its end, but two of the three children folded are still
+        // live, so the bound kept, which still counts `a`, stands.
+        it.read().unwrap();
+        assert_eq!(it.max_score(), 5.0, "{}", case.name);
+        // Moving past 2 runs `b` off its end too, leaving one of three: the union refolds.
         it.read().unwrap();
         assert_eq!(it.max_score(), 1.0, "{}", case.name);
+    }
+}
+
+/// A full union, of the variant `name` names, over children of any kind.
+struct NestingUnion {
+    name: &'static str,
+    build: fn(Vec<DynIterator>) -> DynIterator,
+}
+
+const NESTING_UNIONS: &[NestingUnion] = &[
+    NestingUnion {
+        name: "full flat",
+        build: |children| TypeErasedRQEIterator::boxed(UnionFullFlat::new(children)),
+    },
+    NestingUnion {
+        name: "full heap",
+        build: |children| TypeErasedRQEIterator::boxed(UnionFullHeap::new(children)),
+    },
+];
+
+#[test]
+fn a_rewound_union_forgets_the_list_bound_it_kept() {
+    for case in NESTING_UNIONS {
+        // `inner`'s bound falls once its strong child `a` ends, and rises again when the outer
+        // union rewinds it.
+        let (a, _) = leaf(vec![Block::uniform([1], 5.0)]);
+        let (b, _) = leaf(vec![Block::uniform(1..=8, 1.0)]);
+        let inner = (case.build)(vec![
+            TypeErasedRQEIterator::boxed(a),
+            TypeErasedRQEIterator::boxed(b),
+        ]);
+        let (c, _) = leaf(vec![Block::uniform(1..=8, 1.0)]);
+        let mut it = (case.build)(vec![inner, TypeErasedRQEIterator::boxed(c)]);
+
+        // Moving past 1 runs `a` off its end before the outer union first folds its bound.
+        it.read().unwrap();
+        it.read().unwrap();
+        assert_eq!(it.max_score(), 2.0, "{}", case.name);
+
+        it.rewind();
+        assert_eq!(it.max_score(), 7.0, "{}", case.name);
+        assert_eq!(
+            drain_above(&mut it, min_competitive(3.0)),
+            [1],
+            "{}",
+            case.name
+        );
+    }
+}
+
+#[test]
+fn a_resumed_union_forgets_the_list_bound_it_kept() {
+    let ctx = MockContext::new(0, 0);
+    let guard = ctx.spec_read();
+    for case in FULL_UNIONS {
+        // `d` stands for a disk reader that, reopened, finds a document written while it was
+        // suspended: 6, which only the bound after the resume covers.
+        let d = Blocked::new(vec![Block::uniform(1..=4, 1.0), Block::uniform([6], 5.0)])
+            .with_list_bound(0.0)
+            .with_list_bound_until_resume(1.0);
+        let (c, _) = leaf(vec![Block::uniform(1..=8, 1.0)]);
+        let mut it = Box::new((case.build)(vec![d, c]));
+
+        it.read().unwrap();
+        assert_eq!(it.max_score(), 2.0, "{}", case.name);
+
+        let ResumeOutcome::Ok(mut it) = it.suspend().resume(&guard).expect("resume failed") else {
+            panic!("{}: expected an Ok resume", case.name);
+        };
+        assert_eq!(it.max_score(), 6.0, "{}", case.name);
+        assert_eq!(
+            drain_above(&mut *it, min_competitive(3.0)),
+            [6],
+            "{}",
+            case.name
+        );
     }
 }
 

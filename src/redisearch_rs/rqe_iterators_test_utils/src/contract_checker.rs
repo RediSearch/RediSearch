@@ -16,7 +16,7 @@
 //! including scenarios the fixed drains never reach — is checked on every
 //! single operation, at the operation that commits the violation.
 
-use std::ptr::NonNull;
+use std::{cell::Cell, ptr::NonNull};
 
 use index_result::RSIndexResult;
 use index_spec::IndexSpecReadGuard;
@@ -147,6 +147,9 @@ pub struct ContractChecker<I> {
     yielded: usize,
     /// How yielded doc ids may progress between rewinds.
     ordering: Ordering,
+    /// The lowest [`max_score`](RQEIterator::max_score) reported since construction or the last
+    /// [`rewind`](RQEIterator::rewind) or resume, which a later report must not exceed.
+    max_score: Cell<f64>,
 }
 
 impl<'index, I: RQEIterator<'index>> ContractChecker<I> {
@@ -228,6 +231,7 @@ impl<'index, I: RQEIterator<'index>> ContractChecker<I> {
             at_eof_when_unread,
             yielded: 0,
             ordering,
+            max_score: Cell::new(f64::INFINITY),
         }
     }
 
@@ -534,6 +538,7 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for ContractChecker<I> 
         self.inner.rewind();
         self.position = Position::Unread;
         self.yielded = 0;
+        self.max_score.set(f64::INFINITY);
         assert_eq!(
             self.inner.at_eof(),
             self.at_eof_when_unread,
@@ -603,8 +608,18 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for ContractChecker<I> 
         self.inner.current_block_bound()
     }
 
+    #[track_caller]
     fn max_score(&self) -> f64 {
-        self.inner.max_score()
+        let bound = self.inner.max_score();
+        let lowest = self.max_score.get();
+        assert!(
+            bound <= lowest,
+            "max_score: rose from {lowest} to {bound} without a rewind or resume",
+        );
+        if bound < lowest {
+            self.max_score.set(bound);
+        }
+        bound
     }
 
     fn read_with_threshold(
@@ -655,10 +670,14 @@ impl<'query, S: RQESuspendedIterator<'query>> RQESuspendedIterator<'query> for C
         // iterator; `finish_resume_in_place` handles each outcome's slot state.
         let outcome = unsafe { resume_child_slot_in_place(inner, guard) };
         // SAFETY: 1. `raw` came from `Box::into_raw` and nothing borrows it.
-        // 2. `outcome` is the payload's; the other fields are `Copy`.
+        // 2. `outcome` is the payload's; no other field needs dropping.
         // 3. By invariant 1, a resumed `inner` makes the allocation a valid
         // `ContractChecker<S::Resumed<'index>>`.
         let outcome = unsafe { finish_resume_in_place::<_, Self::Resumed<'index>>(raw, outcome) }?;
+        // A resumed iterator may bound more than before: its index may have gained documents.
+        if let ResumeOutcome::Ok(checker) | ResumeOutcome::Moved(checker) = &outcome {
+            checker.max_score.set(f64::INFINITY);
+        }
         Ok(match outcome {
             ResumeOutcome::Moved(mut checker) => {
                 checker.position = if checker.inner.at_eof() {
