@@ -71,6 +71,14 @@ static constexpr size_t UINT8_MAX_EXACT_SIMD_DIM =
     std::numeric_limits<int32_t>::max() /
     (std::numeric_limits<uint8_t>::max() * std::numeric_limits<uint8_t>::max());
 
+// The int8 kernels hold their totals in a signed 32-bit int too, and the choosers fall back in the
+// same way. A squared difference of two int8 values is at most 255 * 255, so L2 has the uint8
+// bound. A product is at most 128 * 128, so inner product and cosine are exact up to 131,071
+// dimensions.
+static constexpr size_t INT8_MAX_EXACT_L2_SIMD_DIM = UINT8_MAX_EXACT_SIMD_DIM;
+static constexpr size_t INT8_MAX_EXACT_IP_SIMD_DIM =
+    std::numeric_limits<int32_t>::max() / (128 * 128);
+
 // The SQ4-SQ4 inner product kernels accumulate the integer code dot sum(q1 * q2), each product at
 // most 15 * 15 = 225, in unsigned 32-bit lanes (vpadalq_u16 / vdotq_u32 / svdot_u32), and NEON
 // reduces those lanes with vaddvq_u32, whose result is also a uint32. The narrowest accumulator is

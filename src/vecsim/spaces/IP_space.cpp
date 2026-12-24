@@ -814,6 +814,9 @@ dist_func_t<float> IP_INT8_GetDistFunc(size_t dim, unsigned char *alignment, con
     }
 
     dist_func_t<float> ret_dist_func = INT8_InnerProduct;
+    if (dim > spaces::INT8_MAX_EXACT_IP_SIMD_DIM) {
+        return ret_dist_func;
+    }
 
     [[maybe_unused]] auto features = getCpuOptimizationFeatures(arch_opt);
 
@@ -864,6 +867,9 @@ dist_func_t<float> Cosine_INT8_GetDistFunc(size_t dim, unsigned char *alignment,
     }
 
     dist_func_t<float> ret_dist_func = INT8_Cosine;
+    if (dim > spaces::INT8_MAX_EXACT_IP_SIMD_DIM) {
+        return ret_dist_func;
+    }
 
     [[maybe_unused]] auto features = getCpuOptimizationFeatures(arch_opt);
 
