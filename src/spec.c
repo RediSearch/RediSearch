@@ -2377,10 +2377,6 @@ static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, IndexSpec *sp
   if (rc != REDISMODULE_OK) {
     goto failure;
   }
-  if (!onDisk) {
-    // Simulated Flex validates the syntax but must never persist a disk layout.
-    spec->flags &= ~INDEX_RESIDENT_DOC_TABLE;
-  }
   if (spec->flags & Index_Temporary) {
     RS_ASSERT(!SearchDisk_IsEnabled());
   }
