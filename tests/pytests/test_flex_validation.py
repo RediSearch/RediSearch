@@ -1352,7 +1352,7 @@ def test_simulated_flex_accepts_doc_table_modes(env):
     env.expect('FT.CREATE', 'default', 'SCHEMA', 'value', 'TEXT').ok()
     # Simulation validates Flex syntax while the index still uses ordinary Redis storage.
     env.expect('FT.CREATE', 'obsolete', 'DOCTABLE', 'DISK', 'SCHEMA', 'value', 'TEXT').error()
-    modes = ('DISK', 'RAM_SLIM')
+    modes = ('DISK', 'RAM_SLIM', 'ram_full')
     for mode in modes:
         env.expect('FT.CREATE', mode, 'DOCTABLE-MODE', mode, 'SCHEMA', 'value', 'TEXT').ok()
 

@@ -2,7 +2,7 @@
 
 ### Requirement: Per-index doc-table layout
 
-New Flex indexes SHALL default to `RAM_SLIM`. A caller MAY select either layout explicitly. Restore SHALL preserve an explicit layout, including `DISK`.
+New Flex indexes SHALL default to `RAM_SLIM`. A caller MAY explicitly select `DISK`, `RAM_SLIM` or `RAM_FULL`. Restore SHALL preserve an explicit layout, including `DISK`.
 
 #### Scenario: Flex default
 
@@ -29,3 +29,22 @@ New Flex indexes SHALL default to `RAM_SLIM`. A caller MAY select either layout 
 - **WHEN** Search propagates a create command to replicas or the incremental AOF
 - **THEN** it preserves the original arguments, including any explicit mode
 - **AND** replay of a command without a mode uses the receiving server's creation default
+
+### Requirement: Full residency
+
+Flex SHALL accept an explicit `DOCTABLE-MODE RAM_FULL`. Acceptance SHALL be independent of `search-enable-unstable-features`.
+
+#### Scenario: Explicit full residency
+
+- **WHEN** a client requests `RAM_FULL` on Flex with unstable features disabled
+- **THEN** Search stores the metadata and keys in RAM and keeps `RAM_SLIM` as the default for subsequent creates
+
+#### Scenario: Conflicting saved modes
+
+- **WHEN** a definition sets both resident mode flags
+- **THEN** Search rejects the restore
+
+#### Scenario: Saved or replicated layout
+
+- **WHEN** Search restores or replays a `RAM_FULL` index
+- **THEN** Search preserves the saved mode on Flex

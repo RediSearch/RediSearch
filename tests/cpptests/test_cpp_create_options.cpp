@@ -91,15 +91,24 @@ TEST_F(CreateOptionsTest, FlexDocTablePlacement) {
   EXPECT_TRUE(options.flags & Index_DiskScoreSkipping);
   EXPECT_TRUE(options.flags & Index_DiskDocTableRamSlim);
 
+  ASSERT_EQ(REDISMODULE_OK, parse({"DOCTABLE-MODE", "ram_full", "SCHEMA"}, true));
+  EXPECT_TRUE(options.flags & Index_DiskDocTableRamFull);
+  EXPECT_FALSE(options.flags & Index_DiskDocTableRamSlim);
+  EXPECT_STREQ("SCHEMA", AC_GetStringNC(&cursor, nullptr));
+
   ASSERT_EQ(REDISMODULE_OK,
             parse({"DOCTABLE-MODE", "DISK", "SCORE_SKIPPING", "NO", "SCHEMA"}, true));
   EXPECT_EQ(INDEX_DEFAULT_FLAGS, options.flags);
   EXPECT_EQ(REDISMODULE_OK, parse({"DOCTABLE-MODE", "DISK"}));
   EXPECT_STREQ("DOCTABLE-MODE", AC_GetStringNC(&cursor, nullptr));
   EXPECT_EQ(REDISMODULE_ERR, parse({"DOCTABLE-MODE"}, true));
-  EXPECT_STREQ("SEARCH_PARSE_ARGS DOCTABLE-MODE requires DISK or RAM_SLIM", QueryError_GetUserError(&error));
+  EXPECT_STREQ("SEARCH_PARSE_ARGS DOCTABLE-MODE requires DISK, RAM_SLIM or RAM_FULL",
+               QueryError_GetUserError(&error));
   EXPECT_EQ(REDISMODULE_ERR, parse({"DOCTABLE-MODE", "RAM"}, true));
-  EXPECT_STREQ("SEARCH_PARSE_ARGS DOCTABLE-MODE requires DISK or RAM_SLIM", QueryError_GetUserError(&error));
+  EXPECT_STREQ("SEARCH_PARSE_ARGS DOCTABLE-MODE requires DISK, RAM_SLIM or RAM_FULL",
+               QueryError_GetUserError(&error));
+  EXPECT_EQ(REDISMODULE_ERR, parse({"DOCTABLE-MODE", "RAM_SLIM", "DOCTABLE-MODE", "RAM_FULL"}, true));
+  EXPECT_STREQ("SEARCH_QUERY_BAD DOCTABLE-MODE may only be specified once", QueryError_GetUserError(&error));
   EXPECT_EQ(REDISMODULE_ERR, parse({"DOCTABLE-MODE", "DISK", "PREFIX", "1", "DOCTABLE-MODE",
                                    "doctable-mode", "RAM_SLIM"}, true));
   EXPECT_STREQ("SEARCH_QUERY_BAD DOCTABLE-MODE may only be specified once", QueryError_GetUserError(&error));

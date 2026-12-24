@@ -2316,7 +2316,7 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
   int rc = AC_OK;
   ACArgSpec *errarg = NULL;
   const char *scoreSkipping = NULL;
-  const char *modeError = "DOCTABLE-MODE requires DISK or RAM_SLIM";
+  const char *modeError = "DOCTABLE-MODE requires DISK, RAM_SLIM or RAM_FULL";
   const char *docTableMode = NULL;
   size_t docTableModeLen = 0;
   ACArgSpec flex_argopts[] = {
@@ -2378,6 +2378,8 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
   if (docTableMode) {
     if (STR_EQCASE(docTableMode, docTableModeLen, "RAM_SLIM")) {
       options->flags |= Index_DiskDocTableRamSlim;
+    } else if (STR_EQCASE(docTableMode, docTableModeLen, "RAM_FULL")) {
+      options->flags |= Index_DiskDocTableRamFull;
     } else if (!STR_EQCASE(docTableMode, docTableModeLen, "DISK")) {
       QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, modeError);
       return REDISMODULE_ERR;
@@ -4120,6 +4122,10 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
   RedisModule_Free(rawName);
 
   flags = (IndexFlags)LoadUnsigned_IOError(rdb, goto cleanup_name);
+  if ((flags & INDEX_RESIDENT_DOC_TABLE) == INDEX_RESIDENT_DOC_TABLE) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_DISK_CREATION, "Conflicting DocTable modes in RDB");
+    goto cleanup_name;
+  }
   if (flags & Index_StoreNumeric) {
     QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Invalid index storage flags");
     goto cleanup_name;
