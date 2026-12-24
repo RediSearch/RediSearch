@@ -17,6 +17,8 @@
 
 #include "config.h"
 #include "notifications.h"
+#include "query_memory.h"
+#include "util/redis_mem_info.h"
 #include "disk_events.h"
 #include "doc_id_meta.h"
 #include "spec.h"
@@ -673,8 +675,10 @@ void ConfigChangedCallback(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t e
     return;
   }
   RedisModuleConfigChangeV1 *ei = data;
+  bool queryOomLimitChanged = false;
   for (unsigned int i = 0; i < ei->num_changes; i++) {
     const char *conf = ei->config_names[i];
+    queryOomLimitChanged |= RedisMemory_IsRatioLimitConfig(conf);
     if (!strcmp(conf, HIDE_USER_DATA_FROM_LOGS)) {
       onUpdatedHideUserDataFromLogs(ctx);
     }
@@ -682,6 +686,9 @@ void ConfigChangedCallback(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t e
     if (strcmp(conf, REDIS_LOGLEVEL) == 0) {
       onUpdatedLogLevel(ctx);
     }
+  }
+  if (queryOomLimitChanged) {
+    QueryMemory_UpdateOomThreshold();
   }
 }
 
@@ -830,6 +837,8 @@ void RoleChangeCallback(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t sube
     Indexes_SetTempSpecsTimers(TimerOp_Del);
     break;
   }
+  // A replica ignores maxmemory, which changes the denominator of the memory ratio.
+  QueryMemory_UpdateOomThreshold();
 }
 
 void Initialize_RoleChangeNotifications(RedisModuleCtx *ctx) {
@@ -869,6 +878,8 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     workersThreadPool_OnEventStart();
     RedisModule_Log(RSDummyContext, "notice", "LOAD start source=%s sst=%s disk=%s", source,
                     useSst ? "true" : "false", useSst ? "reuse-from-SST" : "rebuild-from-keyspace");
+    // Redis Enterprise gives maxmemory a loading grace (see QueryMemory_UpdateOomThreshold).
+    QueryMemory_UpdateOomThreshold();
     break;
   }
   case REDISMODULE_SUBEVENT_LOADING_SST_START:
@@ -890,6 +901,7 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     Indexes_EndLoading();
     RedisModule_Log(RSDummyContext, "notice", "LOAD end disk=%s ok=true",
                     finishSst ? "reuse-from-SST" : "rebuild-from-keyspace");
+    QueryMemory_UpdateOomThreshold();
     break;
   }
   case REDISMODULE_SUBEVENT_LOADING_FAILED:
@@ -897,6 +909,7 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     workersThreadPool_OnEventEnd(true);
     Indexes_EndLoading();
     RedisModule_Log(RSDummyContext, "notice", "LOAD end ok=false");
+    QueryMemory_UpdateOomThreshold();
     break;
   default:
     RS_LOG_ASSERT_FMT(0, "Unknown sub-event %llu", (unsigned long long)subevent);

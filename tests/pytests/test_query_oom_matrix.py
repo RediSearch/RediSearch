@@ -772,7 +772,7 @@ def _ignore_sweep(env, cell):
     targets = env.getOSSMasterNodesConnectionList()
     before = _oom_counters(env)
     _pressure(targets, 'READ_INTERVAL', 1)
-    _pressure(targets, 'RATIO', 1)
+    _pressure(targets, 'RATIO', 2)
     try:
         got = _run(env, cell.shape, cell.label)
     finally:

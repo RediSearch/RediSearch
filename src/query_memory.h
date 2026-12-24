@@ -28,7 +28,7 @@ extern "C" {
  * memory on every call and ignores the checkpoint counter and AT_CALL.
  *
  * Returns true when the query should stop: a memory stop was already
- * requested, or this call found memory at or above REDIS_MEMORY_OOM_RATIO, in which case it
+ * requested, or this call found memory at or above the OOM threshold, in which case it
  * requests a memory stop first. Memory is read when the request's memory.counter reaches
  * QUERY_MEMORY_RATIO_READ_INTERVAL, so calls from all sites of a request add up; the read resets
  * it. The other calls only read the request's flags. `limits` must not be NULL.
@@ -79,11 +79,52 @@ static inline bool QueryMemory_Checkpoint(QueryRequestLimits *limits) {
   return QueryMemory_ReadAndReset(limits, false);
 }
 
+/**
+ * Whether `ratio`, the used-memory ratio estimate, is out of memory: at or above the cached OOM
+ * threshold (see QueryMemory_ComputeOomThreshold). Any thread.
+ */
+bool QueryMemory_RatioIsOom(float ratio);
+
+/**
+ * The ratio at which queries stop. `ramLimit` is maxmemory, or bigredis-max-ram on Flex, and
+ * `processMemLimit` is max-process-mem, the per-node cap Redis Enterprise sets; 0 means not set.
+ * Queries stop at the smaller of `ramLimit` * (1 + `headroomPct` / 100) and `processMemLimit` *
+ * `processMemPct` / 100, expressed as a ratio over the denominator Redis uses for the used-memory
+ * ratio estimate: the smaller of the two that is set. With neither set the estimate is 0, and the
+ * result is 1 + `headroomPct` / 100. Pure.
+ */
+float QueryMemory_ComputeOomThreshold(uint64_t ramLimit, uint64_t processMemLimit,
+                                      uint32_t headroomPct, uint32_t processMemPct);
+
+/**
+ * Reads the Redis limits (RedisMemory_GetRatioLimits), caches them, and recomputes the OOM
+ * threshold. Main thread only; called on load and on config, role and loading changes. Redis
+ * refreshes its own denominator for the role, loading and importing on its next cron tick, so the
+ * two can disagree until then.
+ */
+void QueryMemory_UpdateOomThreshold(void);
+
+/**
+ * Recomputes the OOM threshold from the cached limits, for the query OOM config setters: a
+ * CONFIG SET that fails rolls back with no config change event, so they must not read Redis.
+ * Main thread only.
+ */
+void QueryMemory_RecomputeOomThreshold(void);
+
+/** Overrides the cached OOM threshold until the next QueryMemory_UpdateOomThreshold. */
+void QueryMemory_SetOomThreshold(float threshold);
+
+/** The cached OOM threshold. */
+float QueryMemory_GetOomThreshold(void);
+
+/** The limits the cached OOM threshold was computed from; 0 means not set. */
+void QueryMemory_GetOomLimits(uint64_t* ramLimit, uint64_t* processMemLimit);
+
 /** QueryMemory_Checkpoint as a linked symbol, for callers that cannot inline it (Rust). */
 bool QueryMemory_CheckpointExtern(QueryRequestLimits *limits);
 
 /**
- * Reads memory now and returns whether it is at or above REDIS_MEMORY_OOM_RATIO, ignoring any
+ * Reads memory now and returns whether it is at or above the OOM threshold, ignoring any
  * stop already requested. Counts no checkpoint call, requests no stop, and ignores AT_CALL
  * pressure (a forced ratio is honoured). False under ON_OOM IGNORE. Any thread, with or without
  * the GIL.

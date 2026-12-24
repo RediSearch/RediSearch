@@ -10,6 +10,7 @@
 #include "gtest/gtest.h"
 
 #include <atomic>
+#include <cmath>
 #include <thread>
 #include <vector>
 
@@ -23,6 +24,7 @@
 #include "redismodule.h"
 #include "result_processor.h"
 #include "spec.h"
+#include "util/redis_mem_info.h"
 
 // aggregate_exec_common.h is not C++-clean; the signature is restated here.
 extern "C" int ApplyOomStop(const QueryRequestLimits *limits, RSOomPolicy oomPolicy,
@@ -45,6 +47,8 @@ class QueryMemoryTest : public ::testing::Test {
   void SetUp() override {
     previousApi_ = RedisModule_GetUsedMemoryRatioEstimate;
     previousPolicy_ = RSGlobalConfig.requestConfigParams.oomPolicy;
+    // The tests below trip at a ratio of 1.0; the threshold has its own tests.
+    QueryMemory_SetOomThreshold(1.0f);
     RedisModule_GetUsedMemoryRatioEstimate = FakeGetUsedMemoryRatioEstimate;
     RSGlobalConfig.requestConfigParams.oomPolicy = OomPolicy_Return;
     fakeRatio = 0;
@@ -57,6 +61,7 @@ class QueryMemoryTest : public ::testing::Test {
   void TearDown() override {
     RedisModule_GetUsedMemoryRatioEstimate = previousApi_;
     RSGlobalConfig.requestConfigParams.oomPolicy = previousPolicy_;
+    QueryMemory_SetOomThreshold(1.0f + DEFAULT_QUERY_OOM_HEADROOM_PCT / 100.0f);
     QueryMemory_ResetFakePressure();
   }
 
@@ -89,6 +94,105 @@ TEST_F(QueryMemoryTest, EntryGuardReadsTheRamEstimate) {
 
   isFlex = previousFlex;
   RedisModule_GetUsedMemoryRatio = previousRatio;
+}
+
+constexpr uint64_t kGB = 1ull << 30;
+
+// Each row is one deployment shape: Redis divides the used memory by ramLimit (maxmemory, or
+// bigredis-max-ram on Flex) or by processMemLimit (max-process-mem), and the threshold is a ratio
+// over that denominator.
+struct OomThresholdCase {
+  const char* name;
+  uint64_t ramLimit;
+  uint64_t processMemLimit;
+  uint32_t headroomPct;
+  uint32_t processMemPct;
+  float expected;
+};
+
+TEST(QueryMemoryOomThresholdTest, ComputesTheThreshold) {
+  const OomThresholdCase cases[] = {
+      // Redis divides by ramLimit and the process cap is far away: just the headroom.
+      {"far process cap", 10 * kGB, 100 * kGB, 50, 90, 1.5f},
+      {"no process cap", 10 * kGB, 0, 50, 90, 1.5f},
+      // The cap binds: 0.9 * 12 / 10 = 1.08 < 1.5.
+      {"close process cap", 10 * kGB, 12 * kGB, 50, 90, 1.08f},
+      // Equal limits: Redis divides by ramLimit, the cap is 0.9.
+      {"equal limits", 10 * kGB, 10 * kGB, 50, 90, 0.9f},
+      // The cap is just above the headroom: the headroom binds.
+      {"headroom binds", 10 * kGB, 20 * kGB, 50, 90, 1.5f},
+      {"headroom binds, 18 percent", 10 * kGB, 20 * kGB, 18, 90, 1.18f},
+      // Redis divides by processMemLimit: just the percentage.
+      {"process cap is the denominator", 10 * kGB, 8 * kGB, 50, 90, 0.9f},
+      {"no ram limit", 0, 8 * kGB, 50, 90, 0.9f},
+      {"no ram limit, 100 percent", 0, 8 * kGB, 50, 100, 1.0f},
+      {"process cap is the denominator, 1 percent", 10 * kGB, 8 * kGB, 50, 1, 0.01f},
+      // Nothing set: the estimate is 0, so nothing is reached.
+      {"no limits", 0, 0, 50, 90, 1.5f},
+      // No headroom.
+      {"no headroom", 10 * kGB, 100 * kGB, 0, 90, 1.0f},
+      {"no headroom, no process cap", 10 * kGB, 0, 0, 90, 1.0f},
+      {"no headroom, close process cap", 10 * kGB, 12 * kGB, 0, 90, 1.0f},
+      // 100 percent of the process cap.
+      {"100 percent, close process cap", 10 * kGB, 12 * kGB, 50, 100, 1.2f},
+      {"100 percent, equal limits", 10 * kGB, 10 * kGB, 50, 100, 1.0f},
+      // The percentage does not matter when the cap is not reached or not set.
+      {"no process cap, any percentage", 10 * kGB, 0, 50, 1, 1.5f},
+  };
+  for (const auto& c : cases) {
+    EXPECT_EQ(QueryMemory_ComputeOomThreshold(c.ramLimit, c.processMemLimit, c.headroomPct,
+                                              c.processMemPct),
+              c.expected)
+        << c.name;
+  }
+}
+
+TEST(QueryMemoryOomThresholdTest, ReplicaIgnoresMaxmemory) {
+  // A master never ignores maxmemory, whatever the configs say.
+  EXPECT_FALSE(RedisMemory_IgnoresMaxmemory(true, 1, true));
+  EXPECT_FALSE(RedisMemory_IgnoresMaxmemory(true, -1, true));
+  // Redis Enterprise: slave-ignore-maxmemory-rl decides, even against replica-ignore-maxmemory.
+  EXPECT_TRUE(RedisMemory_IgnoresMaxmemory(false, 1, false));
+  EXPECT_FALSE(RedisMemory_IgnoresMaxmemory(false, 0, true));
+  // Without it: replica-ignore-maxmemory decides.
+  EXPECT_TRUE(RedisMemory_IgnoresMaxmemory(false, -1, true));
+  EXPECT_FALSE(RedisMemory_IgnoresMaxmemory(false, -1, false));
+}
+
+TEST(QueryMemoryOomThresholdTest, RoundsOnce) {
+  // A percent sum divided once is the float nearest to the decimal, for every headroom.
+  for (uint32_t pct = 0; pct <= MAX_QUERY_OOM_HEADROOM_PCT; ++pct) {
+    EXPECT_EQ(QueryMemory_ComputeOomThreshold(10 * kGB, 0, pct, 90), (100 + pct) / 100.0f) << pct;
+  }
+  for (uint32_t pct = 1; pct <= 100; ++pct) {
+    EXPECT_EQ(QueryMemory_ComputeOomThreshold(0, kGB, 50, pct), pct / 100.0f) << pct;
+  }
+  // The cap is one double expression rounded once, not a float product of float operands.
+  const double cap = (90 / 100.0) * (double)(7 * kGB + 12345) / (double)(5 * kGB + 777);
+  EXPECT_EQ(QueryMemory_ComputeOomThreshold(5 * kGB + 777, 7 * kGB + 12345, 1000, 90),
+            (float)cap);
+}
+
+TEST_F(QueryMemoryTest, RatioIsOomTripsAtTheThreshold) {
+  const float cases[] = {1.0f, 1.08f, 1.18f, 1.5f, 0.9f, 0.01f};
+  for (const float threshold : cases) {
+    QueryMemory_SetOomThreshold(threshold);
+    EXPECT_TRUE(QueryMemory_RatioIsOom(threshold)) << threshold;
+    EXPECT_TRUE(QueryMemory_RatioIsOom(std::nextafterf(threshold, 100.0f))) << threshold;
+    EXPECT_FALSE(QueryMemory_RatioIsOom(std::nextafterf(threshold, 0.0f))) << threshold;
+  }
+}
+
+TEST_F(QueryMemoryTest, ThresholdFromLimitsTripsAtTheBoundary) {
+  // The computed threshold, not a literal, is the boundary.
+  const float threshold =
+      QueryMemory_ComputeOomThreshold(10 * kGB, 12 * kGB, DEFAULT_QUERY_OOM_HEADROOM_PCT,
+                                      DEFAULT_QUERY_OOM_PROCESS_MEM_PCT);
+  QueryMemory_SetOomThreshold(threshold);
+  // The cap binds at 100% of it: 12 / 10 = 1.2 < 1.5.
+  EXPECT_EQ(QueryMemory_GetOomThreshold(), 1.2f);
+  EXPECT_TRUE(QueryMemory_RatioIsOom(1.2f));
+  EXPECT_FALSE(QueryMemory_RatioIsOom(std::nextafterf(1.2f, 0.0f)));
 }
 
 TEST_F(QueryMemoryTest, ReadsMemoryOncePerInterval) {

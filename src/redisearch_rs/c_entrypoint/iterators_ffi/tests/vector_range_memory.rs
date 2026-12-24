@@ -36,7 +36,7 @@ fn memory_stopped(index: &TestIndex) -> bool {
 fn range_query_under_memory_pressure_stops_for_oom_then_eof() {
     let index = TestIndex::flat(100, 4);
     let query = uniform_blob(50.0, 4);
-    let _pressure = FakeMemoryPressure::forced_ratio(1.0);
+    let _pressure = FakeMemoryPressure::forced_ratio(2.0);
 
     let mut it = common::range_iterator(&index, &query, 400.0, VecSimQueryReply_Order_BY_ID, true);
     assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));

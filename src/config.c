@@ -29,6 +29,7 @@
 #include "gc/gc.h"
 #include "obfuscation/hidden.h"
 #include "query_error_ffi.h"
+#include "query_memory.h"
 #include "query_types.h"
 #include "result_processor.h"
 #include "rmutil/rm_assert.h"
@@ -185,6 +186,19 @@ static int set_uint_numeric_config(const char *name, long long val,
   REDISMODULE_NOT_USED(name);
   REDISMODULE_NOT_USED(err);
   *(unsigned int *)privdata = (unsigned int) val;
+  return REDISMODULE_OK;
+}
+
+// search-_query-oom-headroom-pct and search-_query-oom-process-mem-pct
+static int set_query_oom_pct(const char *name, long long val, void *privdata,
+                             RedisModuleString **err) {
+  REDISMODULE_NOT_USED(name);
+  REDISMODULE_NOT_USED(err);
+  // Atomic so a reader on another thread never sees a torn value.
+  __atomic_store_n((uint32_t *)privdata, (uint32_t)val, __ATOMIC_RELAXED);
+  // From the cached limits: the Redis limits may be mid CONFIG SET (see
+  // QueryMemory_RecomputeOomThreshold).
+  QueryMemory_RecomputeOomThreshold();
   return REDISMODULE_OK;
 }
 
@@ -2621,6 +2635,24 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
       REDISMODULE_CONFIG_DEFAULT | REDISMODULE_CONFIG_UNPREFIXED, 0,
       UINT32_MAX, get_uint_numeric_config, set_uint_numeric_config, NULL,
       (void *)&(RSGlobalConfig.bgIndexingOomPauseTimeBeforeRetry)
+    )
+  )
+
+  RM_TRY(
+    RedisModule_RegisterNumericConfig(
+      ctx, "search-_query-oom-headroom-pct", DEFAULT_QUERY_OOM_HEADROOM_PCT,
+      REDISMODULE_CONFIG_DEFAULT | REDISMODULE_CONFIG_HIDDEN | REDISMODULE_CONFIG_UNPREFIXED,
+      0, MAX_QUERY_OOM_HEADROOM_PCT, get_uint_numeric_config, set_query_oom_pct, NULL,
+      (void *)&(RSGlobalConfig.queryOomHeadroomPct)
+    )
+  )
+
+  RM_TRY(
+    RedisModule_RegisterNumericConfig(
+      ctx, "search-_query-oom-process-mem-pct", DEFAULT_QUERY_OOM_PROCESS_MEM_PCT,
+      REDISMODULE_CONFIG_DEFAULT | REDISMODULE_CONFIG_HIDDEN | REDISMODULE_CONFIG_UNPREFIXED,
+      1, 100, get_uint_numeric_config, set_query_oom_pct, NULL,
+      (void *)&(RSGlobalConfig.queryOomProcessMemPct)
     )
   )
 
