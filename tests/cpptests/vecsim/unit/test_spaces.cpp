@@ -7,6 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -4398,7 +4399,7 @@ TEST_P(SQ8_SQ8_SpacesOptimizationTest, SQ8_SQ8_InnerProductTest) {
     }
 #endif
 #ifdef OPT_NEON_DOTPROD
-    if (optimization.asimddp && dim >= 64) {
+    if (optimization.asimddp && dim >= 16) {
         unsigned char alignment = 0;
         arch_opt_func = IP_SQ8_SQ8_GetDistFunc(dim, &alignment, &optimization);
         ASSERT_EQ(arch_opt_func, Choose_SQ8_SQ8_IP_implementation_NEON_DOTPROD(dim))
@@ -4421,7 +4422,7 @@ TEST_P(SQ8_SQ8_SpacesOptimizationTest, SQ8_SQ8_InnerProductTest) {
 #endif
 
 #ifdef OPT_AVX512_F_BW_VL_VNNI
-    if (optimization.avx512f && optimization.avx512bw && optimization.avx512vl &&
+    if (dim >= 64 && optimization.avx512f && optimization.avx512bw && optimization.avx512vl &&
         optimization.avx512vnni) {
         unsigned char alignment = 0;
         arch_opt_func = IP_SQ8_SQ8_GetDistFunc(dim, &alignment, &optimization);
@@ -4430,6 +4431,28 @@ TEST_P(SQ8_SQ8_SpacesOptimizationTest, SQ8_SQ8_InnerProductTest) {
         ASSERT_NEAR(baseline, arch_opt_func(v1_quantized.data(), v2_quantized.data(), dim), 0.01)
             << "AVX512 with dim " << dim;
         optimization.avx512f = 0;
+    }
+#endif
+#ifdef OPT_AVX2
+    if (optimization.avx2 && dim >= 32) {
+        unsigned char alignment = 0;
+        arch_opt_func = IP_SQ8_SQ8_GetDistFunc(dim, &alignment, &optimization);
+        ASSERT_EQ(arch_opt_func, Choose_SQ8_SQ8_IP_implementation_AVX2(dim))
+            << "Unexpected distance function chosen for dim " << dim;
+        ASSERT_NEAR(baseline, arch_opt_func(v1_quantized.data(), v2_quantized.data(), dim), 0.01)
+            << "AVX2 with dim " << dim;
+        optimization.avx2 = 0;
+    }
+#endif
+#ifdef OPT_SSE4
+    if (optimization.sse4_1 && dim >= 16) {
+        unsigned char alignment = 0;
+        arch_opt_func = IP_SQ8_SQ8_GetDistFunc(dim, &alignment, &optimization);
+        ASSERT_EQ(arch_opt_func, Choose_SQ8_SQ8_IP_implementation_SSE4(dim))
+            << "Unexpected distance function chosen for dim " << dim;
+        ASSERT_NEAR(baseline, arch_opt_func(v1_quantized.data(), v2_quantized.data(), dim), 0.01)
+            << "SSE4 with dim " << dim;
+        optimization.sse4_1 = 0;
     }
 #endif
 
@@ -4482,7 +4505,7 @@ TEST_P(SQ8_SQ8_SpacesOptimizationTest, SQ8_SQ8_CosineTest) {
     }
 #endif
 #ifdef OPT_NEON_DOTPROD
-    if (optimization.asimddp && dim >= 64) {
+    if (optimization.asimddp && dim >= 16) {
         unsigned char alignment = 0;
         arch_opt_func = Cosine_SQ8_SQ8_GetDistFunc(dim, &alignment, &optimization);
         ASSERT_EQ(arch_opt_func, Choose_SQ8_SQ8_Cosine_implementation_NEON_DOTPROD(dim))
@@ -4505,7 +4528,7 @@ TEST_P(SQ8_SQ8_SpacesOptimizationTest, SQ8_SQ8_CosineTest) {
 #endif
 
 #ifdef OPT_AVX512_F_BW_VL_VNNI
-    if (optimization.avx512f && optimization.avx512bw && optimization.avx512vl &&
+    if (dim >= 64 && optimization.avx512f && optimization.avx512bw && optimization.avx512vl &&
         optimization.avx512vnni) {
         unsigned char alignment = 0;
         arch_opt_func = Cosine_SQ8_SQ8_GetDistFunc(dim, &alignment, &optimization);
@@ -4514,6 +4537,28 @@ TEST_P(SQ8_SQ8_SpacesOptimizationTest, SQ8_SQ8_CosineTest) {
         ASSERT_NEAR(baseline, arch_opt_func(v1_quantized.data(), v2_quantized.data(), dim), 0.01)
             << "AVX512 with dim " << dim;
         optimization.avx512f = 0;
+    }
+#endif
+#ifdef OPT_AVX2
+    if (optimization.avx2 && dim >= 32) {
+        unsigned char alignment = 0;
+        arch_opt_func = Cosine_SQ8_SQ8_GetDistFunc(dim, &alignment, &optimization);
+        ASSERT_EQ(arch_opt_func, Choose_SQ8_SQ8_Cosine_implementation_AVX2(dim))
+            << "Unexpected distance function chosen for dim " << dim;
+        ASSERT_NEAR(baseline, arch_opt_func(v1_quantized.data(), v2_quantized.data(), dim), 0.01)
+            << "AVX2 with dim " << dim;
+        optimization.avx2 = 0;
+    }
+#endif
+#ifdef OPT_SSE4
+    if (optimization.sse4_1 && dim >= 16) {
+        unsigned char alignment = 0;
+        arch_opt_func = Cosine_SQ8_SQ8_GetDistFunc(dim, &alignment, &optimization);
+        ASSERT_EQ(arch_opt_func, Choose_SQ8_SQ8_Cosine_implementation_SSE4(dim))
+            << "Unexpected distance function chosen for dim " << dim;
+        ASSERT_NEAR(baseline, arch_opt_func(v1_quantized.data(), v2_quantized.data(), dim), 0.01)
+            << "SSE4 with dim " << dim;
+        optimization.sse4_1 = 0;
     }
 #endif
 
@@ -4566,7 +4611,7 @@ TEST_P(SQ8_SQ8_SpacesOptimizationTest, SQ8_SQ8_L2SqrTest) {
     }
 #endif
 #ifdef OPT_NEON_DOTPROD
-    if (optimization.asimddp && dim >= 64) {
+    if (optimization.asimddp && dim >= 16) {
         unsigned char alignment = 0;
         arch_opt_func = L2_SQ8_SQ8_GetDistFunc(dim, &alignment, &optimization);
         ASSERT_EQ(arch_opt_func, Choose_SQ8_SQ8_L2_implementation_NEON_DOTPROD(dim))
@@ -4589,7 +4634,7 @@ TEST_P(SQ8_SQ8_SpacesOptimizationTest, SQ8_SQ8_L2SqrTest) {
 #endif
 
 #ifdef OPT_AVX512_F_BW_VL_VNNI
-    if (optimization.avx512f && optimization.avx512bw && optimization.avx512vl &&
+    if (dim >= 64 && optimization.avx512f && optimization.avx512bw && optimization.avx512vl &&
         optimization.avx512vnni) {
         unsigned char alignment = 0;
         arch_opt_func = L2_SQ8_SQ8_GetDistFunc(dim, &alignment, &optimization);
@@ -4598,6 +4643,28 @@ TEST_P(SQ8_SQ8_SpacesOptimizationTest, SQ8_SQ8_L2SqrTest) {
         ASSERT_NEAR(baseline, arch_opt_func(v1_quantized.data(), v2_quantized.data(), dim), 0.02)
             << "AVX512 with dim " << dim;
         optimization.avx512f = 0;
+    }
+#endif
+#ifdef OPT_AVX2
+    if (optimization.avx2 && dim >= 32) {
+        unsigned char alignment = 0;
+        arch_opt_func = L2_SQ8_SQ8_GetDistFunc(dim, &alignment, &optimization);
+        ASSERT_EQ(arch_opt_func, Choose_SQ8_SQ8_L2_implementation_AVX2(dim))
+            << "Unexpected distance function chosen for dim " << dim;
+        ASSERT_NEAR(baseline, arch_opt_func(v1_quantized.data(), v2_quantized.data(), dim), 0.02)
+            << "AVX2 with dim " << dim;
+        optimization.avx2 = 0;
+    }
+#endif
+#ifdef OPT_SSE4
+    if (optimization.sse4_1 && dim >= 16) {
+        unsigned char alignment = 0;
+        arch_opt_func = L2_SQ8_SQ8_GetDistFunc(dim, &alignment, &optimization);
+        ASSERT_EQ(arch_opt_func, Choose_SQ8_SQ8_L2_implementation_SSE4(dim))
+            << "Unexpected distance function chosen for dim " << dim;
+        ASSERT_NEAR(baseline, arch_opt_func(v1_quantized.data(), v2_quantized.data(), dim), 0.02)
+            << "SSE4 with dim " << dim;
+        optimization.sse4_1 = 0;
     }
 #endif
 
@@ -4616,6 +4683,75 @@ TEST_P(SQ8_SQ8_SpacesOptimizationTest, SQ8_SQ8_L2SqrTest) {
 // that are only enabled or meaningfully stressed for dimensions >= 64.
 INSTANTIATE_TEST_SUITE_P(SQ8_SQ8OptFuncs, SQ8_SQ8_SpacesOptimizationTest,
                          testing::Range(64UL, 64 * 2UL + 1));
+// The x86 AVX2 and SSE4 tiers start at 32 and 16, below the VNNI tier.
+INSTANTIATE_TEST_SUITE_P(SQ8_SQ8OptFuncsSmallDims, SQ8_SQ8_SpacesOptimizationTest,
+                         testing::Range(16UL, 64UL));
+
+// The x86 AVX2 and SSE4 SQ8_SQ8 kernels compute the code dot sum(q1 * q2) exactly in integers and
+// finish with the shared Stored_InnerProduct_FromCodeDot, so they must match that formula fed the
+// exact dot bit for bit, at every residual and at the dispatcher cap with every code at 255.
+// Bit equality relies on their translation units being built without -mfma, so the compiler
+// cannot contract the final float formula.
+class SQ8_SQ8_X86ExactTest : public testing::TestWithParam<size_t> {};
+
+TEST_P(SQ8_SQ8_X86ExactTest, MatchesExactCodeDot) {
+    const size_t dim = GetParam();
+    const size_t quantized_size =
+        dim * sizeof(uint8_t) + sq8::storage_metadata_count<VecSimMetric_L2>() * sizeof(float);
+    for (const bool all_max : {false, true}) {
+        std::vector<uint8_t> v1(quantized_size);
+        std::vector<uint8_t> v2(quantized_size);
+        test_utils::populate_float_vec_to_sq8_with_metadata(v1.data(), dim, false, 1234);
+        test_utils::populate_float_vec_to_sq8_with_metadata(v2.data(), dim, false, 5678);
+        if (all_max) {
+            std::fill_n(v1.begin(), dim, 255);
+            std::fill_n(v2.begin(), dim, 255);
+        }
+        int64_t code_dot = 0;
+        for (size_t i = 0; i < dim; i++) {
+            code_dot += int64_t{v1[i]} * v2[i];
+        }
+        const float ip = spaces::quantized::Stored_InnerProduct_FromCodeDot<sq8>(
+            v1.data(), v2.data(), dim, static_cast<float>(code_dot));
+        const float sum_sq1 =
+            load_unaligned<float>(v1.data() + dim + sq8::SUM_SQUARES * sizeof(float));
+        const float sum_sq2 =
+            load_unaligned<float>(v2.data() + dim + sq8::SUM_SQUARES * sizeof(float));
+        const float expected_ip = 1.0f - ip;
+        const float expected_l2 = sum_sq1 + sum_sq2 - 2.0f * ip;
+
+        auto check = [&](const char *tier, dist_func_t<float> ip_func,
+                         dist_func_t<float> cosine_func, dist_func_t<float> l2_func) {
+            EXPECT_EQ(expected_ip, ip_func(v1.data(), v2.data(), dim))
+                << tier << " IP, dim " << dim << ", all_max " << all_max;
+            EXPECT_EQ(expected_ip, cosine_func(v1.data(), v2.data(), dim))
+                << tier << " Cosine, dim " << dim << ", all_max " << all_max;
+            EXPECT_EQ(expected_l2, l2_func(v1.data(), v2.data(), dim))
+                << tier << " L2, dim " << dim << ", all_max " << all_max;
+        };
+        [[maybe_unused]] auto optimization = getCpuOptimizationFeatures();
+#ifdef OPT_AVX2
+        if (optimization.avx2 && dim >= 32) {
+            check("AVX2", Choose_SQ8_SQ8_IP_implementation_AVX2(dim),
+                  Choose_SQ8_SQ8_Cosine_implementation_AVX2(dim),
+                  Choose_SQ8_SQ8_L2_implementation_AVX2(dim));
+        }
+#endif
+#ifdef OPT_SSE4
+        if (optimization.sse4_1 && dim >= 16) {
+            check("SSE4", Choose_SQ8_SQ8_IP_implementation_SSE4(dim),
+                  Choose_SQ8_SQ8_Cosine_implementation_SSE4(dim),
+                  Choose_SQ8_SQ8_L2_implementation_SSE4(dim));
+        }
+#endif
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(SQ8_SQ8_X86Exact, SQ8_SQ8_X86ExactTest,
+                         testing::Values(16UL, 17UL, 31UL, 32UL, 33UL, 47UL, 63UL, 64UL, 65UL, 95UL,
+                                         127UL, 768UL, 1536UL, 1551UL,
+                                         spaces::UINT8_MAX_EXACT_SIMD_DIM - 1,
+                                         spaces::UINT8_MAX_EXACT_SIMD_DIM));
 
 // Test self-distance: distance to itself should be 0 for cosine (normalized vectors)
 TEST(SQ8_SQ8_EdgeCases, SelfDistanceCosine) {

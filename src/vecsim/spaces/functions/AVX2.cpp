@@ -16,6 +16,8 @@
 #include "vecsim/spaces/IP/IP_AVX2_SQ4_SQ4.h"
 #include "vecsim/spaces/L2/L2_AVX2_SQ4_SQ4.h"
 #include "vecsim/spaces/sq8_fp64_avx2.h"
+#include "vecsim/spaces/IP/IP_AVX2_SQ8_SQ8.h"
+#include "vecsim/spaces/L2/L2_AVX2_SQ8_SQ8.h"
 
 #include "vecsim/spaces/IP/IP_AVX2_SQ8FP64_INT.h"
 namespace spaces {
@@ -89,6 +91,24 @@ dist_func_t<double> Choose_SQ8FP64_INT_IP_implementation_AVX2(size_t dim) {
 dist_func_t<double> Choose_SQ8FP64_INT_L2_implementation_AVX2(size_t dim) {
     dist_func_t<double> ret_dist_func;
     CHOOSE_IMPLEMENTATION(ret_dist_func, dim, 32, SQ8FP64_INT_L2SqrSIMD32_AVX2);
+    return ret_dist_func;
+}
+
+dist_func_t<float> Choose_SQ8_SQ8_IP_implementation_AVX2(size_t dim) {
+    dist_func_t<float> ret_dist_func;
+    CHOOSE_IMPLEMENTATION(ret_dist_func, dim, 32, SQ8_SQ8_InnerProductSIMD32_AVX2);
+    return ret_dist_func;
+}
+
+dist_func_t<float> Choose_SQ8_SQ8_Cosine_implementation_AVX2(size_t dim) {
+    dist_func_t<float> ret_dist_func;
+    CHOOSE_IMPLEMENTATION(ret_dist_func, dim, 32, SQ8_SQ8_CosineSIMD32_AVX2);
+    return ret_dist_func;
+}
+
+dist_func_t<float> Choose_SQ8_SQ8_L2_implementation_AVX2(size_t dim) {
+    dist_func_t<float> ret_dist_func;
+    CHOOSE_IMPLEMENTATION(ret_dist_func, dim, 32, SQ8_SQ8_L2SqrSIMD32_AVX2);
     return ret_dist_func;
 }
 
