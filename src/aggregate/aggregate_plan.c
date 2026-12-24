@@ -56,6 +56,7 @@ int AGPLN_HasStep(const AGGPlan *pln, PLN_StepType t) {
 }
 
 bool AGPLN_IsGlobalCount(const AGGPlan *plan) {
+  // The step-type mask cannot distinguish one group from two successive groups.
   const PLN_GroupStep *group = NULL;
   for (const DLLIST_node *node = plan->steps.next; node != &plan->steps; node = node->next) {
     const PLN_BaseStep *step = DLLIST_ITEM(node, PLN_BaseStep, llnodePln);

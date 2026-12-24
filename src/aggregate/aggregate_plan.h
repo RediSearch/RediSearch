@@ -246,8 +246,15 @@ void AGPLN_PopStep(PLN_BaseStep *step);
 /** Checks if a step with the given type is contained within the plan */
 int AGPLN_HasStep(const AGGPlan *pln, PLN_StepType t);
 
-/** True only for GROUPBY 0 with a single argument-free COUNT and no other non-root
- * step. Additional steps or reducers may need the input values of each match. */
+/**
+ * Does the entire plan count all matches in one group?
+ * Accept only GROUPBY 0 REDUCE COUNT 0 [AS alias], ignoring the root step.
+ * A grouping property, reducer argument, second reducer or any other step
+ * disqualifies the plan, even if the final output is just a number.
+ *
+ * If the group consumes the iterator directly, each visible ID contributes one.
+ * The iterator can then skip loading document fields and keys for this count.
+ */
 bool AGPLN_IsGlobalCount(const AGGPlan *plan);
 /**
  * Gets the last arrange step for the current pipeline stage. If no arrange

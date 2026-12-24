@@ -783,13 +783,14 @@ void DefaultExpanderFree(void *p) {
   StemmerExpanderFree(p);
 }
 
-/* Register the default extension */
+// Check the callback itself since a registered name does not guarantee keyless scoring.
 bool DefaultScorer_IsKeyIndependent(RSScoringFunction scorer) {
   return scorer == &BM25Scorer || scorer == &BM25StdScorer || scorer == &BM25StdTanhScorer ||
          scorer == &DocScoreScorer || scorer == &TFIDFScorer || scorer == &TFIDFNormDocLenScorer ||
          scorer == &DisMaxScorer || scorer == &SparseScorer;
 }
 
+/* Register the default extension */
 int DefaultExtensionInit(RSExtensionCtx *ctx) {
 
   /* TF-IDF scorer */
