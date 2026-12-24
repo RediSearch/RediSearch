@@ -201,7 +201,11 @@ extern Version redisVersion;
 extern Version rlecVersion;
 extern bool isEnterprise;
 extern bool isCrdt;
-extern bool isTrimming; // TODO: remove this when redis deprecates sharding trimming events
+// A complete trim can start and finish while a worker reads a resident row.
+// The low bit marks an active trim. Compare the full value across the read.
+uint64_t IndexSpec_TrimState(void);
+// Publish both edges of a slot trim so a reader can detect a completed trim too.
+void IndexSpec_SetTrimming(bool active);
 extern bool isFlex;
 
 #define INDEX_DEFAULT_FLAGS \

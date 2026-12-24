@@ -17,11 +17,13 @@
 #include <sys/param.h>
 
 #include "aggregate/aggregate.h"
+#include "aggregate/aggregate_exec_common.h"
 #include "types_ffi.h"
 #include "query_term_ffi.h"
 #include "value_ffi.h"
 #include "result_processor.h"
 #include "extension.h"
+#include "ext/default.h"
 #include "result_processor_ffi.h"
 #include "sorting_vector_ffi.h"
 #include "rlookup.h"
@@ -127,6 +129,10 @@ typedef struct {
 
   // Async disk I/O state (only used when async disk I/O is enabled)
   IndexResultAsyncReadState async;
+  bool residentCount;       // Visibility suffices, even when async reads complete out of order.
+  bool residentRows;        // Admit keyless rows while the query view remains usable.
+  bool residentKeyBinding;  // A later processor needs the key, so pin a fallback before admission.
+  bool retryResidentRow;    // Retry after one ordered read before switching to batched disk reads.
 #ifdef ENABLE_ASSERT
   bool firstRead;  // Debug only: tracks if this is the first read for sync point testing
 #endif
@@ -215,12 +221,13 @@ void QITR_SuspendRootIterator(QueryProcessingCtx *qctx) {
   root->iterator->Suspend(root->iterator);
 }
 
+static bool tryResidentCount(const RPQueryIterator *self, t_docId docId, bool *visible);
+static bool tryResidentRow(RPQueryIterator *self, t_docId docId, const RSDocumentMetadata **dmd);
+
 /****
  * getDocumentMetadata - get the document metadata for the current document from the iterator.
- * If the document is deleted or expired, return false.
- * If the document is not deleted or expired, return true.
- * If the document is not deleted or expired, and dmd is not NULL, set *dmd to the document
- * metadata.
+ * Returns false when the candidate is not visible. On success, sets *dmd to the metadata
+ * or to NULL when resident metadata establishes visibility for a count.
  * @param spec The index spec
  * @param docs The document table
  * @param sctx The search context
@@ -235,16 +242,26 @@ static inline __attribute__((always_inline)) bool getDocumentMetadata(
     IndexSpec *spec, DocTable *docs, RedisSearchCtx *sctx, const QueryIterator *it,
     bool prefetchDmd, const RSDocumentMetadata **dmd, RPQueryIterator *self, bool isProfiled) {
   if (spec->diskSpec) {
+    const t_docId docId = it->current->docId;
+    const bool deleted = SearchDisk_DocIdDeleted(spec->diskSpec, docId);
+    recordCandidate(self, deleted, isProfiled);
+    if (deleted) {
+      return false;
+    }
+    bool visible;
+    if (self->residentCount && tryResidentCount(self, docId, &visible)) {
+      *dmd = NULL;
+      return visible;
+    }
+    if (self->residentRows && tryResidentRow(self, docId, dmd)) {
+      return *dmd != NULL;
+    }
     RSDocumentMetadata *diskDmd = (RSDocumentMetadata *)rm_calloc(1, sizeof(RSDocumentMetadata));
     diskDmd->sortVector = RSSortingVector_Empty();
     diskDmd->ref_count = 1;
-    // Start from checking the deleted-ids (in memory), then perform IO
-    const bool deleted = SearchDisk_DocIdDeleted(spec->diskSpec, it->current->docId);
-    recordCandidate(self, deleted, isProfiled);
     DiskReadFailureReason failureReason = DISK_READ_ERROR;
-    const bool foundDocument =
-        !deleted && SearchDisk_GetDocumentMetadata(spec->diskSpec, sctx, it->current->docId,
-                                                   diskDmd, &sctx->currentTime, &failureReason);
+    const bool foundDocument = SearchDisk_GetDocumentMetadata(
+        spec->diskSpec, sctx, docId, diskDmd, &sctx->currentTime, &failureReason);
     if (!foundDocument) {
       DMD_Return(diskDmd);
       return false;
@@ -285,6 +302,73 @@ static inline __attribute__((always_inline)) bool getDocumentMetadata(
   return true;
 }
 
+// A changed keyspace can put a candidate outside the slots assigned to this query.
+static bool querySlotsNeedValidation(const RPQueryIterator *self) {
+  return self->querySlots &&
+         __atomic_load_n(&key_space_version, __ATOMIC_RELAXED) != self->keySpaceVersion;
+}
+
+// Either ownership check can force a key read before a candidate is admitted.
+enum KeySlotValidation {
+  ValidateShardingRange = 1 << 0,  // Check current shard ownership during a trim.
+  ValidateQuerySlots = 1 << 1,     // Recheck the query's slot set after a keyspace change.
+};
+
+// Use the trim state sampled before the lookup so a racing transition is detectable.
+static unsigned keySlotValidation(const RPQueryIterator *self, uint64_t trim) {
+  return ((trim & 1) && RedisModule_ShardingGetKeySlot ? ValidateShardingRange : 0) |
+         (querySlotsNeedValidation(self) ? ValidateQuerySlots : 0);
+}
+
+// False requests a key-aware read. On success, visible decides whether to count the ID.
+static bool tryResidentCount(const RPQueryIterator *self, t_docId docId, bool *visible) {
+  const uint64_t trim = IndexSpec_TrimState();
+  if (keySlotValidation(self, trim) ||
+      !SearchDisk_GetResidentVisibility(self->sctx, docId, visible)) {
+    return false;
+  }
+  // Migration or the keyspace version may change while visibility is looked up.
+  return trim == IndexSpec_TrimState() && !querySlotsNeedValidation(self);
+}
+
+// False requests a key-aware read. On success, a null row means the candidate was filtered.
+static bool tryResidentRow(RPQueryIterator *self, t_docId docId, const RSDocumentMetadata **dmd) {
+  RSDocumentMetadata row = { .id = docId, .ref_count = 1, .sortVector = RSSortingVector_Empty() };
+  bool visible;
+  const uint64_t trim = IndexSpec_TrimState();
+  if (keySlotValidation(self, trim) ||
+      !SearchDisk_GetResidentMetadata(self->sctx, docId, self->residentKeyBinding, &row, &visible) ||
+      trim != IndexSpec_TrimState() || querySlotsNeedValidation(self)) {
+    // A single retiring ID only needs one ordered read. Persistent conflicts (e.g. a
+    // changed key view) should still use the full async pool.
+    if (self->retryResidentRow || keySlotValidation(self, trim) || trim != IndexSpec_TrimState()) {
+      self->residentRows = false;
+    }
+    self->retryResidentRow = true;
+    return false;
+  }
+  self->retryResidentRow = false;
+  *dmd = NULL;
+  if (visible) {
+    RSDocumentMetadata *owned = rm_malloc(sizeof(*owned));
+    *owned = row;
+    *dmd = owned;
+  }
+  return true;
+}
+
+// A refill may produce a resident match while earlier disk reads are still pending.
+typedef struct {
+  t_docId id;                     // Zero when the refill produced no resident result.
+  const RSDocumentMetadata *dmd;  // Owned by the result, absent for visibility-only counts.
+} ResidentRow;
+
+// Count without materializing metadata while preserving the result ID for downstream steps.
+static void countResidentDocument(ResultProcessor *base, SearchResult *res, t_docId docId) {
+  base->parent->totalResults++;
+  SearchResult_SetDocId(res, docId);
+}
+
 /**
  * Refill the IndexResult queue from the iterator.
  * Fills up to current capacity, doesn't grow the queue.
@@ -292,7 +376,8 @@ static inline __attribute__((always_inline)) bool getDocumentMetadata(
  */
 static inline __attribute__((always_inline)) int refillQueueUsingIterator(RPQueryIterator *self,
                                                                           bool withThreshold,
-                                                                          bool isProfiled) {
+                                                                          bool isProfiled,
+                                                                          ResidentRow *resident) {
   QueryIterator *it = self->iterator;
   RedisSearchCtx *sctx = self->sctx;
 
@@ -322,6 +407,24 @@ static inline __attribute__((always_inline)) int refillQueueUsingIterator(RPQuer
       continue;
     }
 
+    bool visible;
+    if (self->residentCount && tryResidentCount(self, docId, &visible)) {
+      if (visible) {
+        resident->id = docId;
+        break;
+      }
+      continue;
+    }
+
+    const RSDocumentMetadata *dmd;
+    if (self->residentRows && tryResidentRow(self, docId, &dmd)) {
+      if (dmd) {
+        *resident = (ResidentRow){ .id = docId, .dmd = dmd };
+        break;
+      }
+      continue;
+    }
+
     // Deep copy the IndexResult since iterator reuses the same pointer
     // The copy will be freed after the async read completes and result is consumed
     RSIndexResult *copy = IndexResult_DeepCopy(it->current);
@@ -331,6 +434,9 @@ static inline __attribute__((always_inline)) int refillQueueUsingIterator(RPQuer
     node->result = copy;
     dllist_append(&self->async.iteratorResults, &node->node);
     self->async.iteratorResultCount++;
+    if (self->residentRows) {
+      break;
+    }
   }
 
   return RS_RESULT_OK;
@@ -346,8 +452,8 @@ static bool validateDmdSlot(const RPQueryIterator *self, const RSDocumentMetadat
     return false;
   }
 
-  // Check trimming (sharding migration)
-  if (isTrimming && RedisModule_ShardingGetKeySlot) {
+  const unsigned validation = keySlotValidation(self, IndexSpec_TrimState());
+  if (validation & ValidateShardingRange) {
     RedisModuleString *key = RedisModule_CreateString(NULL, dmd->keyPtr, sdslen(dmd->keyPtr));
     int slot = RedisModule_ShardingGetKeySlot(key);
     RedisModule_FreeString(NULL, key);
@@ -358,8 +464,7 @@ static bool validateDmdSlot(const RPQueryIterator *self, const RSDocumentMetadat
     }
   }
 
-  // Check query slots (internal command filtering)
-  if (self->querySlots && (__atomic_load_n(&key_space_version, __ATOMIC_RELAXED) != self->keySpaceVersion)) {
+  if (validation & ValidateQuerySlots) {
     // Disk DMDs do not carry the slot (see SearchDisk_GetDocumentMetadata), so hash their key.
     const uint16_t slot = self->sctx->spec->diskSpec ? RedisModule_ClusterKeySlotC(dmd->keyPtr, sdslen(dmd->keyPtr)) : dmd->slot;
     if (!SlotRangeArray_ContainsSlot(self->querySlots, slot)) {
@@ -562,13 +667,17 @@ static inline __attribute__((always_inline)) int rpQueryItNextImpl(ResultProcess
     // validate current result only once
     needToValidateCurrent = false;
 
-    // Get document metadata (either from disk or in-memory DocTable)
     if (!getDocumentMetadata(spec, &spec->docs, sctx, it, self->prefetchDmd, &dmd, self,
                              isProfiled)) {
       continue;
     }
 
-    if (!validateDmdSlot(self, dmd)) {
+    if (!dmd) {
+      countResidentDocument(base, res, it->current->docId);
+      return RS_RESULT_OK;
+    }
+
+    if ((!self->residentRows || self->retryResidentRow) && !validateDmdSlot(self, dmd)) {
       DMD_Return(dmd);
       continue;
     }
@@ -621,13 +730,34 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
     }
 
     // Step 1: Refill the IndexResult queue if needed (cheap iterator reads)
-    int refillResult = refillQueueUsingIterator(self, withThreshold, isProfiled);
-    if (refillResult == RS_RESULT_STOPPED) {
-      return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_STOPPED);
+    ResidentRow resident = {0};
+    const bool hasReady = self->residentCount && IndexResultAsyncRead_HasReadyResults(&self->async);
+    // A fallback stays in pendingResults until popped, even after the poll reports it
+    // ready. Consume it before admitting another resident row.
+    const bool draining = self->residentRows &&
+        (self->async.iteratorResultCount || !DLLIST_IS_EMPTY(&self->async.pendingResults));
+    if (!hasReady && !draining) {
+      int refillResult = refillQueueUsingIterator(self, withThreshold, isProfiled, &resident);
+      if (refillResult == RS_RESULT_STOPPED) {
+        return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_STOPPED);
+      }
     }
 
     // Step 1b: Submit any queued results to async pool (keep pipeline full)
     const uint16_t submitted = IndexResultAsyncRead_RefillPool(&self->async);
+
+    if (resident.dmd || resident.id) {
+      // Ready disk reads are consumed on the next call even if resident candidates remain.
+      if (!DLLIST_IS_EMPTY(&self->async.pendingResults)) {
+        IndexResultAsyncRead_Poll(&self->async, 0, &sctx->currentTime);
+      }
+      if (resident.dmd) {
+        setSearchResult(base, res, it->current, resident.dmd);
+      } else {
+        countResidentDocument(base, res, resident.id);
+      }
+      return RS_RESULT_OK;
+    }
 
     // Step 2: Try to serve a ready result if we have one
     RSIndexResult *indexResult = IndexResultAsyncRead_PopReadyResult(&self->async);
@@ -761,6 +891,13 @@ ResultProcessor *RPQueryIterator_New(QueryIterator *root,
     ret->base.Next = isProfiled ? rpQueryItNextProfiled : rpQueryItNext;
   }
   return &ret->base;
+}
+
+void RPQueryIterator_EnableResidentCount(ResultProcessor *rp) {
+  RS_ASSERT(rp->type == RP_INDEX);
+  RPQueryIterator *self = (RPQueryIterator *)rp;
+  const IndexSpec *spec = self->sctx->spec;
+  self->residentCount = spec->diskSpec && (spec->flags & Index_DiskDocTableRamSlim);
 }
 
 void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp) {
@@ -904,6 +1041,172 @@ static void rpscoreFree(ResultProcessor *rp) {
   rm_free(self->scorerCtx.scrExp);
   self->scorerCtx.scrExp = NULL;
   rm_free(self);
+}
+
+enum { DOCUMENT_KEY_BATCH_SIZE = 32 };
+
+// Holds selected rows until their keys can be handed to the first key consumer in order.
+typedef struct {
+  ResultProcessor base;  // Must be first for the processor callbacks to recover the resolver.
+  RedisSearchCtx *sctx;  // Borrows the query view used at admission.
+  SearchResult *rows;    // Buffered in upstream order, including already resolved rows.
+  size_t read;           // First row still owned by the resolver.
+  size_t len;            // End of the populated range.
+  int upstreamStatus;    // Deferred until all preceding rows have been delivered.
+} RPDocumentKeyResolver;
+
+// Returns a writable row only when the query owns it exclusively and its key is absent.
+static RSDocumentMetadata *missingDocumentKey(SearchResult *result) {
+  const RSDocumentMetadata *dmd = SearchResult_GetDocumentMetadata(result);
+  if (!dmd || dmd->keyPtr) {
+    return NULL;
+  }
+  RS_LOG_ASSERT(__atomic_load_n(&dmd->ref_count, __ATOMIC_ACQUIRE) == 1,
+                "cannot install a key on shared metadata");
+  return (RSDocumentMetadata *)dmd;
+}
+
+// Batch the selected keys without reordering rows or exposing a partially resolved batch.
+static int resolveDocumentKeyNext(ResultProcessor *base, SearchResult *result) {
+  RPDocumentKeyResolver *self = (RPDocumentKeyResolver *)base;
+  if (self->read == self->len) {
+    self->read = 0;
+    self->len = 0;
+    // Report a stop after yielding prefetched rows so the upstream can be drained on retry.
+    if (self->upstreamStatus != RS_RESULT_OK) {
+      int status = self->upstreamStatus;
+      self->upstreamStatus = RS_RESULT_OK;
+      return status;
+    }
+    int rc = base->upstream->Next(base->upstream, result);
+    if (rc != RS_RESULT_OK || !missingDocumentKey(result)) {
+      return rc;
+    }
+
+    if (!self->rows) {
+      self->rows = rm_calloc(DOCUMENT_KEY_BATCH_SIZE, sizeof(*self->rows));
+    }
+    const uint32_t savedLimit = base->parent->resultLimit;
+    const size_t limit = MAX(1, MIN(savedLimit, DOCUMENT_KEY_BATCH_SIZE));
+    RSDocumentMetadata *missing[DOCUMENT_KEY_BATCH_SIZE];
+    size_t numMissing = 0;
+    do {
+      SearchResult_BufferIndexResult(base, result);
+      self->rows[self->len++] = *result;
+      RSDocumentMetadata *dmd = missingDocumentKey(result);
+      if (dmd) {
+        missing[numMissing++] = dmd;
+      }
+      *result = SearchResult_New();
+      if (self->len == limit) {
+        break;
+      }
+      base->parent->resultLimit = savedLimit - self->len;
+      self->upstreamStatus = base->upstream->Next(base->upstream, result);
+    } while (self->upstreamStatus == RS_RESULT_OK);
+    base->parent->resultLimit = savedLimit;
+
+    if (self->upstreamStatus == RS_RESULT_ERROR ||
+        (self->upstreamStatus == RS_RESULT_STOPPED && RP_StopPolicy(base) != TimeoutPolicy_Return)) {
+      return self->upstreamStatus;
+    }
+    if (self->upstreamStatus == RS_RESULT_STOPPED) {
+      RP_HoldStop(base);
+    }
+    if (!SearchDisk_ResolveDocumentKeys(self->sctx, missing, numMissing)) {
+      QueryError_SetError(base->parent->err, QUERY_ERROR_CODE_GENERIC,
+                          "Could not resolve the keys of admitted documents");
+      return RS_RESULT_ERROR;
+    }
+  }
+
+  SearchResult_Override(result, &self->rows[self->read++]);
+  return RS_RESULT_OK;
+}
+
+// A timeout or early stop can leave prefetched rows that never reached the consumer.
+static void freeDocumentKeyResolver(ResultProcessor *base) {
+  RPDocumentKeyResolver *self = (RPDocumentKeyResolver *)base;
+  for (size_t i = self->read; i < self->len; ++i) {
+    SearchResult_Destroy(&self->rows[i]);
+  }
+  rm_free(self->rows);
+  rm_free(self);
+}
+
+// A processor that reads a key must receive the output of the resolver.
+static bool requiresDocumentKey(const ResultProcessor *rp) {
+  switch (rp->type) {
+    case RP_LOADER:
+    case RP_SAFE_LOADER:
+    case RP_DISK_ASYNC_LOADER:
+    case RP_KEY_NAME_LOADER:
+    case RP_HIGHLIGHTER:
+      return true;
+    case RP_SCORER:
+      return !DefaultScorer_IsKeyIndependent(((const RPScorer *)rp)->scorer);
+    default:
+      return false;
+  }
+}
+
+void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearchCtx *sctx,
+                                           bool needsKeyAtOutput, bool countOnly, bool allowDeferredKeys) {
+  if (!qctx->rootProc || qctx->rootProc->type != RP_INDEX ||
+      !sctx->spec || !sctx->spec->diskSpec || !(sctx->spec->flags & Index_DiskDocTableRamSlim)) {
+    return;
+  }
+  if (countOnly) {
+    RPQueryIterator_EnableResidentCount(qctx->rootProc);
+    return;
+  }
+
+  ResultProcessor **keyInput = needsKeyAtOutput ? &qctx->endProc : NULL;
+  for (ResultProcessor *rp = qctx->endProc; rp && rp != qctx->rootProc; rp = rp->upstream) {
+    if (requiresDocumentKey(rp)) {
+      keyInput = &rp->upstream;
+    }
+  }
+
+  if (!keyInput) {
+    ((RPQueryIterator *)qctx->rootProc)->residentRows = true;
+    return;
+  }
+
+  // Inline execution and strict timeout drains must not run the deferred disk reader.
+  // Cursor pauses must not retain the key view.
+  if (!allowDeferredKeys || qctx->timeoutPolicy == TimeoutPolicy_ReturnStrict) {
+    return;
+  }
+
+  // Once a streaming reply starts, a later key batch cannot report an error.
+  if (!Pipeline_BuffersReply(qctx->timeoutPolicy, qctx->oomPolicy)) {
+    return;
+  }
+
+  // A plan that needs every candidate's key keeps its existing batched disk reads.
+  bool reducesRows = false;
+  for (ResultProcessor *rp = *keyInput; rp && rp != qctx->rootProc; rp = rp->upstream) {
+    if (rp->type == RP_SORTER || rp->type == RP_PAGER_LIMITER || rp->type == RP_FILTER) {
+      reducesRows = true;
+      break;
+    }
+  }
+  if (!reducesRows) {
+    return;
+  }
+
+  RPDocumentKeyResolver *resolver = rm_calloc(1, sizeof(*resolver));
+  resolver->sctx = sctx;
+  resolver->base.parent = qctx;
+  resolver->base.upstream = *keyInput;
+  resolver->base.type = RP_DOCUMENT_KEY_RESOLVER;
+  resolver->base.Next = resolveDocumentKeyNext;
+  resolver->base.Free = freeDocumentKeyResolver;
+  *keyInput = &resolver->base;
+  RPQueryIterator *root = (RPQueryIterator *)qctx->rootProc;
+  root->residentRows = true;
+  root->residentKeyBinding = true;
 }
 
 /* Create a new scorer by name. If the name is not found in the scorer registry, we use the default
@@ -1192,6 +1495,7 @@ static bool keepsScoreThreshold(const ResultProcessor *rp) {
     case RP_LOADER:
     case RP_SAFE_LOADER:
     case RP_KEY_NAME_LOADER:
+    case RP_DOCUMENT_KEY_RESOLVER:
     case RP_DISK_ASYNC_LOADER:
     // Time or interrupt the chain without touching rows.
     case RP_PROFILE:
@@ -2208,7 +2512,7 @@ static char *RPTypeLookup[RP_MAX] = {"Index",   "Loader",    "Threadsafe-Loader"
                                      "Grouper", "Projector", "Filter",            "Profile",
                                      "Network", "Metrics Applier", "Key Name Loader", "Score Max Normalizer",
                                      "Vector Normalizer", "Hybrid Merger", "Threadsafe-Depleter", "Depleter",
-                                     "Disk Async Loader"};
+                                     "Disk Async Loader", "Document Key Resolver"};
 
 const char *RPTypeToString(ResultProcessorType type) {
   RS_LOG_ASSERT(type >= 0 && type < RP_MAX, "enum is out of range");

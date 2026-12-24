@@ -108,6 +108,9 @@ void IndexResultAsyncRead_Free(IndexResultAsyncReadState *state);
  */
 uint16_t IndexResultAsyncRead_RefillPool(IndexResultAsyncReadState *state);
 
+/** True while the last poll still has unread rows. A new poll would overwrite them. */
+bool IndexResultAsyncRead_HasReadyResults(const IndexResultAsyncReadState *state);
+
 /**
  * Poll for completed async reads
  *

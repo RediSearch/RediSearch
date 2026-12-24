@@ -268,6 +268,8 @@ typedef struct DocTableResourceMetrics {
   uint64_t memtable_bytes;
   uint64_t storage_bytes;
   uint64_t deleted_ids_count;
+  uint64_t resident_doc_metadata_bytes;  // Module heap owned by the resident doc table.
+  uint64_t resident_documents;           // Live metadata rows in that table.
 } DocTableResourceMetrics;
 
 /* In the MISSING metrics, the `compaction_*` counters cover explicit full-column-family

@@ -89,6 +89,11 @@ typedef struct CommonPipelineCtx {
   struct AREQ *areq;
 } CommonPipelineCtx;
 
+// A deferred key error can still fail the request only while the reply is buffered.
+static inline bool Pipeline_BuffersReply(RSTimeoutPolicy timeout, RSOomPolicy oom) {
+  return timeout != TimeoutPolicy_Return || oom == OomPolicy_Fail;
+}
+
 void startPipelineCommon(CommonPipelineCtx *ctx, ResultProcessor *rp, SearchResult ***results, SearchResult *r, int *rc);
 
 /**

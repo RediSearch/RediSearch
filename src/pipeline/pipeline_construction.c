@@ -894,6 +894,27 @@ int Pipeline_BuildAggregationPart(Pipeline *pipeline, const AggregationPipelineP
     }
   }
 
+  // Classify the finished chain before profile wrappers hide its consumers.
+  // Only a direct counter or global COUNT can discard all fields at admission.
+  if (sctx) {
+    ResultProcessor *root = pipeline->qctx.rootProc;
+    ResultProcessor *terminal = pipeline->qctx.endProc;
+    const bool countOnly = root && terminal && terminal->upstream == root &&
+        (terminal->type == RP_COUNTER || (terminal->type == RP_GROUP && AGPLN_IsGlobalCount(pln)));
+    const bool hybridSubquery = IsHybridSearchSubquery(&params->common) ||
+                                IsHybridVectorSubquery(&params->common);
+    const bool sendsKeys = (IsSearch(&params->common) && !IsCount(&params->common)) || hybridSubquery;
+
+    // HybridRequest_StartCursors releases the key view before parking a fully depleted
+    // shard pipeline. Profiling and partial replies can retain the upstream processors.
+    const bool releasesBeforePause = hybridSubquery && IsInternal(&params->common) &&
+        !IsProfile(&params->common) && pipeline->qctx.timeoutPolicy == TimeoutPolicy_Fail &&
+        pipeline->qctx.oomPolicy == OomPolicy_Fail;
+    const bool allowDeferredKeys = (requestFlags & QEXEC_F_RUN_IN_BACKGROUND) &&
+                                   (!IsCursor(&params->common) || releasesBeforePause);
+    RPQueryIterator_ConfigureResidentRows(&pipeline->qctx, sctx, sendsKeys, countOnly, allowDeferredKeys);
+  }
+
   // In profile mode, we need to add RP_Profile before each RP
   if ((requestFlags & QEXEC_F_PROFILE) && pipeline->qctx.endProc) {
     Profile_AddRPs(&pipeline->qctx);

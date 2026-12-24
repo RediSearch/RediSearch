@@ -10,6 +10,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 
 #include "obfuscation/hidden.h"
 #include "query_error.h"
@@ -52,6 +53,24 @@ void AGPLN_AddStep(AGGPlan *plan, PLN_BaseStep *step) {
 
 int AGPLN_HasStep(const AGGPlan *pln, PLN_StepType t) {
   return (pln->steptypes & (1 << (t - 1)));
+}
+
+bool AGPLN_IsGlobalCount(const AGGPlan *plan) {
+  // The step-type mask cannot distinguish one group from two successive groups.
+  const PLN_GroupStep *group = NULL;
+  for (const DLLIST_node *node = plan->steps.next; node != &plan->steps; node = node->next) {
+    const PLN_BaseStep *step = DLLIST_ITEM(node, PLN_BaseStep, llnodePln);
+    if (step->type == PLN_T_ROOT) {
+      continue;
+    }
+    if (step->type != PLN_T_GROUP || group) {
+      return false;
+    }
+    group = (const PLN_GroupStep *)step;
+  }
+  return group && array_len(PLNGroupStep_GetProperties(group)) == 0 &&
+         array_len(group->reducers) == 1 && !strcasecmp(group->reducers[0].name, "COUNT") &&
+         AC_NumRemaining(&group->reducers[0].args) == 0;
 }
 
 void AGPLN_AddBefore(AGGPlan *pln, PLN_BaseStep *posstp, PLN_BaseStep *newstp) {

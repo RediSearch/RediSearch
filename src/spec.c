@@ -103,7 +103,17 @@ Version redisVersion;
 Version rlecVersion;
 bool isEnterprise = false;
 bool isCrdt;
-bool isTrimming = false;
+static uint64_t trimState;
+
+uint64_t IndexSpec_TrimState(void) {
+  return __atomic_load_n(&trimState, __ATOMIC_ACQUIRE);
+}
+
+void IndexSpec_SetTrimming(bool active) {
+  // Only the Redis event thread publishes trim transitions.
+  uint64_t next = (IndexSpec_TrimState() & ~UINT64_C(1)) + 2;
+  __atomic_store_n(&trimState, next | active, __ATOMIC_RELEASE);
+}
 bool isFlex = false;
 
 // Default values make no limits.

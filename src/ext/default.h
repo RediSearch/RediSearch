@@ -14,6 +14,12 @@
 // generated into this header by cheadergen.
 #include "query_types.h"
 
+/**
+ * True for built-in scorers that can run before document keys are resolved.
+ * Unknown scorers, including extension callbacks, must receive a complete row.
+ */
+bool DefaultScorer_IsKeyIndependent(RSScoringFunction scorer);
+
 int DefaultExtensionInit(RSExtensionCtx *ctx);
 
 #endif
