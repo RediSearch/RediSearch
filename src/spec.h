@@ -211,7 +211,7 @@ extern bool isFlex;
 #define INDEX_DEFAULT_FLAGS \
   Index_StoreFreqs | Index_StoreTermOffsets | Index_StoreFieldFlags | Index_StoreByteOffsets
 
-#define INDEX_CURRENT_VERSION 36
+#define INDEX_CURRENT_VERSION 35
 // First encoding where clear placement bits explicitly select DISK on Flex.
 #define INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION 35
 
