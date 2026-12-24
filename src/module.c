@@ -760,7 +760,7 @@ int DropIndexCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   // keeps them by default (DD opts in).
   IndexDropMode dropMode = dropCommand ? IndexDrop_DeleteDocs : IndexDrop_KeepDocs;
   if (SearchDisk_IsEnabledForValidation() && dropCommand) {
-    return RedisModule_ReplyWithError(ctx, "FT.DROP is not supported in Redis Flex");
+    return SearchDisk_ReplyWithUnsupported(ctx, RS_DROP_CMD_PUBLIC);
   }
   if (argc == 3){
     if (RMUtil_StringEqualsCaseC(argv[2], "_FORCEKEEPDOCS")) {
@@ -770,7 +770,7 @@ int DropIndexCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     } else if (!dropCommand && RMUtil_StringEqualsCaseC(argv[2], "DD")) {
       dropMode = IndexDrop_DeleteDocs;
       if (SearchDisk_IsEnabledForValidation()) {
-        return RedisModule_ReplyWithError(ctx, "DD is not supported in Redis Flex");
+        return SearchDisk_ReplyWithUnsupported(ctx, "DD");
       }
     } else {
       return RedisModule_ReplyWithError(ctx, QueryError_Strerror(QUERY_ERROR_CODE_ARG_UNRECOGNIZED));
@@ -1640,8 +1640,7 @@ static RedisModuleCmdFunc SafeCmd(RedisModuleCmdFunc f) {
 
 static int DiskDisabledCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   UNUSED(argc);
-  const char *command = RedisModule_StringPtrLen(argv[0], NULL);
-  return RedisModule_ReplyWithErrorFormat(ctx, "%s is not supported in Redis Flex", command);
+  return SearchDisk_ReplyWithUnsupported(ctx, RedisModule_StringPtrLen(argv[0], NULL));
 }
 
 static RedisModuleCmdFunc DiskDisabledCmd(RedisModuleCmdFunc f) {
