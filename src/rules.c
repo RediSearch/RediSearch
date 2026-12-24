@@ -149,7 +149,11 @@ static SchemaRule *SchemaRule_CreateInternal(SchemaRuleArgs *args, ArgsCursor *p
     }
     rule->prefixes = array_new(HiddenUnicodeString*, args->nprefixes);
     for (int i = 0; i < args->nprefixes; ++i) {
-      array_append(rule->prefixes, NewHiddenUnicodeString(args->prefixes[i]));
+      HiddenUnicodeString *prefix =
+          args->prefix_lens
+              ? NewHiddenUnicodeStringWithLen(args->prefixes[i], args->prefix_lens[i])
+              : NewHiddenUnicodeString(args->prefixes[i]);
+      array_append(rule->prefixes, prefix);
     }
   }
 
@@ -413,6 +417,8 @@ int SchemaRule_RdbLoad(StrongRef ref, RedisModuleIO *rdb, int encver, QueryError
   size_t len;
 #define RULEARGS_INITIAL_NUM_PREFIXES_ON_STACK 32
   char *prefixes[RULEARGS_INITIAL_NUM_PREFIXES_ON_STACK];
+  size_t prefix_lens_on_stack[RULEARGS_INITIAL_NUM_PREFIXES_ON_STACK];
+  size_t *prefix_lens = NULL;
 
   int ret = REDISMODULE_OK;
   args.type = LoadStringBuffer_IOError(rdb, &len, goto cleanup);
@@ -433,12 +439,22 @@ int SchemaRule_RdbLoad(StrongRef ref, RedisModuleIO *rdb, int encver, QueryError
   if (args.nprefixes <= RULEARGS_INITIAL_NUM_PREFIXES_ON_STACK) {
     args.prefixes = (const char **)prefixes;
     memset(args.prefixes, 0, args.nprefixes * sizeof(*args.prefixes));
+    prefix_lens = prefix_lens_on_stack;
   } else {
     args.prefixes = rm_calloc(args.nprefixes, sizeof(*args.prefixes));
+    prefix_lens = rm_calloc(args.nprefixes, sizeof(*prefix_lens));
   }
+  args.prefix_lens = prefix_lens;
 
+  // Prefixes may contain NUL bytes (FT.CREATE is binary-safe), so keep the
+  // serialized length rather than relying on strlen.
   for (size_t i = 0; i < args.nprefixes; ++i) {
     args.prefixes[i] = LoadStringBuffer_IOError(rdb, &len, goto cleanup);
+    // The saver appends a terminating NUL that is not part of the prefix.
+    if (len > 0 && args.prefixes[i][len - 1] == '\0') {
+      --len;
+    }
+    prefix_lens[i] = len;
   }
 
   uint64_t exist = LoadUnsigned_IOError(rdb, goto cleanup);
@@ -487,8 +503,10 @@ cleanup:
       RedisModule_Free((char *)args.prefixes[i]);
     }
   }
-  if (args.nprefixes > RULEARGS_INITIAL_NUM_PREFIXES_ON_STACK)
+  if (args.nprefixes > RULEARGS_INITIAL_NUM_PREFIXES_ON_STACK) {
     rm_free(args.prefixes);
+    rm_free(prefix_lens);
+  }
   if (args.filter_exp_str) {
     RedisModule_Free(args.filter_exp_str);
   }
@@ -554,16 +572,17 @@ bool SchemaRule_ShouldIndex(struct IndexSpec *sp, RedisModuleString *keyname, Do
     return false;
   }
 
-  const char *keyCstr = RedisModule_StringPtrLen(keyname, NULL);
+  size_t keyLen = 0;
+  const char *keyCstr = RedisModule_StringPtrLen(keyname, &keyLen);
 
   // check prefixes (always found for an index with no prefixes)
   bool match = false;
   HiddenUnicodeString **prefixes = sp->rule->prefixes;
   for (int i = 0; i < array_len(prefixes); ++i) {
-    // Using `strncmp` to compare the prefix, since the key might be longer than the prefix
+    // Keys and prefixes are binary and may contain NUL bytes, so compare lengths and bytes.
     size_t length = 0;
     const char* prefix = HiddenUnicodeString_GetUnsafe(prefixes[i], &length);
-    if (!strncmp(keyCstr, prefix, length)) {
+    if (length <= keyLen && !memcmp(keyCstr, prefix, length)) {
       match = true;
       break;
     }
