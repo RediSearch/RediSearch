@@ -102,6 +102,9 @@ pub(crate) struct Blocked<'index> {
     /// [`RQEIterator::max_score`]: [`f64::INFINITY`] unless set by
     /// [`with_list_bound`](Self::with_list_bound).
     list_bound: f64,
+    /// The list bound to report once resumed, set by
+    /// [`with_list_bound_until_resume`](Self::with_list_bound_until_resume).
+    list_bound_after_resume: Option<f64>,
     /// One term position per document, in id order, when the leaf yields term results.
     positions: Option<Vec<u8>>,
     result: RSIndexResult<'index>,
@@ -127,6 +130,7 @@ impl Blocked<'_> {
             next: 0,
             reports_blocks: true,
             list_bound: f64::INFINITY,
+            list_bound_after_resume: None,
             positions: None,
             result: RSIndexResult::build_virt().build(),
             log: Rc::default(),
@@ -158,6 +162,22 @@ impl Blocked<'_> {
             .map(|block| block.max_score)
             .fold(0.0, f64::max);
         self.list_bound = largest + slack;
+        self
+    }
+
+    /// The same leaf, reporting `bound` as its [`max_score`](RQEIterator::max_score) until it is
+    /// resumed and the list bound it had before from then on, as a disk reader reopened over
+    /// documents written while it was suspended may bound more.
+    ///
+    /// The documents scoring above `bound` stand for those writes: a test must not read them
+    /// before the resume.
+    pub(crate) fn with_list_bound_until_resume(mut self, bound: f64) -> Self {
+        assert!(
+            bound <= self.list_bound,
+            "the bound rises across the resume, it does not fall"
+        );
+        self.list_bound_after_resume = Some(self.list_bound);
+        self.list_bound = bound;
         self
     }
 
@@ -365,6 +385,7 @@ pub(crate) struct BlockedSuspended {
     next: usize,
     reports_blocks: bool,
     list_bound: f64,
+    list_bound_after_resume: Option<f64>,
     positions: Option<Vec<u8>>,
     result: RSIndexResult<'static>,
     log: Rc<RefCell<BlockedLog>>,
@@ -385,6 +406,7 @@ const _: () = {
     assert!(offset_of!(A, result) == offset_of!(S, result));
     assert!(offset_of!(A, log) == offset_of!(S, log));
     assert!(offset_of!(A, list_bound) == offset_of!(S, list_bound));
+    assert!(offset_of!(A, list_bound_after_resume) == offset_of!(S, list_bound_after_resume));
 
     assert!(size_of::<A>() == size_of::<S>());
     assert!(align_of::<A>() == align_of::<S>());
@@ -403,7 +425,11 @@ impl<'query> RQESuspendedIterator<'query> for BlockedSuspended {
     where
         'query: 'index,
     {
-        let raw = Box::into_raw(self);
+        let mut this = self;
+        if let Some(bound) = this.list_bound_after_resume.take() {
+            this.list_bound = bound;
+        }
+        let raw = Box::into_raw(this);
         // SAFETY: As in `suspend`.
         Ok(ResumeOutcome::Ok(unsafe {
             Box::from_raw(raw.cast::<Blocked<'index>>())
