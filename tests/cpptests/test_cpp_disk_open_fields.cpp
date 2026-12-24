@@ -1215,9 +1215,10 @@ class DiskTagPersistenceTest : public DiskSchemaOpenTest {
     io = RMCK_CreateRdbIO();
   }
 
-  IndexSpec *saveSource(int contextFlags = REDISMODULE_CTX_FLAGS_SST_RDB) {
+  IndexSpec *saveSource(int contextFlags = REDISMODULE_CTX_FLAGS_SST_RDB,
+                        std::vector<const char *> options = {}) {
     QueryError err = QueryError_Default();
-    IndexSpec *sp = create("tag_sst_counts", {"first", "TAG", "second", "TAG"}, &err);
+    IndexSpec *sp = create("tag_sst_counts", {"first", "TAG", "second", "TAG"}, &err, options);
     EXPECT_NE(sp, nullptr) << QueryError_GetUserError(&err);
     if (!sp) return nullptr;
     const char *tags[] = {"hello", "world", ""};
@@ -1333,13 +1334,13 @@ TEST_F(DiskTagPersistenceTest, RestoredTagQueriesAcceptMultiTermValues) {
 
 TEST_F(DiskTagPersistenceTest, SstTagIndexWithoutDictionariesFailsTheSpecLoad) {
   // A plain RDB has the same field records as the SST encoding before TAG dictionaries.
-  ASSERT_NE(saveSource(0), nullptr);
+  ASSERT_NE(saveSource(0, {"DOCTABLE-MODE", "DISK"}), nullptr);
   discardSource();
   expectLoadError(INDEX_SST_TAG_VALUES_VERSION - 1, "SST RDB is missing the TAG dictionary");
 }
 
 TEST_F(DiskTagPersistenceTest, PrePlacementSstKeepsDiskWithSlimSupport) {
-  ASSERT_NE(saveSource(), nullptr);
+  ASSERT_NE(saveSource(REDISMODULE_CTX_FLAGS_SST_RDB, {"DOCTABLE-MODE", "DISK"}), nullptr);
   discardSource();
   load(INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION - 1);
   ASSERT_NE(loaded, nullptr);
@@ -1349,7 +1350,8 @@ TEST_F(DiskTagPersistenceTest, PrePlacementSstKeepsDiskWithSlimSupport) {
 
 TEST_F(DiskTagPersistenceTest, LegacySstWithoutTagFieldsCanLoad) {
   QueryError err = QueryError_Default();
-  IndexSpec *sp = create("legacy_sst_without_tag", {"number", "NUMERIC"}, &err);
+  IndexSpec *sp = create("legacy_sst_without_tag", {"number", "NUMERIC"}, &err,
+                         {"DOCTABLE-MODE", "DISK"});
   ASSERT_NE(sp, nullptr);
   IndexSpec_RdbSave(io, sp, REDISMODULE_CTX_FLAGS_SST_RDB);
   discardSource();
@@ -1359,7 +1361,7 @@ TEST_F(DiskTagPersistenceTest, LegacySstWithoutTagFieldsCanLoad) {
 }
 
 TEST_F(DiskTagPersistenceTest, LegacyPlainRdbTagIndexCanLoadWithoutDictionaries) {
-  ASSERT_NE(saveSource(0), nullptr);
+  ASSERT_NE(saveSource(0, {"DOCTABLE-MODE", "DISK"}), nullptr);
   discardSource();
   QueryError err = QueryError_Default();
   loaded = IndexSpec_RdbLoad(io, INDEX_SST_TAG_VALUES_VERSION - 1, false, &err);
