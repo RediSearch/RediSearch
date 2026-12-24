@@ -230,6 +230,7 @@ fn open(
         reached_max_prefix_expansions: false,
         filters: Vec::new(),
     };
+    // Indexed by a branch's position in `branches`, as `gather` records it.
     let mut expansions_left = vec![config.max_prefix_expansions; branches.len()];
     for terminal in &pending {
         // SAFETY: `node_ptr` is the live group node under evaluation, part of the request's AST,
@@ -503,8 +504,11 @@ impl Readers {
                 }
                 Constraint::Any | Constraint::TagNotIn(_) => {
                     let excluded = match constraint {
+                        Constraint::Any => None,
                         Constraint::TagNotIn(excluded) => Some(excluded),
-                        _ => None,
+                        Constraint::TagIn(_) | Constraint::TagPrefix(_) => {
+                            unreachable!("the enclosing arm holds only `Any` and `TagNotIn`")
+                        }
                     };
                     let mut it = tags.value_iter();
                     while let Some((tag, _)) = it.advance() {
