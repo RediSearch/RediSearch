@@ -691,17 +691,9 @@ const std::vector<Desc> kLoadedFields = {
     {2, INDEXFLD_T_VECTOR},
 };
 
-TEST_F(DiskSchemaOpenLoadTest, PlainRebuildDefaultsOnlyPrePlacementDefinitionsToSlim) {
-  ASSERT_NO_FATAL_FAILURE(saveAndLoad("pre_placement", {"title", "TEXT"},
-                                     {"DOCTABLE-MODE", "DISK"},
-                                     INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION - 1));
+TEST_F(DiskSchemaOpenLoadTest, PlainRebuildPreservesExplicitSlim) {
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad("slim_mode", {"title", "TEXT"}, {"DOCTABLE-MODE", "RAM_SLIM"}));
   EXPECT_TRUE(loaded->flags & Index_DiskDocTableRamSlim);
-}
-
-TEST_F(DiskSchemaOpenLoadTest, PlainRebuildPreservesExplicitDisk) {
-  ASSERT_NO_FATAL_FAILURE(saveAndLoad("explicit_disk", {"title", "TEXT"},
-                                     {"DOCTABLE-MODE", "DISK"}));
-  EXPECT_FALSE(loaded->flags & Index_DiskDocTableRamSlim);
 }
 
 TEST_F(DiskSchemaOpenLoadTest, LegacyHnswSchemaUsesHistoricalPruning) {
@@ -1376,10 +1368,10 @@ TEST_F(DiskTagPersistenceTest, SstTagIndexWithoutDictionariesFailsTheSpecLoad) {
   expectLoadError(INDEX_SST_TAG_VALUES_VERSION - 1, "SST RDB is missing the TAG dictionary");
 }
 
-TEST_F(DiskTagPersistenceTest, PrePlacementSstKeepsDiskWithSlimSupport) {
+TEST_F(DiskTagPersistenceTest, SstRestorePreservesExplicitDisk) {
   ASSERT_NE(saveSource(REDISMODULE_CTX_FLAGS_SST_RDB, {"DOCTABLE-MODE", "DISK"}), nullptr);
   discardSource();
-  load(INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION - 1);
+  load(INDEX_CURRENT_VERSION);
   ASSERT_NE(loaded, nullptr);
   EXPECT_FALSE(loaded->flags & Index_DiskDocTableRamSlim);
   EXPECT_TRUE(IndexSpec_SSTRdbOpenAndApply(RSDummyContext, loaded));
