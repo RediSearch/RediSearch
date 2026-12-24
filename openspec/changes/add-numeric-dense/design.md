@@ -85,10 +85,13 @@ FT.INFO counts blocks while they belong to the document table. This stage leaves
 ## Synchronous label predicates
 
 VecSim accepts a borrowed label callback for one batch or exact scan. It never
-retains the callback or stores document values. A batch is filtered after the
-usual tier merge and duplicate handling. Rejected labels still consume batch
-positions, preserving graph traversal and continuation. Cancellation discards
-the partial reply.
+retains the callback or stores document values. HNSW tests external labels
+at layer zero before heap admission. Rejected nodes remain traversable but
+do not count toward ef. A selective query can visit the whole reachable graph.
+The FLAT buffer supplies matching candidates before the tier merge, so a
+migrating label can be tested twice but returned once. Eligibility must remain
+stable until reset. Standalone FLAT still filters after batch selection.
+Cancellation discards the partial reply.
 
 All FLAT batch queries, including those without a callback, discard NaN
 distances before ranking. Both heap and partition selection break score ties

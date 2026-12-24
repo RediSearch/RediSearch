@@ -53,8 +53,10 @@ protected:
     candidatesMinHeap<labelType> top_candidates_extras;
     Frontier candidates;
 
-    VecSimQueryReply_Code scanGraphInternal(candidatesLabelsMaxHeap<DistType> *top_candidates);
-    candidatesLabelsMaxHeap<DistType> *scanGraph(VecSimQueryReply_Code *rc);
+    VecSimQueryReply_Code scanGraphInternal(candidatesLabelsMaxHeap<DistType> *top_candidates,
+                                            VecSimBatchFilter filter);
+    candidatesLabelsMaxHeap<DistType> *scanGraph(VecSimQueryReply_Code *rc,
+                                                 VecSimBatchFilter filter);
     virtual inline void prepareResults(VecSimQueryReply *rep,
                                        candidatesLabelsMaxHeap<DistType> *top_candidates,
                                        size_t n_res) = 0;
@@ -73,7 +75,11 @@ public:
     HNSW_BatchIterator(void *query_vector, const HNSWIndex<DataType, DistType> *index,
                        VecSimQueryParams *queryParams, std::shared_ptr<VecSimAllocator> allocator);
 
-    VecSimQueryReply *getNextResults(size_t n_res, VecSimQueryReply_Order order) override;
+    VecSimQueryReply *getNextResults(size_t n_res, VecSimQueryReply_Order order) override {
+        return getNextFiltered(n_res, order, {});
+    }
+    VecSimQueryReply *getNextFiltered(size_t n_res, VecSimQueryReply_Order order,
+                                      VecSimBatchFilter filter) override;
 
     bool isDepleted() override;
 
@@ -109,7 +115,7 @@ HNSW_BatchIterator<DataType, DistType>::HNSW_BatchIterator(
 
 template <typename DataType, typename DistType>
 VecSimQueryReply_Code HNSW_BatchIterator<DataType, DistType>::scanGraphInternal(
-    candidatesLabelsMaxHeap<DistType> *top_candidates) {
+    candidatesLabelsMaxHeap<DistType> *top_candidates, VecSimBatchFilter filter) {
     while (!candidates.empty()) {
         DistType curr_node_dist = candidates.top().first;
         idType curr_node_id = candidates.top().second;
@@ -124,11 +130,11 @@ VecSimQueryReply_Code HNSW_BatchIterator<DataType, DistType>::scanGraphInternal(
         if (VECSIM_STOP(this->getStopCtx())) {
             return VecSim_QueryReply_Stopped;
         }
-        // Checks if we need to add the current id to the top_candidates heap,
-        // and updates the extras heap accordingly.
-        // Traverse through unrankable nodes, but never admit a NaN distance
-        // to a result heap, with or without a label predicate.
-        if (!index->isMarkedDeleted(curr_node_id) && !std::isnan(curr_node_dist)) {
+        // Only matches contribute to ef, the distance cutoff and the next batch's extras.
+        // Expand rejected nodes too: they may be the only path to an eligible neighbor.
+        if (!index->isMarkedDeleted(curr_node_id) && !std::isnan(curr_node_dist) &&
+            (!filter.matches ||
+             filter.matches(filter.context, index->getExternalLabel(curr_node_id)))) {
             updateHeaps(top_candidates, curr_node_dist, curr_node_id);
         }
 
@@ -183,7 +189,8 @@ VecSimQueryReply_Code HNSW_BatchIterator<DataType, DistType>::scanGraphInternal(
 
 template <typename DataType, typename DistType>
 candidatesLabelsMaxHeap<DistType> *
-HNSW_BatchIterator<DataType, DistType>::scanGraph(VecSimQueryReply_Code *rc) {
+HNSW_BatchIterator<DataType, DistType>::scanGraph(VecSimQueryReply_Code *rc,
+                                                  VecSimBatchFilter filter) {
 
     candidatesLabelsMaxHeap<DistType> *top_candidates = this->index->getNewMaxPriorityQueue();
     if (this->entry_point == INVALID_ID) {
@@ -214,7 +221,7 @@ HNSW_BatchIterator<DataType, DistType>::scanGraph(VecSimQueryReply_Code *rc) {
     if (top_candidates->size() == this->ef) {
         return top_candidates;
     }
-    *rc = this->scanGraphInternal(top_candidates);
+    *rc = this->scanGraphInternal(top_candidates, filter);
 
     // If we found fewer results than wanted, mark the search as depleted.
     if (top_candidates->size() < this->ef) {
@@ -225,14 +232,12 @@ HNSW_BatchIterator<DataType, DistType>::scanGraph(VecSimQueryReply_Code *rc) {
 
 template <typename DataType, typename DistType>
 VecSimQueryReply *
-HNSW_BatchIterator<DataType, DistType>::getNextResults(size_t n_res, VecSimQueryReply_Order order) {
+HNSW_BatchIterator<DataType, DistType>::getNextFiltered(size_t n_res, VecSimQueryReply_Order order,
+                                                        VecSimBatchFilter filter) {
 
     auto batch = new VecSimQueryReply(this->allocator);
-    // If ef_runtime lower than the number of results to return, increase it. Therefore, we assume
-    // that the number of results that return from the graph scan is at least n_res (if exist).
-    size_t orig_ef = this->ef;
-    if (orig_ef < n_res) {
-        this->ef = n_res;
+    if (isDepleted()) {
+        return batch;
     }
 
     // In the first iteration, we search the graph from top bottom to find the initial entry point,
@@ -247,7 +252,13 @@ HNSW_BatchIterator<DataType, DistType>::getNextResults(size_t n_res, VecSimQuery
     }
     // We ask for at least n_res candidate from the scan. In fact, at most ef results will return,
     // and it could be that ef > n_res.
-    auto *top_candidates = this->scanGraph(&batch->code);
+    const auto orig_ef = this->ef;
+    this->ef = std::max(orig_ef, n_res);
+    auto *top_candidates = this->scanGraph(&batch->code, filter);
+    this->ef = orig_ef;
+    if (filter.matches && VECSIM_STOP(this->getStopCtx())) {
+        batch->code = VecSim_QueryReply_Stopped;
+    }
     if (VecSim_OK != batch->code) {
         delete top_candidates;
         return batch;
@@ -267,7 +278,6 @@ HNSW_BatchIterator<DataType, DistType>::getNextResults(size_t n_res, VecSimQuery
     if (order == BY_ID) {
         sort_results_by_id(batch);
     }
-    this->ef = orig_ef;
     return batch;
 }
 

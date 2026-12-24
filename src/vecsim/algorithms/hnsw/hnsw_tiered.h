@@ -241,9 +241,31 @@ public:
         VecSimBatchIterator *flat_iterator;
         VecSimBatchIterator *hnsw_iterator;
 
-        VecSimQueryReply *getNextBackendResults(size_t n_res) {
+        VecSimQueryReply *getNextFlatResults(size_t n, VecSimBatchFilter filter) {
+            if (!filter.matches) {
+                return flat_iterator->getNextResults(n, BY_SCORE_THEN_ID);
+            }
+            // A rejected FLAT prefix must not hide a closer match behind a graph result.
+            auto *reply = flat_iterator->getNextFiltered(n, BY_SCORE_THEN_ID, filter);
+            while (reply->code == VecSim_OK && reply->results.size() < n &&
+                   !flat_iterator->isDepleted()) {
+                // Amortize selection over a selective prefix. The merge buffers surplus matches.
+                auto *tail = flat_iterator->getNextFiltered(std::max<size_t>(n, 128),
+                                                            BY_SCORE_THEN_ID, filter);
+                reply->code = tail->code;
+                reply->results.insert(reply->results.end(), tail->results.begin(),
+                                      tail->results.end());
+                VecSimQueryReply_Free(tail);
+            }
+            if (reply->code != VecSim_OK) {
+                reply->results.clear();
+            }
+            return reply;
+        }
+
+        VecSimQueryReply *getNextBackendResults(size_t n_res, VecSimBatchFilter filter) {
             std::shared_lock<std::shared_mutex> label_lock(index->labelGuard);
-            return hnsw_iterator->getNextResults(n_res, BY_SCORE_THEN_ID);
+            return hnsw_iterator->getNextFiltered(n_res, BY_SCORE_THEN_ID, filter);
         }
 
     public:
@@ -256,7 +278,11 @@ public:
 
         const void *getQueryBlob() const override { return flat_iterator->getQueryBlob(); }
 
-        VecSimQueryReply *getNextResults(size_t n_res, VecSimQueryReply_Order order) override;
+        VecSimQueryReply *getNextResults(size_t n_res, VecSimQueryReply_Order order) override {
+            return getNextFiltered(n_res, order, {});
+        }
+        VecSimQueryReply *getNextFiltered(size_t n_res, VecSimQueryReply_Order order,
+                                          VecSimBatchFilter filter) override;
 
         bool isDepleted() override;
 
@@ -1278,8 +1304,8 @@ TieredHNSWIndex<DataType, DistType>::TieredHNSW_BatchIterator::~TieredHNSW_Batch
 /******************** Implementation **************/
 
 template <typename DataType, typename DistType>
-VecSimQueryReply *TieredHNSWIndex<DataType, DistType>::TieredHNSW_BatchIterator::getNextResults(
-    size_t n_res, VecSimQueryReply_Order order) {
+VecSimQueryReply *TieredHNSWIndex<DataType, DistType>::TieredHNSW_BatchIterator::getNextFiltered(
+    size_t n_res, VecSimQueryReply_Order order, VecSimBatchFilter filter) {
 
     const bool needsDedup = this->index->frontendIndex->isMultiValue() || this->index->isQuantized;
     auto hnsw_code = VecSim_QueryReply_OK;
@@ -1288,7 +1314,7 @@ VecSimQueryReply *TieredHNSWIndex<DataType, DistType>::TieredHNSW_BatchIterator:
         // First call to getNextResults. The call to the BF iterator will include calculating all
         // the distances and access the BF index. We take the lock on this call.
         this->index->flatIndexGuard.lock_shared();
-        auto cur_flat_results = this->flat_iterator->getNextResults(n_res, BY_SCORE_THEN_ID);
+        auto cur_flat_results = this->getNextFlatResults(n_res, filter);
         this->index->flatIndexGuard.unlock_shared();
         if (VecSim_OK != cur_flat_results->code) {
             return cur_flat_results;
@@ -1300,7 +1326,7 @@ VecSimQueryReply *TieredHNSWIndex<DataType, DistType>::TieredHNSW_BatchIterator:
         this->backend_index_lock.lock();
         this->hnsw_iterator = this->index->backendIndex->newBatchIterator(
             this->flat_iterator->getQueryBlob(), queryParams);
-        auto cur_hnsw_results = this->getNextBackendResults(n_res);
+        auto cur_hnsw_results = this->getNextBackendResults(n_res, filter);
         hnsw_code = cur_hnsw_results->code;
         this->backend_results.swap(cur_hnsw_results->results);
         VecSimQueryReply_Free(cur_hnsw_results);
@@ -1311,8 +1337,7 @@ VecSimQueryReply *TieredHNSWIndex<DataType, DistType>::TieredHNSW_BatchIterator:
         }
     } else {
         while (this->flat_results.size() < n_res && !this->flat_iterator->isDepleted()) {
-            auto tail = this->flat_iterator->getNextResults(n_res - this->flat_results.size(),
-                                                            BY_SCORE_THEN_ID);
+            auto tail = this->getNextFlatResults(n_res - this->flat_results.size(), filter);
             // A stopped flat batch is empty and not depleted: retrying it would never end.
             if (VecSim_OK != tail->code) {
                 auto code = tail->code;
@@ -1338,7 +1363,7 @@ VecSimQueryReply *TieredHNSWIndex<DataType, DistType>::TieredHNSW_BatchIterator:
 
         while (this->backend_results.size() < n_res && this->hnsw_iterator != DEPLETED &&
                hnsw_code == VecSim_OK) {
-            auto tail = this->getNextBackendResults(n_res - this->backend_results.size());
+            auto tail = this->getNextBackendResults(n_res - this->backend_results.size(), filter);
             hnsw_code = tail->code; // Set the hnsw_results code to the last `getNextResults` code.
             // New batch may contain better results than the previous batch, so we need to merge.
             // We don't expect duplications (hence the <false>), as the iterator guarantees that

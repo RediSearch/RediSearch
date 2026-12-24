@@ -8215,7 +8215,51 @@ TEST_F(TieredLabelPredicate, ExactScanFiltersAcrossMigrationAndDeletion) {
     scan({labels[2]});
 }
 
-TEST_F(TieredLabelPredicate, TiedMigratingLabelIsFilteredOnceAcrossSmallBatches) {
+TEST_F(TieredLabelPredicate, RejectedEntryDoesNotFillEfOrBlockItsNeighbor) {
+    auto pool = tieredIndexMock();
+    auto *index = this->CreateIngestedAsyncIndex(pool, 2, 4);
+    float query[4] = {};
+    VecSimQueryParams params = {};
+    params.hnswRuntimeParams.efRuntime = 1;
+    auto *batch = VecSimBatchIterator_New(index, query, &params);
+    auto matches = [](void *, size_t label) { return label == 1; };
+    for (int pass = 0; pass < 2; ++pass) {
+        auto *reply = VecSimBatchIterator_NextFiltered(batch, 1, BY_SCORE, matches, nullptr);
+        ASSERT_EQ(VecSimQueryReply_Len(reply), 1u);
+        auto *it = VecSimQueryReply_GetIterator(reply);
+        EXPECT_EQ(VecSimQueryResult_GetId(VecSimQueryReply_IteratorNext(it)), 1);
+        VecSimQueryReply_IteratorFree(it);
+        VecSimQueryReply_Free(reply);
+        reply = VecSimBatchIterator_NextFiltered(batch, 1, BY_SCORE, matches, nullptr);
+        EXPECT_EQ(VecSimQueryReply_Len(reply), 0u);
+        EXPECT_FALSE(VecSimBatchIterator_HasNext(batch));
+        VecSimQueryReply_Free(reply);
+        VecSimBatchIterator_Reset(batch);
+    }
+    VecSimBatchIterator_Free(batch);
+}
+
+TEST_F(TieredLabelPredicate, RefillFlatBeforeMergingWithGraph) {
+    auto pool = tieredIndexMock();
+    auto *index = this->CreateIngestedAsyncIndex(pool, 2, 4);
+    float query[4] = {};
+    float nearby[4] = {0.25f};
+    VecSimIndex_AddVector(index, query, 2);
+    VecSimIndex_AddVector(index, nearby, 3);
+    auto *batch = VecSimBatchIterator_New(index, query, nullptr);
+    auto odd = [](void *, size_t label) { return label % 2 == 1; };
+    for (int expected : {3, 1}) {
+        auto *reply = VecSimBatchIterator_NextFiltered(batch, 1, BY_SCORE, odd, nullptr);
+        ASSERT_EQ(VecSimQueryReply_Len(reply), 1u);
+        auto *it = VecSimQueryReply_GetIterator(reply);
+        EXPECT_EQ(VecSimQueryResult_GetId(VecSimQueryReply_IteratorNext(it)), expected);
+        VecSimQueryReply_IteratorFree(it);
+        VecSimQueryReply_Free(reply);
+    }
+    VecSimBatchIterator_Free(batch);
+}
+
+TEST_F(TieredLabelPredicate, TiedMigratingLabelIsReturnedOnceAcrossSmallBatches) {
     HNSWParams params = {.type = VecSimType_FLOAT32, .dim = 4, .metric = VecSimMetric_L2};
     auto cfg = CreateParams(params);
     auto pool = tieredIndexMock();
@@ -8248,7 +8292,7 @@ TEST_F(TieredLabelPredicate, TiedMigratingLabelIsFilteredOnceAcrossSmallBatches)
     });
     pool.thread_iteration();
     index->setAfterBackendInsertBeforeFlatRemovalHook({});
-    EXPECT_EQ(calls, 1u);
+    EXPECT_EQ(calls, 2u); // Each tier checks eligibility before merging.
 }
 
 TEST_F(TieredLabelPredicate, UnsupportedExactScansDeclineBeforeCallingPredicate) {

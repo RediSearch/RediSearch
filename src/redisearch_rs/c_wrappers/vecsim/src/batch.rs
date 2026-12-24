@@ -70,8 +70,9 @@ impl<'index, 'params> BatchIterator<'index, 'params> {
         unsafe { VecSimBatchIterator_HasNext(self.inner.as_ptr()) }
     }
 
-    /// Test labels synchronously inside VecSim, after deduplication. A successful
-    /// empty reply still advances the iterator.
+    /// HNSW tests labels during traversal and may test the same label in both tiers.
+    /// Keep eligibility stable until reset, since matching results can be buffered.
+    /// Other algorithms may return an empty batch before exhaustion.
     ///
     /// # Safety
     /// 1. The callback must not unwind, reenter VecSim or access the iterator's stop context.
