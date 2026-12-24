@@ -1633,7 +1633,7 @@ TEST_F(RdbMockTest, testHnswSq8ValidatesRdbParameters) {
     bool disk = false;
     int expectedResult = REDISMODULE_ERR;
   };
-  const std::array<TestParams, 25> cases{{
+  const std::array<TestParams, 28> cases{{
       {VecSimQuant_NONE, 0, VecSimType_FLOAT32, 0, SIZE_MAX / 4 + 2},
       {5, 0, VecSimType_FLOAT32, 0},
       {(uint64_t{1} << 32) + VecSimQuant_SQ8, 0, VecSimType_FLOAT32, 0},
@@ -1648,6 +1648,9 @@ TEST_F(RdbMockTest, testHnswSq8ValidatesRdbParameters) {
       {VecSimQuant_SQ8, 0, VecSimType_FLOAT32, 0, 64, VecSimMetric_L2, true, REDISMODULE_OK},
       {VecSimQuant_SQ8, 4, VecSimType_FLOAT32, 0, 64, VecSimMetric_L2, true, REDISMODULE_OK},
       {VecSimQuant_NONE, 0, VecSimType_FLOAT64, 0, 64, VecSimMetric_L2, true, REDISMODULE_OK},
+      {VecSimQuant_SQ8, 0, VecSimType_FLOAT64, 0, 64, VecSimMetric_L2, true, REDISMODULE_OK},
+      {VecSimQuant_SQ8, 4, VecSimType_FLOAT64, 0, 64, VecSimMetric_IP, true, REDISMODULE_OK},
+      {VecSimQuant_SQ4, 4, VecSimType_FLOAT64, 0, 64, VecSimMetric_L2, true},
       {VecSimQuant_SQ4, 0, VecSimType_FLOAT32, 0, 64, VecSimMetric_L2, true, REDISMODULE_OK},
       {VecSimQuant_SQ4, 4, VecSimType_FLOAT32, 0, 64, VecSimMetric_L2, true, REDISMODULE_OK},
       {VecSimQuant_SQ4, 0, VecSimType_FLOAT16, 0, 64, VecSimMetric_L2, true},

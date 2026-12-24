@@ -908,7 +908,10 @@ static int parseVectorField_hnsw(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Q
       return 0;
     }
   } else if (hnswParams->quantType != VecSimQuant_NONE &&
-             hnswParams->type != VecSimType_FLOAT32 && hnswParams->type != VecSimType_FLOAT16) {
+             hnswParams->type != VecSimType_FLOAT32 && hnswParams->type != VecSimType_FLOAT16 &&
+             !(hnswParams->type == VecSimType_FLOAT64 && hnswParams->quantType == VecSimQuant_SQ8 &&
+               isSpecOnDiskForValidation(sp))) {
+    // Disk HNSW also accepts FLOAT64 SQ8; RAM HNSW has no FLOAT64 quantizer yet.
     QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
                         "COMPRESSION is only supported for FLOAT32 and FLOAT16 vector types");
     return 0;

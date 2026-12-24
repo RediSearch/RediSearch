@@ -16,12 +16,16 @@
 
 // Install before storing vectors, with queries excluded by the caller. Slot 0 and the calculator
 // must be the centered components for StorageType. The frontend handles cosine normalization.
-template <QuantInput DataType, VecSimMetric Metric, typename StorageType>
-void applyQuantizationMean(PreprocessorsContainerAbstract &preprocessors,
-                           IndexCalculatorInterface<float> &index_calculator,
-                           std::span<const float> mean) noexcept {
+// The mean and the calculator's distances both use StorageType::metadata_type.
+template <typename DataType, VecSimMetric Metric, typename StorageType>
+    requires QuantPreprocessorInput<DataType, StorageType>
+void applyQuantizationMean(
+    PreprocessorsContainerAbstract &preprocessors,
+    IndexCalculatorInterface<typename StorageType::metadata_type> &index_calculator,
+    std::span<const typename StorageType::metadata_type> mean) noexcept {
+    using DistType = typename StorageType::metadata_type;
     using Preprocessor = QuantPreprocessor<DataType, Metric, true, StorageType>;
-    using Calculator = DistanceCalculatorWithNorm<DataType, float, Metric, StorageType>;
+    using Calculator = DistanceCalculatorWithNorm<DataType, DistType, Metric, StorageType>;
     auto &container = static_cast<MultiPreprocessorsContainer<DataType, 1> &>(preprocessors);
     auto *preprocessor = container.getPreprocessors()[0];
     assert(dynamic_cast<Preprocessor *>(preprocessor) &&
