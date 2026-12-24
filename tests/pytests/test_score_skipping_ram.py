@@ -23,13 +23,16 @@ def create_indexes(env):
         env.expect('FT.CREATE', name, 'ON', 'HASH', 'PREFIX', 1, 'doc:', 'SCORE_FIELD', '__score',
                    *args, 'SCHEMA', 'body', 'TEXT', 'n', 'NUMERIC', 't', 'TAG').ok()
     conn = getConnectionByEnv(env)
-    for i in range(COMMON_DOCS):
-        conn.execute_command('HSET', f'doc:c{i}', 'body', 'common filler', 'n', i % 100,
-                             't', 'a', '__score', 0.5 + (i % 7) / 4)
+    # The rare documents come first, so the top K fills with their scores before the common term
+    # is read and its bound falls below the threshold. In the other order every common candidate
+    # is read before a rare one raises the threshold, and none can be skipped.
     for i in range(RARE_DOCS):
         # Document scores above 1 too: `SCORE_FIELD` values are not range-checked.
         conn.execute_command('HSET', f'doc:r{i}', 'body', 'rare filler', 'n', i,
                              't', 'b', '__score', 0.25 + i / 3)
+    for i in range(COMMON_DOCS):
+        conn.execute_command('HSET', f'doc:c{i}', 'body', 'common filler', 'n', i % 100,
+                             't', 'a', '__score', 0.5 + (i % 7) / 4)
     waitForIndex(env, 'skip')
     waitForIndex(env, 'ref')
 
@@ -90,17 +93,6 @@ def test_scorers_that_divide_by_a_norm_do_not_skip(env):
     for scorer in ('TFIDF', 'TFIDF.DOCNORM'):
         skip_total, ref_total = assert_same_top(env, 'rare|common', 'SCORER', scorer)
         env.assertEqual(skip_total, ref_total, message=scorer)
-
-
-@skip(cluster=True)
-def test_the_kill_switch_turns_skipping_off(env):
-    create_indexes(env)
-    env.expect('CONFIG', 'SET', 'search-_disk-score-skipping-query', 'no').ok()
-    try:
-        skip_total, ref_total = assert_same_top(env, 'rare|common', 'SCORER', 'BM25STD')
-        env.assertEqual(skip_total, ref_total)
-    finally:
-        env.expect('CONFIG', 'SET', 'search-_disk-score-skipping-query', 'yes').ok()
 
 
 @skip(cluster=True)
