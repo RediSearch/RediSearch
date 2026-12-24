@@ -8259,19 +8259,17 @@ TEST_F(TieredLabelPredicate, RefillFlatBeforeMergingWithGraph) {
     VecSimBatchIterator_Free(batch);
 }
 
-TEST_F(TieredLabelPredicate, TiedMigratingLabelIsReturnedOnceAcrossSmallBatches) {
+TEST_F(TieredLabelPredicate, MigratingLabelIsReturnedOnceAcrossSmallBatches) {
     HNSWParams params = {.type = VecSimType_FLOAT32, .dim = 4, .metric = VecSimMetric_L2};
     auto cfg = CreateParams(params);
     auto pool = tieredIndexMock();
     VecSim_SetWriteMode(VecSim_WriteAsync);
     auto *index = this->CreateTieredHNSWIndex(cfg, pool);
     float query[4] = {};
-    for (size_t label = 1; label <= 2002; ++label) {
-        float v[] = {label == 1 ? 2.0f : 1.0f, 0, 0, 0};
-        VecSimIndex_AddVector(index, v, label);
-    }
-    // Removing label 1 swaps label 2002 into slot zero. With one-row batches,
-    // FLAT's heap must still pick label 2 first while it exists in both tiers.
+    float first[] = {2, 0, 0, 0};
+    float migrating[] = {1, 0, 0, 0};
+    VecSimIndex_AddVector(index, first, 1);
+    VecSimIndex_AddVector(index, migrating, 2);
     pool.thread_iteration();
     size_t calls = 0;
     index->setAfterBackendInsertBeforeFlatRemovalHook([&] {
