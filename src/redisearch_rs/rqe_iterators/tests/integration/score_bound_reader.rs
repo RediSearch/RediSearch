@@ -21,6 +21,7 @@ use proptest::prelude::*;
 use rqe_core::{DocId, FieldMask, RS_FIELDMASK_ALL};
 use rqe_iterators::{
     ExpirationChecker, NoOpChecker, RQEIterator, RQESuspendedIterator, ResumeOutcome,
+    SkipToOutcome,
     inverted_index::InvIndIterator,
     score_bound::{BlockBound, MinCompetitiveScore, can_drop},
 };
@@ -224,6 +225,29 @@ impl<'index> IndexReader<'index> for BlockedReader {
                 return Ok(true);
             }
         }
+    }
+
+    fn seek_record_with_threshold(
+        &mut self,
+        doc_id: DocId,
+        result: &mut RSIndexResult<'index>,
+        min_competitive_score: MinCompetitiveScore,
+    ) -> std::io::Result<bool> {
+        self.jump_to_block_of(doc_id);
+        // The block holding `doc_id` is judged from its bound before any of it is decoded.
+        while self.skips_blocks
+            && self.next.0 < self.blocks.len()
+            && can_drop(self.blocks[self.next.0].max_score, min_competitive_score)
+        {
+            self.log.borrow_mut().blocks_skipped += 1;
+            self.next = (self.next.0 + 1, 0);
+        }
+        while self.next_record_with_threshold(result, min_competitive_score)? {
+            if result.doc_id >= doc_id {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -458,6 +482,62 @@ fn thresholded_read_drops_records_through_the_default_reader_method() {
     assert_eq!(log.borrow().blocks_skipped, 0);
 }
 
+/// The document a thresholded skip lands on, and whether it is the target.
+fn skip_outcome(outcome: Option<SkipToOutcome<'_, '_>>) -> Option<(DocId, bool)> {
+    outcome.map(|outcome| match outcome {
+        SkipToOutcome::Found(result) => (result.doc_id, true),
+        SkipToOutcome::NotFound(result) => (result.doc_id, false),
+    })
+}
+
+#[test]
+fn thresholded_skip_passes_over_the_target_block_below_the_threshold_without_decoding_it() {
+    let reader = BlockedReader::new(weak_strong_weak());
+    let log = reader.log();
+    let mut it = iterator(reader);
+
+    let outcome = it.skip_to_with_threshold(2, threshold(1.0)).unwrap();
+    assert_eq!(skip_outcome(outcome), Some((3, false)));
+    let log = log.borrow();
+    assert_eq!(log.decoded, [3]);
+    assert_eq!(log.blocks_skipped, 1);
+}
+
+#[test]
+fn thresholded_skip_lands_on_a_target_that_can_reach_the_threshold() {
+    let reader = BlockedReader::new(weak_strong_weak());
+    let log = reader.log();
+    let mut it = iterator(reader);
+
+    let outcome = it.skip_to_with_threshold(3, threshold(1.0)).unwrap();
+    assert_eq!(skip_outcome(outcome), Some((3, true)));
+    assert_eq!(log.borrow().decoded, [3]);
+    assert_eq!(it.last_doc_id(), 3);
+}
+
+#[test]
+fn thresholded_skip_through_the_default_reader_method_decodes_the_target_block() {
+    let reader = BlockedReader::new(weak_strong_weak());
+    let log = reader.log();
+    let mut it = iterator(DefaultThresholdRead(reader));
+
+    let outcome = it.skip_to_with_threshold(2, threshold(1.0)).unwrap();
+    assert_eq!(skip_outcome(outcome), Some((3, false)));
+    assert_eq!(log.borrow().decoded, [1, 2, 3]);
+    assert_eq!(log.borrow().blocks_skipped, 0);
+}
+
+#[test]
+fn thresholded_skip_past_the_last_competitive_record_ends_the_iterator() {
+    let mut it = iterator(BlockedReader::new(weak_strong_weak()));
+
+    assert_eq!(
+        skip_outcome(it.skip_to_with_threshold(4, threshold(1.0)).unwrap()),
+        None
+    );
+    assert!(it.at_eof());
+}
+
 /// A multi-value index: several records per document, and no score bounds, so the trait's
 /// defaults for every bound hook run.
 struct MultiValueReader(BlockedReader);
@@ -535,6 +615,22 @@ fn thresholded_read_drops_an_expired_competitive_record() {
         ExpiringDocs(vec![2]),
     );
     assert_eq!(drain_above(&mut it, threshold(1.0)), [3]);
+}
+
+#[test]
+fn thresholded_skip_with_expiration_checks_reads_past_an_expired_target() {
+    let reader = BlockedReader::new(vec![
+        Block::tight(&[(1, 0.1)]),
+        Block::tight(&[(2, 5.0), (3, 6.0), (4, 0.2)]),
+    ]);
+    let mut it = InvIndIterator::new(
+        reader,
+        RSIndexResult::build_virt().build(),
+        ExpiringDocs(vec![2]),
+    );
+
+    let outcome = it.skip_to_with_threshold(2, threshold(1.0)).unwrap();
+    assert_eq!(skip_outcome(outcome), Some((3, false)));
 }
 
 #[test]

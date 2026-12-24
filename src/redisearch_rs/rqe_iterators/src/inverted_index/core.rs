@@ -103,6 +103,10 @@ pub struct RawInvIndIterator<'query, Rf: Ref, R, E = NoOpChecker, RA = R> {
     /// The implementation of the [`skip_to`](RQEIterator::skip_to) method.
     /// Typed over the frozen active reader `RA` — see [`Self::read_impl`].
     skip_to_impl: SkipToImpl<'query, RA, E>,
+    /// The implementation of the
+    /// [`skip_to_with_threshold`](RQEIterator::skip_to_with_threshold) method, picked with
+    /// [`Self::skip_to_impl`] and typed over `RA` for the same reason.
+    skip_to_with_threshold_impl: SkipToWithThresholdImpl<'query, RA, E>,
 }
 
 /// Dispatch pointer backing [`RQEIterator::read`], frozen at the active reader
@@ -127,6 +131,15 @@ type SkipToImpl<'query, RA, E> =
     for<'s> fn(
         &'s mut InvIndIterator<'query, RA, E>,
         DocId,
+    ) -> Result<Option<SkipToOutcome<'s, 'query>>, RQEIteratorError>;
+
+/// Dispatch pointer backing [`RQEIterator::skip_to_with_threshold`], frozen at the active
+/// reader `RA` — see [`ReadImpl`].
+type SkipToWithThresholdImpl<'query, RA, E> =
+    for<'s> fn(
+        &'s mut InvIndIterator<'query, RA, E>,
+        DocId,
+        MinCompetitiveScore,
     ) -> Result<Option<SkipToOutcome<'s, 'query>>, RQEIteratorError>;
 
 /// Alias for an [`Active`] [`RawInvIndIterator`] — the only instantiation
@@ -162,6 +175,9 @@ const _: () = {
     assert!(offset_of!(A, read_impl) == offset_of!(S, read_impl));
     assert!(offset_of!(A, read_with_threshold_impl) == offset_of!(S, read_with_threshold_impl));
     assert!(offset_of!(A, skip_to_impl) == offset_of!(S, skip_to_impl));
+    assert!(
+        offset_of!(A, skip_to_with_threshold_impl) == offset_of!(S, skip_to_with_threshold_impl)
+    );
     assert!(size_of::<A>() == size_of::<S>());
     assert!(align_of::<A>() == align_of::<S>());
 };
@@ -268,10 +284,16 @@ where
             ),
         };
 
-        let skip_to_impl = if has_expiration {
-            Self::skip_to_check_expiration
+        let (skip_to_impl, skip_to_with_threshold_impl): (
+            SkipToImpl<'index, R, E>,
+            SkipToWithThresholdImpl<'index, R, E>,
+        ) = if has_expiration {
+            (
+                Self::skip_to_check_expiration,
+                Self::skip_to_with_threshold_check_expiration,
+            )
         } else {
-            Self::skip_to_default
+            (Self::skip_to_default, Self::skip_to_with_threshold_seeking)
         };
 
         let flags = reader.flags();
@@ -288,6 +310,7 @@ where
             read_impl,
             read_with_threshold_impl,
             skip_to_impl,
+            skip_to_with_threshold_impl,
         }
     }
 
@@ -381,6 +404,67 @@ where
             Ok(Some(SkipToOutcome::Found(&mut self.result)))
         } else {
             // found a record with an id greater than the requested one
+            Ok(Some(SkipToOutcome::NotFound(&mut self.result)))
+        }
+    }
+
+    /// [`skip_to_with_threshold`](RQEIterator::skip_to_with_threshold) through the reader's
+    /// [`seek_record_with_threshold`](IndexReader::seek_record_with_threshold), which may pass
+    /// over the block holding `doc_id` from its bound. For an iterator without expiration
+    /// checks; a reader that reports bounds holds each document once, so the seek needs no
+    /// duplicate filter.
+    fn skip_to_with_threshold_seeking(
+        &mut self,
+        doc_id: DocId,
+        min_competitive_score: MinCompetitiveScore,
+    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
+        if self.at_eos {
+            return Ok(None);
+        }
+        if !self.reader.seek_record_with_threshold(
+            doc_id,
+            &mut self.result,
+            min_competitive_score,
+        )? {
+            self.at_eos = true;
+            return Ok(None);
+        }
+        debug_assert!(!can_drop(
+            self.reader.current_record_max_score(),
+            min_competitive_score
+        ));
+        self.last_doc_id = self.result.doc_id;
+        if self.result.doc_id == doc_id {
+            Ok(Some(SkipToOutcome::Found(&mut self.result)))
+        } else {
+            Ok(Some(SkipToOutcome::NotFound(&mut self.result)))
+        }
+    }
+
+    /// [`skip_to_with_threshold`](RQEIterator::skip_to_with_threshold) for an iterator with
+    /// expiration checks: [`Self::skip_to_check_expiration`], which reads past an expired
+    /// record, then a thresholded read when the record it lands on cannot reach the threshold.
+    fn skip_to_with_threshold_check_expiration(
+        &mut self,
+        doc_id: DocId,
+        min_competitive_score: MinCompetitiveScore,
+    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
+        let found = match self.skip_to_check_expiration(doc_id)? {
+            None => return Ok(None),
+            Some(outcome) => matches!(outcome, SkipToOutcome::Found(_)),
+        };
+        if can_drop(
+            self.reader.current_record_max_score(),
+            min_competitive_score,
+        ) {
+            return Ok(
+                (self.read_with_threshold_impl)(self, min_competitive_score)?
+                    .map(SkipToOutcome::NotFound),
+            );
+        }
+        if found {
+            Ok(Some(SkipToOutcome::Found(&mut self.result)))
+        } else {
             Ok(Some(SkipToOutcome::NotFound(&mut self.result)))
         }
     }
@@ -559,6 +643,16 @@ where
             "a reader that reports score bounds must yield each document once"
         );
         (self.read_with_threshold_impl)(self, min_competitive_score)
+    }
+
+    fn skip_to_with_threshold(
+        &mut self,
+        doc_id: DocId,
+        min_competitive_score: MinCompetitiveScore,
+    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
+        // As for `skip_to`, the target is past the last document returned.
+        debug_assert!(self.last_doc_id() < doc_id);
+        (self.skip_to_with_threshold_impl)(self, doc_id, min_competitive_score)
     }
 }
 // ---- Suspend / Resume ------------------------------------------------------
