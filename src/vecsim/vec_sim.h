@@ -347,13 +347,6 @@ void VecSimIndex_AdhocBfCtx_GetExactDistances(VecSimAdhocBfCtx *ctx, const size_
                                               double *distances_out, size_t count);
 
 /**
- * @brief Allow 3rd party memory functions to be used for memory management.
- *
- * @param memoryfunctions VecSimMemoryFunctions struct.
- */
-void VecSim_SetMemoryFunctions(VecSimMemoryFunctions memoryfunctions);
-
-/**
  * @brief Allow a 3rd party callback to stop a running query early, on a timeout or memory
  * pressure. VecSim calls it with the query's stopCtx at every search step (per vector in brute
  * force scans, per candidate in graph searches), so the caller amortizes any costly work.

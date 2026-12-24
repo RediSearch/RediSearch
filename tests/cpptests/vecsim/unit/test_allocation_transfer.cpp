@@ -8,6 +8,7 @@
  */
 #include "gtest/gtest.h"
 #include "vecsim/memory/vecsim_malloc.h"
+#include "allocation_probe.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -64,40 +65,20 @@ TEST(AllocationTransferTest, NullAndSelfTransfersPreserveAccounting) {
 }
 
 TEST(AllocationTransferTest, DoesNotAllocateOrFree) {
-    static size_t allocations = 0;
-    static size_t frees = 0;
-    struct RestoreMemoryFunctions {
-        ~RestoreMemoryFunctions() {
-            VecSimAllocator::setMemoryFunctions({malloc, calloc, realloc, free});
-        }
-    } restore;
-    VecSimAllocator::setMemoryFunctions({[](size_t n) -> void * {
-                                             ++allocations;
-                                             return malloc(n);
-                                         },
-                                         [](size_t n, size_t size) -> void * {
-                                             ++allocations;
-                                             return calloc(n, size);
-                                         },
-                                         [](void *p, size_t n) -> void * {
-                                             ++allocations;
-                                             return realloc(p, n);
-                                         },
-                                         [](void *p) {
-                                             ++frees;
-                                             free(p);
-                                         }});
+    AllocationProbe probe;
     auto source = VecSimAllocator::newVecsimAllocator();
     auto destination = VecSimAllocator::newVecsimAllocator();
     void *ptr = source->allocate_aligned(127, 64);
     ASSERT_NE(ptr, nullptr);
-    const auto allocations_before = allocations;
-    const auto frees_before = frees;
+    const auto allocations_before = probe.backendAllocations();
+    const auto frees_before = probe.backendFrees();
+    const auto default_before = probe.defaultAllocations();
     source->transferAllocationTo(ptr, *destination);
-    EXPECT_EQ(allocations, allocations_before);
-    EXPECT_EQ(frees, frees_before);
+    EXPECT_EQ(probe.backendAllocations(), allocations_before);
+    EXPECT_EQ(probe.backendFrees(), frees_before);
+    EXPECT_EQ(probe.defaultAllocations(), default_before);
     destination->free_allocation(ptr);
-    EXPECT_EQ(frees, frees_before + 1);
+    EXPECT_EQ(probe.backendFrees(), frees_before + 1);
 }
 
 TEST(AllocationTransferTest, ReallocateAlignedPreservesPayloadAndBalancesAccounting) {

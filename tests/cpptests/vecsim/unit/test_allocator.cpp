@@ -14,6 +14,7 @@
 #include "vecsim/algorithms/brute_force/brute_force_single.h"
 #include "vecsim/algorithms/hnsw/hnsw_single.h"
 #include "unit_test_utils.h"
+#include "allocation_probe.h"
 #include "vecsim/utils/serializer.h"
 #include "vecsim/index_factories/hnsw_factory.h"
 
@@ -81,6 +82,35 @@ TEST_F(AllocatorTest, test_nested_object) {
     expectedAllocationSize += sizeof(int) + vecsimAllocationOverhead;
     ASSERT_EQ(allocator->getAllocationSize(), expectedAllocationSize);
     delete obj;
+}
+
+TEST_F(AllocatorTest, ControlBlockUsesBackendAndOutlivesLastOwner) {
+    AllocationProbe probe;
+    auto allocator = VecSimAllocator::newVecsimAllocator();
+    ASSERT_NE(allocator, nullptr);
+    // The allocator and its shared control block come from one backend allocation.
+    EXPECT_EQ(probe.defaultAllocations(), 0);
+    EXPECT_EQ(probe.backendAllocations(), 1);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(allocator.get()) % alignof(VecSimAllocator), 0);
+    EXPECT_EQ(allocator->getAllocationSize(), sizeof(VecSimAllocator));
+
+    void *ptr = allocator->allocate(64);
+    ASSERT_NE(ptr, nullptr);
+    EXPECT_EQ(allocator->getAllocationSize(),
+              sizeof(VecSimAllocator) + 64 + vecsimAllocationOverhead);
+    allocator->free_allocation(ptr);
+    EXPECT_EQ(allocator->getAllocationSize(), sizeof(VecSimAllocator));
+    const auto frees_before = probe.backendFrees();
+
+    // A weak reference keeps the control block, and with it the storage, after the last owner.
+    std::weak_ptr<VecSimAllocator> observer = allocator;
+    allocator.reset();
+    EXPECT_TRUE(observer.expired());
+    EXPECT_EQ(probe.backendFrees(), frees_before);
+    observer.reset();
+    EXPECT_EQ(probe.backendFrees(), frees_before + 1);
+    EXPECT_EQ(probe.backendAllocations(), 2);
+    EXPECT_EQ(probe.defaultAllocations(), 0);
 }
 
 template <typename index_type_t>

@@ -14,24 +14,23 @@
 #include <cstring>
 
 struct VecSimAllocator {
-    // Allow global vecsim memory functions to access this class.
-    friend inline void *vecsim_malloc(size_t n);
-    friend inline void *vecsim_calloc(size_t nelem, size_t elemsz);
-    friend inline void *vecsim_realloc(void *p, size_t n);
-    friend inline void vecsim_free(void *p);
-
 private:
     std::atomic_uint64_t allocated;
 
     // Static member that indicates each allocation additional size.
     static size_t allocation_header_size;
-    static VecSimMemoryFunctions memFunctions;
 
     // Forward declaration of the deleter for the unique_ptr.
     struct Deleter;
-    VecSimAllocator() : allocated(std::atomic_uint64_t(sizeof(VecSimAllocator))) {}
+    // Lets std::allocate_shared construct while only newVecsimAllocator can name the key.
+    struct ConstructionKey {
+        explicit ConstructionKey() = default;
+    };
 
 public:
+    explicit VecSimAllocator(ConstructionKey)
+        : allocated(std::atomic_uint64_t(sizeof(VecSimAllocator))) {}
+
     static std::shared_ptr<VecSimAllocator> newVecsimAllocator();
     void *allocate(size_t size);
     void *allocate_aligned(size_t size, unsigned char alignment);
@@ -52,11 +51,6 @@ public:
     std::unique_ptr<void, Deleter> allocate_aligned_unique(size_t size, size_t alignment);
     std::unique_ptr<void, Deleter> allocate_unique(size_t size);
 
-    void *operator new(size_t size);
-    void *operator new[](size_t size);
-    void operator delete(void *p, size_t size);
-    void operator delete[](void *p, size_t size);
-
     uint64_t getAllocationSize() const;
     inline friend bool operator==(const VecSimAllocator &a, const VecSimAllocator &b) {
         return a.allocated == b.allocated;
@@ -65,8 +59,6 @@ public:
     inline friend bool operator!=(const VecSimAllocator &a, const VecSimAllocator &b) {
         return a.allocated != b.allocated;
     }
-
-    static void setMemoryFunctions(VecSimMemoryFunctions memFunctions);
 
     static size_t getAllocationOverheadSize() { return allocation_header_size; }
 
@@ -81,13 +73,17 @@ private:
     };
 };
 
+// The global allocation functions are defined by the allocation backend that each linked target
+// selects (see VECSIM_ALLOCATION_BACKEND in src/vecsim/CMakeLists.txt): Redis in the module, libc
+// in targets that run without Redis, and a counting probe in some VecSim unit tests.
+
 /**
  * @brief Global function to call for allocating memory buffer (malloc style).
  *
  * @param n - Amount of bytes to allocate.
  * @return void* - Allocated buffer.
  */
-inline void *vecsim_malloc(size_t n) { return VecSimAllocator::memFunctions.allocFunction(n); }
+void *vecsim_malloc(size_t n);
 
 /**
  * @brief Global function to call for allocating memory buffer initiliazed to zero (calloc style).
@@ -96,9 +92,7 @@ inline void *vecsim_malloc(size_t n) { return VecSimAllocator::memFunctions.allo
  * @param elemsz Element size.
  * @return void* - Allocated buffer.
  */
-inline void *vecsim_calloc(size_t nelem, size_t elemsz) {
-    return VecSimAllocator::memFunctions.callocFunction(nelem, elemsz);
-}
+void *vecsim_calloc(size_t nelem, size_t elemsz);
 
 /**
  * @brief Global function to reallocate a buffer (realloc style).
@@ -107,16 +101,14 @@ inline void *vecsim_calloc(size_t nelem, size_t elemsz) {
  * @param n Number of bytes required to the new buffer.
  * @return void* Allocated buffer with size >= n.
  */
-inline void *vecsim_realloc(void *p, size_t n) {
-    return VecSimAllocator::memFunctions.reallocFunction(p, n);
-}
+void *vecsim_realloc(void *p, size_t n);
 
 /**
  * @brief Global function to free an allocated buffer.
  *
  * @param p Allocated buffer.
  */
-inline void vecsim_free(void *p) { VecSimAllocator::memFunctions.freeFunction(p); }
+void vecsim_free(void *p);
 
 template <typename T>
 struct VecsimSTLAllocator {

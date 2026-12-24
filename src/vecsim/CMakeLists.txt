@@ -144,6 +144,24 @@ endif()
 target_include_directories(VectorSimilarity PRIVATE ${SEARCH_ROOT}/deps)
 target_link_libraries(VectorSimilarity VectorSimilaritySpaces fast_float_strtod)
 
+# VectorSimilarity leaves vecsim_malloc and friends undefined. Each executable or module selects
+# the backend that defines them by setting its VECSIM_ALLOCATION_BACKEND property to one of these
+# libraries; targets that leave it unset get VECSIM_DEFAULT_ALLOCATION_BACKEND. A single build can
+# then produce both the Redis module and tools that run without Redis.
+# Where the default is Redis, a tool that runs without Redis must select libc: unless it links the
+# Redis module API table (redisearch_c or its bundle), it fails to link, and if it does, its first
+# allocation calls an unset RedisModule_Alloc.
+add_library(VectorSimilarityRedisAllocation STATIC memory/allocation_backend_redis.cpp)
+target_compile_definitions(VectorSimilarityRedisAllocation PRIVATE REDIS_MODULE_TARGET)
+target_include_directories(VectorSimilarityRedisAllocation PRIVATE ${SEARCH_ROOT}/deps/rmalloc)
+# rmalloc.h defines static helpers this backend does not use.
+target_compile_options(VectorSimilarityRedisAllocation PRIVATE
+	$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-Wno-unused-function>)
+add_library(VectorSimilarityLibcAllocation STATIC memory/allocation_backend_libc.cpp)
+if(NOT DEFINED VECSIM_DEFAULT_ALLOCATION_BACKEND)
+	set(VECSIM_DEFAULT_ALLOCATION_BACKEND VectorSimilarityLibcAllocation)
+endif()
+
 if (TARGET svs::svs)
     target_link_libraries(VectorSimilarity svs::svs)
     if(TARGET svs::svs_static_library)
@@ -159,6 +177,10 @@ if(VECSIM_BUILD_TEST_HELPERS OR VECSIM_BUILD_TESTS OR VECSIM_BUILD_BENCHMARKS)
     )
     target_link_libraries(VectorSimilarity VectorSimilaritySerializer)
 endif()
+
+# Linked last so the backend follows every VecSim archive on the link line.
+target_link_libraries(VectorSimilarity
+	"$<IF:$<BOOL:$<TARGET_PROPERTY:VECSIM_ALLOCATION_BACKEND>>,$<TARGET_PROPERTY:VECSIM_ALLOCATION_BACKEND>,${VECSIM_DEFAULT_ALLOCATION_BACKEND}>")
 
 # Needed for build as ExternalProject (like RediSearch does)
 install(TARGETS VectorSimilarity DESTINATION ${CMAKE_INSTALL_PREFIX})

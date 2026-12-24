@@ -12,9 +12,31 @@
 #include <string.h>
 #include <sys/param.h>
 
+namespace {
+// Allocates an allocator's shared control block, which cannot be charged to the allocator it holds.
+template <typename T>
+struct BackendAllocator {
+    static_assert(alignof(T) <= alignof(std::max_align_t),
+                  "The allocation backend only guarantees malloc alignment.");
+    using value_type = T;
+
+    BackendAllocator() noexcept = default;
+    template <typename U>
+    BackendAllocator(const BackendAllocator<U> &) noexcept {}
+
+    T *allocate(size_t n) { return static_cast<T *>(vecsim_malloc(n * sizeof(T))); }
+    void deallocate(T *p, size_t) noexcept { vecsim_free(p); }
+
+    template <typename U>
+    bool operator==(const BackendAllocator<U> &) const noexcept {
+        return true;
+    }
+};
+} // namespace
+
 std::shared_ptr<VecSimAllocator> VecSimAllocator::newVecsimAllocator() {
-    std::shared_ptr<VecSimAllocator> allocator(new VecSimAllocator());
-    return allocator;
+    return std::allocate_shared<VecSimAllocator>(BackendAllocator<VecSimAllocator>(),
+                                                 ConstructionKey());
 }
 
 struct VecSimAllocationHeader {
@@ -36,15 +58,6 @@ static unsigned char allocationOffset(const void *p, const VecSimAllocationHeade
 }
 
 size_t VecSimAllocator::allocation_header_size = sizeof(VecSimAllocationHeader);
-
-VecSimMemoryFunctions VecSimAllocator::memFunctions = {.allocFunction = malloc,
-                                                       .callocFunction = calloc,
-                                                       .reallocFunction = realloc,
-                                                       .freeFunction = free};
-
-void VecSimAllocator::setMemoryFunctions(VecSimMemoryFunctions memFunctions) {
-    VecSimAllocator::memFunctions = memFunctions;
-}
 
 void *VecSimAllocator::allocate(size_t size) {
     auto ptr = static_cast<VecSimAllocationHeader *>(vecsim_malloc(size + allocation_header_size));
@@ -142,11 +155,5 @@ std::unique_ptr<void, VecSimAllocator::Deleter> VecSimAllocator::allocate_unique
     void *ptr = this->allocate(size);
     return {ptr, Deleter(*this)};
 }
-
-void *VecSimAllocator::operator new(size_t size) { return vecsim_malloc(size); }
-
-void *VecSimAllocator::operator new[](size_t size) { return vecsim_malloc(size); }
-void VecSimAllocator::operator delete(void *p, size_t size) { vecsim_free(p); }
-void VecSimAllocator::operator delete[](void *p, size_t size) { vecsim_free(p); }
 
 uint64_t VecSimAllocator::getAllocationSize() const { return this->allocated; }

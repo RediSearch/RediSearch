@@ -106,3 +106,8 @@ if(PYTHON3_FOR_TESTS)
 else()
 	message(WARNING "python3 not found, skipping the tier_linkage test")
 endif()
+
+# The allocation probe is a libc allocation backend that counts and fails requests on demand.
+add_library(VectorSimilarityAllocationProbe STATIC ../utils/allocation_probe.cpp)
+set_target_properties(test_allocator test_allocation_transfer test_hnsw_turboquant PROPERTIES
+	VECSIM_ALLOCATION_BACKEND VectorSimilarityAllocationProbe)

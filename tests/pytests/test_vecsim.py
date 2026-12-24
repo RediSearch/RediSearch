@@ -1934,6 +1934,50 @@ def test_svs_graph_degree_bounds():
 
 
 @skip(cluster=True)
+def test_vector_index_memory_is_charged_to_redis(env):
+    """
+    VecSim index memory comes from the Redis allocator, so Redis accounts for it while the index
+    lives and when it is dropped: building a FLAT index over existing documents grows Redis
+    used_memory by at least the memory VecSim reports for it, and dropping the index releases at
+    least as much. The libc backend would leave that memory outside used_memory. Standalone only:
+    one shard holds the index.
+    """
+    conn = getConnectionByEnv(env)
+    dim, n_vectors = 256, 2000
+    pipe = conn.pipeline(transaction=False)
+    for i in range(n_vectors):
+        pipe.hset(f'doc{i}', 'v', np.full(dim, i, dtype=np.float32).tobytes())
+    pipe.execute()
+
+    def used_memory():
+        return int(conn.execute_command('INFO', 'MEMORY')['used_memory'])
+
+    # The documents exist before the index, so the growth that Redis observes is the index's.
+    used_before_create = used_memory()
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'FLAT', '6', 'TYPE', 'FLOAT32',
+               'DIM', dim, 'DISTANCE_METRIC', 'L2').ok()
+    waitForIndex(env, 'idx')
+    env.assertEqual(int(index_info(env, 'idx')['num_docs']), n_vectors)
+    vecsim_memory = get_vecsim_debug_dict(env, 'idx', 'v')['MEMORY']
+    env.assertGreater(vecsim_memory, n_vectors * dim * 4)
+    grown = used_memory() - used_before_create
+    env.assertGreaterEqual(grown, vecsim_memory, message='Redis did not observe VecSim memory')
+
+    # Dropping the index keeps the documents, so the release that Redis observes must cover every
+    # byte VecSim charged to the index.
+    keys_before_drop = conn.dbsize()
+    used_before_drop = used_memory()
+    env.expect('FT.DROPINDEX', 'idx').ok()
+
+    def released_vecsim_memory():
+        released = used_before_drop - used_memory()
+        return released >= vecsim_memory, {'released': released, 'vecsim_memory': vecsim_memory}
+
+    wait_for_condition(released_vecsim_memory, 'Redis did not observe the release of VecSim memory')
+    env.assertEqual(conn.dbsize(), keys_before_drop)
+
+
+@skip(cluster=True)
 def test_redisearch_memory_limit():
     # test element size with VSS_MAX_RESIZE configure
     env = Env(moduleArgs='DEFAULT_DIALECT 2')
