@@ -11,6 +11,12 @@
 #include "vecsim/vec_sim.h"
 #include "vecsim/memory/vecsim_base.h"
 
+// Borrowed for a single call. Only matching results may survive in iterator caches.
+struct VecSimBatchFilter {
+    VecSimLabelPredicate matches = nullptr;
+    void *context = nullptr;
+};
+
 /**
  * An abstract class for performing search in batches. Every index type should implement its own
  * batch iterator class.
@@ -42,6 +48,8 @@ public:
     // Returns the Top n_res results that *hasn't been returned* in the previous calls.
     // The implementation is specific to the underline index algorithm.
     virtual VecSimQueryReply *getNextResults(size_t n_res, VecSimQueryReply_Order order) = 0;
+    virtual VecSimQueryReply *getNextFiltered(size_t n_res, VecSimQueryReply_Order order,
+                                              VecSimBatchFilter filter);
 
     // Indicates whether there are additional results from the index to return
     virtual bool isDepleted() = 0;

@@ -80,23 +80,34 @@ VecSimQueryReply *VecSimBatchIterator_NextFiltered(VecSimBatchIterator *iterator
     if (!matches) {
         return nullptr;
     }
-    auto *reply = VecSimBatchIterator_Next(iterator, n_results, order);
+    assert(order == BY_ID || order == BY_SCORE);
+    if (!n_results) {
+        return new VecSimQueryReply(iterator->getAllocator());
+    }
+    return iterator->getNextFiltered(n_results, order, {matches, context});
+}
+
+// Iterators without graph traversal keep their original batch boundaries.
+VecSimQueryReply *VecSimBatchIterator::getNextFiltered(size_t n_results,
+                                                       VecSimQueryReply_Order order,
+                                                       VecSimBatchFilter filter) {
+    auto *reply = getNextResults(n_results, order);
     if (!reply || reply->code != VecSim_QueryReply_OK) {
         return reply;
     }
     size_t kept = 0;
     for (const auto &candidate : reply->results) {
         // Filtering itself can be the longest part of a large, already sorted batch.
-        if (VECSIM_STOP(iterator->getStopCtx())) {
+        if (VECSIM_STOP(getStopCtx())) {
             reply->results.clear();
             reply->code = VecSim_QueryReply_Stopped;
             return reply;
         }
-        if (!std::isnan(candidate.score) && matches(context, candidate.id)) {
+        if (!std::isnan(candidate.score) && filter.matches(filter.context, candidate.id)) {
             reply->results[kept++] = candidate;
         }
     }
-    if (VECSIM_STOP(iterator->getStopCtx())) {
+    if (VECSIM_STOP(getStopCtx())) {
         reply->results.clear();
         reply->code = VecSim_QueryReply_Stopped;
         return reply;

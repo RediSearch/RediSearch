@@ -127,10 +127,11 @@ VecSimQueryReply *VecSimBatchIterator_Next(VecSimBatchIterator *iterator, size_t
 // Do not reenter VecSim or unwind through the C boundary.
 typedef bool (*VecSimLabelPredicate)(void *context, size_t label);
 
-// Apply the predicate after the normal batch merge. Keep the original order and
-// consume all candidates even when the reply is empty. Cancellation discards partial results.
-// Skip NaN scores as in the exact scan. A null predicate returns null without
-// advancing the iterator.
+// HNSW expands rejected nodes but counts only matches toward ef. The two tiers
+// may test the same label before merging. Other algorithms filter a normal batch.
+// Keep eligibility stable across calls (including cached results); reset before
+// changing predicates or switching to unfiltered iteration. Skip NaN scores.
+// Cancellation discards partial results. A null predicate returns null without advancing.
 VecSimQueryReply *VecSimBatchIterator_NextFiltered(VecSimBatchIterator *iterator, size_t n_results,
                                                    VecSimQueryReply_Order order,
                                                    VecSimLabelPredicate matches, void *context);
