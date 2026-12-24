@@ -4057,11 +4057,6 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
   RedisModule_Free(rawName);
 
   flags = (IndexFlags)LoadUnsigned_IOError(rdb, goto cleanup_name);
-  // Before placement flags, only a keyspace rebuild can choose a new layout.
-  // In newer definitions clear bits explicitly select DISK, even without SSTs.
-  if (encver < INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION && !useSst && SearchDisk_IsEnabled()) {
-    flags |= Index_DiskDocTableRamSlim;
-  }
   if (flags & Index_StoreNumeric) {
     QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Invalid index storage flags");
     goto cleanup_name;
