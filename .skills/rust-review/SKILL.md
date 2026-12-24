@@ -249,9 +249,35 @@ Check every row explicitly:
 | A `const` assertion of size, alignment and offsets for a Rust struct that mirrors a C layout or backs a transmute | A comment claiming the layouts match |
 | `assert!` (not `debug_assert!`) on inputs before calling a VecSim function that throws | Letting a C++ exception unwind into Rust in release builds |
 | Global config (`RSGlobalConfig`) snapshotted on the main thread and passed through FFI | Reading it inside query evaluation, iterator constructors, or an FFI entry point a worker thread runs |
+| Identity by address keyed on the reference: a `Copy` wrapper over `&'x T` whose `PartialEq` and `Hash` use `ptr::eq` and `ptr::hash` (§ 3l) | A `*const T` / `*mut T` key, or an address cast to `usize`, in a map or set |
 | Lifetime names that say what the borrow is tied to, e.g. `'index`, `'query`, `'spec`; `'a` only when nothing more specific exists | `'a`, `'b`, … on items whose lifetimes have a nameable owner, or several bare letters the reader must match up by hand |
 
 Every row is a rule, including those partly enforced by [`port-c-module`](../port-c-module/SKILL.md)'s Clippy lints. `.github/scripts/check_review_rules.py` enforces the `total_cmp` and test-registration rows.
+
+#### 3l. Assumptions the compiler checks
+
+Rust's value is that a broken assumption fails the build instead of the query. List every
+fact the changed code relies on about other code: what outlives what, who may mutate what and
+when, which variants or states exist, which values are valid. For each, ask: if that fact
+stopped holding in a later change, would this code still compile? If it would, and a type,
+borrow or lifetime can carry the fact at similar runtime cost, the change must use it.
+
+| Assumption | Checked by the compiler | Holds only by convention |
+| --- | --- | --- |
+| What a key or handle names stays alive and unchanged while the key lives | A borrow: `&'x T`, or a `Copy` wrapper over it compared with `ptr::eq` / `ptr::hash` for identity by address | A `*const T` / `*mut T`, address or index kept as a key beyond any borrow |
+| A value was validated | A type built once by the validating constructor (§ 3k, parse don't validate) | Re-checks at each use, or a comment |
+| Every case is handled | An exhaustive `match` on the crate's own enums | A `_ =>` arm that silently takes variants added later |
+| Values come and go together | One `Option<Struct>`, or an enum of the real states | Several `Option`s or `bool`s that must agree |
+| A resource is released or consumed once | A method taking `self`, or an owning type with `Drop` | A flag and a comment |
+
+A fact the types cannot carry, such as a data-structure invariant (one terminal per routing
+path, a sorted and deduplicated set), is asserted where it is relied on, with a § 3c helper or a
+test that fails when it breaks, and stated in the docs of the item that relies on it. A comment
+alone is not enough.
+
+Report the assumption, the later change that would break it without a compile error, and the
+encoding that would catch it. Blocking when that break would be memory-unsafe or return wrong
+results; a suggestion otherwise.
 
 ### 4. Porting-mode checks (only when porting mode = true)
 
@@ -330,11 +356,13 @@ At the end, provide a short summary:
   and the wiring it leaves to the swap
 - Whether the change is **ready to merge** or **needs revision**
 
-Blocking violations: any issue in 3a, 3b, 3i, 4a, 4b, or 4c, plus any 3e issue that
+Blocking violations: any issue in 3a, 3b, 3i, 4a, 4b, or 4c, plus any 3l assumption whose
+silent break would be memory-unsafe or return wrong results, plus any 3e issue that
 can cause memory unsoundness, crashes, data exposure, unauthorized access, or
 denial of service, plus the first two 3g violations (behavior with no test, and
 uncovered code paths), plus any 3j smell that adds more than about ten lines.
-Suggestions: issues in 3c (debug-assert pre-conditions), 3d (intra-doc links),
+Suggestions: issues in 3c (debug-assert pre-conditions), 3d (intra-doc links), other 3l
+assumptions held only by convention,
 3f (reaching Rust-native types/functions through `ffi` instead of their owning
 crate), 3h (avoidable `unsafe`), smaller 3j smells, low-risk robustness improvements in 3e,
 and tests that exist but are misplaced or otherwise deviate from the guidelines (3g).
