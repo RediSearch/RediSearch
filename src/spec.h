@@ -414,7 +414,7 @@ typedef struct IndexSpec {
   IndexDropMode dropMode;
 } IndexSpec;
 
-typedef enum SpecOp { SpecOp_Add, SpecOp_Del } SpecOp;
+typedef enum SpecOp { SpecOp_Add, SpecOp_Del, SpecOp_Renamed } SpecOp;
 typedef enum TimerOp { TimerOp_Add, TimerOp_Del } TimerOp;
 
 typedef struct SpecOpCtx {
