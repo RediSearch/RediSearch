@@ -4,11 +4,6 @@
 
 New Flex indexes SHALL default to `RAM_SLIM`. A caller MAY explicitly select `DISK`, `RAM_SLIM` or `RAM_FULL`. Restore SHALL preserve an explicit layout, including `DISK`.
 
-#### Scenario: Definition predates placement flags
-
-- **WHEN** Search restores a definition that could not record the placement
-- **THEN** attaching its SSTs preserves `DISK` and rebuilding from the keyspace uses the creation default
-
 #### Scenario: Flex default
 
 - **WHEN** a caller creates an index without `DOCTABLE-MODE` or specifies `DOCTABLE-MODE RAM_SLIM`
