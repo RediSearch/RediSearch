@@ -80,19 +80,52 @@ void ReindexPool_UnlockGIL(RedisModuleCtx *ctx) {
 // Backoff between checks while a backfill waits for the imports in progress to end.
 #define REINDEX_IMPORT_WAIT_US 10000
 
-// Slot-migration imports in progress. Written on the main thread, read by reindex threads.
+// The task IDs of the slot-migration imports in progress. Main thread only.
+static arrayof(char *) importTasks = NULL;
+// The number of entries in importTasks. Written on the main thread, read by reindex threads.
 static uint32_t importsInProgress = 0;
 
-void Indexes_OnImportStarted(void) {
-  __atomic_add_fetch(&importsInProgress, 1, __ATOMIC_RELEASE);
+static void publishImportsInProgress(void) {
+  __atomic_store_n(&importsInProgress, (uint32_t)array_len(importTasks), __ATOMIC_RELEASE);
 }
 
-void Indexes_OnImportEnded(void) {
-  // Only the main thread writes the count, so a load and a store do not race. An end with no start
-  // in this process, after a restart during an import, leaves no wait to release.
-  const uint32_t imports = __atomic_load_n(&importsInProgress, __ATOMIC_RELAXED);
-  if (imports > 0) {
-    __atomic_store_n(&importsInProgress, imports - 1, __ATOMIC_RELEASE);
+static void forgetImportTask(uint32_t i) {
+  rm_free(importTasks[i]);
+  array_del_fast(importTasks, i);
+}
+
+static int findImportTask(const char *task_id) {
+  for (uint32_t i = 0; i < array_len(importTasks); i++) {
+    if (!strcmp(importTasks[i], task_id)) {
+      return (int)i;
+    }
+  }
+  return -1;
+}
+
+void Indexes_OnImportStarted(const char *task_id) {
+  if (!importTasks) {
+    importTasks = array_new(char *, 1);
+  }
+  // A replica follows its master's import task, one at a time: a start of another task means the
+  // previous one ended while the replica could not hear it, for example during a full sync.
+  if (RedisModule_GetContextFlags(RSDummyContext) & REDISMODULE_CTX_FLAGS_SLAVE) {
+    while (array_len(importTasks) > 0) {
+      forgetImportTask(0);
+    }
+  }
+  if (findImportTask(task_id) < 0) {
+    array_append(importTasks, rm_strdup(task_id));
+  }
+  publishImportsInProgress();
+}
+
+void Indexes_OnImportEnded(const char *task_id) {
+  // An end with no start in this process, after a restart during an import, releases nothing.
+  const int i = importTasks ? findImportTask(task_id) : -1;
+  if (i >= 0) {
+    forgetImportTask((uint32_t)i);
+    publishImportsInProgress();
   }
 }
 
