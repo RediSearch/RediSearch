@@ -212,6 +212,12 @@ impl<'index, R: NumericRangeIndex<'index>> NumericRangeIterator<'index, R> {
             .is_some_and(|retained| retained.contains(&doc_id))
     }
 
+    /// The index's [`NumericRangeIndex::deleted_at_open`].
+    #[inline(always)]
+    pub fn deleted_at_open(&self, doc_id: DocId) -> bool {
+        self.index.deleted_at_open(doc_id)
+    }
+
     /// Track that `doc_id` took a heap slot from `evicted`.
     pub fn record_admission(&mut self, doc_id: DocId, evicted: Option<DocId>) {
         if let Some(retained) = &mut self.retained {
