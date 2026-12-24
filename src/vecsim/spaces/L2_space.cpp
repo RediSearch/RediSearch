@@ -8,6 +8,8 @@
  */
 #include "vecsim/spaces/space_includes.h"
 #include "vecsim/spaces/L2_space.h"
+#include "vecsim/spaces/sq8_fp64.h"
+#include "vecsim/spaces/sq8_fp64_integer.h"
 #include "vecsim/spaces/L2/L2.h"
 #include "vecsim/types/bfloat16.h"
 #include "vecsim/types/float16.h"
@@ -396,6 +398,88 @@ dist_func_t<double> L2_FP64_GetDistFunc(size_t dim, unsigned char *alignment,
     }
 #endif
 #endif // __x86_64__ */
+    return ret_dist_func;
+}
+
+dist_func_t<double> L2_SQ8FP64_GetDistFunc(size_t dim, unsigned char *alignment,
+                                           const void *arch_opt) {
+    if (alignment) {
+        *alignment = 0;
+    }
+    dist_func_t<double> ret_dist_func = L2_SQ8FP64;
+    [[maybe_unused]] auto features = getCpuOptimizationFeatures(arch_opt);
+    // The integer kernels keep their code sums in 32-bit lanes, exact up to this bound. Those
+    // whose residual step loads one full block need at least one block.
+    [[maybe_unused]] const bool exact_integer = dim <= UINT8_MAX_EXACT_SIMD_DIM;
+#ifdef CPU_FEATURES_ARCH_X86_64
+#ifdef OPT_AVX512_F_BW_VL_VNNI
+    if (exact_integer && features.avx512f && features.avx512bw && features.avx512vl &&
+        features.avx512vnni) {
+        return Choose_SQ8FP64_INT_L2_implementation_AVX512F_BW_VL_VNNI(dim);
+    }
+#endif
+#ifdef OPT_AVX2
+    if (dim >= SQ8FP64_INT_MIN_DIM_AVX2 && exact_integer && features.avx2) {
+        return Choose_SQ8FP64_INT_L2_implementation_AVX2(dim);
+    }
+#endif
+    // Each double kernel reads its first register from element 0, so it needs at least its
+    // lane count of elements.
+#ifdef OPT_AVX512F
+    if (dim >= 8 && features.avx512f) {
+        return Choose_SQ8FP64_L2_implementation_AVX512F(dim);
+    }
+#endif
+#ifdef OPT_AVX2_FMA
+    if (dim >= 4 && features.avx2 && features.fma3) {
+        return Choose_SQ8FP64_L2_implementation_AVX2_FMA(dim);
+    }
+#endif
+#ifdef OPT_AVX2
+    if (dim >= 4 && features.avx2) {
+        return Choose_SQ8FP64_L2_implementation_AVX2(dim);
+    }
+#endif
+#ifdef OPT_SSE4
+    if (dim >= 2 && features.sse4_1) {
+        return Choose_SQ8FP64_L2_implementation_SSE4(dim);
+    }
+#endif
+#endif // __x86_64__
+    return ret_dist_func;
+}
+
+dist_func_t<double> L2_SQ8FP64_FP64_GetDistFunc(size_t dim, unsigned char *alignment,
+                                                const void *arch_opt) {
+    if (alignment) {
+        *alignment = 0;
+    }
+    dist_func_t<double> ret_dist_func = L2_SQ8FP64_FP64;
+    [[maybe_unused]] auto features = getCpuOptimizationFeatures(arch_opt);
+#ifdef CPU_FEATURES_ARCH_X86_64
+    // Each double kernel reads its first register from element 0, so it needs at least its
+    // lane count of elements.
+#ifdef OPT_AVX512F
+    if (dim >= 8 && features.avx512f) {
+        return Choose_SQ8FP64_FP64_L2_implementation_AVX512F(dim);
+    }
+#endif
+#ifdef OPT_AVX2_FMA
+    if (dim >= 4 && features.avx2 && features.fma3) {
+        return Choose_SQ8FP64_FP64_L2_implementation_AVX2_FMA(dim);
+    }
+#endif
+#ifdef OPT_AVX2
+    if (dim >= 4 && features.avx2) {
+        return Choose_SQ8FP64_FP64_L2_implementation_AVX2(dim);
+    }
+#endif
+#ifdef OPT_SSE4
+    if (dim >= 2 && features.sse4_1) {
+        return Choose_SQ8FP64_FP64_L2_implementation_SSE4(dim);
+    }
+#endif
+#endif // __x86_64__
     return ret_dist_func;
 }
 

@@ -732,6 +732,14 @@ void QuantPreprocessor<DataType, Metric, WithNorm, StorageType>::preprocessQuery
         if constexpr (std::is_same_v<StorageType, vecsim_types::sq4> && Metric == VecSimMetric_L2) {
             const MetadataType padding[2] = {};
             memcpy(metadata_dst, padding, sizeof(padding));
+        } else if constexpr (std::is_same_v<StorageType, vecsim_types::sq8_fp64>) {
+            // assign_query_metadata sums in FP32, which would discard FP64 precision.
+            static_assert(vecsim_types::quantized_metadata::SUM_QUERY == 0);
+            double y_sum = 0.0;
+            for (size_t i = 0; i < this->dim; ++i) {
+                y_sum += query_values[i];
+            }
+            memcpy(metadata_dst, &y_sum, sizeof(y_sum));
         } else {
             assign_query_metadata(query_values, input, metadata_dst);
         }
