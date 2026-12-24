@@ -425,23 +425,38 @@ pub trait RQEIterator<'index>: profile_print::ProfilePrint + 'index {
         doc_id: DocId,
         min_competitive_score: score_bound::MinCompetitiveScore,
     ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
-        let found = match self.skip_to(doc_id)? {
-            None => return Ok(None),
-            Some(outcome) => matches!(outcome, SkipToOutcome::Found(_)),
-        };
-        if score_bound::can_drop(self.current_max_score(), min_competitive_score) {
-            return Ok(self
-                .read_with_threshold(min_competitive_score)?
-                .map(SkipToOutcome::NotFound));
-        }
-        Ok(self.current().map(|result| {
-            if found {
-                SkipToOutcome::Found(result)
-            } else {
-                SkipToOutcome::NotFound(result)
-            }
-        }))
+        skip_then_read_with_threshold(self, doc_id, min_competitive_score)
     }
+}
+
+/// The default [`RQEIterator::skip_to_with_threshold`]: [`skip_to`](RQEIterator::skip_to)
+/// `doc_id`, then [`read_with_threshold`](RQEIterator::read_with_threshold) on when the document
+/// it lands on cannot reach `min_competitive_score`. For an iterator that overrides the method
+/// only to forward it, and falls back here when there is nothing to forward to.
+pub(crate) fn skip_then_read_with_threshold<'it, 'index, I>(
+    it: &'it mut I,
+    doc_id: DocId,
+    min_competitive_score: score_bound::MinCompetitiveScore,
+) -> Result<Option<SkipToOutcome<'it, 'index>>, RQEIteratorError>
+where
+    I: RQEIterator<'index> + ?Sized,
+{
+    let found = match it.skip_to(doc_id)? {
+        None => return Ok(None),
+        Some(outcome) => matches!(outcome, SkipToOutcome::Found(_)),
+    };
+    if score_bound::can_drop(it.current_max_score(), min_competitive_score) {
+        return Ok(it
+            .read_with_threshold(min_competitive_score)?
+            .map(SkipToOutcome::NotFound));
+    }
+    Ok(it.current().map(|result| {
+        if found {
+            SkipToOutcome::Found(result)
+        } else {
+            SkipToOutcome::NotFound(result)
+        }
+    }))
 }
 
 /// What a disk term iterator is told about how the query scores the term.
