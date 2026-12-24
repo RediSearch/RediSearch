@@ -16,7 +16,7 @@
 #include <string.h>
 #include <sys/time.h>
 
-typedef enum { ClusterType_RedisOSS = 0, ClusterType_RedisLabs = 1 } MRClusterType;
+typedef enum { ClusterType_Direct = 0, ClusterType_Proxy = 1 } MRClusterType;
 
 typedef struct {
   MRClusterType type;
@@ -63,8 +63,8 @@ extern RedisModuleString *config_dummy_password;
                        .tv_usec = (DEFAULT_CONNECT_TIMEOUT % 1000) * 1000},    \
   }
 
-// OSS builds use native cluster topology when cluster mode is enabled.
-MRClusterType DetectClusterType();
+// Only the rlec build on an Enterprise server uses a proxy.
+MRClusterType DetectClusterType(void);
 
 RSConfigOptions *GetClusterConfigOptions(void);
 void ClusterConfig_RegisterTriggers(void);

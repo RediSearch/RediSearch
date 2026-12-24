@@ -816,17 +816,17 @@ static int set_gc_threads(const char *name, long long val, void *privdata,
 
 // Redis calls this on CONFIG SET only, after the set callback, and restores the previous value
 // when it fails.
-static int apply_disk_cache_limit_percentage(RedisModuleCtx *ctx, void *privdata,
-                                             RedisModuleString **err) {
+static int apply_disk_buffer_cache_percentage(RedisModuleCtx *ctx, void *privdata,
+                                              RedisModuleString **err) {
   REDISMODULE_NOT_USED(ctx);
   REDISMODULE_NOT_USED(privdata);
   if (!SearchDisk_IsInitialized()) {
     return REDISMODULE_OK;
   }
   const char *reason = NULL;
-  if (!SearchDisk_UpdateCacheLimitPercentage(&reason)) {
-    *err = RedisModule_CreateStringPrintf(NULL, "Cannot set search-disk-cache-limit-percentage: %s",
-                                          reason);
+  if (!SearchDisk_UpdateBufferCachePercentage(&reason)) {
+    *err = RedisModule_CreateStringPrintf(
+        NULL, "Cannot set search-disk-buffer-cache-percentage: %s", reason);
     return REDISMODULE_ERR;
   }
   return REDISMODULE_OK;
@@ -1962,10 +1962,10 @@ RSConfigOptions RSGlobalConfigOptions = {
          .setValue = set_EnableUnstableFeatures,
          .getValue = get_EnableUnstableFeatures},
         {.name = "OPTIMIZE_PARTIAL_UPDATE",
-         .helpText = "When enabled (default), an update that leaves a VECTOR field's value"
-                     " unchanged, or an FT.ALTER backfill that leaves a GEOSHAPE field's value"
-                     " unchanged, moves the field's existing index entry onto the document's new"
-                     " doc-id instead of deleting and re-adding it.",
+         .helpText = "When enabled (default), Search can skip unrelated HASH writes or update"
+                     " eligible fields in place. During reindexing it can reuse unchanged VECTOR"
+                     " entries and, on FT.ALTER backfill, unchanged GEOSHAPE entries."
+                     " Disabling this forces full reindexing even for unrelated HASH writes.",
          .setValue = set_OptimizePartialUpdate,
          .getValue = get_OptimizePartialUpdate},
         {.name = "_BG_INDEX_MEM_PCT_THR",
@@ -2855,10 +2855,10 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
 
   RM_TRY(
     RedisModule_RegisterNumericConfig(
-      ctx, "search-disk-cache-limit-percentage", DEFAULT_DISK_MAX_MEMORY_PERCENTAGE,
+      ctx, "search-disk-buffer-cache-percentage", DEFAULT_DISK_MAX_MEMORY_PERCENTAGE,
       REDISMODULE_CONFIG_UNPREFIXED,
       DISK_MAX_MEMORY_PERCENTAGE_MIN, DISK_MAX_MEMORY_PERCENTAGE_MAX, get_uint8_numeric_config,
-      set_uint8_numeric_config, apply_disk_cache_limit_percentage,
+      set_uint8_numeric_config, apply_disk_buffer_cache_percentage,
       (void *)&(RSGlobalConfig.diskMaxMemoryPercentage)
     )
   )
@@ -2940,6 +2940,15 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
 
   RM_TRY(
     RedisModule_RegisterBoolConfig(
+      ctx, "search-disk-turboquant-enabled", 0,
+      REDISMODULE_CONFIG_UNPREFIXED,
+      get_bool_config, set_bool_config, NULL,
+      (void *)&(RSGlobalConfig.diskTurboQuantEnabled)
+    )
+  )
+
+  RM_TRY(
+    RedisModule_RegisterBoolConfig(
       ctx, "search-disk-float64-enabled", 0,
       REDISMODULE_CONFIG_UNPREFIXED,
       get_bool_config, set_bool_config, NULL,
@@ -2953,15 +2962,6 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
       REDISMODULE_CONFIG_HIDDEN | REDISMODULE_CONFIG_IMMUTABLE | REDISMODULE_CONFIG_UNPREFIXED,
       get_bool_config, set_bool_config, NULL,
       (void *)&(RSGlobalConfig.diskStatistics)
-    )
-  )
-
-  RM_TRY(
-    RedisModule_RegisterBoolConfig(
-      ctx, "search-_disk-score-skipping-query", 1,
-      REDISMODULE_CONFIG_HIDDEN | REDISMODULE_CONFIG_UNPREFIXED,
-      get_bool_config, set_bool_config, NULL,
-      (void *)&(RSGlobalConfig.requestConfigParams.diskScoreSkippingQuery)
     )
   )
 

@@ -349,7 +349,7 @@ def test_vamana_debug_info_vs_info():
 
     extend_params = [None,
                      # non default params
-                     ['COMPRESSION', 'LVQ8', 'GRAPH_MAX_DEGREE', 1, 'CONSTRUCTION_WINDOW_SIZE', 1, 'TRAINING_THRESHOLD', DEFAULT_BLOCK_SIZE * 2],
+                     ['COMPRESSION', 'LVQ8', 'GRAPH_MAX_DEGREE', 4, 'CONSTRUCTION_WINDOW_SIZE', 1, 'TRAINING_THRESHOLD', DEFAULT_BLOCK_SIZE * 2],
                      ['COMPRESSION', 'LVQ8'], ['COMPRESSION', 'LeanVec4x8']]
     dim = 2
     index_name = DEFAULT_INDEX_NAME

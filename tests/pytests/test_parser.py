@@ -380,7 +380,7 @@ INTERSECT {
     }
   }
   TAG:@t2 {
-    free\ world
+    free world
   }
   UNION {
     NUMERIC {1.000000 <= @n <= 2.000000}
@@ -420,7 +420,7 @@ UNION {
       @t:+hello(expanded)
     }
     TAG:@t2 {
-      free\ world
+      free world
     }
     UNION {
       NUMERIC {1.000000 <= @n <= 2.000000}

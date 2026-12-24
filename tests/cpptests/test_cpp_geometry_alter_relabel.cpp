@@ -145,7 +145,8 @@ class GeometryAlterRelabelTest : public PartialUpdateTest {
     EXPECT_EQ(geomIndexedOps() - before, 0u) << "moved, not re-indexed";
   }
 
-  // g2 fails after g1 moved; g3's kept old entry must be dropped by the error sweep.
+  // g2 fails after g1 moved: the error sweep drops g3's kept old entry, and de-indexing the
+  // failed document drops the entry g1 moved to it.
   void expectErrorAfterMove(const char *coords) {
     createSchema("title", "TEXT", "g1", "GEOSHAPE", coords, "g2", "GEOSHAPE", coords, "g3",
                  "GEOSHAPE", coords, "extra", "TAG");
@@ -160,10 +161,10 @@ class GeometryAlterRelabelTest : public PartialUpdateTest {
     const t_docId neu = spec->docs.maxDocId;
 
     EXPECT_GT(neu, old);
-    expectGeomOnlyUnder("g1", old, neu, kPoly);
-    EXPECT_FALSE(geomHolds("g3", old, kPolyHole));
-    EXPECT_FALSE(geomHolds("g3", neu, kPolyHole));
-    EXPECT_EQ(treeShape("g3"), (TreeShape{0, 0, 0}));
+    EXPECT_EQ(spec->stats.scoring.numDocuments, 0u);
+    for (const char *g : {"g1", "g2", "g3"}) {
+      EXPECT_EQ(treeShape(g), (TreeShape{0, 0, 0})) << g;
+    }
     EXPECT_EQ(geomIndexedOps() - before, 0u) << "the move is not an indexing op";
   }
 };
