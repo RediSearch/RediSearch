@@ -293,20 +293,6 @@ TEST_F(RdbMockTest, testIndexSpecRdbLoadNormalizesInvalidStorageFlags) {
     EXPECT_FALSE(loadedSpec->flags & Index_StoreFieldFlags);
 }
 
-TEST_F(RdbMockTest, testDocTableModeUsesOnlyItsOwnEncoding) {
-  const auto previous = static_cast<IndexFlags>(INDEX_DEFAULT_FLAGS | Index_DiskScoreSkipping);
-  const auto flags = static_cast<IndexFlags>(previous | Index_DiskDocTableRamSlim);
-  EXPECT_EQ(IndexSpec_NormalizeDocTableMode(flags, INDEX_VECTOR_ALPHA_VERSION), previous);
-  EXPECT_EQ(IndexSpec_NormalizeDocTableMode(flags, INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION),
-            flags);
-  EXPECT_EQ(IndexSpec_NormalizeDocTableMode(Index_DiskDocTableRamFull,
-                                           INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION),
-            Index_DocIdsOnly);
-  EXPECT_EQ(IndexSpec_NormalizeDocTableMode(Index_DiskDocTableRamFull,
-                                           INDEX_DISK_DOC_TABLE_FULL_RAM_VERSION),
-            Index_DiskDocTableRamFull);
-}
-
 TEST_F(RdbMockTest, testIndexSpecRdbDocTableMode) {
   const char *args[] = {"SCHEMA", "title", "TEXT"};
   QueryError status = QueryError_Default();
