@@ -441,8 +441,8 @@ TEST_P(SQ8FP64SIMDDistances, MatchScalarOnUnalignedBlobs) {
     }
 }
 
-// delta^2 overflows double, so a kernel that multiplies the deltas before a zero code sum returns
-// NaN (inf * 0) instead of the exact result.
+// delta^2 overflows double, so the integer kernels' combination of code sums overflows although the
+// distance is exact; they must still return it.
 TEST_P(SQ8FP64SIMDDistances, ZeroCodeSumsStayExactWhenTheDeltaSquaredOverflows) {
     const size_t dim = GetParam();
     const double delta = 1e155;
@@ -461,6 +461,53 @@ TEST_P(SQ8FP64SIMDDistances, ZeroCodeSumsStayExactWhenTheDeltaSquaredOverflows) 
         EXPECT_EQ(kernel.scalar(a.data(), right, dim), expected) << kernel.name;
         expectEveryTierMatchesScalar(kernel, dim, a.data(), right, 0.0);
         expectEveryTierMatchesScalar(kernel, dim, right, a.data(), 0.0);
+    }
+}
+
+// Inputs whose per-element terms are finite but whose code-sum combination overflows, into inf * 0
+// or inf - inf. Every tier must return the scalar result, which is exact here, including inf.
+TEST(SQ8FP64Dispatch, EveryTierMatchesScalarWhenTheCodeSumCombinationOverflows) {
+    struct Case {
+        const char *name;
+        bool l2;
+        size_t dim;
+        uint8_t code_a;
+        double min_a, delta_a;
+        uint8_t code_b;
+        double min_b, delta_b;
+        double expected;
+    };
+    const double inf = std::numeric_limits<double>::infinity();
+    const std::vector<Case> cases = {
+        // delta_b * sum(b) overflows while min_a is 0.
+        {"IP zero min times overflowing sum", false, 32, 0, 0.0, 1.0, 255, 0.0, 1e305, 1.0},
+        // dim * min_b overflows while min_a is 0.
+        {"IP zero min times overflowing min", false, 1000, 0, 0.0, 1.0, 0, 1e306, 1.0, 1.0},
+        // The offset difference alone overflows the distance.
+        {"L2 overflowing offset", true, 32, 7, 1e306, 1.0, 7, 0.0, 1.0, inf},
+        // Equal values from different deltas: the delta terms overflow and cancel as inf - inf.
+        {"L2 equal values, different deltas", true, 32, 1, 0.0, 2e155, 2, 0.0, 1e155, 0.0},
+    };
+    const auto features = spaces::getCpuOptimizationFeatures();
+    for (const auto &c : cases) {
+        const UnalignedBlob a =
+            storedBlob(std::vector<uint8_t>(c.dim, c.code_a), c.min_a, c.delta_a);
+        const UnalignedBlob b =
+            storedBlob(std::vector<uint8_t>(c.dim, c.code_b), c.min_b, c.delta_b);
+        for (const auto &kernel : kernelsUnderTest()) {
+            if (kernel.query || kernel.l2 != c.l2) {
+                continue;
+            }
+            EXPECT_EQ(kernel.scalar(a.data(), b.data(), c.dim), c.expected) << c.name;
+            for (const auto &tier : kernel.tiers) {
+                if (tier.supported(features) && inRange(tier, c.dim)) {
+                    EXPECT_EQ(tier.choose(c.dim)(a.data(), b.data(), c.dim), c.expected)
+                        << c.name << " " << tier.name;
+                    EXPECT_EQ(tier.choose(c.dim)(b.data(), a.data(), c.dim), c.expected)
+                        << c.name << " " << tier.name << " swapped";
+                }
+            }
+        }
     }
 }
 

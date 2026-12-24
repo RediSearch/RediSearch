@@ -8,8 +8,10 @@
  */
 #pragma once
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include "vecsim/spaces/spaces.h"
+#include "vecsim/spaces/sq8_fp64.h"
 #include "vecsim/spaces/sq8_fp64_operands.h"
 
 // Stored-to-stored FP64 SQ8 distances from exact integer sums over the codes, in one pass.
@@ -40,19 +42,20 @@ struct SQ8FP64CodeSums {
     int64_t dd = 0; // sum((a - b)^2)
 };
 
-// Each term multiplies its code sum or offset difference in before the deltas. A zero factor then
-// zeroes the product before the deltas can overflow it to inf, so identical vectors get distance
-// zero rather than NaN (inf * 0) when the deltas are large enough for their square to overflow.
+// When an intermediate product overflows, the combination is inf or NaN even where the distance is
+// finite or zero (inf * 0, inf - inf). A finite result means nothing overflowed, so only a
+// non-finite one falls back to the scalar kernel, which sums per-element terms.
 template <SQ8FP64Kernel Kernel>
 __attribute__((always_inline)) static inline double
 SQ8FP64_CombineCodeSums(const SQ8FP64Operands &op, size_t dim, const SQ8FP64CodeSums &s) {
     const double n = static_cast<double>(dim);
+    double result;
     if constexpr (Kernel == SQ8FP64Kernel::IP) {
-        return SQ8FP64_Finish<Kernel>(op, dim,
-                                      op.min_a * (op.min_b * n) +
-                                          op.min_a * (op.delta_b * static_cast<double>(s.b)) +
-                                          op.min_b * (op.delta_a * static_cast<double>(s.a)) +
-                                          op.delta_a * (op.delta_b * static_cast<double>(s.ab)));
+        result = SQ8FP64_Finish<Kernel>(op, dim,
+                                        n * op.min_a * op.min_b +
+                                            op.min_a * op.delta_b * static_cast<double>(s.b) +
+                                            op.min_b * op.delta_a * static_cast<double>(s.a) +
+                                            op.delta_a * op.delta_b * static_cast<double>(s.ab));
     } else {
         static_assert(Kernel == SQ8FP64Kernel::L2);
         const double dm = op.min_a - op.min_b;
@@ -61,10 +64,15 @@ SQ8FP64_CombineCodeSums(const SQ8FP64Operands &op, size_t dim, const SQ8FP64Code
         const double sum_a = static_cast<double>(s.a);
         const double sum_diff = static_cast<double>(s.a - s.b);
         const double sum_a_diff = static_cast<double>(s.aa - s.ab); // sum(a * (a - b))
-        return dm * (dm * n) + 2 * (ddelta * (dm * sum_a) + db * (dm * sum_diff)) +
-               ddelta * (ddelta * static_cast<double>(s.aa)) + 2 * ddelta * (db * sum_a_diff) +
-               db * (db * static_cast<double>(s.dd));
+        result = n * dm * dm + 2 * dm * (ddelta * sum_a + db * sum_diff) +
+                 ddelta * ddelta * static_cast<double>(s.aa) + 2 * ddelta * db * sum_a_diff +
+                 db * db * static_cast<double>(s.dd);
     }
+    if (__builtin_expect(!std::isfinite(result), 0)) {
+        return Kernel == SQ8FP64Kernel::IP ? IP_SQ8FP64(op.a, op.b, dim)
+                                           : L2_SQ8FP64(op.a, op.b, dim);
+    }
+    return result;
 }
 
 } // namespace spaces

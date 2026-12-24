@@ -27,11 +27,11 @@ namespace spaces {
 //   L2Query:  lhs_i = rhs_i = delta_a * x_i + (min_a - y_i)
 // The IP kernels return 1 - sum; IPQuery first expands sum to min_a * sum(y) + delta_a * sum, with
 // sum(y) read from the query blob (see sq8_fp64::query_metadata_count), which saves a multiply
-// per element. Rounding sum(y) adds an error of about eps * |min_a| * sum(|y|), below the
-// quantization error of up to delta_a / 2 * sum(|y|) unless |min_a| exceeds delta_a by about
-// 1e15. The scalar reference sums the per-element products instead. The L2 residuals
-// subtract the offsets before scaling, so a small difference between vectors with a large common
-// offset survives.
+// per element. sum(y) is accumulated in order, so its rounding adds an error of up to about
+// (dim - 1) * eps * |min_a| * sum(|y|). That stays below the quantization error of up to
+// delta_a / 2 * sum(|y|) unless |min_a| exceeds delta_a by about 2e15 / dim. The scalar reference
+// sums the per-element products instead. The L2 residuals subtract the offsets before scaling, so a
+// small difference between vectors with a large common offset survives.
 enum class SQ8FP64Kernel { IP, IPQuery, L2, L2Query };
 
 struct SQ8FP64Operands {
