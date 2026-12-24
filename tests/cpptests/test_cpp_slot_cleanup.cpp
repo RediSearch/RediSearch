@@ -544,6 +544,7 @@ class BufferedDiskQuery {
     processor = sorter;
   }
 
+  // Return the final processor type so a test can distinguish deferred and eager key reads.
   ResultProcessorType sortAndResolveKeys(size_t limit, bool allowDeferredKeys = true,
                                          RSTimeoutPolicy timeoutPolicy = TimeoutPolicy_Fail,
                                          RSOomPolicy oomPolicy = OomPolicy_Return) {
@@ -567,6 +568,7 @@ class BufferedDiskQuery {
     return counts;
   }
 
+  // Count all admitted matches, including those dropped by the sorter.
   size_t totalResults() const {
     return processing.totalResults;
   }
@@ -583,6 +585,7 @@ class BufferedDiskQuery {
     RLookup_Cleanup(&tailLookup);
   }
 
+  // Interrupt a resolver refill after one row to exercise partial-batch cleanup.
   int stopAfterFirstSortedRow() {
     auto *sorter = processor->upstream;
     static decltype(sorter->Next) next;

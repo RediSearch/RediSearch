@@ -640,6 +640,7 @@ class DiskSchemaOpenLoadTest : public DiskSchemaOpenTest {
   RedisModuleIO *io = nullptr;
   IndexSpec *loaded = nullptr;
 
+  // Release the original spec so a restore cannot reuse its live placement or disk handle.
   void saveAndDrop(const char *name, const std::vector<const char *> &schema,
                    const std::vector<const char *> &options) {
     QueryError err = QueryError_Default();
@@ -665,6 +666,7 @@ class DiskSchemaOpenLoadTest : public DiskSchemaOpenTest {
     closeOnMainThreadCalls = closeIndexSpecCalls = 0;
   }
 
+  // Override the reader version only for fixtures whose saved fields match that layout.
   void saveAndLoad(const char *name, std::vector<const char *> schema,
                    std::vector<const char *> options = {}, int version = INDEX_CURRENT_VERSION) {
     ASSERT_NO_FATAL_FAILURE(saveAndDrop(name, schema, options));
