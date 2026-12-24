@@ -22,6 +22,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <chrono>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 extern "C" {
@@ -1307,6 +1308,28 @@ TEST_F(DiskSlotTrimTest, RejectedRequeueRetainsAppliedProgressUntilCronRetry) {
   EXPECT_EQ(pendingDeletes(), 6u);
 }
 #endif
+
+TEST_F(DiskSlotTrimTest, MetadataStagingFailureIsFatal) {
+  Document doc{};
+  doc.docKey = RedisModule_CreateString(nullptr, "staging", 7);
+  ForwardIndex fw{};
+  RSAddDocumentCtx ctx{};
+  ctx.doc = &doc;
+  ctx.fwIdx = &fw;
+  RedisSearchCtx search{};
+  search.redisCtx = RSDummyContext;
+  search.spec = spec;
+  api.docTable.putDocument = [](RedisSearchDiskIndexSpec *, SearchDiskWriteBatchHandle *,
+                                const char *, size_t, float, uint32_t, uint32_t, uint32_t,
+                                uint32_t *, t_expirationTimePoint, t_docId *, uint32_t) {
+    return t_docId{0};
+  };
+  // The Redis mock throws on the production assertion.
+  EXPECT_THROW(DiskIndexer_StageDocument(&ctx, &search), std::runtime_error);
+  ASSERT_NE(ctx.disk.batch, nullptr);
+  SearchDisk_FreeWriteBatch(ctx.disk.batch);
+  RedisModule_FreeString(nullptr, doc.docKey);
+}
 
 TEST_F(DiskSlotTrimTest, StorageFailureWaitsForCronBeforeRetrying) {
   startCleanPool();

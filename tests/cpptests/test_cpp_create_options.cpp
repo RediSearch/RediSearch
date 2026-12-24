@@ -33,7 +33,8 @@ class CreateOptionsTest : public ::testing::Test {
 TEST_F(CreateOptionsTest, DefaultsAndSchemaBoundary) {
   for (bool flex : {false, true}) {
     ASSERT_EQ(REDISMODULE_OK, parse({"SCHEMA", "TEMPORARY", "TEXT"}, flex));
-    EXPECT_EQ(INDEX_DEFAULT_FLAGS | (flex ? Index_DiskScoreSkipping : 0), options.flags);
+    EXPECT_EQ(INDEX_DEFAULT_FLAGS | (flex ? (Index_DiskScoreSkipping | Index_DiskDocTableRamSlim) : 0),
+              options.flags);
     EXPECT_EQ(-1000, options.timeout);
     EXPECT_FALSE(AC_IsInitialized(&options.prefixes));
     EXPECT_FALSE(AC_IsInitialized(&options.stopwords));
@@ -76,6 +77,32 @@ TEST_F(CreateOptionsTest, DeferredUnknownAndUnsupportedOptions) {
     EXPECT_EQ(2, AC_NumRemaining(&cursor));
     EXPECT_FALSE(QueryError_HasError(&error));
   }
+}
+
+TEST_F(CreateOptionsTest, FlexDocTablePlacement) {
+  ASSERT_EQ(REDISMODULE_OK,
+            parse({"ON", "HASH", "doctable-mode", "ram_slim", "SKIPINITIALSCAN", "SCHEMA"}, true));
+  EXPECT_TRUE(options.flags & Index_DiskDocTableRamSlim);
+  EXPECT_TRUE(options.flags & Index_SkipInitialScan);
+  EXPECT_STREQ("SCHEMA", AC_GetStringNC(&cursor, nullptr));
+
+  ASSERT_EQ(REDISMODULE_OK,
+            parse({"SCORE_SKIPPING", "YES", "DOCTABLE-MODE", "RAM_SLIM", "SCHEMA"}, true));
+  EXPECT_TRUE(options.flags & Index_DiskScoreSkipping);
+  EXPECT_TRUE(options.flags & Index_DiskDocTableRamSlim);
+
+  ASSERT_EQ(REDISMODULE_OK,
+            parse({"DOCTABLE-MODE", "DISK", "SCORE_SKIPPING", "NO", "SCHEMA"}, true));
+  EXPECT_EQ(INDEX_DEFAULT_FLAGS, options.flags);
+  EXPECT_EQ(REDISMODULE_OK, parse({"DOCTABLE-MODE", "DISK"}));
+  EXPECT_STREQ("DOCTABLE-MODE", AC_GetStringNC(&cursor, nullptr));
+  EXPECT_EQ(REDISMODULE_ERR, parse({"DOCTABLE-MODE"}, true));
+  EXPECT_STREQ("SEARCH_PARSE_ARGS DOCTABLE-MODE requires DISK or RAM_SLIM", QueryError_GetUserError(&error));
+  EXPECT_EQ(REDISMODULE_ERR, parse({"DOCTABLE-MODE", "RAM"}, true));
+  EXPECT_STREQ("SEARCH_PARSE_ARGS DOCTABLE-MODE requires DISK or RAM_SLIM", QueryError_GetUserError(&error));
+  EXPECT_EQ(REDISMODULE_ERR, parse({"DOCTABLE-MODE", "DISK", "PREFIX", "1", "DOCTABLE-MODE",
+                                   "doctable-mode", "RAM_SLIM"}, true));
+  EXPECT_STREQ("SEARCH_QUERY_BAD DOCTABLE-MODE may only be specified once", QueryError_GetUserError(&error));
 }
 
 TEST_F(CreateOptionsTest, ScoreSkippingIsAFlexOptionTakingYesOrNo) {

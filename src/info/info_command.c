@@ -129,6 +129,10 @@ static void renderIndexDefinitions(RedisModule_Reply *reply, const IndexSpec *sp
     REPLY_KVSTR_SAFE("indexes_all", "false");
   }
 
+  if (sp->diskSpec) {
+    const char *mode = (sp->flags & Index_DiskDocTableRamSlim) ? "RAM_SLIM" : "DISK";
+    REPLY_KVSTR("doc_table_storage_mode", mode);
+  }
   RedisModule_Reply_MapEnd(reply); // index_definition
 }
 

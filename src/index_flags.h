@@ -43,4 +43,7 @@ typedef enum {
   // `FT.CREATE ... SCORE_SKIPPING NO`, and fixed for the index's lifetime, so AOF replay and
   // replicas recreate it the same way.
   Index_DiskScoreSkipping = 0x200000,
+
+  // Store authoritative non-key doc-table metadata in Search memory.
+  Index_DiskDocTableRamSlim = 0x400000,
 } IndexFlags;

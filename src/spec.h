@@ -86,6 +86,7 @@ struct IndexesScanner;
 #define SPEC_MULTITYPE_STR "MULTITYPE"
 #define SPEC_ASYNC_STR "ASYNC"
 #define SPEC_SKIPINITIALSCAN_STR "SKIPINITIALSCAN"
+#define SPEC_DOCTABLE_MODE_STR "DOCTABLE-MODE"
 #define SPEC_SCORE_SKIPPING_STR "SCORE_SKIPPING"
 #define SPEC_WITHSUFFIXTRIE_STR "WITHSUFFIXTRIE"
 #define SPEC_INDEXEMPTY_STR "INDEXEMPTY"
@@ -206,7 +207,7 @@ extern bool isFlex;
 #define INDEX_DEFAULT_FLAGS \
   Index_StoreFreqs | Index_StoreTermOffsets | Index_StoreFieldFlags | Index_StoreByteOffsets
 
-#define INDEX_CURRENT_VERSION 34
+#define INDEX_CURRENT_VERSION 35
 // The first version with NESTED fields. Only a NESTED field writes its block, so other indexes
 // are unaffected.
 #define INDEX_NESTED_VERSION 34
