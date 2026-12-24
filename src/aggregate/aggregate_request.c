@@ -20,6 +20,7 @@
 
 #include "aggregate.h"
 #include "query_eval_ffi.h"
+#include "iterators_ffi.h"
 #include "aggregate_debug.h"
 #include "hybrid/hybrid_request.h"
 #include "search_result_ffi.h"
@@ -1910,7 +1911,6 @@ AggregationPipelineParams AREQ_MakeAggregationPipelineParams(AREQ *req,
     .maxResultsLimit = IsSearch(req) ? req->maxSearchResults : req->maxAggregateResults,
     .groupByLimits = groupByLimits,
     .language = req->searchopts.language,
-    .diskScoreSkippingQuery = req->base.reqConfig.diskScoreSkippingQuery,
   };
 }
 
@@ -1955,6 +1955,19 @@ int AREQ_BuildPipelineWithAggregationParams(AREQ *req,
     }
   }
   return rc;
+}
+
+bool AREQ_EmptyTreeOnBuildTimeout(AREQ *req, QueryError *status) {
+  if (QueryError_GetCode(status) != QUERY_ERROR_CODE_TIMED_OUT) {
+    return false;
+  }
+  if (req->base.limits.timeout.config.timeoutPolicy == TimeoutPolicy_Fail && !IsProfile(req)) {
+    return false;
+  }
+  RS_ASSERT(req->iteratorTree);
+  QueryError_ClearError(status);
+  QueryIteratorTree_ReplaceWithEmpty(req->iteratorTree);
+  return true;
 }
 
 int AREQ_BuildPipeline(AREQ *req, QueryError *status) {

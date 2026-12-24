@@ -153,14 +153,22 @@ static inline __attribute__((always_inline)) void recordCandidate(RPQueryIterato
 }
 
 /**
+ * How far below the threshold, relative to it, `CurrentMaxScore` may round. A composite's bound
+ * is a float sum of its children's, which the iterator that kept a document may fold in another
+ * order than `CurrentMaxScore` does, so the two can differ by a few ulps per child. This allows
+ * thousands of them, while a real bound error is many orders of magnitude larger.
+ */
+#define SCORE_BOUND_ROUNDING 1e-12
+
+/**
  * Advance `it`. `withThreshold` is a constant at every call site: without it this is the plain
  * `Read` the query has always made.
  *
  * With it, the threshold is `qctx->minCompetitiveScore`, read on every call because the score
  * sorter raises it between pulls; until it is positive there is none. Every candidate read with a
  * threshold is already competitive: `ReadWithThreshold` never yields a document whose
- * `CurrentMaxScore` is below it, so this only asserts it. Documents the iterators skip are never
- * seen here and are not counted in `totalResults`.
+ * `CurrentMaxScore` is below it, so this only asserts it, up to rounding. Documents the iterators
+ * skip are never seen here and are not counted in `totalResults`.
  */
 static inline __attribute__((always_inline)) IteratorStatus
 readCandidate(QueryIterator *it, bool withThreshold, const QueryProcessingCtx *qctx) {
@@ -173,7 +181,18 @@ readCandidate(QueryIterator *it, bool withThreshold, const QueryProcessingCtx *q
     return it->Read(it);
   }
   const IteratorStatus rc = it->ReadWithThreshold(it, minCompetitiveScore);
-  RS_ASSERT(rc != ITERATOR_OK || it->CurrentMaxScore(it) >= minCompetitiveScore);
+#ifdef ENABLE_ASSERT
+  if (rc == ITERATOR_OK) {
+    const double bound = it->CurrentMaxScore(it);
+    if (!(bound >= minCompetitiveScore)) {
+      RedisModule_Log(RSDummyContext, "warning",
+                      "Doc %llu read under threshold %.17g (%a) has bound %.17g (%a)",
+                      (unsigned long long)it->lastDocId, minCompetitiveScore, minCompetitiveScore,
+                      bound, bound);
+    }
+    RS_ASSERT(bound >= minCompetitiveScore * (1 - SCORE_BOUND_ROUNDING));
+  }
+#endif
   // TODO(MOD-21193): once the metadata of a candidate is read, compare its exact score with the
   // threshold to count reads caused by bound quantization.
   return rc;
@@ -930,8 +949,8 @@ typedef struct {
   const RSQueryTerm **rowTerms;
   // The values of each TAG clause's terms, by yield request index.
   TagTermValues *tagTermValues;
-  // The number of the query's yield requests, every one counted (NUMERIC `$as` and vector
-  // distances included); the entries of those that are not TAG clauses stay empty in `rowTerms`
+  // The number of the query's yield requests, every one counted (NUMERIC `$yield_value_as` and
+  // vector distances included); the entries of those that are not TAG clauses stay empty in `rowTerms`
   // and `tagTermValues`. 0 when no TAG clause loads its value.
   size_t numYielded;
 } RPYieldedValuesLoader;
@@ -1484,23 +1503,15 @@ typedef struct {
 
 /***
  * isDocumentStillValid - check if the document is still valid for loading.
- * @param self The loader
  * @param r The search result
  * @return true if the document is still valid, false otherwise.
  */
 
-static bool isDocumentStillValid(const RPLoader *self, SearchResult *r) {
-  if (self->sctx->spec->diskSpec) {
-    // The Document_Deleted and Document_FailedToOpen flags are not used on disk and are not updated after we take the GIL, so we check the disk directly.
-    if (SearchDisk_DocIdDeleted(self->sctx->spec->diskSpec, SearchResult_GetDocumentMetadata(r)->id)) {
-      SearchResult_SetFlags(r, SearchResult_GetFlags(r) | Result_ExpiredDoc);
-      return false;
-    }
-  } else {
-    if ((SearchResult_GetDocumentMetadata(r)->flags & Document_FailedToOpen) || (SearchResult_GetDocumentMetadata(r)->flags & Document_Deleted)) {
-        SearchResult_SetFlags(r, SearchResult_GetFlags(r) | Result_ExpiredDoc);
-      return false;
-    }
+static bool isDocumentStillValid(SearchResult *r) {
+  const RSDocumentMetadata *dmd = SearchResult_GetDocumentMetadata(r);
+  if (dmd->flags & (Document_FailedToOpen | Document_Deleted)) {
+    SearchResult_SetFlags(r, SearchResult_GetFlags(r) | Result_ExpiredDoc);
+    return false;
   }
   return true;
 }
@@ -1508,7 +1519,7 @@ static bool isDocumentStillValid(const RPLoader *self, SearchResult *r) {
 static void rpLoader_loadDocument(RPLoader *self, SearchResult *r) {
   // If the document was modified or deleted, we don't load it, and we need to mark
   // the result as expired.
-  if (!isDocumentStillValid(self, r)) {
+  if (!isDocumentStillValid(r)) {
     return;
   }
 

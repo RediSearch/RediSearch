@@ -76,8 +76,17 @@ bool VectorIndex_GetBlobSize(size_t dim, VecSimType type, size_t *size, QueryErr
 #define VECSIM_REDUCED_DIM "REDUCE"
 #define VECSIM_RERANK "RERANK"
 
+// Bounds under which SVS can build a graph: the default PRUNE_TO is GRAPH_MAX_DEGREE - 4, and SVS
+// stores the degree as uint32.
+#define SVS_MIN_GRAPH_DEGREE 4
+#define SVS_MAX_GRAPH_DEGREE UINT32_MAX
+
 #define HNSW_QUANT_DEFAULT_TRAINING_THRESHOLD (10 * DEFAULT_BLOCK_SIZE)
 #define HNSW_QUANT_MAX_TRAINING_THRESHOLD (100 * DEFAULT_BLOCK_SIZE)
+// Bounds the RAM and disk HNSW constructors enforce: level generation divides
+// by log(M), and the level-0 degree 2*M must fit in 16 bits.
+#define HNSW_MIN_M 2
+#define HNSW_MAX_M (UINT16_MAX / 2)
 
 #define VECSIM_ERR_MANDATORY(status,algorithm,arg) \
   QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS, "Missing mandatory parameter: cannot create", " %s index without specifying %s argument", algorithm, arg)

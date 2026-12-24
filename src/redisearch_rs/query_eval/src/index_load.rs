@@ -7,7 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-//! Evaluation of index loading, the `$as` query attribute on a numeric or tag
+//! Evaluation of index loading, the `$yield_value_as` query attribute on a numeric or tag
 //! clause.
 //!
 //! The parser admits it only on numeric and tag nodes while unstable features
@@ -45,7 +45,7 @@ pub(crate) fn reserve_alias_request(
     if ctx.in_not_sub_tree() {
         ctx.status().set_error(
             QueryErrorCode::BadAttr,
-            "`$as` is not supported under a negation",
+            "`$yield_value_as` is not supported under a negation",
         );
         return None;
     }

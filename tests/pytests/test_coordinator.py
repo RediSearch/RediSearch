@@ -699,6 +699,46 @@ def test_queries_fail_on_one_shard_unreachable(env: Env):
     _test_all_queries_fail_on_unreachable_shard(env, 'one shard unreachable')
 
 
+@skip(cluster=False)
+@env_spec(shardsCount=2)
+def test_fanout_requires_all_shards_by_default(env: Env):
+    """One disconnected target must prevent writes even on the reachable shard."""
+    def connected_shards(expected):
+        states = env.cmd(debug_cmd(), 'SHARD_CONNECTION_STATES')
+        pools = states[1::2]
+        return len(pools) == 2 and sum('Connected' in pool for pool in pools) == expected, states
+
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'tag', 'TAG').ok()
+    env.expect(debug_cmd(), 'PAUSE_TOPOLOGY_UPDATER').ok()
+    try:
+        env.expect(config_cmd(), 'SET', 'TOPOLOGY_VALIDATION_TIMEOUT', '1').ok()
+        _set_one_shard_unreachable(env)
+
+        # Ensure a partial fanout really can reach one shard before testing rejection.
+        wait_for_condition(lambda: connected_shards(1), 'expected one connected shard')
+        env.expect('FT.INFO', 'idx').error().contains('no responses received')
+        env.expect('FT.TAGVALS', 'idx', 'tag').error().contains('Could not perform query')
+        env.expect('FT.SPELLCHECK', 'idx', 'word').error().contains('Could not distribute command')
+        env.expect('FT.MGET', 'idx', 'doc').error().contains('Could not process replies')
+        for command in [
+            ('FT.DROPINDEX', 'idx'),
+            ('FT.CREATE', 'other', 'SCHEMA', 't', 'TEXT'),
+            ('FT.ALTER', 'idx', 'SCHEMA', 'ADD', 't', 'TEXT'),
+        ]:
+            env.expect(*command).error().contains('Could not distribute command')
+    finally:
+        env.expect(debug_cmd(), 'RESUME_TOPOLOGY_UPDATER').ok()
+
+    wait_for_condition(lambda: connected_shards(2), 'expected both shards to reconnect')
+    for shard in shardsConnections(env):
+        env.assertEqual(shard.execute_command('FT._LIST'), ['idx'])
+        shard.execute_command('DEBUG', 'MARK-INTERNAL-CLIENT')
+        info = to_dict(shard.execute_command('_FT.INFO', 'idx'))
+        env.assertEqual([to_dict(a)['attribute'] for a in info['attributes']], ['tag'])
+    env.expect('FT.DROPINDEX', 'idx').ok()
+    env.expect('FT.CREATE', 'other', 'SCHEMA', 't', 'TEXT').ok()
+
+
 @skip(cluster=False, redis_less_than="8.0.0")
 def test_validation_preserves_connection_round_robin():
     """Search and iterator preflight must not consume connection-pool turns."""
