@@ -404,8 +404,8 @@ int SetFtExplaincliInfo(RedisModuleCommand *cmd) {
 int SetFtAlterInfo(RedisModuleCommand *cmd) {
   const RedisModuleCommandInfo info = {
     .version = REDISMODULE_COMMAND_INFO_VERSION,
-    .summary = "Adds a new field to the index",
-    .complexity = "O(N) where N is the number of keys in the keyspace",
+    .summary = "Adds a new field to the index, or sets the index's own values of garbage collection configs",
+    .complexity = "SCHEMA ADD: O(N) where N is the number of keys in the keyspace. CONFIG SET: O(N) where N is the number of name and value pairs",
     .args = (RedisModuleCommandArg[]){
       {
         .name = "index",
@@ -413,31 +413,81 @@ int SetFtAlterInfo(RedisModuleCommand *cmd) {
         .type = REDISMODULE_ARG_TYPE_STRING,
       },
       {
-        .name = "skipinitialscan",
-        .token = "SKIPINITIALSCAN",
-        .summary = "Skips the initial scan of the database when creating the index.",
-        .type = REDISMODULE_ARG_TYPE_PURE_TOKEN,
-        .flags = REDISMODULE_CMD_ARG_OPTIONAL,
-      },
-      {
-        .name = "schema",
-        .token = "SCHEMA",
-        .summary = "Defines the fields in the index and their properties, such as type (`TEXT`, `TAG`, `NUMERIC`, etc.).",
-        .type = REDISMODULE_ARG_TYPE_PURE_TOKEN,
-      },
-      {
-        .name = "add",
-        .token = "ADD",
-        .type = REDISMODULE_ARG_TYPE_PURE_TOKEN,
-      },
-      {
-        .name = "field",
-        .summary = "Specifies a field in the index schema with its properties.",
-        .type = REDISMODULE_ARG_TYPE_STRING,
-      },
-      {
-        .name = "options",
-        .type = REDISMODULE_ARG_TYPE_STRING,
+        .name = "action",
+        .type = REDISMODULE_ARG_TYPE_ONEOF,
+        .subargs = (RedisModuleCommandArg[]){
+          {
+            .name = "schema-add",
+            .type = REDISMODULE_ARG_TYPE_BLOCK,
+            .subargs = (RedisModuleCommandArg[]){
+              {
+                .name = "skipinitialscan",
+                .token = "SKIPINITIALSCAN",
+                .summary = "Skips the initial scan of the database when creating the index.",
+                .type = REDISMODULE_ARG_TYPE_PURE_TOKEN,
+                .flags = REDISMODULE_CMD_ARG_OPTIONAL,
+              },
+              {
+                .name = "schema",
+                .token = "SCHEMA",
+                .summary = "Defines the fields in the index and their properties, such as type (`TEXT`, `TAG`, `NUMERIC`, etc.).",
+                .type = REDISMODULE_ARG_TYPE_PURE_TOKEN,
+              },
+              {
+                .name = "add",
+                .token = "ADD",
+                .type = REDISMODULE_ARG_TYPE_PURE_TOKEN,
+              },
+              {
+                .name = "field",
+                .summary = "Specifies a field in the index schema with its properties.",
+                .type = REDISMODULE_ARG_TYPE_STRING,
+              },
+              {
+                .name = "options",
+                .type = REDISMODULE_ARG_TYPE_STRING,
+              },
+              {0}
+            },
+          },
+          {
+            .name = "config-set",
+            .summary = "Sets or clears the index's own values of global garbage collection configs. Takes at least one name and value pair, each name at most once. A value for the other GC policy's name is kept but has no effect.",
+            .type = REDISMODULE_ARG_TYPE_BLOCK,
+            .subargs = (RedisModuleCommandArg[]){
+              {
+                .name = "config",
+                .token = "CONFIG",
+                .type = REDISMODULE_ARG_TYPE_PURE_TOKEN,
+              },
+              {
+                .name = "set",
+                .token = "SET",
+                .type = REDISMODULE_ARG_TYPE_PURE_TOKEN,
+              },
+              {
+                .name = "setting",
+                .type = REDISMODULE_ARG_TYPE_BLOCK,
+                .flags = REDISMODULE_CMD_ARG_MULTIPLE,
+                .subargs = (RedisModuleCommandArg[]){
+                  {
+                    .name = "name",
+                    .summary = "A `CONFIG SET` name, matched without regard to case: `search-fork-gc-run-interval`, `search-fork-gc-clean-threshold`, `search-thread-gc-run-interval` or `search-thread-gc-clean-threshold`.",
+                    .type = REDISMODULE_ARG_TYPE_STRING,
+                  },
+                  {
+                    .name = "value",
+                    .summary = "An integer in the range `CONFIG SET` accepts for the name, or `DEFAULT` to inherit the global value again.",
+                    .type = REDISMODULE_ARG_TYPE_STRING,
+                  },
+                  {0}
+                },
+              },
+              {0}
+            },
+          },
+          {0}
+        },
       },
       {0}
     },

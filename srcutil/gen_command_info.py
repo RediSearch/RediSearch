@@ -60,6 +60,9 @@ COMMANDS_WITH_MINIMUM_ARITY = {
 COMMAND_ARITY_OVERRIDES = {
     # FT.CONFIG SET accepts SET <name> for deprecated flag-style configs.
     'FT.CONFIG SET': -3,
+    # The generator takes the shortest branch of the oneof, and the Redis Software proxy
+    # hard-codes -6 for FT.ALTER, so a branch change must not move it.
+    'FT.ALTER': -6,
 }
 
 def get_function_signature(name):
