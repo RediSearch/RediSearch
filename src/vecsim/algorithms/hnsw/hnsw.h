@@ -266,9 +266,7 @@ protected:
     }
     template <Flags FLAG>
     bool isMarkedAs(idType internalId) const {
-        // An insertion may clear IN_PROCESS after releasing the data guard.
-        // Pair with the atomic bit updates even when testing another flag.
-        return __atomic_load_n(&idToMetaData[internalId].flags, __ATOMIC_RELAXED) & FLAG;
+        return idToMetaData[internalId].flags & FLAG;
     }
     void mutuallyRemoveNeighborAtPos(ElementLevelData &node_level, size_t level, idType node_id,
                                      size_t pos);
