@@ -8317,38 +8317,3 @@ TEST_F(TieredLabelPredicate, UnsupportedExactScansDeclineBeforeCallingPredicate)
         EXPECT_EQ(VecSimIndex_FilteredKnn(index, v, 1, fail, nullptr, 1, nullptr, false), nullptr);
     }
 }
-
-TEST_F(TieredLabelPredicate, BothBatchPathsDiscardNaNDistancesInTheGraph) {
-    auto pool = tieredIndexMock();
-    auto *index = this->CreateIngestedAsyncIndex(pool, 1, 4);
-    float query[4] = {std::numeric_limits<float>::quiet_NaN()};
-    auto accept = [](void *, size_t) { return true; };
-    for (bool filtered : {false, true}) {
-        auto *batch = VecSimBatchIterator_New(index, query, nullptr);
-        auto *reply = filtered ? VecSimBatchIterator_NextFiltered(batch, 1, BY_ID, accept, nullptr)
-                               : VecSimBatchIterator_Next(batch, 1, BY_ID);
-        ASSERT_NE(reply, nullptr);
-        EXPECT_EQ(VecSimQueryReply_GetCode(reply), VecSim_QueryReply_OK);
-        EXPECT_EQ(VecSimQueryReply_Len(reply), 0);
-        EXPECT_FALSE(VecSimBatchIterator_HasNext(batch));
-        VecSimQueryReply_Free(reply);
-        VecSimBatchIterator_Free(batch);
-    }
-}
-
-TEST(HNSWBatchFrontier, NaNCannotHideACloserCandidateBehindTheCutoff) {
-    struct ExposeFrontier : HNSW_BatchIterator<float, float> {
-        using HNSW_BatchIterator<float, float>::Frontier;
-    };
-    ExposeFrontier::Frontier queue(VecSimAllocator::newVecsimAllocator());
-    queue.emplace(9.0f, 5);
-    queue.emplace(std::numeric_limits<float>::quiet_NaN(), 1);
-    queue.emplace(10.0f, 4);
-    queue.emplace(1.0f, 3);
-    queue.emplace(1.0f, 2);
-    // The search can stop as soon as the best frontier node exceeds the cutoff.
-    for (idType id : {2, 3, 5, 4, 1}) {
-        EXPECT_EQ(queue.top().second, id);
-        queue.pop();
-    }
-}

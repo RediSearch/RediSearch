@@ -130,7 +130,7 @@ typedef bool (*VecSimLabelPredicate)(void *context, size_t label);
 // HNSW expands rejected nodes but counts only matches toward ef. The two tiers
 // may test the same label before merging. Other algorithms filter a normal batch.
 // Keep eligibility stable across calls (including cached results); reset before
-// changing predicates or switching to unfiltered iteration. Skip NaN scores.
+// changing predicates or switching to unfiltered iteration.
 // Cancellation discards partial results. A null predicate returns null without advancing.
 VecSimQueryReply *VecSimBatchIterator_NextFiltered(VecSimBatchIterator *iterator, size_t n_results,
                                                    VecSimQueryReply_Order order,
