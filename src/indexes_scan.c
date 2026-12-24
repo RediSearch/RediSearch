@@ -129,6 +129,36 @@ void Indexes_OnImportEnded(const char *task_id) {
   }
 }
 
+// Logs the task IDs of the imports in progress that the queued scanner will wait for. Runs on the
+// main thread, which owns importTasks: the reindex thread only sees their count.
+static void logImportsToWaitFor(const IndexesScanner *scanner) {
+  const uint32_t n = importTasks ? array_len(importTasks) : 0;
+  if (n == 0) {
+    return;
+  }
+  size_t len = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    len += strlen(importTasks[i]) + 2;
+  }
+  char *ids = rm_malloc(len + 1);
+  char *end = ids;
+  for (uint32_t i = 0; i < n; i++) {
+    end += sprintf(end, "%s%s", i ? ", " : "", importTasks[i]);
+  }
+  if (scanner->global) {
+    RedisModule_Log(RSDummyContext, "notice",
+                    "Scanning indexes in background: will wait for slot-migration import task(s) "
+                    "%s to end",
+                    ids);
+  } else {
+    RedisModule_Log(RSDummyContext, "notice",
+                    "Scanning index %s in background: will wait for slot-migration import task(s) "
+                    "%s to end",
+                    scanner->spec_name_for_logs, ids);
+  }
+  rm_free(ids);
+}
+
 static bool ReindexPool_IndexDropped(IndexesScanner *scanner) {
   StrongRef ref = IndexSpecRef_Promote(scanner->spec_ref);
   const bool dropped = StrongRef_Get(ref) == NULL;
@@ -158,6 +188,14 @@ void ReindexPool_WaitForImports(IndexesScanner *scanner) {
       return;
     }
     usleep(REINDEX_IMPORT_WAIT_US);
+  }
+  if (scanner->global) {
+    RedisModule_Log(RSDummyContext, "notice",
+                    "Scanning indexes in background: the slot-migration imports ended");
+  } else {
+    RedisModule_Log(RSDummyContext, "notice",
+                    "Scanning index %s in background: the slot-migration imports ended",
+                    scanner->spec_name_for_logs);
   }
 }
 
@@ -612,6 +650,7 @@ static void IndexSpec_ScanAndReindexAsync(StrongRef spec_ref, AddedFieldsRange a
       ? (redisearch_thpool_proc)Indexes_AsyncScanAndReindexTask
       : (redisearch_thpool_proc)Indexes_ScanAndReindexTask;
 
+  logImportsToWaitFor(scanner);
   redisearch_thpool_add_work(reindexPool, reindexTask, scanner, THPOOL_PRIORITY_HIGH);
 }
 
@@ -756,6 +795,7 @@ void Indexes_ScanAndReindex() {
   IndexesScanner *scanner = IndexesScanner_NewGlobal();
   // check no global scan is in progress
   if (scanner) {
+    logImportsToWaitFor(scanner);
     redisearch_thpool_add_work(reindexPool, (redisearch_thpool_proc)Indexes_ScanAndReindexTask, scanner, THPOOL_PRIORITY_HIGH);
   }
 }
