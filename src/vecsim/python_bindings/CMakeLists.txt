@@ -28,7 +28,6 @@ include_directories(${root}/.. ${root}/../../tests/cpptests/vecsim/utils)
 pybind11_add_module(VecSim ${root}/../../tests/cpptests/vecsim/utils/mock_thread_pool.cpp bindings.cpp)
 
 target_link_libraries(VecSim PRIVATE VectorSimilarity)
-set_target_properties(VecSim PROPERTIES VECSIM_ALLOCATION_BACKEND VectorSimilarityLibcAllocation)
 get_directory_property(VECSIM_COMPILE_DEFINITIONS DIRECTORY ${root} COMPILE_DEFINITIONS)
 target_compile_definitions(VecSim PRIVATE ${VECSIM_COMPILE_DEFINITIONS})
 

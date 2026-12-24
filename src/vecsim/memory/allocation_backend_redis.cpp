@@ -8,9 +8,6 @@
  */
 // Allocation backend for targets loaded by Redis. Redis must initialize the module API before the
 // first VecSim allocation.
-#ifndef REDIS_MODULE_TARGET
-#error "The Redis allocation backend must be compiled with REDIS_MODULE_TARGET"
-#endif
 #include "rmalloc.h"
 #include "vecsim_malloc.h"
 

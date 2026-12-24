@@ -7,7 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 #include "allocation_probe.h"
-#include "test_allocation_backend.h"
+#include "vecsim/memory/vecsim_malloc.h"
 
 #include <algorithm>
 #include <atomic>
@@ -18,8 +18,8 @@
 #include <thread>
 
 namespace {
-// Static rather than owned by the probe: a worker that loaded the backend just before the probe
-// was destroyed may still be reading this.
+// Static, not owned by the probe, so a worker still inside the backend when the probe is destroyed
+// reads no freed memory.
 struct ProbeState {
     std::atomic<bool> active{false};
     std::atomic<std::thread::id> owner{};
@@ -53,10 +53,11 @@ struct ProbeState {
 };
 
 ProbeState state;
+} // namespace
 
-// The probe forwards to libc, the backend's default, so memory allocated before the probe was
-// installed can be released while it is active, and the other way around.
-void *probeAllocate(size_t n) {
+// The backend forwards to libc whether or not a probe is active, so memory allocated before a probe
+// can be released while it is active, and the other way around.
+void *vecsim_malloc(size_t n) {
     if (state.rejects(n)) {
         return nullptr;
     }
@@ -65,7 +66,7 @@ void *probeAllocate(size_t n) {
     return p;
 }
 
-void *probeCallocate(size_t nelem, size_t elemsz) {
+void *vecsim_calloc(size_t nelem, size_t elemsz) {
     size_t bytes;
     if (state.rejects(__builtin_mul_overflow(nelem, elemsz, &bytes) ? SIZE_MAX : bytes)) {
         return nullptr;
@@ -76,7 +77,7 @@ void *probeCallocate(size_t nelem, size_t elemsz) {
 }
 
 // A rejected realloc leaves p allocated, as realloc does on failure.
-void *probeReallocate(void *p, size_t n) {
+void *vecsim_realloc(void *p, size_t n) {
     if (state.rejects(n)) {
         return nullptr;
     }
@@ -85,16 +86,14 @@ void *probeReallocate(void *p, size_t n) {
     return resized;
 }
 
-void probeRelease(void *p) {
+void vecsim_free(void *p) {
     if (p && state.countsThisThread()) {
         ++state.backend_frees;
     }
     std::free(p);
 }
 
-constexpr VecSimTestAllocationBackend probe_backend{probeAllocate, probeCallocate, probeReallocate,
-                                                    probeRelease};
-
+namespace {
 void countDefaultAllocation() {
     if (state.countsThisThread()) {
         ++state.default_allocations;
@@ -130,14 +129,9 @@ AllocationProbe::AllocationProbe() {
     state.rejected.store(0, std::memory_order_relaxed);
     state.owner.store(std::this_thread::get_id(), std::memory_order_relaxed);
     state.active.store(true, std::memory_order_release);
-    [[maybe_unused]] auto *previous = VecSim_SetTestAllocationBackend(&probe_backend);
-    assert(!previous && "The allocation backend is already replaced");
 }
 
-AllocationProbe::~AllocationProbe() {
-    VecSim_SetTestAllocationBackend(nullptr);
-    state.active.store(false, std::memory_order_release);
-}
+AllocationProbe::~AllocationProbe() { state.active.store(false, std::memory_order_release); }
 
 size_t AllocationProbe::backendAllocations() const { return state.backend_allocations; }
 size_t AllocationProbe::backendFrees() const { return state.backend_frees; }

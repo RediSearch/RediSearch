@@ -75,7 +75,7 @@ private:
 
 // The global allocation functions are defined by the allocation backend that each linked target
 // selects (see VECSIM_ALLOCATION_BACKEND in src/vecsim/CMakeLists.txt): Redis in the module, libc
-// in targets that run without Redis, and a replaceable backend in VecSim unit tests.
+// in targets that run without Redis, and a counting probe in some VecSim unit tests.
 
 /**
  * @brief Global function to call for allocating memory buffer (malloc style).

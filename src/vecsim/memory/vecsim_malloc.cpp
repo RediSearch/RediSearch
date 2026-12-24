@@ -8,9 +8,7 @@
  */
 #include "vecsim_malloc.h"
 #include <stdlib.h>
-#include <cstdint>
 #include <memory>
-#include <new>
 #include <string.h>
 #include <sys/param.h>
 
@@ -26,15 +24,7 @@ struct BackendAllocator {
     template <typename U>
     BackendAllocator(const BackendAllocator<U> &) noexcept {}
 
-    T *allocate(size_t n) {
-        if (n > SIZE_MAX / sizeof(T)) {
-            throw std::bad_array_new_length();
-        }
-        if (auto *p = static_cast<T *>(vecsim_malloc(n * sizeof(T)))) {
-            return p;
-        }
-        throw std::bad_alloc();
-    }
+    T *allocate(size_t n) { return static_cast<T *>(vecsim_malloc(n * sizeof(T))); }
     void deallocate(T *p, size_t) noexcept { vecsim_free(p); }
 
     template <typename U>

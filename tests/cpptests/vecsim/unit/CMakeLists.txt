@@ -36,10 +36,10 @@ endif()
 
 add_executable(test_hnsw ../utils/test_main_with_timeout.cpp ../utils/mock_thread_pool.cpp test_hnsw.cpp test_hnsw_multi.cpp test_hnsw_tiered.cpp unit_test_utils.cpp)
 add_executable(test_hnsw_sq4 ../utils/test_main_with_timeout.cpp ../utils/mock_thread_pool.cpp test_hnsw_sq4.cpp test_sq4_distances.cpp test_sq4_components.cpp unit_test_utils.cpp)
-add_executable(test_hnsw_turboquant ../utils/test_main_with_timeout.cpp ../utils/allocation_probe.cpp ../utils/mock_thread_pool.cpp test_hnsw_turboquant.cpp unit_test_utils.cpp)
+add_executable(test_hnsw_turboquant ../utils/test_main_with_timeout.cpp ../utils/mock_thread_pool.cpp test_hnsw_turboquant.cpp unit_test_utils.cpp)
 add_executable(test_hnsw_sq8 ../utils/test_main_with_timeout.cpp ../utils/mock_thread_pool.cpp test_hnsw_sq8.cpp unit_test_utils.cpp)
 add_executable(test_bruteforce ../utils/test_main_with_timeout.cpp test_bruteforce.cpp test_bruteforce_multi.cpp ../utils/mock_thread_pool.cpp unit_test_utils.cpp)
-add_executable(test_allocator ../utils/test_main_with_timeout.cpp ../utils/allocation_probe.cpp test_allocator.cpp ../utils/mock_thread_pool.cpp unit_test_utils.cpp)
+add_executable(test_allocator ../utils/test_main_with_timeout.cpp test_allocator.cpp ../utils/mock_thread_pool.cpp unit_test_utils.cpp)
 add_executable(test_spaces ../utils/test_main_with_timeout.cpp test_spaces.cpp test_sq8_fp64_distances.cpp)
 add_executable(test_types ../utils/test_main_with_timeout.cpp test_types.cpp)
 add_executable(test_common ../utils/test_main_with_timeout.cpp ../utils/mock_thread_pool.cpp test_common.cpp unit_test_utils.cpp)
@@ -68,7 +68,7 @@ target_link_libraries(test_uint8 PUBLIC gtest VectorSimilarity)
 target_link_libraries(test_index_test_utils PUBLIC gtest VectorSimilarity)
 target_link_libraries(test_svs PUBLIC gtest VectorSimilarity)
 
-add_executable(test_allocation_transfer ../utils/test_main_with_timeout.cpp ../utils/allocation_probe.cpp test_allocation_transfer.cpp)
+add_executable(test_allocation_transfer ../utils/test_main_with_timeout.cpp test_allocation_transfer.cpp)
 target_link_libraries(test_allocation_transfer PUBLIC gtest VectorSimilarity)
 
 include(GoogleTest)
@@ -107,12 +107,7 @@ else()
 	message(WARNING "python3 not found, skipping the tier_linkage test")
 endif()
 
-# Unit tests run without Redis, and the allocation probe replaces the backend's libc functions.
-add_library(VectorSimilarityTestAllocation STATIC ../utils/test_allocation_backend.cpp)
-get_property(unit_test_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
-foreach(target IN LISTS unit_test_targets)
-	get_target_property(target_type ${target} TYPE)
-	if(target_type STREQUAL "EXECUTABLE")
-		set_target_properties(${target} PROPERTIES VECSIM_ALLOCATION_BACKEND VectorSimilarityTestAllocation)
-	endif()
-endforeach()
+# The allocation probe is a libc allocation backend that counts and fails requests on demand.
+add_library(VectorSimilarityAllocationProbe STATIC ../utils/allocation_probe.cpp)
+set_target_properties(test_allocator test_allocation_transfer test_hnsw_turboquant PROPERTIES
+	VECSIM_ALLOCATION_BACKEND VectorSimilarityAllocationProbe)

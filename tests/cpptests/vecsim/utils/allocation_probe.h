@@ -17,8 +17,8 @@
  * Only the thread that created the probe is counted, so worker threads cannot disturb the
  * counters. Failure injection applies on every thread. The probe's state has static storage, so a
  * worker still inside the backend while the probe is destroyed touches no freed memory. At most one
- * probe may exist at a time. Requires the VectorSimilarityTestAllocation backend, and linking this
- * file replaces the global operator new and delete of the test executable.
+ * probe may exist at a time. The executable must select the VectorSimilarityAllocationProbe
+ * backend, which also replaces its global operator new and delete.
  */
 class AllocationProbe {
 public:

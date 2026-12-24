@@ -113,16 +113,6 @@ TEST_F(AllocatorTest, ControlBlockUsesBackendAndOutlivesLastOwner) {
     EXPECT_EQ(probe.defaultAllocations(), 0);
 }
 
-TEST_F(AllocatorTest, ControlBlockAllocationFailureThrows) {
-    AllocationProbe probe;
-    // The backend returns null, as malloc does when memory runs out.
-    probe.rejectBackendRequestsFrom(1);
-    EXPECT_THROW(VecSimAllocator::newVecsimAllocator(), std::bad_alloc);
-    EXPECT_EQ(probe.rejectedBackendRequests(), 1);
-    EXPECT_EQ(probe.backendAllocations(), 0);
-    EXPECT_EQ(probe.defaultAllocations(), 0);
-}
-
 template <typename index_type_t>
 class IndexAllocatorTest : public ::testing::Test {};
 
