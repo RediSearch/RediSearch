@@ -16,7 +16,6 @@
 #include "vecsim/spaces/L2/L2_NEON_DOTPROD_SQ8_SQ8.h"
 #include "vecsim/spaces/L2/L2_NEON_DOTPROD_SQ4_SQ4.h"
 
-#include "vecsim/spaces/IP/IP_NEON_DOTPROD_SQ8FP64_INT.h"
 namespace spaces {
 
 #include "implementation_chooser.h"
@@ -85,18 +84,6 @@ dist_func_t<float> Choose_SQ4_SQ4_IP_implementation_NEON_DOTPROD(size_t dim) {
 dist_func_t<float> Choose_SQ4_SQ4_L2_implementation_NEON_DOTPROD(size_t dim) {
     dist_func_t<float> ret_dist_func;
     CHOOSE_IMPLEMENTATION(ret_dist_func, dim, 32, SQ4_SQ4_L2SqrSIMD32_NEON_DOTPROD);
-    return ret_dist_func;
-}
-
-dist_func_t<double> Choose_SQ8FP64_INT_IP_implementation_NEON_DOTPROD(size_t dim) {
-    dist_func_t<double> ret_dist_func;
-    CHOOSE_IMPLEMENTATION(ret_dist_func, dim, 32, SQ8FP64_INT_InnerProductSIMD32_NEON_DOTPROD);
-    return ret_dist_func;
-}
-
-dist_func_t<double> Choose_SQ8FP64_INT_L2_implementation_NEON_DOTPROD(size_t dim) {
-    dist_func_t<double> ret_dist_func;
-    CHOOSE_IMPLEMENTATION(ret_dist_func, dim, 32, SQ8FP64_INT_L2SqrSIMD32_NEON_DOTPROD);
     return ret_dist_func;
 }
 

@@ -7,7 +7,6 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 #pragma once
-#include <array>
 #include <cassert>
 #include <cstdint>
 #include "vecsim/spaces/spaces.h"
@@ -27,11 +26,10 @@
 // result, which is far below the SQ8 reconstruction error.
 namespace spaces {
 
-// The smallest dim of each tier whose tail reloads its last full block, which needs one block.
-// The dispatchers gate the tiers on these.
+// The smallest dim of each fixed-width integer tier: its residual step loads one full block from
+// element 0 and masks off the codes past the residual, so it needs one block. The dispatchers
+// gate the tiers on these.
 constexpr size_t SQ8FP64_INT_MIN_DIM_AVX2 = 32;
-constexpr size_t SQ8FP64_INT_MIN_DIM_NEON = 16;
-constexpr size_t SQ8FP64_INT_MIN_DIM_NEON_DOTPROD = 32;
 
 struct SQ8FP64CodeSums {
     int64_t a = 0;
@@ -64,42 +62,6 @@ SQ8FP64_CombineCodeSums(const SQ8FP64Operands &op, size_t dim, const SQ8FP64Code
                ddelta * ddelta * static_cast<double>(s.aa) + 2 * ddelta * db * sum_a_diff +
                db * db * static_cast<double>(s.dd);
     }
-}
-
-// Zero for the first `block` bytes, then all ones: loading `block` bytes from offset n keeps the
-// last n bytes of a block.
-template <size_t block>
-struct SQ8FP64TailMask {
-    static constexpr std::array<uint8_t, 2 * block> bytes = [] {
-        std::array<uint8_t, 2 * block> mask{};
-        for (size_t i = block; i < 2 * block; ++i) {
-            mask[i] = 0xFF;
-        }
-        return mask;
-    }();
-};
-
-// The integer pass shared by the fixed-width tiers. Ops supplies:
-//   block (codes per step), min_dim, Acc (its accumulators), step<Kernel>(acc, a, b) for one
-//   block, tail<Kernel, n>(acc, a, b) for the n < block codes that start at a and b, and
-//   reduce(acc) -> SQ8FP64CodeSums.
-// A tail either masks its loads or reloads the last full block and zeroes the codes the loop
-// already covered; zero codes add nothing to any sum. The latter needs dim >= block, which Ops
-// states as min_dim. Valid for dims in [Ops::min_dim, UINT8_MAX_EXACT_SIMD_DIM].
-template <typename Ops, SQ8FP64Kernel Kernel, unsigned char residual> // 0..block-1
-double SQ8FP64_IntegerDistance(const void *left, const void *right, size_t dim) {
-    static_assert(residual < Ops::block);
-    assert(dim >= Ops::min_dim && dim <= UINT8_MAX_EXACT_SIMD_DIM);
-    const SQ8FP64Operands op = SQ8FP64_GetOperands<Kernel>(left, right, dim);
-    typename Ops::Acc acc;
-    const size_t body = dim - residual;
-    for (size_t i = 0; i < body; i += Ops::block) {
-        Ops::template step<Kernel>(acc, op.a + i, op.b + i);
-    }
-    if constexpr (residual) {
-        Ops::template tail<Kernel, residual>(acc, op.a + body, op.b + body);
-    }
-    return SQ8FP64_CombineCodeSums<Kernel>(op, dim, Ops::reduce(acc));
 }
 
 } // namespace spaces

@@ -12,8 +12,8 @@
 #include "vecsim/spaces/IP/IP_AVX2_FMA_SQ8_FP32.h"
 #include "vecsim/spaces/IP/IP_AVX2_FMA_SQ4_FP32.h"
 #include "vecsim/spaces/L2/L2_AVX2_FMA_SQ4_FP32.h"
-#include "vecsim/spaces/IP/IP_AVX2_SQ8FP64.h"
-#include "vecsim/spaces/L2/L2_AVX2_SQ8FP64.h"
+#include "vecsim/spaces/IP/IP_AVX2_FMA_SQ8FP64.h"
+#include "vecsim/spaces/L2/L2_AVX2_FMA_SQ8FP64.h"
 
 namespace spaces {
 

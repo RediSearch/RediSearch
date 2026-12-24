@@ -21,14 +21,10 @@
 #include "vecsim/spaces/L2_space.h"
 #include "vecsim/spaces/sq8_fp64.h"
 #include "vecsim/spaces/functions/AVX512F.h"
-#include "vecsim/spaces/functions/NEON_DOTPROD.h"
-#include "vecsim/spaces/functions/SVE2.h"
 #include "vecsim/spaces/functions/SSE4.h"
 #include "vecsim/spaces/functions/AVX2.h"
 #include "vecsim/spaces/functions/AVX512F_BW_VL_VNNI.h"
 #include "vecsim/spaces/functions/AVX2_FMA.h"
-#include "vecsim/spaces/functions/NEON.h"
-#include "vecsim/spaces/functions/SVE.h"
 
 namespace {
 using vecsim_types::sq8_fp64;
@@ -266,27 +262,6 @@ std::vector<KernelUnderTest> kernelsUnderTest() {
 #define SQ8FP64_INT_CHOOSERS(tier)                                                                 \
     Choosers{spaces::Choose_SQ8FP64_INT_IP_implementation_##tier, nullptr,                         \
              spaces::Choose_SQ8FP64_INT_L2_implementation_##tier, nullptr}
-#ifdef OPT_SVE2
-    add(
-        "SVE2", SQ8FP64_FP_CHOOSERS(SVE2), SQ8FP64_INT_CHOOSERS(SVE2),
-        [](const Features &f) -> bool { return f.sve2; }, [](Features &f) { f.sve2 = 0; }, 1);
-#endif
-#ifdef OPT_SVE
-    add(
-        "SVE", SQ8FP64_FP_CHOOSERS(SVE), SQ8FP64_INT_CHOOSERS(SVE),
-        [](const Features &f) -> bool { return f.sve; }, [](Features &f) { f.sve = 0; }, 1);
-#endif
-#ifdef OPT_NEON_DOTPROD
-    add(
-        "NEON_DOTPROD", none, SQ8FP64_INT_CHOOSERS(NEON_DOTPROD),
-        [](const Features &f) -> bool { return f.asimddp; }, [](Features &f) { f.asimddp = 0; }, 1,
-        32);
-#endif
-#ifdef OPT_NEON
-    add(
-        "NEON", SQ8FP64_FP_CHOOSERS(NEON), SQ8FP64_INT_CHOOSERS(NEON),
-        [](const Features &f) -> bool { return f.asimd; }, [](Features &f) { f.asimd = 0; }, 1, 16);
-#endif
 #ifdef OPT_AVX512_F_BW_VL_VNNI
     add(
         "AVX512F_BW_VL_VNNI", none, SQ8FP64_INT_CHOOSERS(AVX512F_BW_VL_VNNI),
@@ -505,9 +480,8 @@ TEST_P(SQ8FP64SIMDDistances, L2KeepsSmallResidualsUnderLargeOffset) {
     }
 }
 
-// Every residual class of the 2-, 4- and 8-lane x86 registers (blocks of 4, 8 and 16), of the
-// 16-, 32- and 64-byte integer blocks and of the NEON block of 8, then sizes that run the main
-// loops many times and leave SVE partial chunks at any vector length.
+// Every residual class of the 2-, 4- and 8-lane x86 registers (blocks of 4, 8 and 16) and of
+// the 32- and 64-byte integer blocks, then sizes that run the main loops many times.
 INSTANTIATE_TEST_SUITE_P(Residuals, SQ8FP64SIMDDistances, testing::Range(size_t{1}, size_t{41}));
 INSTANTIATE_TEST_SUITE_P(IntegerResiduals, SQ8FP64SIMDDistances,
                          testing::Range(size_t{64}, size_t{129}));

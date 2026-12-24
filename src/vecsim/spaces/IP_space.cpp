@@ -694,35 +694,8 @@ dist_func_t<double> IP_SQ8FP64_GetDistFunc(size_t dim, unsigned char *alignment,
     dist_func_t<double> ret_dist_func = IP_SQ8FP64;
     [[maybe_unused]] auto features = getCpuOptimizationFeatures(arch_opt);
     // The integer kernels keep their code sums in 32-bit lanes, exact up to this bound. Those
-    // whose tail reloads the last full block need at least one block (16 or 32 codes).
+    // whose residual step loads one full block need at least one block.
     [[maybe_unused]] const bool exact_integer = dim <= UINT8_MAX_EXACT_SIMD_DIM;
-#ifdef CPU_FEATURES_ARCH_AARCH64
-#ifdef OPT_SVE2
-    if (features.sve2) {
-        return exact_integer ? Choose_SQ8FP64_INT_IP_implementation_SVE2(dim)
-                             : Choose_SQ8FP64_IP_implementation_SVE2(dim);
-    }
-#endif
-#ifdef OPT_SVE
-    if (features.sve) {
-        return exact_integer ? Choose_SQ8FP64_INT_IP_implementation_SVE(dim)
-                             : Choose_SQ8FP64_IP_implementation_SVE(dim);
-    }
-#endif
-#ifdef OPT_NEON_DOTPROD
-    if (dim >= SQ8FP64_INT_MIN_DIM_NEON_DOTPROD && exact_integer && features.asimddp) {
-        return Choose_SQ8FP64_INT_IP_implementation_NEON_DOTPROD(dim);
-    }
-#endif
-#ifdef OPT_NEON
-    if (features.asimd) {
-        return dim >= SQ8FP64_INT_MIN_DIM_NEON && exact_integer
-                   ? Choose_SQ8FP64_INT_IP_implementation_NEON(dim)
-                   : Choose_SQ8FP64_IP_implementation_NEON(dim);
-    }
-#endif
-#endif
-
 #ifdef CPU_FEATURES_ARCH_X86_64
 #ifdef OPT_AVX512_F_BW_VL_VNNI
     if (exact_integer && features.avx512f && features.avx512bw && features.avx512vl &&
@@ -768,24 +741,6 @@ dist_func_t<double> IP_SQ8FP64_FP64_GetDistFunc(size_t dim, unsigned char *align
     }
     dist_func_t<double> ret_dist_func = IP_SQ8FP64_FP64;
     [[maybe_unused]] auto features = getCpuOptimizationFeatures(arch_opt);
-#ifdef CPU_FEATURES_ARCH_AARCH64
-#ifdef OPT_SVE2
-    if (features.sve2) {
-        return Choose_SQ8FP64_FP64_IP_implementation_SVE2(dim);
-    }
-#endif
-#ifdef OPT_SVE
-    if (features.sve) {
-        return Choose_SQ8FP64_FP64_IP_implementation_SVE(dim);
-    }
-#endif
-#ifdef OPT_NEON
-    if (features.asimd) {
-        return Choose_SQ8FP64_FP64_IP_implementation_NEON(dim);
-    }
-#endif
-#endif
-
 #ifdef CPU_FEATURES_ARCH_X86_64
     // Each double kernel reads its first register from element 0, so it needs at least its
     // lane count of elements.

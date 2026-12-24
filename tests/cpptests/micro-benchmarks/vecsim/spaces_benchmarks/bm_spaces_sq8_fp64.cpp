@@ -98,30 +98,6 @@ class BM_VecSimSpaces_SQ8FP64_FP64 : public BM_VecSimSpaces_SQ8FP64_Base<true> {
     INITIALIZE_SQ8FP64_INT_METRIC(arch, L2, block, supported);                                     \
     INITIALIZE_SQ8FP64_INT_METRIC(arch, IP, block, supported)
 
-#ifdef CPU_FEATURES_ARCH_AARCH64
-cpu_features::Aarch64Features opt = cpu_features::GetAarch64Info().features;
-
-#ifdef OPT_SVE2
-bool sve2_supported = opt.sve2;
-INITIALIZE_SQ8FP64_BENCHMARKS(SVE2, sve2_supported);
-INITIALIZE_SQ8FP64_INT_BENCHMARKS(SVE2, 16, sve2_supported);
-#endif
-#ifdef OPT_SVE
-bool sve_supported = opt.sve;
-INITIALIZE_SQ8FP64_BENCHMARKS(SVE, sve_supported);
-INITIALIZE_SQ8FP64_INT_BENCHMARKS(SVE, 16, sve_supported);
-#endif
-#ifdef OPT_NEON
-bool neon_supported = opt.asimd;
-INITIALIZE_SQ8FP64_BENCHMARKS(NEON, neon_supported);
-INITIALIZE_SQ8FP64_INT_BENCHMARKS(NEON, 16, neon_supported);
-#endif
-#ifdef OPT_NEON_DOTPROD
-bool neon_dotprod_supported = opt.asimddp;
-INITIALIZE_SQ8FP64_INT_BENCHMARKS(NEON_DOTPROD, 32, neon_dotprod_supported);
-#endif
-#endif // AARCH64
-
 #ifdef CPU_FEATURES_ARCH_X86_64
 cpu_features::X86Features opt = cpu_features::GetX86Info().features;
 
