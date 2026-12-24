@@ -32,6 +32,7 @@ pub use query_error::QueryError;
 use query_term::{RSQueryTerm, YieldTarget};
 use query_types::scorers::BuiltInScorer;
 
+pub mod alive_token;
 pub mod boxed;
 pub mod c2rust;
 mod composite;
@@ -71,6 +72,7 @@ mod union_trimmed;
 pub mod utils;
 pub mod wildcard;
 
+pub use alive_token::AliveToken;
 pub use boxed::{
     RQEDynIterator, RQEDynSuspendedIterator, RQESuspendedIterator, TypeErasedRQEIterator,
     TypeErasedRQESuspendedIterator,

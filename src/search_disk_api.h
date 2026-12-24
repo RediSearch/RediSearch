@@ -192,7 +192,7 @@ typedef struct BasicDiskAPI {
    *
    * @param disk Pointer to the disk context
    * @param memoryLimitBytes Current bigredis-max-ram value in bytes
-   * @param maxMemoryPercentage Current search-disk-cache-limit-percentage value
+   * @param maxMemoryPercentage Current search-disk-buffer-cache-percentage value
    * @return true if all derived capacities were applied. false if the values were rejected, in
    *         which case no capacity changed.
    */
@@ -466,8 +466,8 @@ typedef struct IndexDiskAPI {
    *
    * @param index Pointer to the index
    * @param tok Pointer to the token (contains tag string and length)
-   * @param yieldRequestIdx Index of the yield request of a `$as` clause, or -1 when it loads
-   *                        nothing.
+   * @param yieldRequestIdx Index of the yield request of a `$yield_value_as` clause, or -1 when it
+   *                        loads nothing.
    * @param yieldTagTermValueIdx The reader's position among the readers that clause tries to open,
    *                             when `yieldRequestIdx` is set. Then every hit must be a term
    *                             record carrying a query term built from `tok` with this yield
@@ -996,6 +996,18 @@ typedef struct VectorDiskAPI {
    */
   bool (*bindVectorIndexStorage)(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index,
                                   void *vecIndex, const VecSimParamsDisk *params);
+
+  /**
+   * @brief Report whether createVectorIndex stores vectors with this quantization.
+   *
+   * An engine older than the schema parser may build an unknown quantization as a
+   * different codec, so new fields are admitted only when this returns true. An engine that
+   * leaves it NULL predates TurboQuant: every other quantization is admitted.
+   *
+   * @param quantType Requested HNSW quantization
+   * @return true if the engine honours quantType
+   */
+  bool (*supportsQuantization)(VecSimQuantType quantType);
 } VectorDiskAPI;
 
 typedef struct MetricsDiskAPI {
