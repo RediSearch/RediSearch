@@ -8,7 +8,7 @@ The index encoding records the mode independently of score skipping. Plain RDB l
 
 Replication and the incremental AOF carry the original create arguments. An explicit mode survives replay. If the caller omits the mode, the replaying server applies its own default, currently `RAM_SLIM` on Flex. A future default change can therefore affect an index rebuilt from a command. Specify the mode to keep the same layout across such a change.
 
-An RDB carries the saved layout, including explicit `DISK`. A definition that predates placement flags uses the Flex default for a plain rebuild and `DISK` when reopening SSTs. Simulated Flex validates the option without enabling resident storage. Deploy matching readers across shards and replicas. Upgrading a previous disk deployment or replaying its untagged creates is outside the supported scope.
+An RDB carries the saved layout, including explicit `DISK`. A plain rebuild and an SST restore both read the saved flags. Clear placement bits select `DISK`. Simulated Flex validates the option without enabling resident storage. Deploy matching readers across shards and replicas. Upgrading a previous disk deployment or replaying its untagged creates is outside the supported scope.
 
 ## Internal write failures
 
