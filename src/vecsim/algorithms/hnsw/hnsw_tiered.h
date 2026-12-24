@@ -364,12 +364,13 @@ public:
         if (isQuantized || this->frontendIndex->isMultiValue()) {
             return nullptr;
         }
-        std::shared_lock flatLock(this->flatIndexGuard);
-        std::shared_lock mainLock(this->mainIndexGuard);
-        std::shared_lock labelLock(labelGuard);
-        auto *graph = getHNSWIndex();
-        auto dataLock = graph->acquireSharedIndexDataGuard();
-        return scan(this->frontendIndex, graph);
+        struct ScanGuard {
+            TieredHNSWIndex &index;
+            explicit ScanGuard(TieredHNSWIndex &index) : index(index) { index.acquireSharedLocks(); }
+            ~ScanGuard() { index.releaseSharedLocks(); }
+            ScanGuard(const ScanGuard &) = delete;
+        } guard(*this);
+        return scan(this->frontendIndex, getHNSWIndex());
     }
 
     void acquireSharedLocks() override {
