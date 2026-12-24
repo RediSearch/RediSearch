@@ -41,6 +41,9 @@ typedef enum ValidateStatus {
                     // caller must surface it (`RS_RESULT_STOPPED`) rather than end-of-results.
 } ValidateStatus;
 
+// How many doc ids `QueryIterator::UpcomingDocIds` reports.
+#define ITERATOR_UPCOMING_DOC_IDS 2
+
 /* An abstract interface used by readers / intersectors / uniones etc.
 Basically query execution creates a tree of iterators that activate each other
 recursively */
@@ -209,6 +212,13 @@ typedef struct QueryIterator {
   /* The weight an intersection multiplies this child's `NumEstimated` by to order its children:
    * the lowest product goes first. NULL means 1.0, a neutral weight. */
   double (*IntersectionSortWeight)(const struct QueryIterator *self, bool prioritizeUnionChildren);
+
+  /* Writes to `docIds` doc ids the iterator expects to yield after the current one, with 0 in a
+   * slot it has no cheap guess for. Only a hint: a caller may start loading per-document state
+   * for these ids early, and must cope with ids that never come. It reads only what the iterator
+   * already holds, and is only valid while positioned on a result. NULL means no hints. */
+  void (*UpcomingDocIds)(const struct QueryIterator *self,
+                         t_docId docIds[ITERATOR_UPCOMING_DOC_IDS]);
 } QueryIterator;
 
 static inline ValidateStatus Default_Revalidate(struct QueryIterator *base, struct IndexSpec *spec) {

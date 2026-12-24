@@ -11,7 +11,7 @@ use std::{f64, ptr::NonNull};
 
 use crate::{
     AliveToken, FieldExpirationChecker, IteratorType, RQEIterator, RQEIteratorError,
-    RQESuspendedIterator, ResumeOutcome, SkipToOutcome,
+    RQESuspendedIterator, ResumeOutcome, SkipToOutcome, UpcomingDocIds,
     c2rust::CRQEIterator,
     expiration_checker::{ExpirationChecker, NoOpChecker},
     profile_print::{ProfilePrint, ProfilePrintCtx, format_g},
@@ -379,6 +379,16 @@ where
     #[inline(always)]
     fn num_estimated(&self) -> usize {
         self.it.num_estimated()
+    }
+
+    #[inline(always)]
+    fn upcoming_doc_ids(&self) -> UpcomingDocIds {
+        self.it.upcoming_doc_ids()
+    }
+
+    #[inline(always)]
+    fn hints_upcoming_doc_ids(&self) -> bool {
+        self.it.hints_upcoming_doc_ids()
     }
 
     #[inline(always)]
@@ -831,6 +841,24 @@ impl<'index> RQEIterator<'index> for NumericIteratorVariant<'index> {
             Self::Unfiltered(iter) => iter.num_estimated(),
             Self::Filtered(iter) => iter.num_estimated(),
             Self::Geo(iter) => iter.num_estimated(),
+        }
+    }
+
+    #[inline(always)]
+    fn upcoming_doc_ids(&self) -> UpcomingDocIds {
+        match self {
+            Self::Unfiltered(iter) => iter.upcoming_doc_ids(),
+            Self::Filtered(iter) => iter.upcoming_doc_ids(),
+            Self::Geo(iter) => iter.upcoming_doc_ids(),
+        }
+    }
+
+    #[inline(always)]
+    fn hints_upcoming_doc_ids(&self) -> bool {
+        match self {
+            Self::Unfiltered(iter) => iter.hints_upcoming_doc_ids(),
+            Self::Filtered(iter) => iter.hints_upcoming_doc_ids(),
+            Self::Geo(iter) => iter.hints_upcoming_doc_ids(),
         }
     }
 

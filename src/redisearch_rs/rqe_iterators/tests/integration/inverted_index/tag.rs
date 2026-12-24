@@ -75,6 +75,15 @@ fn tag_type() {
     assert_eq!(it.type_(), IteratorType::InvIdxTag);
 }
 
+/// Doc-ids-only records cannot be peeked past, so a tag gives no hints, and a union of tags
+/// pays nothing for asking.
+#[test]
+fn tag_has_no_upcoming_doc_ids() {
+    let test = TagBaseTest::new(10);
+    let it = test.create_iterator();
+    assert!(!it.hints_upcoming_doc_ids());
+}
+
 #[test]
 fn tag_read() {
     let test = TagBaseTest::new(100);

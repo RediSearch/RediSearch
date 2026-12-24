@@ -23,6 +23,10 @@ use ffi::{IndexFlags, IndexFlags_Index_HasMultiValue};
 use index_result::RSIndexResult;
 use rqe_core::DocId;
 
+/// How many records past the next one [`IndexReader::upcoming_doc_id`] looks: about as many as
+/// are processed in the time a document's metadata takes to load.
+const UPCOMING_RECORD_DISTANCE: usize = 3;
+
 /// Reader that is able to read the records from an [`InvertedIndex`].
 ///
 /// Parameterised over a [`Ref`] mode:
@@ -418,6 +422,34 @@ impl<'index, E: DecodedBy<Decoder = D> + 'index, D: Decoder> IndexReader<'index>
 
     fn unique_docs(&self) -> u64 {
         self.ii.get().unique_docs() as u64
+    }
+
+    #[inline(always)]
+    fn upcoming_doc_id(&self) -> DocId {
+        let ii = self.ii.get();
+        let ahead = self
+            .buf
+            .get()
+            .get(self.buf_pos as usize..)
+            .and_then(|next| D::peek_delta(next, UPCOMING_RECORD_DISTANCE));
+        match ahead.zip(ii.blocks.get(self.current_block_idx)) {
+            Some((delta, block)) => D::base_id(block, self.last_doc_id) + delta,
+            // Fewer than `UPCOMING_RECORD_DISTANCE + 1` records are left in this block, so the
+            // reader moves to the following block within that many reads, and that block's
+            // first doc id is the first record it reads there. It is fewer reads ahead than the
+            // other arm aims for, but still a document the reader yields next unless a skip
+            // passes it, which a hint allows. With no following block there is nothing to hint.
+            // A codec that cannot peek also lands here, but its iterator never installs the hint.
+            None => ii
+                .blocks
+                .get(self.current_block_idx + 1)
+                .map_or(0, |block| block.first_doc_id),
+        }
+    }
+
+    #[inline(always)]
+    fn hints_upcoming_doc_id(&self) -> bool {
+        D::PEEKS_DELTA
     }
 
     fn has_duplicates(&self) -> bool {

@@ -484,6 +484,13 @@ impl Decoder for Numeric {
     fn base_result<'index>() -> RSIndexResult<'index> {
         RSIndexResult::build_numeric(0.0).build()
     }
+
+    const PEEKS_DELTA: bool = true;
+
+    #[inline(always)]
+    fn peek_delta(next: &[u8], hops: usize) -> Option<u64> {
+        peek_delta(next, hops)
+    }
 }
 
 impl Decoder for NumericFloatCompression {
@@ -504,6 +511,13 @@ impl Decoder for NumericFloatCompression {
 
     fn base_result<'index>() -> RSIndexResult<'index> {
         RSIndexResult::build_numeric(0.0).build()
+    }
+
+    const PEEKS_DELTA: bool = true;
+
+    #[inline(always)]
+    fn peek_delta(next: &[u8], hops: usize) -> Option<u64> {
+        peek_delta(next, hops)
     }
 }
 
@@ -588,6 +602,38 @@ fn decode<'index>(
     }
 
     Ok(())
+}
+
+/// [`Decoder::peek_delta`] of the numeric codecs. The header gives a record's length: the
+/// delta's in its low bits, the value's through its type bits, and a
+/// [decimal](self#decimal-value)'s in its info byte.
+#[inline(always)]
+fn peek_delta(mut next: &[u8], hops: usize) -> Option<u64> {
+    let mut total = 0;
+    for hop in 0..=hops {
+        let (&header, rest) = next.split_first()?;
+        let delta_bytes = (header & 0b111) as usize;
+        // One fixed-width load masked down to the delta's length, where a copy of a length only
+        // known at run time would stall the load that follows it.
+        let word = u64::from_le_bytes(*rest.first_chunk()?);
+        total += word & ((1 << (8 * delta_bytes)) - 1);
+        if hop == hops {
+            break;
+        }
+        let upper_bits = header >> 5;
+        let value_bytes = match (header >> 3) & 0b11 {
+            Numeric::TINY_TYPE => 0,
+            Numeric::INT_POS_TYPE | Numeric::INT_NEG_TYPE => upper_bits as usize + 1,
+            _ => match upper_bits {
+                FLOAT32_POSITIVE | FLOAT32_NEGATIVE => 4,
+                FLOAT64_POSITIVE | FLOAT64_NEGATIVE => 8,
+                FLOAT_INFINITE | FLOAT_NEGATIVE_INFINITE => 0,
+                _ => 1 + Decimal::mantissa_bytes_of(*rest.get(delta_bytes)?),
+            },
+        };
+        next = rest.get(delta_bytes + value_bytes..)?;
+    }
+    Some(total)
 }
 
 #[inline(always)]

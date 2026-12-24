@@ -242,6 +242,16 @@ impl<'index, IR: NumericReader<'index>> IndexReader<'index> for FilterNumericRea
         self.inner.unique_docs()
     }
 
+    #[inline(always)]
+    fn upcoming_doc_id(&self) -> DocId {
+        self.inner.upcoming_doc_id()
+    }
+
+    #[inline(always)]
+    fn hints_upcoming_doc_id(&self) -> bool {
+        self.inner.hints_upcoming_doc_id()
+    }
+
     fn has_duplicates(&self) -> bool {
         self.inner.has_duplicates()
     }

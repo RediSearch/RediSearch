@@ -1210,6 +1210,46 @@ mod property_based {
             assert_stored_value_matches_round_trip(value);
         }
 
+        /// Peeking finds the same distance decoding does, for every representation a value
+        /// can take, and gives up only when the buffer ends before the fixed-width load does.
+        #[test]
+        fn numeric_peek_delta_sums_the_deltas_ahead(
+            records in proptest::collection::vec(
+                (
+                    of_any_width(0..=7, 1 << 56),
+                    proptest::prop_oneof![
+                        f64::MIN..f64::MAX,
+                        (-1.0e18f64..1.0e18f64).prop_map(f64::trunc),
+                        (0u8..8).prop_map(f64::from),
+                        (-3.0e38f32..3.0e38f32).prop_map(f64::from),
+                        (of_any_width(1..=7, 1 << 53), 1usize..=7)
+                            .prop_map(|(mantissa, scale)| mantissa as f64 / POWERS_OF_TEN[scale]),
+                        proptest::strategy::Just(f64::NEG_INFINITY),
+                    ],
+                ),
+                1..12,
+            ),
+        ) {
+            let mut buf = Cursor::new(Vec::new());
+            for &(delta, value) in &records {
+                let record = RSIndexResult::build_numeric(value).build();
+                Numeric::encode(&mut buf, NumericDelta::from_u64(delta).unwrap(), &record)
+                    .expect("to encode numeric record");
+            }
+            let exact = buf.into_inner();
+            let mut padded = exact.clone();
+            padded.resize(exact.len() + 8, 0xff);
+
+            let mut expected = 0;
+            for (hops, &(delta, _)) in records.iter().enumerate() {
+                expected += delta;
+                assert_eq!(Numeric::peek_delta(&padded, hops), Some(expected));
+                let unpadded = Numeric::peek_delta(&exact, hops);
+                assert!(unpadded.is_none_or(|peeked| peeked == expected));
+            }
+            assert_eq!(Numeric::peek_delta(&padded, records.len()), None);
+        }
+
         /// Keeps `Value::to_f64` (which backs `stored_value`) in agreement with
         /// `decode`, which reconstructs values from the bytes independently.
         #[test]

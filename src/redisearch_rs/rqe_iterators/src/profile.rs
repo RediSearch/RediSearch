@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::{
     IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
-    SkipToOutcome,
+    SkipToOutcome, UpcomingDocIds,
     boxed::{ResumeSlotOutcome, resume_child_slot_in_place, suspend_child_slot_in_place},
 };
 use index_result::RSIndexResult;
@@ -242,6 +242,16 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for Profile<'index, I> 
 
     fn num_estimated(&self) -> usize {
         self.child.num_estimated()
+    }
+
+    #[inline(always)]
+    fn upcoming_doc_ids(&self) -> UpcomingDocIds {
+        self.child.upcoming_doc_ids()
+    }
+
+    #[inline(always)]
+    fn hints_upcoming_doc_ids(&self) -> bool {
+        self.child.hints_upcoming_doc_ids()
     }
 
     fn last_doc_id(&self) -> DocId {

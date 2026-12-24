@@ -175,6 +175,18 @@ fn numeric_read() {
     test.test.read(&mut it, test.test.docs_ids_iter());
 }
 
+/// The hint names a document a later read yields, across block boundaries, and there is one
+/// until the last few records of the index.
+#[test]
+fn numeric_upcoming_doc_ids_name_documents_read_later() {
+    let n_docs = if cfg!(miri) { 8 } else { 2500 };
+    let test = NumericBaseTest::new(n_docs);
+    assert!(test.test.ii.number_of_blocks() > 1);
+    let mut it = test.create_iterator();
+
+    test.test.read_checking_upcoming_doc_ids(&mut it);
+}
+
 #[test]
 /// test skipping from Numeric iterator
 fn numeric_skip_to() {

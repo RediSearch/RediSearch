@@ -105,6 +105,18 @@ pub trait Decoder {
     /// Creates a new instance of [`RSIndexResult`] which this decoder can decode into.
     fn base_result<'index>() -> RSIndexResult<'index>;
 
+    /// The sum of the deltas of the record starting at `next` and of the `hops` records after
+    /// it, found by walking record lengths rather than decoding the records.
+    ///
+    /// `None` when the codec has no cheap way to tell, or `next` ends too early to tell.
+    #[inline(always)]
+    fn peek_delta(_next: &[u8], _hops: usize) -> Option<u64> {
+        None
+    }
+
+    /// Whether [`Self::peek_delta`] is implemented, rather than always `None`.
+    const PEEKS_DELTA: bool = false;
+
     /// Like `[Decoder::decode]`, but it returns a new instance of the result instead of filling
     /// an existing one.
     fn decode_new<'index>(

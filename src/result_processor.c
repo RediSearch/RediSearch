@@ -85,10 +85,15 @@ static bool blockedClientTimedOut(void *arg) {
 // for the cache miss to finish before the doc is reached; measured on the asm sortby benchmarks.
 #define WILDCARD_DMD_PREFETCH_DISTANCE 16
 
-// The metadata size above which a wildcard scan prefetches: a core's L2 cache on current server
-// CPUs. Smaller metadata stays in L2 across queries, so a prefetch has no miss to hide and only
-// adds work to every row.
-#define WILDCARD_DMD_PREFETCH_MIN_BYTES (2 * 1024 * 1024)
+// The metadata size above which reads prefetch: a core's L2 cache on current server CPUs. Smaller
+// metadata stays in L2 across queries, so a prefetch has no miss to hide and only adds work to
+// every row.
+#define DMD_PREFETCH_MIN_BYTES (2 * 1024 * 1024)
+
+// How many reads pass between fetching the bucket of a doc id the iterator hinted at and fetching
+// the metadata that bucket points at: long enough for the bucket to arrive, so that reading it
+// does not stall.
+#define UPCOMING_DMD_PREFETCH_STAGE_READS 2
 
 /*******************************************************************************************************************
  *  Base Result Processor - this processor is the topmost processor of every processing chain.
@@ -121,6 +126,13 @@ typedef struct {
   // Prefetch the metadata of the docIds just ahead: set for a scan visiting every docId in
   // ascending order over a doc table too big to stay cached.
   bool prefetchDmd;
+  // Prefetch the metadata of the docIds the iterator hints at: set for every other scan over a
+  // doc table too big to stay cached.
+  bool prefetchUpcomingDmd;
+  // The hints whose buckets are being fetched, one row per read that collected them.
+  t_docId stagedUpcomingDocIds[UPCOMING_DMD_PREFETCH_STAGE_READS][ITERATOR_UPCOMING_DOC_IDS];
+  // The row of `stagedUpcomingDocIds` the next read replaces.
+  uint8_t stagedUpcomingPos;
   bool failOnRevalidateAbort;
   // Whether reads take the pipeline's `minCompetitiveScore`: set when the root reports bounds.
   bool readsScoreThreshold;
@@ -215,6 +227,28 @@ void QITR_SuspendRootIterator(QueryProcessingCtx *qctx) {
   root->iterator->Suspend(root->iterator);
 }
 
+/**
+ * Start loading the metadata of the documents `it` expects to yield next, so that their cache
+ * misses overlap with the work on the current one.
+ *
+ * Finding a document's metadata takes its bucket, which is as likely to be out of the cache, so
+ * each hint goes through two steps some reads apart: its bucket is fetched first, and the
+ * metadata the bucket points at once the bucket has had time to arrive. Reading the bucket any
+ * sooner would wait for it, trading one stall for another.
+ */
+static inline void prefetchUpcomingMetadata(RPQueryIterator *self, const DocTable *docs,
+                                            const QueryIterator *it) {
+  t_docId *staged = self->stagedUpcomingDocIds[self->stagedUpcomingPos];
+  self->stagedUpcomingPos = (self->stagedUpcomingPos + 1) % UPCOMING_DMD_PREFETCH_STAGE_READS;
+  for (size_t i = 0; i < ITERATOR_UPCOMING_DOC_IDS; i++) {
+    DocTable_Prefetch(docs, staged[i]);
+  }
+  it->UpcomingDocIds(it, staged);
+  for (size_t i = 0; i < ITERATOR_UPCOMING_DOC_IDS; i++) {
+    DocTable_PrefetchBucket(docs, staged[i]);
+  }
+}
+
 /****
  * getDocumentMetadata - get the document metadata for the current document from the iterator.
  * If the document is deleted or expired, return false.
@@ -269,6 +303,9 @@ static inline __attribute__((always_inline)) bool getDocumentMetadata(
       // another.
       if (prefetchDmd) {
         DocTable_Prefetch(docs, it->lastDocId + WILDCARD_DMD_PREFETCH_DISTANCE);
+      }
+      if (self->prefetchUpcomingDmd && it->UpcomingDocIds) {
+        prefetchUpcomingMetadata(self, docs, it);
       }
       *dmd = DocTable_Borrow(docs, it->lastDocId);
     }
@@ -729,11 +766,14 @@ ResultProcessor *RPQueryIterator_New(QueryIterator *root,
   ret->querySlots = querySlots;
   ret->keySpaceVersion = keySpaceVersion;
   ret->failOnRevalidateAbort = failOnRevalidateAbort;
-  // Other iterators skip ids, so the ids just ahead are not their next rows. Decided once: a
-  // cursor keeps the choice while the table grows or shrinks between reads.
-  ret->prefetchDmd = denseAscendingScan && !sctx->spec->diskSpec &&
-                     sctx->spec->docs.size * sizeof(RSDocumentMetadata) >
-                         WILDCARD_DMD_PREFETCH_MIN_BYTES;
+  // Other iterators skip ids, so the ids just ahead are not their next rows: they prefetch the ids
+  // the iterator hints at instead. Decided once: a cursor keeps the choice while the table grows
+  // or shrinks between reads.
+  const bool dmdOutgrowsCache =
+      !sctx->spec->diskSpec &&
+      sctx->spec->docs.size * sizeof(RSDocumentMetadata) > DMD_PREFETCH_MIN_BYTES;
+  ret->prefetchDmd = denseAscendingScan && dmdOutgrowsCache;
+  ret->prefetchUpcomingDmd = !denseAscendingScan && dmdOutgrowsCache;
   ret->base.Free = rpQueryItFree;
   ret->sctx = sctx;
   ret->base.type = RP_INDEX;

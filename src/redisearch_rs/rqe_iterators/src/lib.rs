@@ -32,6 +32,9 @@ pub use query_error::QueryError;
 use query_term::{RSQueryTerm, YieldTarget};
 use query_types::scorers::BuiltInScorer;
 
+/// What [`RQEIterator::upcoming_doc_ids`] returns.
+pub type UpcomingDocIds = [DocId; ffi::ITERATOR_UPCOMING_DOC_IDS as usize];
+
 pub mod alive_token;
 pub mod boxed;
 pub mod c2rust;
@@ -251,6 +254,26 @@ pub trait RQEIterator<'index>: profile_print::ProfilePrint + 'index {
 
     /// Returns an upper-bound estimation for the number of results the iterator is going to yield.
     fn num_estimated(&self) -> usize;
+
+    /// Doc ids this iterator expects to yield after the current one, with `0` in a slot it has
+    /// no cheap guess for.
+    ///
+    /// Only a hint: a caller may start loading per-document state for these ids early, and must
+    /// cope with ids that never come. It reads only what the iterator already holds, and is only
+    /// valid while positioned on a result.
+    #[inline(always)]
+    fn upcoming_doc_ids(&self) -> UpcomingDocIds {
+        UpcomingDocIds::default()
+    }
+
+    /// Whether [`upcoming_doc_ids`](Self::upcoming_doc_ids) can ever name a doc id.
+    ///
+    /// Fixed when the iterator is built, so callers ask once and skip the per-read call when it
+    /// is `false`: an iterator without hints then costs nothing on the read path.
+    #[inline(always)]
+    fn hints_upcoming_doc_ids(&self) -> bool {
+        false
+    }
 
     /**************** properties ****************/
 
