@@ -97,9 +97,7 @@ All FLAT batch queries, including those without a callback, discard NaN
 distances before ranking. Both heap and partition selection break score ties
 by label. This can change which tied result survives a batch boundary after
 swap deletion. It keeps both tiers ordered consistently during migration.
-A multi-value FLAT lookup uses the minimum valid distance. HNSW batches
-order unrankable nodes last in the traversal queue and exclude them from
-results, whether or not a predicate is present.
+A multi-value FLAT lookup uses the minimum valid distance.
 
 Exact scans test each eligible external label before computing its distance.
 The tiered scan uses the ad-hoc lock order and gives the buffer precedence
