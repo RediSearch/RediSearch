@@ -233,8 +233,9 @@ const RSAggregateResult *IndexResult_AggregateRefUnchecked(const RSIndexResult *
 void IndexResult_AggregateReset(RSIndexResult *result);
 
 /**
- * Fill the `num_terms` entries of `terms` with the query terms under `result` that a `$as` clause
- * marked, each at its yield request index, leaving non-null entries alone. See
+ * Fill the `num_terms` entries of `terms` with the query terms under `result` that a
+ * `$yield_value_as` clause marked, each at its yield request index, leaving non-null entries
+ * alone. See
  * [`RSIndexResult::collect_loaded_terms`].
  *
  * # Safety

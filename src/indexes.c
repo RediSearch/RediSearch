@@ -18,6 +18,7 @@
 // indexes.c -> indexes_scan.h (RDB-load events trigger full rescans). The
 // scanner only reads specDict_g as a data dependency; it never calls back here.
 
+#include "sorting_vector_ffi.h"
 #include <errno.h>
 #include <stdint.h>
 #include <string.h>
@@ -432,10 +433,13 @@ static bool fieldIsMultiVector(const FieldSpec *fs) {
     return false;
   }
 
-  // On disk a vector field is always tiered HNSW.
+  // Disk supports only FLAT and tiered HNSW.
   const VecSimParams *params = &fs->vectorOpts.vecSimParams;
   if (params->algo == VecSimAlgo_TIERED) {
     params = params->algoParams.tieredParams.primaryIndexParams;
+  }
+  if (params->algo == VecSimAlgo_BF) {
+    return params->algoParams.bfParams.multi;
   }
   return params->algo == VecSimAlgo_HNSWLIB && params->algoParams.hnswParams.multi;
 }
@@ -703,11 +707,17 @@ typedef enum {
   IndexUpdate_Score = 1 << 0,
   IndexUpdate_Payload = 1 << 1,
   IndexUpdate_MetadataMask = IndexUpdate_Score | IndexUpdate_Payload,
-  // Every schema field the change set named is a VECTOR field: the label can be updated via
-  // VecSimIndex_UpdateVectors, keeping the doc's id, instead of a full reindex.
-  IndexUpdate_VectorOnly = 1 << 2,
-  IndexUpdate_Full = 1 << 3,
+  IndexUpdate_Vector = 1 << 2,
+  IndexUpdate_Sort = 1 << 3,
+  IndexUpdate_Full = 1 << 4,
 } IndexUpdateAction;
+
+static bool isSortOnlyField(const FieldSpec *fs) {
+  // GEOSHAPE accepts SORTABLE NOINDEX but its preprocessor stores no sort value.
+  return (fs->types == INDEXFLD_T_NUMERIC || fs->types == INDEXFLD_T_TAG ||
+          fs->types == INDEXFLD_T_FULLTEXT || fs->types == INDEXFLD_T_GEO) &&
+         FieldSpec_IsSortable(fs) && !FieldSpec_IsIndexable(fs) && !FieldSpec_IndexesMissing(fs);
+}
 
 // FILTER expressions may depend on fields outside the schema. Unknown changes and disk
 // bookkeeping likewise cannot establish that the existing index entries can be retained.
@@ -715,7 +725,8 @@ static IndexUpdateAction getHashUpdateAction(IndexSpec *spec, RedisModuleCtx *ct
                                              RedisModuleString *key,
                                              RedisModuleString **changedFields,
                                              size_t numChangedFields) {
-  if (!changedFields || spec->diskSpec || spec->rule->filter_exp) {
+  if (!RSGlobalConfig.optimizePartialUpdate || !changedFields || spec->diskSpec ||
+      spec->rule->filter_exp) {
     return IndexUpdate_Full;
   }
 
@@ -728,18 +739,17 @@ static IndexUpdateAction getHashUpdateAction(IndexSpec *spec, RedisModuleCtx *ct
   for (size_t i = 0; i < numChangedFields; ++i) {
     size_t length = 0;
     const char *field = RedisModule_StringPtrLen(changedFields[i], &length);
-    bool isSchemaVectorField = false;
-    // A single Hash path can be mapped to more than one schema field (`v AS vv VECTOR ...,
-    // v AS txt TEXT` is an explicitly supported configuration). One non-vector mapping forces
-    // a full reindex immediately, regardless of how many other mappings are vector fields.
+
+    // Check every alias before deciding which index updates this write requires.
     for (size_t j = 0; j < spec->numFields; ++j) {
-      if (!FieldSpec_PathEquals(&spec->fields[j], field, length)) {
-        continue;
-      }
-      isSchemaVectorField = true;
-      if (!RSGlobalConfig.optimizePartialUpdate ||
-          !FIELD_IS(&spec->fields[j], INDEXFLD_T_VECTOR) ||
-          FieldSpec_IndexesMissing(&spec->fields[j])) {
+      const FieldSpec *fs = &spec->fields[j];
+      if (!FieldSpec_PathEquals(fs, field, length)) continue;
+
+      if (!spec->smap && isSortOnlyField(fs)) {
+        action |= IndexUpdate_Sort;
+      } else if (FIELD_IS(fs, INDEXFLD_T_VECTOR) && !FieldSpec_IndexesMissing(fs)) {
+        action |= IndexUpdate_Vector;
+      } else {
         return IndexUpdate_Full;
       }
     }
@@ -758,16 +768,10 @@ static IndexUpdateAction getHashUpdateAction(IndexSpec *spec, RedisModuleCtx *ct
     if (ruleFieldEquals(spec->rule->payload_field, field, length)) {
       action |= IndexUpdate_Payload;
     }
-    if (isSchemaVectorField) {
-      action |= IndexUpdate_VectorOnly;
-    }
   }
 
-  if (action & IndexUpdate_MetadataMask) {
-    // The metadata writer (and the vector-field writer, if IndexUpdate_VectorOnly also rode
-    // along) checks existence under its own write lock.
-    return action;
-  }
+  // Partial updates check document existence under the write lock.
+  if (action != IndexUpdate_Skip) return action;
 
   // Last, because it is the only check that takes a lock. A read lock protects the
   // document-table chain traversal.
@@ -776,10 +780,8 @@ static IndexUpdateAction getHashUpdateAction(IndexSpec *spec, RedisModuleCtx *ct
   t_docId docId = IndexSpec_GetDocIdByKeyR(spec, ctx, key);
   const bool alreadyIndexed = DocTable_Exists(&spec->docs, docId);
   IndexSpec_Unlock(sctx.spec);
-  // Even a hash with no schema fields must be registered for counts, * and ismissing(). A
-  // vector-only change on a key that isn't indexed yet must still take the full path to create
-  // that registration -- `action` (Skip or VectorOnly) is only correct once already indexed.
-  return alreadyIndexed ? action : IndexUpdate_Full;
+  // A new hash still needs registration for document counts and wildcard queries.
+  return alreadyIndexed ? IndexUpdate_Skip : IndexUpdate_Full;
 }
 
 // Checks whether an opened Hash key is eligible for the metadata/vector-only fast paths.
@@ -792,9 +794,9 @@ static bool checkKeyUpdateHash(const IndexSpec *spec, RedisModuleKey *key, uint6
   RS_ASSERT(RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_HASH);
 
   // Expiration can change indexed content independently of the fields named by this write.
-  if (RedisModule_GetAbsExpire(key) != REDISMODULE_NO_EXPIRE ||
-      RedisModule_HashFieldMinExpire(key) != REDISMODULE_NO_EXPIRE ||
-      DocIdMeta_GetWithOpenKey(key, spec->specId, docId) != REDISMODULE_OK) {
+  if (DocIdMeta_GetWithOpenKey(key, spec->specId, docId) != REDISMODULE_OK ||
+      RedisModule_GetAbsExpire(key) != REDISMODULE_NO_EXPIRE ||
+      RedisModule_HashFieldMinExpire(key) != REDISMODULE_NO_EXPIRE) {
     return false;
   }
 
@@ -815,48 +817,78 @@ static bool checkDmdUpdateHash(const IndexSpec *spec, uint64_t docId, RSDocument
   return true;
 }
 
-// Attempts a score/payload update for a Hash change classified as metadata-only.
-// Returns true if handled without reindexing; false requires the caller's full update path.
-static bool updateHashMetadata(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleString *keyName,
-                               IndexUpdateAction action) {
-  if (RS_AtomicBoolLoadRelaxed(&spec->scan_failed_OOM)) {
+static bool stageHashSortValue(RSSortingVector *staged, const FieldSpec *fs,
+                               RedisModuleString *value, QueryError *status) {
+  double number = 0;
+  if (fs->types == INDEXFLD_T_NUMERIC) {
+    if (RedisModule_StringToDouble(value, &number) != REDISMODULE_OK) return false;
+    RSSortingVector_PutNum(staged, fs->sortIdx, number);
+    return true;
+  }
+  size_t len;
+  const char *str = RedisModule_StringPtrLen(value, &len);
+  if (fs->types == INDEXFLD_T_GEO &&
+      Document_ParseGeoHash(str, len, &number, status) != REDISMODULE_OK)
     return false;
+  return Document_PutSortString(staged, fs, str, status);
+}
+
+static bool stageHashSortValues(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleKey *key,
+                                RedisModuleString **fields, size_t count, RSSortingVector *staged,
+                                QueryError *status) {
+  *staged = RSSortingVector_New(spec->numSortableFields);
+  for (size_t i = 0; i < count; ++i) {
+    size_t len;
+    const char *path = RedisModule_StringPtrLen(fields[i], &len);
+    RedisModuleString *value = NULL;
+    for (size_t j = 0; j < spec->numFields; ++j) {
+      const FieldSpec *fs = &spec->fields[j];
+      if (!isSortOnlyField(fs) || !FieldSpec_PathEquals(fs, path, len)) continue;
+      if (!value) RedisModule_HashGet(key, 0, fields[i], &value, NULL);
+      if (!value || !stageHashSortValue(staged, fs, value, status)) {
+        if (value) RedisModule_FreeString(ctx, value);
+        return false;
+      }
+    }
+    if (value) RedisModule_FreeString(ctx, value);
   }
 
-  RedisSearchCtx sctx = SEARCH_CTX_STATIC(ctx, spec);
-  RedisModuleKey *key = RedisModule_OpenKey(ctx, keyName, DOCUMENT_OPEN_KEY_INDEXING_FLAGS);
-  RedisModuleString *payload = NULL;
-  RSDocumentMetadata *dmd = NULL;
-  bool success = false;
-  uint64_t docId = 0;
-  const char *keyname = NULL;
-  double score = 0;
-  size_t payloadSize = 0;
-  const char *payloadData = NULL;
+  return true;
+}
 
-  if (!checkKeyUpdateHash(spec, key, &docId)) {
-    goto cleanup;
+static bool canReplaceSortValues(const RSSortingVector *current, const RSSortingVector *staged) {
+  if (!current->ptr) return false;
+  for (size_t i = 0; i < RSSortingVector_Length(staged); ++i) {
+    const RSValue *next = RSSortingVector_Get(staged, i);
+    if (RSValue_IsNull(next)) continue;
+    if (i >= RSSortingVector_Length(current)) return false;
+    const RSValue *old = RSSortingVector_Get(current, i);
+    if (!old || !(RSValue_IsNumber(next) ? RSValue_IsNumber(old) : RSValue_IsString(old))) {
+      return false;
+    }
   }
+  return true;
+}
 
-  keyname = RedisModule_StringPtrLen(keyName, NULL);
-  if (action & IndexUpdate_Score) {
-    score = SchemaRule_HashScore(ctx, spec->rule, key, keyname);
+static void publishHashSortValues(IndexSpec *spec, RSDocumentMetadata *dmd,
+                                  RSSortingVector *staged) {
+  for (size_t i = 0; i < RSSortingVector_Length(staged); ++i) {
+    RSValue *next = RSSortingVector_Get(staged, i);
+    if (RSValue_IsNull(next)) continue;
+    if (RSValue_IsString(next)) {
+      size_t before, after;
+      RSValue_StringPtrLen(RSSortingVector_Get(&dmd->sortVector, i), &before);
+      RSValue_StringPtrLen(next, &after);
+      spec->docs.sortablesSize = spec->docs.sortablesSize - before + after;
+    }
+    RSSortingVector_PutRSVal(&dmd->sortVector, i, RSValue_IncrRef(next));
   }
-  if (action & IndexUpdate_Payload) {
-    payload = SchemaRule_HashPayload(ctx, spec->rule, key, keyname);
-    payloadData = payload ? RedisModule_StringPtrLen(payload, &payloadSize) : NULL;
-  }
+}
 
-  IndexSpec_LockWrite(sctx.spec);
-  dmd = (RSDocumentMetadata *)DocTable_Borrow(&spec->docs, docId);
-  // Readers may retain metadata after releasing the spec lock.
-  if (!checkDmdUpdateHash(spec, docId, dmd) ||
-      ((action & IndexUpdate_Payload) && !(dmd->flags & Document_HasPayloadSlot))) {
-    goto cleanup;
-  }
-
-  IndexSpec_IncrActiveWrites(spec);
-  success = true;
+static bool updateHashMetadata(IndexSpec *spec, RSDocumentMetadata *dmd, IndexUpdateAction action,
+                               double score, const char *payloadData, size_t payloadSize) {
+  if ((action & IndexUpdate_Payload) && !(dmd->flags & Document_HasPayloadSlot)) return false;
+  bool success = true;
   if (action & IndexUpdate_Payload) {
     if (payloadSize) {
       success = DocTable_SetPayload(&spec->docs, dmd, payloadData, payloadSize);
@@ -869,57 +901,17 @@ static bool updateHashMetadata(IndexSpec *spec, RedisModuleCtx *ctx, RedisModule
     dmd->score = score;
     DocTable_IncludeScore(&spec->docs, dmd->score);
   }
-  IndexSpec_DecrActiveWrites(spec);
-
-cleanup:
-  DMD_Return(dmd);
-  IndexSpec_Unlock(sctx.spec);
-  if (payload) {
-    RedisModule_FreeString(ctx, payload);
-  }
-  if (key) {
-    RedisModule_CloseKey(key);
-  }
   return success;
 }
 
-// Attempts a vector update for a Hash change classified as vector-only (every schema
-// field the change set named is INDEXFLD_T_VECTOR, per getHashUpdateAction). Updates each named
-// vector field via VecSimIndex_UpdateVectors under the document's existing doc-id.
-// Returns true if every named vector field was updated without reindexing; false requires the
-// caller's full update path. A field this already updated before a later one fails is not
-// undone: the fallback's full replace deletes the old doc-id's entries (including whatever this
-// touched) and rebuilds everything fresh, so a partial update followed by the fallback still
-// lands on the correct final state.
-static bool updateHashVectorFields(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleString *keyName,
-                                   RedisModuleString **changedFields, size_t numChangedFields) {
-  if (RS_AtomicBoolLoadRelaxed(&spec->scan_failed_OOM)) {
-    return false;
-  }
-
+// If a later vector cannot be updated, the full reindex replaces entries under the old doc ID.
+static bool updateHashVectorFields(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleKey *key,
+                                   uint64_t docId, RedisModuleString **changedFields,
+                                   size_t numChangedFields) {
   rs_wall_clock startTime;
   rs_wall_clock_init(&startTime);
-
-  RedisSearchCtx sctx = SEARCH_CTX_STATIC(ctx, spec);
-  RedisModuleKey *key = RedisModule_OpenKey(ctx, keyName, DOCUMENT_OPEN_KEY_INDEXING_FLAGS);
-  RSDocumentMetadata *dmd = NULL;
-  bool success = false;
-  uint64_t docId = 0;
+  bool success = true;
   int fieldsUpdated = 0;
-
-  if (!checkKeyUpdateHash(spec, key, &docId)) {
-    goto cleanup;
-  }
-
-  IndexSpec_LockWrite(sctx.spec);
-  dmd = (RSDocumentMetadata *)DocTable_Borrow(&spec->docs, docId);
-  // Readers may retain metadata after releasing the spec lock.
-  if (!checkDmdUpdateHash(spec, docId, dmd)) {
-    goto cleanup;
-  }
-
-  IndexSpec_IncrActiveWrites(spec);
-  success = true;
   for (int i = 0; i < spec->numFields && success; ++i) {
     FieldSpec *fs = &spec->fields[i];
     if (!FIELD_IS(fs, INDEXFLD_T_VECTOR) ||
@@ -949,14 +941,54 @@ static bool updateHashVectorFields(IndexSpec *spec, RedisModuleCtx *ctx, RedisMo
     FieldsGlobalStats_UpdateFieldDocsIndexed(INDEXFLD_T_VECTOR, fieldsUpdated);
     spec->stats.totalIndexTime += rs_wall_clock_elapsed_ns(&startTime);
   }
-  IndexSpec_DecrActiveWrites(spec);
+  return success;
+}
 
-cleanup:
-  DMD_Return(dmd);
-  IndexSpec_Unlock(sctx.spec);
-  if (key) {
-    RedisModule_CloseKey(key);
+static bool updateHashInPlace(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleString *keyName,
+                              RedisModuleKey *key, RedisModuleString **fields, size_t count,
+                              IndexUpdateAction action) {
+  uint64_t docId;
+  if (!checkKeyUpdateHash(spec, key, &docId)) return false;
+  RSSortingVector staged = RSSortingVector_Empty();
+  QueryError status = QueryError_Default();
+  bool success = false;
+  RSDocumentMetadata *dmd = NULL;
+  RedisModuleString *payload = NULL;
+  double score = 0;
+  size_t payloadSize = 0;
+  const char *payloadData = NULL;
+  const char *keyname = RedisModule_StringPtrLen(keyName, NULL);
+  if (action & IndexUpdate_Score) {
+    score = SchemaRule_HashScore(ctx, spec->rule, key, keyname);
   }
+  if (action & IndexUpdate_Payload) {
+    payload = SchemaRule_HashPayload(ctx, spec->rule, key, keyname);
+    payloadData = payload ? RedisModule_StringPtrLen(payload, &payloadSize) : NULL;
+  }
+
+  if ((action & IndexUpdate_Sort) &&
+      !stageHashSortValues(spec, ctx, key, fields, count, &staged, &status))
+    goto cleanup;
+
+  IndexSpec_LockWrite(spec);
+  dmd = (RSDocumentMetadata *)DocTable_Borrow(&spec->docs, docId);
+  success = checkDmdUpdateHash(spec, docId, dmd) &&
+            (!(action & IndexUpdate_Sort) || canReplaceSortValues(&dmd->sortVector, &staged));
+  if (success) {
+    IndexSpec_IncrActiveWrites(spec);
+    if (action & IndexUpdate_MetadataMask)
+      success = updateHashMetadata(spec, dmd, action, score, payloadData, payloadSize);
+    if (success && (action & IndexUpdate_Vector))
+      success = updateHashVectorFields(spec, ctx, key, docId, fields, count);
+    if (success && (action & IndexUpdate_Sort)) publishHashSortValues(spec, dmd, &staged);
+    IndexSpec_DecrActiveWrites(spec);
+  }
+  DMD_Return(dmd);
+  IndexSpec_Unlock(spec);
+cleanup:
+  if (payload) RedisModule_FreeString(ctx, payload);
+  RSSortingVector_ClearAndDeAlloc(&staged);
+  QueryError_ClearError(&status);
   return success;
 }
 
@@ -983,22 +1015,18 @@ void Indexes_UpdateMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleStrin
     if (specOp->op == SpecOp_Add) {
       IndexUpdateAction action =
           getHashUpdateAction(specOp->spec, ctx, key, changedFields, numChangedFields);
-      if (action == IndexUpdate_Skip) {
-        continue;
+      if (action == IndexUpdate_Skip) continue;
+      RedisModuleKey *readKey = NULL;
+      if (action != IndexUpdate_Full && !RS_AtomicBoolLoadRelaxed(&specOp->spec->scan_failed_OOM)) {
+        readKey = RedisModule_OpenKey(ctx, key, DOCUMENT_OPEN_KEY_INDEXING_FLAGS);
+        if (updateHashInPlace(specOp->spec, ctx, key, readKey, changedFields, numChangedFields,
+                              action)) {
+          RedisModule_CloseKey(readKey);
+          continue;
+        }
       }
-      //no indexing needed - just change metadata
-      bool metadataDone = !(action & IndexUpdate_MetadataMask) ||
-                          updateHashMetadata(specOp->spec, ctx, key, action);
-      //no indexing needed - just change the vector/s under same doc id
-      bool onlyVectorDone = !(action & IndexUpdate_VectorOnly) ||
-                            updateHashVectorFields(specOp->spec, ctx, key, changedFields,
-                                                   numChangedFields);
-      if (metadataDone && onlyVectorDone &&
-          (action & (IndexUpdate_MetadataMask | IndexUpdate_VectorOnly))) {
-        continue;
-      }
-      //continue to indexing
-      IndexSpec_UpdateDoc(specOp->spec, ctx, key, type, NULL, changedFields, numChangedFields);
+      IndexSpec_UpdateDocFromNotification(specOp->spec, ctx, key, type, readKey, changedFields,
+                                          numChangedFields);
     } else {
       // specOp->op is SpecOp_Del when the key matches the index prefix but
       // the filter expression fails (e.g. a field value changed so the filter

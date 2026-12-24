@@ -1,0 +1,365 @@
+/*
+ * Copyright (c) 2006-Present, Redis Ltd.
+ * All rights reserved.
+ *
+ * Licensed under your choice of the Redis Source Available License 2.0
+ * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
+ * GNU Affero General Public License v3 (AGPLv3).
+*/
+
+#![cfg(not(miri))]
+
+include!("nested_fixture.rs");
+
+#[test]
+fn a_group_matches_the_values_of_one_element() {
+    let mut fixture = NestedFixture::priced(&paired());
+    let field = fixture.field_index;
+    let mut q = Query::default();
+    let color = q.tag_values(field, 0, &["RED"]);
+    let size = q.tag_values(field, 1, &["m"]);
+    let and = q.combine(QueryNodeType::Phrase, &[color, size]);
+    q.group(field, and);
+    // The tag value is folded as the sub-field stores it.
+    assert_eq!(fixture.eval(&mut q), Some(vec![1]));
+}
+
+#[test]
+fn a_range_on_the_terminal_and_an_or_across_sub_fields() {
+    let mut fixture = NestedFixture::priced(&paired());
+    let field = fixture.field_index;
+    let mut q = Query::default();
+    let red = q.tag_values(field, 0, &["red"]);
+    let cheap = q.range(field, 2, 0.0, 20.0);
+    let red_and_cheap = q.combine(QueryNodeType::Phrase, &[red, cheap]);
+    let large = q.tag_values(field, 1, &["l"]);
+    let or = q.combine(QueryNodeType::Union, &[red_and_cheap, large]);
+    q.group(field, or);
+    assert_eq!(fixture.eval(&mut q), Some(vec![1, 2]));
+
+    let mut q = Query::default();
+    let blue = q.tag_values(field, 0, &["blue"]);
+    let cheap = q.range(field, 2, 0.0, 20.0);
+    let and = q.combine(QueryNodeType::Phrase, &[blue, cheap]);
+    q.group(field, and);
+    assert_eq!(fixture.eval(&mut q), Some(vec![2]));
+}
+
+#[test]
+fn a_tag_terminal_reads_listed_excluded_and_prefixed_values() {
+    let docs = vec![
+        (1, vec![tags(&["red", "steel"]), tags(&["blue", "wood"])]),
+        (2, vec![tags(&["red", "wood"]), tags(&["red", "stone"])]),
+    ];
+    let mut fixture = NestedFixture::new(&[COLOR, MATERIAL], &docs);
+    let field = fixture.field_index;
+
+    // No condition on the terminal: every value of the reached terminal.
+    let mut q = Query::default();
+    let blue = q.tag_values(field, 0, &["blue"]);
+    q.group(field, blue);
+    assert_eq!(fixture.eval(&mut q), Some(vec![1]));
+
+    // A negated value on the terminal.
+    let mut q = Query::default();
+    let red = q.tag_values(field, 0, &["red"]);
+    let steel = q.tag_values(field, 1, &["steel"]);
+    let not_steel = q.combine(QueryNodeType::Not, &[steel]);
+    let and = q.combine(QueryNodeType::Phrase, &[red, not_steel]);
+    q.group(field, and);
+    assert_eq!(fixture.eval(&mut q), Some(vec![2]));
+
+    // A prefix on the terminal.
+    let mut q = Query::default();
+    let st = q.affix("st", true, false);
+    let materials = q.tag(field, 1, &[st]);
+    q.group(field, materials);
+    assert_eq!(fixture.eval(&mut q), Some(vec![1, 2]));
+}
+
+#[test]
+fn a_prefix_on_the_terminal_follows_the_prefix_settings() {
+    let docs = vec![
+        (1, vec![tags(&["red", "steel"])]),
+        (2, vec![tags(&["red", "stone"])]),
+        (3, vec![tags(&["blue", "straw"])]),
+    ];
+    let mut fixture = NestedFixture::new(&[COLOR, MATERIAL], &docs);
+    let field = fixture.field_index;
+    let group = |q: &mut Query, prefix: &str| {
+        let affix = q.affix(prefix, true, false);
+        let materials = q.tag(field, 1, &[affix]);
+        q.group(field, materials);
+    };
+    let config = |min_term_prefix, max_prefix_expansions| Config {
+        min_term_prefix,
+        max_prefix_expansions,
+        ..Config::default()
+    };
+
+    // Shorter than the minimum: nothing, without an error.
+    let mut q = Query::default();
+    group(&mut q, "s");
+    assert_eq!(fixture.eval_with(&mut q, config(2, 100)), None);
+    assert_eq!(fixture.ctx.status().code(), QueryErrorCode::Ok);
+
+    // The cap counts the values one prefix opens across every terminal it reaches: red's two,
+    // then blue's one.
+    let mut q = Query::default();
+    group(&mut q, "st");
+    assert_eq!(fixture.eval_with(&mut q, config(2, 3)), Some(vec![1, 2, 3]));
+    assert!(
+        !fixture
+            .ctx
+            .status()
+            .warnings()
+            .reached_max_prefix_expansions()
+    );
+    let mut q = Query::default();
+    group(&mut q, "st");
+    let capped = fixture
+        .eval_with(&mut q, config(2, 2))
+        .expect("the values within the cap are read");
+    assert_eq!(capped.len(), 2, "{capped:?}");
+    assert!(
+        fixture
+            .ctx
+            .status()
+            .warnings()
+            .reached_max_prefix_expansions()
+    );
+}
+
+#[test]
+fn a_multi_word_tag_value_is_one_value() {
+    let docs = vec![
+        (1, vec![priced("dark red", "m", 1.0)]),
+        (2, vec![priced("dark", "m", 1.0)]),
+    ];
+    let mut fixture = NestedFixture::priced(&docs);
+    let field = fixture.field_index;
+    let mut q = Query::default();
+    let dark = q.token("dark");
+    let red = q.token("red");
+    let phrase = q.combine(QueryNodeType::Phrase, &[dark, red]);
+    let color = q.tag(field, 0, &[phrase]);
+    q.group(field, color);
+    assert_eq!(fixture.eval(&mut q), Some(vec![1]));
+}
+
+#[test]
+fn a_stopword_only_clause_matches_nothing() {
+    let mut fixture = NestedFixture::priced(&paired());
+    let field = fixture.field_index;
+    let mut q = Query::default();
+    let null = q.push(MockQueryNode::new(QueryNodeType::Null));
+    q.group(field, null);
+    assert_eq!(fixture.eval(&mut q), None);
+    assert_eq!(fixture.ctx.status().code(), QueryErrorCode::Ok);
+}
+
+#[test]
+fn unsupported_clauses_are_errors() {
+    let mut fixture = NestedFixture::priced(&paired());
+    let field = fixture.field_index;
+
+    // A suffix wildcard.
+    let mut q = Query::default();
+    let suffix = q.affix("ed", false, true);
+    let color = q.tag(field, 0, &[suffix]);
+    q.group(field, color);
+    let (code, message) = fixture.error(&mut q);
+    assert_eq!(code, QueryErrorCode::Syntax);
+    assert!(
+        message.contains("supported inside a NESTED group"),
+        "{message}"
+    );
+    fixture.ctx.status().clear();
+
+    // A text term.
+    let mut q = Query::default();
+    let term = q.token("red");
+    q.group(field, term);
+    let (code, _) = fixture.error(&mut q);
+    assert_eq!(code, QueryErrorCode::Syntax);
+}
+
+#[test]
+fn a_group_reads_every_terminal_it_reaches() {
+    // Three terminals under size M, red, blue and green: an open color level reads them all, with
+    // no cap on terminals or posting lists.
+    let docs = vec![
+        (1, vec![priced("red", "m", 1.0)]),
+        (2, vec![priced("blue", "m", 2.0)]),
+        (3, vec![priced("green", "m", 3.0)]),
+    ];
+    let mut fixture = NestedFixture::priced(&docs);
+    let field = fixture.field_index;
+    let mut q = Query::default();
+    let m = q.tag_values(field, 1, &["m"]);
+    q.group(field, m);
+    assert_eq!(fixture.eval(&mut q), Some(vec![1, 2, 3]));
+}
+
+#[test]
+fn a_walk_past_the_deadline_fails_the_query_with_a_timeout() {
+    // An open color level over more colors than the walk enters between two clock reads, and a
+    // size no element has: the walk enters every color and reaches no terminal, so only the
+    // timeout bounds it.
+    let docs: Vec<_> = (0..500)
+        .map(|doc| (doc + 1, vec![priced(&format!("c{doc}"), "m", 1.0)]))
+        .collect();
+    let mut fixture = NestedFixture::priced(&docs);
+    let field = fixture.field_index;
+    let group = |q: &mut Query| {
+        let xl = q.tag_values(field, 1, &["xl"]);
+        q.group(field, xl);
+    };
+
+    let mut q = Query::default();
+    group(&mut q);
+    assert_eq!(fixture.eval(&mut q), None, "no element has size XL");
+
+    fixture.expire_deadline();
+    let mut q = Query::default();
+    group(&mut q);
+    let (code, message) = fixture.error_with(&mut q, Config::default());
+    assert_eq!(code, QueryErrorCode::TimedOut);
+    assert!(message.contains("timed out"), "{message}");
+}
+
+#[test]
+fn a_walk_over_a_terminals_values_past_the_deadline_fails_the_query_with_a_timeout() {
+    // One routing path, so the routing walk enters too few nodes to read the clock, and a tag
+    // terminal with more values than the value walk considers between two clock reads.
+    let docs: Vec<_> = (0..500)
+        .map(|doc| (doc + 1, vec![tags(&["red", &format!("m{doc}")])]))
+        .collect();
+    let mut fixture = NestedFixture::new(&[COLOR, MATERIAL], &docs);
+    let field = fixture.field_index;
+    let group = |q: &mut Query| {
+        let red = q.tag_values(field, 0, &["red"]);
+        let x = q.tag_values(field, 1, &["x"]);
+        let not_x = q.combine(QueryNodeType::Not, &[x]);
+        let and = q.combine(QueryNodeType::Phrase, &[red, not_x]);
+        q.group(field, and);
+    };
+
+    let mut q = Query::default();
+    group(&mut q);
+    assert_eq!(fixture.eval(&mut q).map(|ids| ids.len()), Some(500));
+
+    fixture.expire_deadline();
+    let mut q = Query::default();
+    group(&mut q);
+    let (code, message) = fixture.error(&mut q);
+    assert_eq!(code, QueryErrorCode::TimedOut);
+    assert!(message.contains("timed out"), "{message}");
+}
+
+#[test]
+fn a_hybrid_request_reads_tag_terminals_with_zero_weight() {
+    let docs = vec![
+        (1, vec![tags(&["red", "steel"])]),
+        (2, vec![tags(&["red", "wood"])]),
+    ];
+    let group = |q: &mut Query, field| {
+        let red = q.tag_values(field, 0, &["red"]);
+        q.group(field, red);
+    };
+
+    let mut fixture = NestedFixture::new(&[COLOR, MATERIAL], &docs);
+    let field = fixture.field_index;
+    let mut q = Query::default();
+    group(&mut q, field);
+    assert_eq!(fixture.eval_leaf_weights(&mut q), vec![1.0, 1.0]);
+
+    for flag in [
+        QEFlag::IsHybridSearchSubquery,
+        QEFlag::IsHybridVectorAggregateSubquery,
+    ] {
+        let mut fixture = NestedFixture::new(&[COLOR, MATERIAL], &docs);
+        fixture.set_request_flag(flag);
+        let field = fixture.field_index;
+        let mut q = Query::default();
+        group(&mut q, field);
+        assert_eq!(
+            fixture.eval_leaf_weights(&mut q),
+            vec![0.0, 0.0],
+            "{flag:?}"
+        );
+    }
+}
+
+#[test]
+fn too_many_alternatives_fail_the_query() {
+    let mut fixture = NestedFixture::priced(&paired());
+    let field = fixture.field_index;
+    let mut q = Query::default();
+    let red = q.tag_values(field, 0, &["red"]);
+    let m = q.tag_values(field, 1, &["m"]);
+    let or = q.combine(QueryNodeType::Union, &[red, m]);
+    q.group(field, or);
+    let config = Config {
+        max_nested_branches: 1,
+        ..Config::default()
+    };
+    let (code, message) = fixture.error_with(&mut q, config);
+    assert_eq!(code, QueryErrorCode::Limit);
+    assert!(
+        message.ends_with("NESTED group: the group expands to more than 1 alternatives"),
+        "{message}"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::multiple_unsafe_ops_per_block,
+    reason = "one SAFETY argument covers taking the index out of the field"
+)]
+fn a_field_without_an_index_matches_nothing() {
+    let mut fixture = NestedFixture::priced(&paired());
+    let field = fixture.field_index;
+    // SAFETY: the field belongs to the fixture's spec, and nothing reads it concurrently. The
+    // index is freed here, so the spec's teardown, which frees a null index as a no-op, does
+    // not free it again.
+    unsafe {
+        let spec = fixture
+            .ctx
+            .sctx()
+            .spec
+            .as_ref()
+            .expect("the fixture has a spec");
+        let fs = &mut *spec.fields.add(field as usize);
+        let index = fs.__bindgen_anon_1.nestedOpts.compoundIndex;
+        drop(Box::from_raw(index.cast::<CompoundFieldIndex>()));
+        fs.__bindgen_anon_1.nestedOpts.compoundIndex = ptr::null_mut();
+    }
+    let mut q = Query::default();
+    let red = q.tag_values(field, 0, &["red"]);
+    q.group(field, red);
+    assert_eq!(fixture.eval(&mut q), None);
+}
+
+#[test]
+fn an_excluded_infinite_end_leaves_out_infinite_values() {
+    let docs = vec![
+        (1, vec![priced("red", "m", f64::INFINITY)]),
+        (2, vec![priced("red", "m", 5.0)]),
+        (3, vec![priced("red", "m", f64::NEG_INFINITY)]),
+    ];
+    let mut fixture = NestedFixture::priced(&docs);
+    let field = fixture.field_index;
+    let cases = [
+        ((0.0, true), (f64::INFINITY, false), vec![2]),
+        ((0.0, true), (f64::INFINITY, true), vec![1, 2]),
+        ((f64::NEG_INFINITY, false), (10.0, true), vec![2]),
+        ((f64::NEG_INFINITY, true), (10.0, true), vec![2, 3]),
+    ];
+    for (start, end, expected) in cases {
+        let mut q = Query::default();
+        let price = q.range_with(field, 2, start, end);
+        q.group(field, price);
+        assert_eq!(fixture.eval(&mut q), Some(expected), "{start:?} {end:?}");
+    }
+}
