@@ -672,6 +672,7 @@ dependencies = [
  "ffi",
  "hidden_string",
  "inverted_index",
+ "value",
  "workspace_hack",
 ]
 
@@ -2598,6 +2599,7 @@ version = "0.0.1"
 dependencies = [
  "build_utils",
  "bumpalo",
+ "dict",
  "ffi",
  "global_config",
  "hyperloglog",
