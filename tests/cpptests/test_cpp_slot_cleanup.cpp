@@ -557,6 +557,11 @@ class BufferedDiskQuery {
     return processor->type;
   }
 
+  // A keyless pipeline leaves the iterator order observable.
+  void enableResidentRows() {
+    RPQueryIterator_ConfigureResidentRows(&processing, &sctx, false, false, false);
+  }
+
   void normalizeScores() {
     processor = RPMaxScoreNormalizer_New(nullptr);
     QITR_PushRP(activeProcessing, processor);
@@ -719,6 +724,19 @@ class DiskSlotAsyncVisibilityTest : public DiskSlotVisibilityTest {
     return reinterpret_cast<RedisSearchDiskQueryView *>(&pool.queryViewMarker);
   }
 
+  // Only ID 2 needs an early disk read. The other IDs can use resident metadata.
+  void conflictOnSecondRow() {
+    spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+    api.docTable.getResidentMetadata =
+        [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
+           const t_expirationTimePoint *, bool, RSDocumentMetadata *row, bool *visible) {
+          if (id == 2) return false;
+          row->id = id;
+          *visible = true;
+          return true;
+        };
+  }
+
   PendingSlotDeletion *registerTrim() {
     IndexSpec_LockWrite(spec);
     auto *pending = DocTable_AddPendingDeletionWithCutoff(&spec->docs, slotA, 3);
@@ -844,18 +862,20 @@ TEST_F(DiskSlotAsyncVisibilityTest, ResidentTopKResolvesOnlyReturnedKeys) {
   EXPECT_EQ(pool.adds, 0);
 }
 
+TEST_F(DiskSlotAsyncVisibilityTest, ReadyFallbackPrecedesNextResidentRow) {
+  conflictOnSecondRow();
+  // The mock completes ID 2 on the first poll. A sorter would hide an early refill
+  // returning resident ID 3 before the ready disk result.
+  BufferedDiskQuery query(ctx, spec, view());
+  query.enableResidentRows();
+  EXPECT_EQ(query.remaining(), (std::vector<t_docId>{1, 2, 3, 4, 5, 6}));
+  EXPECT_EQ(pool.adds, 1);
+}
+
 TEST_F(DiskSlotAsyncVisibilityTest, SingleConflictResumesAfterOrderedRead) {
-  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  conflictOnSecondRow();
   static std::vector<t_docId> resolved;
   resolved.clear();
-  api.docTable.getResidentMetadata =
-      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
-         const t_expirationTimePoint *, bool, RSDocumentMetadata *row, bool *visible) {
-        if (id == 2) return false;
-        row->id = id;
-        *visible = true;
-        return true;
-      };
   api.docTable.resolveDocumentKeys =
       [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *,
          RSDocumentMetadata *const *rows, size_t count, AllocateKeyCallback allocate) {
