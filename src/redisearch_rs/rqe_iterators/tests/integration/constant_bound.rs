@@ -13,8 +13,10 @@
 use rqe_core::DocId;
 use rqe_iterators::{
     ConstantBound, Intersection, RQEIterator, RQEIteratorError, RQESuspendedIterator,
-    ResumeOutcome, TypeErasedRQEIterator, UnionFullFlat,
+    ResumeOutcome, SkipToOutcome, TypeErasedRQEIterator, UnionFullFlat,
+    c2rust::CRQEIterator,
     id_list::IdListSorted,
+    interop::{RQEIteratorWrapper, patch_vtable},
     score_bound::{BlockBound, MinCompetitiveScore},
 };
 use rqe_iterators_test_utils::{
@@ -229,4 +231,131 @@ fn resume_forwards_an_inner_error() {
         1,
         "the consumed inner is dropped once"
     );
+}
+
+/// A constant-bound leaf lowered to the C ABI, as the query evaluator hands it to a composite.
+fn wrapped(ids: &[DocId], max_score: f64) -> CRQEIterator {
+    CRQEIterator::from_rust_leaf(ConstantBound::new(
+        IdListSorted::new(ids.to_vec()),
+        max_score,
+    ))
+}
+
+/// The same leaf behind a C header that sets neither score-bound hook added last, as a
+/// zero-initialised C iterator does.
+fn wrapped_without_hooks(ids: &[DocId], max_score: f64) -> CRQEIterator {
+    let ptr = RQEIteratorWrapper::boxed_new(ConstantBound::new(
+        IdListSorted::new(ids.to_vec()),
+        max_score,
+    ));
+    // SAFETY: `ptr` was just produced by a wrapper constructor and is not aliased.
+    unsafe {
+        patch_vtable(ptr, |h| {
+            h.BoundIsConstant = None;
+            h.SkipToWithThreshold = None;
+        })
+    };
+    // SAFETY: `boxed_new` returns a uniquely-owned header with every required callback set, and
+    // both callbacks cleared above are optional.
+    unsafe { CRQEIterator::new(ptr) }
+}
+
+/// An intersection over children the query evaluator lowered to the C ABI still takes the
+/// constant-bound path: the wrapper forwards the hook that says so.
+#[test]
+fn an_intersection_of_wrapped_constant_leaves_has_a_constant_bound() {
+    let direct = Intersection::new(
+        vec![
+            ConstantBound::new(IdListSorted::new(vec![1, 2, 3]), 1.0),
+            ConstantBound::new(IdListSorted::new(vec![2, 3]), 2.0),
+        ],
+        1.0,
+        false,
+    );
+    let through_wrapper = Intersection::new(
+        vec![wrapped(&[1, 2, 3], 1.0), wrapped(&[2, 3], 2.0)],
+        1.0,
+        false,
+    );
+    assert!(direct.bound_is_constant());
+    assert!(through_wrapper.bound_is_constant());
+}
+
+#[test]
+fn a_c_header_without_the_constant_bound_hook_reports_none() {
+    assert!(wrapped(&[1], 1.0).bound_is_constant());
+    assert!(!wrapped_without_hooks(&[1], 1.0).bound_is_constant());
+}
+
+/// The wrapper forwards a thresholded skip, so a leaf whose bound cannot reach the threshold
+/// stops where it stands. Without the hook the default skips onto the document first.
+#[test]
+fn a_wrapped_leaf_drops_a_skip_it_cannot_reach_without_moving() {
+    let mut it = wrapped(&[2, 5, 9], 1.0);
+    assert!(
+        it.skip_to_with_threshold(5, threshold(2.0))
+            .expect("skip failed")
+            .is_none()
+    );
+    assert!(it.at_eof());
+    assert_eq!(
+        it.last_doc_id(),
+        0,
+        "the leaf moved before dropping the skip"
+    );
+
+    let mut it = wrapped_without_hooks(&[2, 5, 9], 1.0);
+    assert!(
+        it.skip_to_with_threshold(5, threshold(2.0))
+            .expect("skip failed")
+            .is_none()
+    );
+    assert!(it.at_eof());
+}
+
+#[test]
+fn a_wrapped_leaf_lands_on_a_skip_it_can_reach() {
+    for mut it in [
+        wrapped(&[2, 5, 9], 3.0),
+        wrapped_without_hooks(&[2, 5, 9], 3.0),
+    ] {
+        match it.skip_to_with_threshold(5, threshold(2.0)) {
+            Ok(Some(SkipToOutcome::Found(result))) => assert_eq!(result.doc_id, 5),
+            _ => panic!("expected to land on 5"),
+        }
+        match it.skip_to_with_threshold(6, threshold(2.0)) {
+            Ok(Some(SkipToOutcome::NotFound(result))) => assert_eq!(result.doc_id, 9),
+            _ => panic!("expected to land past 6, on 9"),
+        }
+    }
+}
+
+/// End to end: the wrapped intersection yields what the direct one does under a threshold, and
+/// nothing once its summed bound cannot reach it.
+#[test]
+fn a_wrapped_constant_intersection_reads_like_the_direct_one() {
+    let children = |wrap: bool| -> Vec<TypeErasedRQEIterator<'static>> {
+        let leaves = [(vec![1, 2, 3, 4], 1.0), (vec![2, 4, 6], 2.0)];
+        leaves
+            .into_iter()
+            .map(|(ids, bound)| {
+                if wrap {
+                    TypeErasedRQEIterator::boxed(wrapped(&ids, bound))
+                } else {
+                    TypeErasedRQEIterator::boxed(ConstantBound::new(IdListSorted::new(ids), bound))
+                }
+            })
+            .collect()
+    };
+    for theta in [2.5, 3.5] {
+        let expected = if theta < 3.0 { vec![2, 4] } else { vec![] };
+        for wrap in [false, true] {
+            let mut it = ContractChecker::new(Intersection::new(children(wrap), 1.0, false));
+            assert_eq!(
+                drain_above(&mut it, threshold(theta)),
+                expected,
+                "theta {theta}, wrapped {wrap}"
+            );
+        }
+    }
 }
