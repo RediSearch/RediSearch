@@ -438,7 +438,7 @@ def test_dense_query_after_skipinitialscan(env):
 
 @skip(cluster=True)
 def test_hnsw_dense_document_predicates():
-    """Compare each policy to its own postings run on the same stationary tiers."""
+    """Check membership, distances and batch planning across stationary HNSW tiers."""
     # Foreground queries must run while worker migration is paused.
     env = Env(env="oss", decodeResponses=True, moduleArgs="WORKERS 0 MIN_OPERATION_WORKERS 0")
     flag = "search-_dense-numeric-knn"
@@ -447,11 +447,16 @@ def test_hnsw_dense_document_predicates():
     try:
         env.expect("CONFIG", "SET", unstable, "yes").ok()
         _check_hnsw_document_predicates(env, flag)
-        _check_hnsw_auto_switch(env, flag)
+        _check_dense_auto_switch(env, flag)
         _check_hnsw_quantized(env, flag)
     finally:
         for name, value in previous.items():
             env.expect("CONFIG", "SET", name, value).ok()
+
+
+def _vector_profile(profile):
+    """Read the vector iterator counters from a standalone RESP2 profile."""
+    return to_dict(to_dict(profile[1][0])["Iterators profile"])
 
 
 def _check_hnsw_document_predicates(env, flag):
@@ -465,37 +470,57 @@ def _check_hnsw_document_predicates(env, flag):
     batches = "HYBRID_POLICY BATCHES BATCH_SIZE 3"
     exact = "HYBRID_POLICY ADHOC_BF"
 
-    def compare(expr, policy, dense=True, k=4):
+    def compare(expr, policy, dense=True, k=4, buffered=False):
         params = ["q", origin]
         if "$min" in expr:
             params.extend(["min", 100])
-        args = (f"({expr})=>[KNN {k} @v $q {policy} AS dist]", "SORTBY", "dist",
-                "RETURN", 1, "dist", "LIMIT", 0, k,
-                "PARAMS", len(params), *params, "DIALECT", 4)
+
+        def args(size, strategy):
+            return (f"({expr})=>[KNN {size} @v $q {strategy} AS dist]", "SORTBY", "dist",
+                    "RETURN", 1, "dist", "LIMIT", 0, size,
+                    "PARAMS", len(params), *params, "DIALECT", 4)
+
+        # The two graph searches can stop at different nodes. Use all eligible
+        # vectors in this 150-vector fixture as the per-label distance oracle.
+        batch_policy = policy.startswith("HYBRID_POLICY BATCHES")
+        graph_batch = dense and batch_policy and not buffered
+        reference = args(150, exact) if graph_batch else args(k, policy)
         env.expect("CONFIG", "SET", flag, "no").ok()
-        expected = conn.execute_command("FT.SEARCH", "idx", *args)
+        expected = conn.execute_command("FT.SEARCH", "idx", *reference)
         env.expect("CONFIG", "SET", flag, "yes").ok()
-        result, profile = conn.execute_command("FT.PROFILE", "idx", "SEARCH", "QUERY", *args)
-        env.assertEqual(result, expected, message=(expr, policy, result, expected))
-        plan = repr(profile)
-        if not dense:
-            env.assertFalse("DENSE " in plan, message=plan)
-        elif policy == batches:
-            env.assertContains("DENSE callback probes", plan)
-        elif policy == exact:
-            env.assertContains("DENSE exact scans", plan)
+        result, profile = conn.execute_command("FT.PROFILE", "idx", "SEARCH", "QUERY", *args(k, policy))
+        if graph_batch:
+            eligible = to_dict(expected[1:])
+            keys = result[1::2]
+            env.assertEqual(result[0], min(k, len(eligible)), message=(expr, result, expected))
+            env.assertEqual(len(set(keys)), result[0], message=result)
+            env.assertEqual(len(keys), result[0], message=result)
+            env.assertEqual(result[2::2], [eligible.get(key) for key in keys], message=(expr, result))
+            scores = [float(fields[1]) for fields in result[2::2]]
+            env.assertEqual(scores, sorted(scores), message=result)
         else:
-            env.assertContains("DENSE ", plan)
+            env.assertEqual(result, expected, message=(expr, policy, result, expected))
+        plan = _vector_profile(profile)
+        if not dense:
+            env.assertFalse("DENSE " in repr(plan), message=plan)
+        elif batch_policy:
+            env.assertEqual(plan["Vector search mode"], "HYBRID_BATCHES", message=plan)
+            env.assertGreater(plan["DENSE callback probes"], 0, message=plan)
+            env.assertEqual(plan["Largest batch size"], 3 if policy == batches else k, message=plan)
+            if buffered:
+                env.assertEqual(plan["Batches number"], 2 if policy == batches else 1, message=plan)
+        else:
+            # AUTO starts directly in exact mode on this small index.
+            env.assertEqual(plan["Vector search mode"], "HYBRID_ADHOC_BF", message=plan)
+            env.assertEqual(plan["DENSE exact scans"], 1, message=plan)
         return result
 
-    def check_policies():
+    def check_policies(buffered=False):
         for policy in (batches, exact, ""):
-            compare(nested, policy)
-            compare("@a:[0 149] @b:[(0 120]", policy)
-            compare("@a:[0 10] | @b:[(60 +inf]", policy)
-            compare("@a:[0 10] | @a:[(60 +inf]", policy)
+            for expr in (nested, "@a:[0 149] @b:[(0 120]", "@a:[0 10] | @b:[(60 +inf]",
+                         "@a:[0 10] | @a:[(60 +inf]", "-@a:[-inf +inf]"):
+                compare(expr, policy, buffered=buffered)
             compare(nested + " @plain:[101 114]", policy, dense=False)
-            compare("-@a:[-inf +inf]", policy)
 
     with paused_workers(env):
         for i in range(150):
@@ -508,15 +533,17 @@ def _check_hnsw_document_predicates(env, flag):
         conn.hset("no_vector", "a", 999)
         frontend = get_tiered_frontend_debug_info(env, "idx", "v")
         env.assertEqual(frontend["INDEX_SIZE"], 150, message=frontend)
-        # Several empty batches precede the first hit. All vectors are still in FLAT.
-        result = compare("@a:[(100 108]", batches)
-        env.assertEqual(result[1::2], ["d:102", "d:104", "d:106", "d:108"], message=result)
-        check_policies()
+        # The tiered iterator refills past the rejected prefix internally.
+        for policy in ("HYBRID_POLICY BATCHES", batches):
+            result = compare("@a:[(100 108]", policy, buffered=True)
+            env.assertEqual(result[1::2], ["d:102", "d:104", "d:106", "d:108"], message=result)
+        check_policies(buffered=True)
 
     env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
     frontend = get_tiered_frontend_debug_info(env, "idx", "v")
     env.assertEqual(frontend["INDEX_SIZE"], 0, message=frontend)
     check_policies()
+    compare("@a:[0 149]", "HYBRID_POLICY BATCHES")
     compare("@a:[0 149]", exact, k=128)
     compare("@a:[0 149]", exact, dense=False, k=129)
     env.assertEqual(compare("@a:[999 999]", exact), [0])
@@ -543,8 +570,8 @@ def _check_hnsw_document_predicates(env, flag):
     env.assertEqual([float(fields[1]) for fields in result[2::2]], [0.0625, 0.25])
 
 
-def _check_hnsw_auto_switch(env, flag):
-    """The postings match no vector, so AUTO must revise its initial broad estimate."""
+def _check_dense_auto_switch(env, flag):
+    """Only raw candidate batches can use a zero hit rate to trigger an exact rescan."""
     env.expect("FT.CREATE", "switch", "ON", "HASH", "PREFIX", 1, "sw:", "SCHEMA",
                "n", "NUMERIC", "DENSE", "v", "VECTOR", "HNSW", 10, "TYPE", "FLOAT32",
                "DIM", 2, "DISTANCE_METRIC", "L2", "M", 4, "EF_CONSTRUCTION", 16,
@@ -558,21 +585,29 @@ def _check_hnsw_auto_switch(env, flag):
             pipe.hset(f"sw:missing:{i}", "n", 9)
         pipe.execute()
     env.expect(debug_cmd(), "WORKERS", "DRAIN").ok()
-    # An explicit batch size lets FLAT take the initial batch before switching.
-    for field, params in (("v", ""), ("f", "BATCH_SIZE 100")):
+    # The initial estimate is 25%, but every matching hash lacks a vector.
+    # Postings and standalone FLAT see a raw batch with no hits and switch. Filtered
+    # HNSW has already explored the reachable graph when it returns zero hits.
+    switched = "HYBRID_BATCHES_TO_ADHOC_BF"
+    for field, params, mode, size in (("v", "", "HYBRID_BATCHES", 4),
+                                      ("f", "BATCH_SIZE 100", switched, 100)):
         args = (f"(@n:[9 9])=>[KNN 4 @{field} $q {params} AS d]", "SORTBY", "d", "NOCONTENT",
-                "PARAMS", 2, "q", struct.pack("<2f", 0, 0), "DIALECT", 4, "TIMEOUT", 10000)
+                "PARAMS", 2, "q", struct.pack("<2f", 0, 0), "DIALECT", 4, "TIMEOUT", 0)
         env.expect("CONFIG", "SET", flag, "no").ok()
-        expected = env.cmd("FT.SEARCH", "switch", *args)
+        expected, baseline = env.cmd("FT.PROFILE", "switch", "SEARCH", "QUERY", *args)
+        env.assertEqual(expected, [0])
+        env.assertEqual(_vector_profile(baseline)["Vector search mode"], switched, message=baseline)
         env.expect("CONFIG", "SET", flag, "yes").ok()
         actual, profile = env.cmd("FT.PROFILE", "switch", "SEARCH", "QUERY", *args)
         env.assertEqual(actual, expected)
-        env.assertEqual(actual, [0])
-        mode = "HYBRID_BATCHES_TO_ADHOC_BF"
-        for marker in (mode, "DENSE callback probes", "DENSE exact scans"):
-            env.assertContains(marker, repr(profile))
+        plan = _vector_profile(profile)
+        env.assertEqual(plan["Vector search mode"], mode, message=plan)
+        env.assertEqual(plan["Largest batch size"], size, message=plan)
+        env.assertEqual(plan["Batches number"], 1, message=plan)
+        env.assertGreater(plan["DENSE callback probes"], 0, message=plan)
+        env.assertEqual(plan.get("DENSE exact scans", 0), int(mode == switched), message=plan)
         debug = to_dict(env.cmd(debug_cmd(), "VECSIM_INFO", "switch", field))
-        env.assertEqual(debug["LAST_SEARCH_MODE"], mode)
+        env.assertEqual(debug["LAST_SEARCH_MODE"], mode, message=debug)
 
 
 def _check_hnsw_quantized(env, flag):

@@ -95,7 +95,7 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     batch_iter: Option<BatchIterator<'index, 'index>>,
     /// Optional complete membership predicate, dropped before the specification unlocks.
     label_predicate: Option<Box<dyn Fn(usize) -> bool + Send>>,
-    /// Labels checked after merging vector batches.
+    /// Predicate invocations across batches. A migrating label can be tested in both tiers.
     pub(crate) predicate_probes: usize,
     /// Exact scans started, including stopped scans and excluding unsupported requests.
     pub(crate) predicate_scans: usize,
@@ -110,7 +110,7 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     pub max_batch_iteration: usize,
     /// Rolling estimate of how many child docs pass the filter; seeded from
     /// [`initial_child_num_estimated`](Self::initial_child_num_estimated) and
-    /// refined each batch. Reset on rewind.
+    /// refined after raw candidate batches. Reset on rewind.
     child_num_estimated: usize,
     /// `k - heap_count`, updated by `batch_strategy`. Reset on rewind.
     k_remaining: usize,
@@ -312,11 +312,21 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         self.query_params.searchMode
     }
 
+    /// Only tiered HNSW and FLAT accept a label predicate. HNSW fills batches
+    /// with matches from both tiers, while standalone FLAT filters a raw batch.
+    fn filters_during_traversal(&self) -> bool {
+        self.label_predicate.is_some() && !self.index.is_flat()
+    }
+
     /// Returns the size to request for the next batch, capped at the index
     /// size and never below 1.
     fn compute_next_batch_size(&self) -> NonZeroUsize {
         let requested = if self.fixed_batch_size != 0 {
             self.fixed_batch_size
+        } else if self.filters_during_traversal() {
+            // VecSim already searches for matches. Inflating this by selectivity
+            // would also raise HNSW's ef to the inflated request size.
+            self.k_remaining
         } else {
             self.expected_batch_size(self.k_remaining, self.child_num_estimated)
         };
@@ -326,9 +336,8 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         NonZeroUsize::new(requested.min(self.index_size())).unwrap_or(NonZeroUsize::MIN)
     }
 
-    /// Number of vectors a batch has to ask the index for to be expected to
-    /// hold `k_remaining` results, when `child_est` of the index's vectors pass
-    /// the filter.
+    /// Raw candidates expected to produce `k_remaining` matches. Used by
+    /// the planner and by batches whose candidates still need filtering.
     ///
     /// It follows from the filter alone: neither a pinned `BATCH_SIZE` nor the
     /// index size bounds it.
@@ -663,8 +672,12 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
             return BatchStrategy::Stop;
         }
 
-        if self.requested_search_mode() == VecSearchMode_HYBRID_BATCHES
-            && self.fixed_batch_size != 0
+        // A filtered HNSW reply says nothing about the rejected nodes visited.
+        // Keep AUTO's initial choice and let next_batch detect exhaustion instead
+        // of treating a short batch as a reason to rescan the index.
+        if self.filters_during_traversal()
+            || (self.requested_search_mode() == VecSearchMode_HYBRID_BATCHES
+                && self.fixed_batch_size != 0)
         {
             return BatchStrategy::Continue;
         }
@@ -1013,6 +1026,25 @@ mod tests {
             let source = flat_source(&index, 1, 4);
             assert_eq!(source.index.disk_rerank(&source.query_params), None);
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+    fn filtered_traversal_requests_only_the_remaining_matches() {
+        let index = TestIndex::hnsw(100, 1);
+        let mut source = index.source(uniform_blob(0.0, 1), 8, 4, 4);
+        // Exercise the planner with the graph alone. Production installs this
+        // predicate on the tiered index, which uses the same graph iterator.
+        source.label_predicate = Some(Box::new(|label| label <= 4));
+        assert_eq!(source.compute_next_batch_size().get(), 4);
+        assert_eq!(source.batch_strategy(2, 4), top_k::BatchStrategy::Continue);
+        assert_eq!(source.compute_next_batch_size().get(), 2);
+        assert_eq!(source.batch_strategy(4, 4), top_k::BatchStrategy::Stop);
+
+        // Suspension drops the binding. A fresh scan must size raw candidates again.
+        source.release_index_handles();
+        source.rewind();
+        assert_eq!(source.compute_next_batch_size().get(), 100);
     }
 
     /// A pinned `BATCH_SIZE` overrides the dynamic estimate: every batch

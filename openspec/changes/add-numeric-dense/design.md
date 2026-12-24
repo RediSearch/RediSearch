@@ -112,9 +112,15 @@ RAM FLOAT32 FLAT or tiered HNSW index, K from 1 through 128 and a complete
 scalar DENSE child. Use postings if a clause yields a value, scoring needs
 the child records, or the table tracks expirations or pending slot deletions.
 
-FLAT AUTO can filter before scoring. Forced batches preserve their requested
-size and HNSW AUTO retains the planner's policy and switching heuristic.
-An exact scan after a switch releases the batch iterator first. A quantized
-backend can filter batches but declines the exact scan. The regular posting
-child remains available for that case. An exact DENSE scan examines all
-vector labels, which may cost more than postings on a selective filter.
+AUTO makes its initial choice using the posting estimate. Once HNSW starts
+filtered traversal, it requests the remaining K matches unless the user set
+a batch size. VecSim expands rejected nodes internally, so a short reply
+does not measure selectivity. Continue to K or iterator exhaustion without
+switching to an exact rescan. This also applies while the FLAT buffer holds
+all vectors in a tiered index.
+
+Standalone FLAT AUTO can filter before scoring. Its batch path still filters
+raw candidates and can switch to an exact scan after releasing the iterator.
+A quantized backend can filter batches but declines the exact scan. The
+posting child remains available for that case. An exact DENSE scan examines
+all vector labels, which may cost more than postings on a selective filter.

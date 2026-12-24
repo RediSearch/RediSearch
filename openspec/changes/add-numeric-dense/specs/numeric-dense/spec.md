@@ -49,9 +49,18 @@ numeric values maintained by the document table.
 - **WHEN** the iterator is suspended before its first read
 - **THEN** it releases its borrowed columns and uses the posting child after resuming
 
-#### Scenario: Reject an entire batch
-- **WHEN** no labels in a batch match the predicate
+#### Scenario: Reject an entire standalone FLAT batch
+- **WHEN** no labels in a FLAT batch match the predicate
 - **THEN** the next batch can still yield matches in the original traversal order
+
+#### Scenario: Size a filtered HNSW batch
+- **WHEN** tiered HNSW evaluates a complete document predicate during traversal
+- **THEN** dynamic batches request the remaining K matches
+- **AND** an explicit batch size takes precedence
+
+#### Scenario: Exhaust filtered HNSW traversal
+- **WHEN** AUTO starts filtered HNSW batches and fewer than K labels match
+- **THEN** the query returns the matches found without starting an exact rescan
 
 #### Scenario: Preserve loaded values
 - **WHEN** a numeric clause yields a value via an alias

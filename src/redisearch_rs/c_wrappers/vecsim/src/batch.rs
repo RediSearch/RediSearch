@@ -70,9 +70,12 @@ impl<'index, 'params> BatchIterator<'index, 'params> {
         unsafe { VecSimBatchIterator_HasNext(self.inner.as_ptr()) }
     }
 
-    /// HNSW tests labels during traversal and may test the same label in both tiers.
-    /// Keep eligibility stable until reset, since matching results can be buffered.
-    /// Other algorithms may return an empty batch before exhaustion.
+    /// HNSW requests up to `n` matches across both tiers. Each tier can test
+    /// the same label. Standalone FLAT filters `n` candidates and may return
+    /// an empty batch before exhaustion. Check [`Self::has_next`] for more.
+    ///
+    /// Matches can be buffered. Use a fresh iterator to change eligibility
+    /// or switch between filtered and unfiltered batches.
     ///
     /// # Safety
     /// 1. The callback must not unwind, reenter VecSim or access the iterator's stop context.
