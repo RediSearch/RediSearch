@@ -320,6 +320,10 @@ where
             return Ok(None);
         }
 
+        if threshold.is_some_and(|min| can_drop(self.reader.max_score(), min)) {
+            self.at_eos = true;
+            return Ok(None);
+        }
         loop {
             let found = match threshold {
                 None => self.reader.next_record(&mut self.result)?,
@@ -540,6 +544,10 @@ where
             return None;
         }
         self.reader.current_block_bound()
+    }
+
+    fn max_score(&self) -> f64 {
+        self.reader.max_score()
     }
 
     fn read_with_threshold(
