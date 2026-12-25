@@ -193,8 +193,9 @@ fn a_weighted_sum_union_scales_its_bound_by_a_weight_below_one() {
             weighted.iter().all(|doc| conservative.contains(doc)),
             "{name}"
         );
+        // A quick-exit heap union reads plainly, so it visits the same documents either way.
         assert!(
-            weighted_visits < conservative_visits,
+            name == "quick heap" || weighted_visits < conservative_visits,
             "{name}: {weighted_visits} >= {conservative_visits}"
         );
     }
@@ -356,4 +357,69 @@ proptest! {
             &thresholds,
         )?;
     }
+}
+
+/// Under [`BoundComposition::DocumentScore`] every child on a document bounds its score, so a
+/// thresholded read keeps a candidate on the smallest of their bounds, the one the union reports
+/// once it stands there. Here the essential child bounds document 2 by 5 and the weak one already
+/// standing on it by 1: below the threshold of 4, the document is dropped.
+#[test]
+fn a_document_score_union_drops_a_candidate_a_weak_child_bounds_below_the_threshold() {
+    for (name, build) in UNIONS {
+        let low = Blocked::single([2], 1.0).with_list_bound(0.0);
+        let high = Blocked::single([1, 2], 5.0).with_list_bound(0.0);
+        let mut it = build(vec![low, high], BoundComposition::DocumentScore);
+        assert_eq!(
+            it.read().expect("read failed").map(|r| r.doc_id),
+            Some(1),
+            "{name}"
+        );
+        let next = it
+            .read_with_threshold(min_competitive(4.0))
+            .expect("read failed")
+            .map(|r| r.doc_id);
+        assert_eq!(next, None, "{name}: kept below the threshold");
+    }
+}
+
+/// The offset of the term record a quick-exit union's result holds: which child backs it.
+fn backing_position(result: &index_result::RSIndexResult<'_>) -> u8 {
+    let aggregate = result.as_aggregate().expect("a union yields an aggregate");
+    assert_eq!(aggregate.len(), 1, "a quick-exit union keeps one record");
+    let record = aggregate.get(0).expect("one record");
+    record.as_term().expect("a term record").offsets()[0]
+}
+
+/// A quick-exit union keeps the record of the first child its plain read finds on a document. A
+/// thresholded read keeps the same one: the record decides the score its parent sees.
+#[test]
+fn a_quick_exit_heap_union_backs_a_document_with_the_child_a_plain_read_picks() {
+    let children = || {
+        let mut children = vec![
+            Blocked::new(vec![Block::tight(&[(1, 4.0), (2, 5.0)])])
+                .with_list_bound(0.0)
+                .with_positions(&[11, 12]),
+            Blocked::single([1, 2], 1.0)
+                .with_list_bound(0.0)
+                .with_positions(&[21, 22]),
+        ];
+        // Enough children for the heap, each matching only a later document.
+        children.extend((0..30).map(|i| Blocked::single([100 + i], 0.5).with_list_bound(0.0)));
+        children
+    };
+    let next = |threshold: Option<f64>| {
+        let mut it = UnionQuickHeap::new(children());
+        assert_eq!(it.read().expect("read failed").map(|r| r.doc_id), Some(1));
+        let result = match threshold {
+            None => it.read(),
+            Some(theta) => it.read_with_threshold(min_competitive(theta)),
+        }
+        .expect("read failed")
+        .expect("document 2");
+        assert_eq!(result.doc_id, 2);
+        backing_position(result)
+    };
+    let plain = next(None);
+    assert_eq!(plain, 12, "the plain read keeps the first child's record");
+    assert_eq!(next(Some(4.0)), plain);
 }

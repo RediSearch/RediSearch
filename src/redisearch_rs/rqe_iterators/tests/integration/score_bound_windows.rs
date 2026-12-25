@@ -199,6 +199,9 @@ struct UnionCase {
     /// Whether the union returns on the first child that matches a document rather than
     /// aggregating every one.
     quick_exit: bool,
+    /// Whether a thresholded read skips by bound. A quick-exit heap union reads plainly, keeping
+    /// the record a plain read picks, so it visits every document it drops.
+    skips: bool,
     /// Builds the union over the leaves, its score scaled by the weight.
     build_weighted: fn(Vec<Blocked<'static>>, f64) -> DynIterator,
 }
@@ -213,31 +216,37 @@ const UNIONS: &[UnionCase] = &[
     UnionCase {
         name: "full flat",
         quick_exit: false,
+        skips: true,
         build_weighted: |children, weight| weighted(UnionFullFlat::new(children), weight),
     },
     UnionCase {
         name: "full heap",
         quick_exit: false,
+        skips: true,
         build_weighted: |children, weight| weighted(UnionFullHeap::new(children), weight),
     },
     UnionCase {
         name: "quick flat",
         quick_exit: true,
+        skips: true,
         build_weighted: |children, weight| weighted(UnionQuickFlat::new(children), weight),
     },
     UnionCase {
         name: "quick heap",
         quick_exit: true,
+        skips: false,
         build_weighted: |children, weight| weighted(UnionQuickHeap::new(children), weight),
     },
     UnionCase {
         name: "opaque flat, through the C ABI",
         quick_exit: false,
+        skips: true,
         build_weighted: |children, weight| opaque_union(children, usize::MAX, weight),
     },
     UnionCase {
         name: "opaque heap, through the C ABI",
         quick_exit: false,
+        skips: true,
         build_weighted: |children, weight| opaque_union(children, 0, weight),
     },
 ];
@@ -301,7 +310,12 @@ fn unions_skip_windows_whose_block_sum_is_below_the_threshold() {
             case.name
         );
         // The window from each dropped document runs to the end of its block.
-        assert_eq!(visited(&a_log), [1, 5, 9, 10, 11, 12], "{}", case.name);
+        let expected = if case.skips {
+            vec![1, 5, 9, 10, 11, 12]
+        } else {
+            ids(1..=12)
+        };
+        assert_eq!(visited(&a_log), expected, "{}", case.name);
     }
 }
 
@@ -319,7 +333,12 @@ fn unions_skip_up_to_a_child_without_a_block_boundary() {
             "{}",
             case.name
         );
-        assert_eq!(visited(&a_log), [1, 5, 9, 10, 11, 12], "{}", case.name);
+        let expected = if case.skips {
+            vec![1, 5, 9, 10, 11, 12]
+        } else {
+            ids(1..=12)
+        };
+        assert_eq!(visited(&a_log), expected, "{}", case.name);
     }
 }
 
@@ -531,7 +550,8 @@ fn unions_keep_windows_that_reach_the_threshold() {
             let mut yielded = drain_above(&mut it, min_competitive(4.0));
             // Doc 40 scores 0 and is dropped either way.
             yielded.retain(|&doc| doc != 40);
-            assert_edge(&case, union.name, &[1], yielded, &a_log);
+            let visited_first = if union.skips { vec![1] } else { ids(1..=5) };
+            assert_edge(&case, union.name, &visited_first, yielded, &a_log);
         }
     }
 }
@@ -579,8 +599,10 @@ fn unions_scale_their_skip_bounds_by_weight_but_never_down() {
 
             let (kept, a_visits) = if scaled_up {
                 (ids(1..=8), ids(1..=8))
-            } else {
+            } else if case.skips {
                 (vec![], vec![1])
+            } else {
+                (vec![], ids(1..=8))
             };
             assert_eq!(
                 drain_above(&mut it, min_competitive(1.5)),
