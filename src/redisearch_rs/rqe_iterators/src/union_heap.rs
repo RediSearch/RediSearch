@@ -801,8 +801,9 @@ where
             self.children
                 .iter()
                 // A child that ran out may still stand on the document (see
-                // `RQEIterator::skip_to_with_threshold`) without matching it.
-                .filter(|child| !child.at_eof() && child.last_doc_id() == doc_id),
+                // `RQEIterator::skip_to_with_threshold`) without matching it. Checked
+                // second, so only the children on the document pay for the call.
+                .filter(|child| child.last_doc_id() == doc_id && !child.at_eof()),
             self.result.weight,
             self.bound_composition,
         )
