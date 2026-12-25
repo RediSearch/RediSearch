@@ -241,6 +241,13 @@ where
         }
     }
 
+    fn bound_is_constant(&self) -> bool {
+        match &self.0 {
+            MaybeEmptyOption::None(empty) => empty.bound_is_constant(),
+            MaybeEmptyOption::Some(it) => it.bound_is_constant(),
+        }
+    }
+
     fn read_with_threshold(
         &mut self,
         min_competitive_score: crate::score_bound::MinCompetitiveScore,
@@ -248,6 +255,19 @@ where
         match &mut self.0 {
             MaybeEmptyOption::None(empty) => empty.read_with_threshold(min_competitive_score),
             MaybeEmptyOption::Some(it) => it.read_with_threshold(min_competitive_score),
+        }
+    }
+
+    fn skip_to_with_threshold(
+        &mut self,
+        doc_id: DocId,
+        min_competitive_score: crate::score_bound::MinCompetitiveScore,
+    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
+        match &mut self.0 {
+            MaybeEmptyOption::None(empty) => {
+                empty.skip_to_with_threshold(doc_id, min_competitive_score)
+            }
+            MaybeEmptyOption::Some(it) => it.skip_to_with_threshold(doc_id, min_competitive_score),
         }
     }
 }

@@ -19,7 +19,7 @@ use ref_mode::Suspended;
 use rqe_core::{DocId, FieldMask};
 
 use crate::{
-    RQEIterator, RQEIteratorError,
+    RQEIterator, RQEIteratorError, SkipToOutcome,
     score_bound::{self, BlockBound, BoundComposition, MinCompetitiveScore},
 };
 
@@ -106,6 +106,65 @@ impl BoundFold {
             BoundComposition::Conservative => self.folded * weight.max(1.0),
         };
         if bound.is_nan() { f64::INFINITY } else { bound }
+    }
+}
+
+/// The threshold a composite's child must reach for a composite of weight `weight` to reach
+/// `min_competitive_score`, whichever documents its other children, bounded by `others`, match
+/// too; `None` when no positive threshold follows, and the child moves as usual.
+///
+/// A document the child bounds below it cannot reach `min_competitive_score` even with every
+/// other child at its bound, so the child may pass over it. Under
+/// [`BoundComposition::DocumentScore`] every child that matches a document bounds the same score,
+/// so the residual is the threshold itself.
+pub(crate) fn residual_threshold(
+    composition: BoundComposition,
+    weight: f64,
+    min_competitive_score: MinCompetitiveScore,
+    others: impl IntoIterator<Item = f64>,
+) -> Option<MinCompetitiveScore> {
+    let scaled = match composition {
+        BoundComposition::DocumentScore => return Some(min_competitive_score),
+        BoundComposition::WeightedSum => min_competitive_score.get() / weight,
+        BoundComposition::Conservative => min_competitive_score.get() / weight.max(1.0),
+    };
+    let others: f64 = others
+        .into_iter()
+        .map(|bound| if bound.is_nan() { f64::INFINITY } else { bound })
+        .sum();
+    let residual = scaled - others;
+    if residual.is_finite() {
+        MinCompetitiveScore::new(residual)
+    } else {
+        None
+    }
+}
+
+/// A composite's [`skip_to`](RQEIterator::skip_to) of `child`, thresholded by `threshold` when
+/// there is one.
+///
+/// The child ignores the deadline, which its composite polls between moves: see
+/// [`RQEIterator::read_with_threshold`].
+pub(crate) fn skip_child<'c, 'index, C: RQEIterator<'index>>(
+    child: &'c mut C,
+    target: DocId,
+    threshold: Option<MinCompetitiveScore>,
+) -> Result<Option<SkipToOutcome<'c, 'index>>, RQEIteratorError> {
+    match threshold {
+        None => child.skip_to(target),
+        Some(min) => child.skip_to_with_threshold(target, min),
+    }
+}
+
+/// A composite's [`read`](RQEIterator::read) of `child`, thresholded by `threshold` when there is
+/// one, ignoring the deadline as [`skip_child`] does.
+pub(crate) fn read_child<'c, 'index, C: RQEIterator<'index>>(
+    child: &'c mut C,
+    threshold: Option<MinCompetitiveScore>,
+) -> Result<Option<&'c mut RSIndexResult<'index>>, RQEIteratorError> {
+    match threshold {
+        None => child.read(),
+        Some(min) => child.read_with_threshold(min),
     }
 }
 

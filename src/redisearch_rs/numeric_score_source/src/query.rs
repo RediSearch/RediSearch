@@ -201,7 +201,12 @@ fn box_reduced<'index, V: DocValidity, R: NumericRangeIndex<'index>>(
     // Top-k yields in score order, so it cannot seek by doc id.
     // SAFETY: 1. `ptr` comes from an `RQEIteratorWrapper` constructor.
     // 2. It has no other alias.
-    unsafe { patch_vtable(ptr, |h| h.SkipTo = None) };
+    unsafe {
+        patch_vtable(ptr, |h| {
+            h.SkipTo = None;
+            h.SkipToWithThreshold = None;
+        })
+    };
     // SAFETY: 1. and 2. `ptr` comes from an `RQEIteratorWrapper` constructor
     // and nothing else owns it. 3. and 4. The constructor installed every
     // required callback; `SkipTo` is optional.
