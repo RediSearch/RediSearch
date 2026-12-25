@@ -18,7 +18,7 @@ use search_disk::SearchDiskHandle;
 use crate::{
     Config, Evaluated, QueryEvalContext,
     constant_leaf_bound::ConstantLeaf,
-    disk::{constant_bound_for, with_constant_bound},
+    leaf_bound::{constant_bound_for, with_constant_bound, with_constant_bound_c},
 };
 
 /// `QN_GEO` — a geo-radius filter on a geo field.
@@ -71,7 +71,7 @@ pub(crate) fn eval<'index>(
     // (`QueryEvalContext` invariants 1/2). `SearchDiskHandle::new` yields `None`
     // for the null (in-memory) case.
     if let Some(disk) = unsafe { SearchDiskHandle::new(ctx.spec().diskSpec) } {
-        let max_score = constant_bound_for(ctx, config, &disk, ConstantLeaf::Numeric);
+        let max_score = constant_bound_for(ctx, config, ConstantLeaf::Numeric);
         let view = NonNull::new(ctx.sctx().diskQueryView)
             .expect("query.sctx.diskQueryView is null for a disk-backed geo query");
         // SAFETY: the wrapped disk spec is valid for `'index` (`QueryEvalContext`
@@ -99,6 +99,12 @@ pub(crate) fn eval<'index>(
     //    (well-formed geo node).
     // 3. `gf.numericFilters` is NULL on entry (freshly parsed geo node) and is
     //    populated/owned by `gf`, freed by `GeoFilter_Free`.
-    unsafe { build_geo_range_iterator(sctx, filter, radius, config.min_union_iter_heap) }
-        .map(Evaluated::RustCompound)
+    let it = unsafe { build_geo_range_iterator(sctx, filter, radius, config.min_union_iter_heap) }?;
+    // A quick-exit union of weight 1 over numeric results, bounded as a numeric leaf is.
+    let max_score = constant_bound_for(ctx, config, ConstantLeaf::Numeric);
+    // SAFETY: `build_geo_range_iterator` returns an owning query iterator with all the callbacks
+    // `CRQEIterator` requires.
+    Some(Evaluated::RustCompound(unsafe {
+        with_constant_bound_c(it, max_score)
+    }))
 }

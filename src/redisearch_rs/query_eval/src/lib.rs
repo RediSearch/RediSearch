@@ -43,6 +43,7 @@ pub mod constant_leaf_bound;
 mod disk;
 mod expansion;
 mod index_load;
+mod leaf_bound;
 mod nodes;
 mod optimizer;
 

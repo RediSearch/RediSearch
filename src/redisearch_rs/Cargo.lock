@@ -2884,6 +2884,7 @@ dependencies = [
  "bindgen",
  "build_utils",
  "criterion",
+ "document",
  "ffi",
  "field",
  "index_result",

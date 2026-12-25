@@ -373,7 +373,7 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
   size_t offset_vec_records = isDisk ? 0 : sp->stats.offsetVecRecords;
 
   REPLY_KVINT("num_records", num_records);
-  // The flag is only ever set on disk indexes, so only they report it.
+  // Only disk indexes report it: the field's name and its coordinator merge predate RAM support.
   if (isDisk) {
     REPLY_KVINT("disk_score_skipping", !!(sp->flags & Index_DiskScoreSkipping));
   }
