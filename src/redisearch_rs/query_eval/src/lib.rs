@@ -47,7 +47,9 @@ mod nodes;
 mod optimizer;
 
 pub use config::Config;
-pub use optimizer::{IteratorOptimization, NumericSortBy, OptimizeError, Strategy};
+pub use optimizer::{
+    IteratorOptimization, NumericSortBy, OptimizeError, SortFieldBounds, Strategy,
+};
 
 use nodes::{
     fuzzy, geo, geometry, ids, missing, nested, not, null, numeric, optional, phrase, prefix,

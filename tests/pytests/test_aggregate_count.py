@@ -809,9 +809,9 @@ def _test_profile(protocol):
           'GROUPBY', 1, '@brand', 'REDUCE', 'COUNT', 0, 'AS', 'cnt',
           'SORTBY', 2, '@cnt', 'DESC', 'LIMIT', 0, 10],
          [('Index', 3100), ('Loader', 3100), ('Sorter', 100), ('Grouper', 25), ('Sorter', 10)],
-         [[[('Index', 1027), ('Loader', 1027), ('Sorter', 100), ('Loader', 100)],
-           [('Index', 1032), ('Loader', 1032), ('Sorter', 100), ('Loader', 100)],
-           [('Index', 1041), ('Loader', 1041), ('Sorter', 100), ('Loader', 100)]],
+         [[[('Index', 100), ('Loader', 100), ('Sorter', 100), ('Loader', 100)],
+           [('Index', 100), ('Loader', 100), ('Sorter', 100), ('Loader', 100)],
+           [('Index', 100), ('Loader', 100), ('Sorter', 100), ('Loader', 100)]],
            [('Network', 300), ('Sorter', 100), ('Grouper', 25), ('Sorter', 10)]]),
 
         # WITHOUTCOUNT + LOAD -> SORTBY + MAX -> GROUPBY + REDUCE -> FILTER
@@ -820,9 +820,9 @@ def _test_profile(protocol):
           'GROUPBY', 1, '@brand', 'REDUCE', 'COUNT', 0, 'AS', 'cnt',
           'FILTER', '@cnt > 5'],
          [('Index', 3100), ('Loader', 3100), ('Sorter', 200), ('Grouper', 25), ('Filter - Predicate >', 25)],
-         [[[('Index', 1027), ('Loader', 1027), ('Sorter', 200), ('Loader', 200)],
-           [('Index', 1032), ('Loader', 1032), ('Sorter', 200), ('Loader', 200)],
-           [('Index', 1041), ('Loader', 1041), ('Sorter', 200), ('Loader', 200)]],
+         [[[('Index', 200), ('Loader', 200), ('Sorter', 200), ('Loader', 200)],
+           [('Index', 200), ('Loader', 200), ('Sorter', 200), ('Loader', 200)],
+           [('Index', 200), ('Loader', 200), ('Sorter', 200), ('Loader', 200)]],
            [('Network', 600), ('Sorter', 200), ('Grouper', 25), ('Filter - Predicate >', 25)]]),
 
         # WITHOUTCOUNT + GROUPBY -> GROUPBY (re-grouping)
