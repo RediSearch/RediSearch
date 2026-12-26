@@ -1,0 +1,16 @@
+# ThreadSanitizer suppressions, used with SAN=thread (see tests/pytests/runtests.sh).
+#
+# Only the C/C++ code is instrumented, and every entry below was triaged as benign or as
+# an artifact of what TSan cannot see. Keep entries by function name, and remove each one
+# when its cause is fixed. Real races must stay visible.
+
+# redis-server, not the module's data:
+# RedisModule_GetContextFlags reads client flags that the Redis main thread updates, and it is
+# reached from reply code on worker threads.
+race:RM_GetContextFlags
+
+# Temporary: VecSim writes the debug-only `lastMode` field from every concurrent top-k query, under
+# a read lock and without atomics (brute_force.h, hnsw.h and svs.h all do). VecSim was not under
+# TSan before, so this stays suppressed until the field is atomic (MOD-22142); remove with that change. Only the
+# FLAT entry point is listed because it is the only one the stress test exercises.
+race:BruteForceIndex<float, float>::topKQuery
