@@ -444,7 +444,7 @@ def _test_profile(protocol):
          [[[('Index', 1027), ('Sorter', 10), ('Loader', 10)],
            [('Index', 1032), ('Sorter', 10), ('Loader', 10)],
            [('Index', 1041), ('Sorter', 10), ('Loader', 10)]],
-           [('Network', 30), ('Sorter', 10)]]),
+           [('Network', 30), ('Sort Key Fold', 30), ('Sorter', 10)]]),
 
         # WITHCOUNT + SORTBY + LIMIT
         (['FT.AGGREGATE', 'idx', '*', 'WITHCOUNT', 'SORTBY', 1, '@title', 'LIMIT', 0, 50],
@@ -452,7 +452,7 @@ def _test_profile(protocol):
          [[[('Index', 1027), ('Sorter', 50), ('Loader', 50)],
          [('Index', 1032), ('Sorter', 50), ('Loader', 50)],
          [('Index', 1041), ('Sorter', 50), ('Loader', 50)]],
-         [('Network', 150), ('Sorter', 50)]]),
+         [('Network', 150), ('Sort Key Fold', 150), ('Sorter', 50)]]),
 
         # WITHCOUNT + SORTBY + MAX
         (['FT.AGGREGATE', 'idx', '*', 'WITHCOUNT', 'SORTBY', 1, '@title', 'MAX', 50],
@@ -460,7 +460,7 @@ def _test_profile(protocol):
          [[[('Index', 1027), ('Sorter', 50), ('Loader', 50)],
            [('Index', 1032), ('Sorter', 50), ('Loader', 50)],
            [('Index', 1041), ('Sorter', 50), ('Loader', 50)]],
-           [('Network', 150), ('Sorter', 50)]]),
+           [('Network', 150), ('Sort Key Fold', 150), ('Sorter', 50)]]),
 
         # WITHCOUNT + LOAD
         (['FT.AGGREGATE', 'idx', '*', 'WITHCOUNT', 'LOAD', 1, '@title'],
@@ -532,7 +532,7 @@ def _test_profile(protocol):
          [[[('Index', 1027), ('Scorer', 1027), ('Sorter', 10), ('Loader', 10)],
            [('Index', 1032), ('Scorer', 1032), ('Sorter', 10), ('Loader', 10)],
            [('Index', 1041), ('Scorer', 1041), ('Sorter', 10), ('Loader', 10)]],
-           [('Network', 30), ('Sorter', 10)]]),
+           [('Network', 30), ('Sort Key Fold', 30), ('Sorter', 10)]]),
 
         # WITHCOUNT + ADDSCORES + LIMIT
         (['FT.AGGREGATE', 'idx', '*', 'WITHCOUNT', 'ADDSCORES', 'LIMIT', 0, 50],
@@ -565,7 +565,7 @@ def _test_profile(protocol):
          [[[('Index', 1027), ('Sorter', 10), ('Loader', 10)],
            [('Index', 1032), ('Sorter', 10), ('Loader', 10)],
            [('Index', 1041), ('Sorter', 10), ('Loader', 10)]],
-           [('Network', 30), ('Sorter', 10), ('Grouper', 7)]]),
+           [('Network', 30), ('Sort Key Fold', 30), ('Sorter', 10), ('Grouper', 7)]]),
 
         # WITHCOUNT + SORTBY + MAX -> GROUPBY
         (['FT.AGGREGATE', 'idx', '*', 'WITHCOUNT', 'SORTBY', 1, '@title', 'MAX', 50,
@@ -574,7 +574,7 @@ def _test_profile(protocol):
          [[[('Index', 1027), ('Sorter', 50), ('Loader', 50)],
            [('Index', 1032), ('Sorter', 50), ('Loader', 50)],
            [('Index', 1041), ('Sorter', 50), ('Loader', 50)]],
-           [('Network', 150), ('Sorter', 50), ('Grouper', 25)]]),
+           [('Network', 150), ('Sort Key Fold', 150), ('Sorter', 50), ('Grouper', 25)]]),
 
         # SORTBY+MAX before GROUPBY on high-cardinality field — demonstrates fan-in reduction.
         # Without SORTBY+MAX, GROUPBY @price sends ~1000 groups per shard (Network ~3100).
@@ -585,7 +585,7 @@ def _test_profile(protocol):
          [[[('Index', 1027), ('Sorter', 50), ('Loader', 50)],
            [('Index', 1032), ('Sorter', 50), ('Loader', 50)],
            [('Index', 1041), ('Sorter', 50), ('Loader', 50)]],
-           [('Network', 150), ('Sorter', 50), ('Grouper', 50)]]),
+           [('Network', 150), ('Sort Key Fold', 150), ('Sorter', 50), ('Grouper', 50)]]),
 
         # WITHCOUNT + SORTBY + MAX -> GROUPBY + REDUCE -> SORTBY -> LIMIT
         (['FT.AGGREGATE', 'idx', '*', 'WITHCOUNT', 'SORTBY', 2, '@price', 'DESC', 'MAX', 100,
@@ -689,7 +689,7 @@ def _test_profile(protocol):
          [[[('Index', 1027), ('Sorter', 10), ('Loader', 10)],
            [('Index', 1032), ('Sorter', 10), ('Loader', 10)],
            [('Index', 1041), ('Sorter', 10), ('Loader', 10)]],
-           [('Network', 30), ('Sorter', 10)]]),
+           [('Network', 30), ('Sort Key Fold', 30), ('Sorter', 10)]]),
 
         # WITHOUTCOUNT + SORTBY + LIMIT
         (['FT.AGGREGATE', 'idx', '*', 'WITHOUTCOUNT', 'SORTBY', 1, '@title', 'LIMIT', 0, 50],
@@ -697,7 +697,7 @@ def _test_profile(protocol):
          [[[('Index', 1027), ('Sorter', 50), ('Loader', 50)],
            [('Index', 1032), ('Sorter', 50), ('Loader', 50)],
            [('Index', 1041), ('Sorter', 50), ('Loader', 50)]],
-           [('Network', 150), ('Sorter', 50)]]),
+           [('Network', 150), ('Sort Key Fold', 150), ('Sorter', 50)]]),
 
         # WITHOUTCOUNT + SORTBY + MAX
         (['FT.AGGREGATE', 'idx', '*', 'WITHOUTCOUNT', 'SORTBY', 1, '@title', 'MAX', 50],
@@ -705,7 +705,7 @@ def _test_profile(protocol):
          [[[('Index', 1027), ('Sorter', 50), ('Loader', 50)],
            [('Index', 1032), ('Sorter', 50), ('Loader', 50)],
            [('Index', 1041), ('Sorter', 50), ('Loader', 50)]],
-           [('Network', 150), ('Sorter', 50)]]),
+           [('Network', 150), ('Sort Key Fold', 150), ('Sorter', 50)]]),
 
         # WITHOUTCOUNT + GROUPBY + LIMIT (stop calling before EOF)
         (['FT.AGGREGATE', 'idx', '*', 'WITHOUTCOUNT', 'GROUPBY', 1, '@brand', 'LIMIT', 0, 25],
@@ -769,7 +769,7 @@ def _test_profile(protocol):
          [[[('Index', 1027), ('Scorer', 1027), ('Sorter', 10), ('Loader', 10)],
            [('Index', 1032), ('Scorer', 1032), ('Sorter', 10), ('Loader', 10)],
            [('Index', 1041), ('Scorer', 1041), ('Sorter', 10), ('Loader', 10)]],
-           [('Network', 30), ('Sorter', 10)]]),
+           [('Network', 30), ('Sort Key Fold', 30), ('Sorter', 10)]]),
 
         # WITHOUTCOUNT + ADDSCORES + LIMIT
         (['FT.AGGREGATE', 'idx', '*', 'WITHOUTCOUNT', 'ADDSCORES', 'LIMIT', 0, 50],
@@ -802,7 +802,7 @@ def _test_profile(protocol):
          [[[('Index', 1027), ('Sorter', 50), ('Loader', 50)],
            [('Index', 1032), ('Sorter', 50), ('Loader', 50)],
            [('Index', 1041), ('Sorter', 50), ('Loader', 50)]],
-           [('Network', 150), ('Sorter', 50), ('Grouper', 25)]]),
+           [('Network', 150), ('Sort Key Fold', 150), ('Sorter', 50), ('Grouper', 25)]]),
 
         # WITHOUTCOUNT + SORTBY + MAX -> GROUPBY + REDUCE -> SORTBY -> LIMIT
         (['FT.AGGREGATE', 'idx', '*', 'WITHOUTCOUNT', 'SORTBY', 2, '@price', 'DESC', 'MAX', 100,
@@ -842,7 +842,7 @@ def _test_profile(protocol):
          [[[('Index', 1027), ('Sorter', 10), ('Loader', 10)],
            [('Index', 1032), ('Sorter', 10), ('Loader', 10)],
            [('Index', 1041), ('Sorter', 10), ('Loader', 10)]],
-           [('Network', 30), ('Sorter', 10), ('Grouper', 7)]]),
+           [('Network', 30), ('Sort Key Fold', 30), ('Sorter', 10), ('Grouper', 7)]]),
 
         # WITHOUTCOUNT + GROUPBY -> SORTBY -> GROUPBY (mixed pipeline)
         (['FT.AGGREGATE', 'idx', '*', 'WITHOUTCOUNT',

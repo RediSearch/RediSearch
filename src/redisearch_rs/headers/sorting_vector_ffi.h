@@ -88,6 +88,31 @@ RSSortingVector RSSortingVector_LegacyRdbLoad(struct RedisModuleIO *rdb);
 RSSortingVector RSSortingVector_New(size_t len);
 
 /**
+ * Creates a new string [`RSValue`] holding the case-folded copy of the `len` bytes at `str`,
+ * folded exactly as [`RSSortingVector_PutStrNormalize`] folds before storing.
+ *
+ * Only the bytes before the first NUL are folded, as at indexing time (see
+ * [`sorting_vector::fold_sort_value`]).
+ *
+ * Returns a null pointer, with `*unchanged` set to `false`, if those bytes are not valid UTF-8.
+ * Returns a null pointer, with `*unchanged` set to `true`, if the `len` bytes are already
+ * folded and contain no NUL: the caller can then use the original value as the folded one
+ * instead of paying for a copy.
+ *
+ * Otherwise the returned [`RSValue`] is heap-allocated and the caller must ensure it is
+ * eventually passed to `RSValue_DecrRef`. The caller retains ownership of `str`.
+ *
+ * # Safety
+ *
+ * 1. `str` must be a [valid], non-null pointer to a buffer.
+ * 2. `str` must be [valid] for reads of `len` bytes.
+ * 3. `unchanged` must be a [valid], non-null pointer to a `bool`.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+struct RSValue *RSSortingVector_NewFoldedString(const char *str, size_t len, bool *unchanged);
+
+/**
  * Puts a null at the given index in the sorting vector.  If a out of bounds occurs it returns silently.
  *
  * # Panics

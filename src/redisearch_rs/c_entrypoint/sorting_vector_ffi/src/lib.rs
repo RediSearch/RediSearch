@@ -12,11 +12,12 @@ use query_error::opaque::OpaqueQueryError;
 use query_error::{QueryError, QueryErrorCode};
 use redis_module::raw::RedisModuleIO;
 use sorting_vector::{RS_SORTABLES_MAX, RSSortingVector};
+use std::borrow::Cow;
 use std::ffi::{CStr, c_char};
 use std::slice;
 use value::SharedValue;
 use value_ffi::RSValue;
-use value_ffi::util::into_shared_value;
+use value_ffi::util::{into_rs_value, into_shared_value};
 
 // Verify that the ThinVec<SharedValue, u32> heap header has no padding before data,
 // so the C inline helpers can use a fixed offset of `sizeof(Header<u64>)` = 16 bytes.
@@ -151,6 +152,49 @@ pub unsafe extern "C" fn RSSortingVector_PutStrNormalize(
         });
 
     true
+}
+
+/// Creates a new string [`RSValue`] holding the case-folded copy of the `len` bytes at `str`,
+/// folded exactly as [`RSSortingVector_PutStrNormalize`] folds before storing.
+///
+/// Only the bytes before the first NUL are folded, as at indexing time (see
+/// [`sorting_vector::fold_sort_value`]).
+///
+/// Returns a null pointer, with `*unchanged` set to `false`, if those bytes are not valid UTF-8.
+/// Returns a null pointer, with `*unchanged` set to `true`, if the `len` bytes are already
+/// folded and contain no NUL: the caller can then use the original value as the folded one
+/// instead of paying for a copy.
+///
+/// Otherwise the returned [`RSValue`] is heap-allocated and the caller must ensure it is
+/// eventually passed to `RSValue_DecrRef`. The caller retains ownership of `str`.
+///
+/// # Safety
+///
+/// 1. `str` must be a [valid], non-null pointer to a buffer.
+/// 2. `str` must be [valid] for reads of `len` bytes.
+/// 3. `unchanged` must be a [valid], non-null pointer to a `bool`.
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn RSSortingVector_NewFoldedString(
+    str: *const c_char,
+    len: size_t,
+    unchanged: *mut bool,
+) -> *mut RSValue {
+    // Safety: The caller must ensure `str` is valid for reads of `len` bytes (1., 2.)
+    let bytes = unsafe { slice::from_raw_parts(str.cast::<u8>(), len) };
+
+    let folded = sorting_vector::fold_sort_value(bytes);
+    let is_unchanged = matches!(&folded, Some(Cow::Borrowed(s)) if s.len() == len);
+    // Safety: The caller must ensure `unchanged` is valid for writes (3.)
+    unsafe { unchanged.write(is_unchanged) };
+
+    match folded {
+        Some(folded) if !is_unchanged => {
+            into_rs_value(SharedValue::new_string(folded.into_owned().into_bytes()))
+        }
+        _ => std::ptr::null_mut(),
+    }
 }
 
 /// Puts a value at the given index in the sorting vector. If a out of bounds occurs it returns silently.

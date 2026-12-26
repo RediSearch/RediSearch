@@ -75,6 +75,7 @@ typedef enum {
   RP_SAFE_DEPLETER,
   RP_DEPLETER,
   RP_DISK_ASYNC_LOADER,
+  RP_SORT_KEY_FOLD,
   RP_MAX, // Marks the last non-debug RP type
   // Debug only result processors
   RP_TIMEOUT,
@@ -226,6 +227,15 @@ ResultProcessor *RPScorer_New(const ExtScoringFunctionCtx *funcs,
  * request; pass 0 when no TAG clause loads its value. */
 ResultProcessor *RPYieldedValuesLoader_New(const RLookupKey **keys, const uint32_t *numTagReaders,
                                            size_t numYielded);
+
+/**
+ * Creates a result processor that, for each (src[i], dst[i]) pair, writes the case-folded copy of
+ * src[i]'s string value into dst[i]. Rows whose src value is missing or not a string are left
+ * untouched. Folding is the one the sorting vector applies to non-UNF sortable text and tag
+ * fields, so a sorter keyed on dst orders like a shard sorting on its sorting vector.
+ * @param src, dst are arrays of nkeys keys, owned by the lookup; the arrays are copied.
+ */
+ResultProcessor *RPSortKeyFold_New(const RLookupKey **src, const RLookupKey **dst, size_t nkeys);
 
 /** Functions abstracting the sortmap. Hides the bitwise logic */
 #define SORTASCMAP_INIT 0xFFFFFFFFFFFFFFFF

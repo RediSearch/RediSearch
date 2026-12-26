@@ -248,6 +248,24 @@ cleanup:
   return rp;
 }
 
+// Whether the shards order rows by the case-folded sorting-vector value of this sort key, while
+// the coordinator would see the raw document string: an unresolved key (the shards load it for
+// us) whose field is a non-UNF sortable TEXT or TAG field. An explicitly loaded or computed key
+// is not unresolved, and standalone orders it by its raw value too, so it must stay unfolded.
+static bool sortKeyNeedsFold(const AggregationPipelineParams *params, const RLookupKey *key) {
+  if (!params->coordSpec || !IsCoordinator(&params->common) || !IsAggregate(&params->common) ||
+      IsHybrid(&params->common)) {
+    return false;
+  }
+  if (!(RLookupKey_GetFlags(key) & RLOOKUP_F_UNRESOLVED)) {
+    return false;
+  }
+  const FieldSpec *fs = IndexSpec_GetFieldWithLength(params->coordSpec, RLookupKey_GetName(key),
+                                                     RLookupKey_GetNameLen(key));
+  return fs && FieldSpec_IsSortable(fs) && !FieldSpec_IsUnf(fs) &&
+         (FIELD_IS(fs, INDEXFLD_T_FULLTEXT) || FIELD_IS(fs, INDEXFLD_T_TAG));
+}
+
 // Returns true if the pipeline requires an arrange step.
 // True for Hybrid where we did not run the optimization or when the optimizer
 // decided we need an arrange step.
@@ -304,6 +322,10 @@ static ResultProcessor *getArrangeRP(Pipeline *pipeline, const AggregationPipeli
   IndexSpec *spec = params->common.sctx ? params->common.sctx->spec : NULL; // check for sctx?
   // Store and count keys that require loading from Redis.
   const RLookupKey **loadKeys = NULL;
+  // Sort keys the coordinator orders by a folded copy: the raw keys, and the hidden keys that
+  // receive the copies.
+  const RLookupKey **foldSrc = NULL;
+  const RLookupKey **foldDst = NULL;
 
   if (!astp) {
     astp = &astp_s;
@@ -352,7 +374,34 @@ static ResultProcessor *getArrangeRP(Pipeline *pipeline, const AggregationPipeli
           }
           *array_ensure_tail(&loadKeys, const RLookupKey *) = sortkey;
         }
+        if (sortKeyNeedsFold(params, sortkey)) {
+          // Ordering by the raw key would disagree with the shards, which cut their MAX rows by
+          // the folded value. Order by a hidden folded copy; the output keeps the raw value.
+          const RLookupKey *foldKey = NULL;
+          // The same field sorted twice reuses its copy.
+          for (size_t jj = 0; jj < array_len(foldSrc); ++jj) {
+            if (foldSrc[jj] == sortkey) foldKey = foldDst[jj];
+          }
+          if (!foldKey) {
+            char *foldName;
+            rm_asprintf(&foldName, "__sortkey_fold:%s", keystr);
+            // A key of that name that this loop did not create belongs to the query (an alias
+            // or loaded field): Write fails and the key stays unfolded rather than borrow it.
+            foldKey = RLookup_GetKey_Write(lk, foldName, RLOOKUP_F_HIDDEN | RLOOKUP_F_NAMEALLOC);
+            rm_free(foldName);
+            if (foldKey) {
+              *array_ensure_tail(&foldSrc, const RLookupKey *) = sortkey;
+              *array_ensure_tail(&foldDst, const RLookupKey *) = foldKey;
+            }
+          }
+          if (foldKey) sortkey = (RLookupKey *)foldKey;
+        }
         sortkeys[ii] = sortkey;
+      }
+      if (foldSrc) {
+        // Unresolved keys arrive from the shards, not from a loader, so the fold needs no
+        // loader upstream of it.
+        up = pushRP(&pipeline->qctx, RPSortKeyFold_New(foldSrc, foldDst, array_len(foldSrc)), up);
       }
       if (loadKeys) {
         // If we have keys to load, add a loader step.
@@ -428,6 +477,8 @@ static ResultProcessor *getArrangeRP(Pipeline *pipeline, const AggregationPipeli
 
 end:
   array_free(loadKeys);
+  array_free(foldSrc);
+  array_free(foldDst);
   return rp;
 }
 

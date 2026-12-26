@@ -113,6 +113,12 @@ typedef struct AggregationPipelineParams {
    *  Used by highlighting result processors to apply proper stemming,
    *  tokenization, and markup for the specified language. */
   RSLanguage language;
+
+  /** Coordinator only: the index, so the sorter can tell which unresolved sort keys the shards
+   *  order by their case-folded sorting-vector value. Read during construction only and not
+   *  retained, so it only has to stay valid for that call. NULL when unavailable, or when a
+   *  `LOAD *` makes the shards sort by the raw value: no folding. */
+  const IndexSpec *coordSpec;
 } AggregationPipelineParams;
 
 /**

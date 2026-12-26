@@ -790,6 +790,20 @@ int parseProfileArgs(RedisModuleString **argv, int argc, AREQ *r) {
   return profileArgs;
 }
 
+// Whether a `LOAD *` runs on the shards before the first sort. It makes them load the raw
+// document value of every field, so they sort by that and not by the folded sorting-vector value
+// the coordinator's fold step assumes.
+static bool plan_loads_all_before_sort(AGGPlan *plan) {
+  for (DLLIST_node *nn = plan->steps.next; nn != &plan->steps; nn = nn->next) {
+    const PLN_BaseStep *stp = DLLIST_ITEM(nn, PLN_BaseStep, llnodePln);
+    if (stp->type == PLN_T_LOAD && (stp->flags & PLN_F_LOAD_ALL)) return true;
+    if (stp->type == PLN_T_ARRANGE && array_len(((const PLN_ArrangeStep *)stp)->sortKeys)) {
+      return false;
+    }
+  }
+  return false;
+}
+
 static int prepareForExecution(AREQ *r, RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
                                IndexSpec *sp, specialCaseCtx **knnCtx_ptr, size_t numShards,
                                QueryError *status) {
@@ -852,12 +866,16 @@ static int prepareForExecution(AREQ *r, RedisModuleCtx *ctx, RedisModuleString *
     }
   }
 
+  // Read before AGGPLN_Distribute moves the steps out of this plan.
+  const bool loadsAllBeforeSort = plan_loads_all_before_sort(AREQ_AGGPlan(r));
+
   rc = AGGPLN_Distribute(AREQ_AGGPlan(r), status);
   if (rc != REDISMODULE_OK) return REDISMODULE_ERR;
 
   // The coordinator merges shard-local groups, so allow one configured cap per shard.
   AggregationPipelineParams aggregationParams = AREQ_MakeAggregationPipelineParams(
       r, GroupByLimits_ForCoordinator(RSGlobalConfig.maxAggregateGroups, numShards));
+  aggregationParams.coordSpec = loadsAllBeforeSort ? NULL : sp;
 
   AREQDIST_UpstreamInfo us = {NULL};
   rc = AREQ_BuildDistributedPipeline(r, &us, &aggregationParams, status);
