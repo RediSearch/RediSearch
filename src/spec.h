@@ -206,7 +206,8 @@ extern bool isFlex;
 #define INDEX_DEFAULT_FLAGS \
   Index_StoreFreqs | Index_StoreTermOffsets | Index_StoreFieldFlags | Index_StoreByteOffsets
 
-#define INDEX_CURRENT_VERSION 34
+#define INDEX_CURRENT_VERSION 35
+#define INDEX_SPEC_ID_COUNTER_VERSION 35
 // The first version with NESTED fields. Only a NESTED field writes its block, so other indexes
 // are unaffected.
 #define INDEX_NESTED_VERSION 34
@@ -864,6 +865,14 @@ void IndexSpec_Free(IndexSpec *spec);
 // Whether RDB load/save should use the SST (disk) persistence path for the
 // given context.
 bool CheckRdbSstPersistence(RedisModuleCtx *ctx, const char *prefix);
+
+// The specId the next created index gets. Persisted in the aux RDB so a restart never
+// reissues the id of a dropped index: flash-resident keys can still hold DocIdMeta
+// entries under it.
+uint64_t IndexSpec_NextSpecId(void);
+// Moves the counter up to `savedNext` (never down). Returns false for a value no real
+// save produces.
+bool IndexSpec_AdoptSavedNextSpecId(uint64_t savedNext);
 
 // Temporary-index timeout timer management for a single spec.
 void IndexSpec_SetTimeoutTimer(IndexSpec *sp, WeakRef spec_ref);

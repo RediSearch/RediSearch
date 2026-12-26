@@ -520,6 +520,7 @@ TEST_F(RdbMockTest, testDuplicateIndexRdbLoad) {
     for (int i = 0; i < 30; i++) {
         IndexSpec_RdbSave(io, spec, 0);
     }
+    RMCK_SaveUnsigned(io, IndexSpec_NextSpecId());
     EXPECT_EQ(0, RMCK_IsIOError(io));
 
     // Remove the original spec from globals before loading from RDB
@@ -544,6 +545,47 @@ TEST_F(RdbMockTest, testDuplicateIndexRdbLoad) {
 
     // Clean up
     Indexes_RemoveSpecFromGlobals(loaded_spec_ref, false);
+}
+
+namespace {
+// Loads an aux payload with no indexes and the given saved specId counter.
+int loadSavedSpecIdCounter(uint64_t savedNext) {
+  RedisModuleIO *io = RMCK_CreateRdbIO();
+  std::unique_ptr<RedisModuleIO, void (*)(RedisModuleIO *)> ioPtr(io, RMCK_FreeRdbIO);
+  RMCK_SaveUnsigned(io, 0);
+  RMCK_SaveUnsigned(io, savedNext);
+  io->read_pos = 0;
+  return Indexes_RdbLoad(io, INDEX_CURRENT_VERSION, REDISMODULE_AUX_BEFORE_RDB);
+}
+}  // namespace
+
+// A restart must not reissue the specId of an index dropped before the save: keys on
+// flash may still carry DocIdMeta entries under it.
+TEST_F(RdbMockTest, testSavedSpecIdCounterIsNotReissued) {
+  const uint64_t savedNext = IndexSpec_NextSpecId() + 1000;
+  ASSERT_EQ(REDISMODULE_OK, loadSavedSpecIdCounter(savedNext));
+  EXPECT_EQ(savedNext, IndexSpec_NextSpecId());
+
+  const char *args[] = {"ON", "HASH", "SCHEMA", "title", "TEXT"};
+  QueryError err = QueryError_Default();
+  StrongRef spec_ref =
+      IndexSpec_ParseC(NULL, "test_spec_id_counter_idx", args, std::size(args), &err);
+  ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+  EXPECT_EQ(savedNext, ((IndexSpec *)StrongRef_Get(spec_ref))->specId);
+  Indexes_RemoveSpecFromGlobals(spec_ref, false);
+}
+
+TEST_F(RdbMockTest, testOlderSavedSpecIdCounterDoesNotMoveCounterBack) {
+  const uint64_t current = IndexSpec_NextSpecId();
+  ASSERT_EQ(REDISMODULE_OK, loadSavedSpecIdCounter(1));
+  EXPECT_EQ(current, IndexSpec_NextSpecId());
+}
+
+TEST_F(RdbMockTest, testInvalidSavedSpecIdCounterFailsLoad) {
+  const uint64_t current = IndexSpec_NextSpecId();
+  EXPECT_EQ(REDISMODULE_ERR, loadSavedSpecIdCounter(0));
+  EXPECT_EQ(REDISMODULE_ERR, loadSavedSpecIdCounter((uint64_t)INT64_MAX + 2));
+  EXPECT_EQ(current, IndexSpec_NextSpecId());
 }
 
 namespace {
@@ -599,6 +641,7 @@ void ExpectFailedLoadUnpublishes() {
     std::unique_ptr<RedisModuleIO, void (*)(RedisModuleIO *)> ioPtr(io, RMCK_FreeRdbIO);
     RMCK_SaveUnsigned(io, 1);
     IndexSpec_RdbSave(io, (IndexSpec *)StrongRef_Get(spec_ref), 0);
+    RMCK_SaveUnsigned(io, IndexSpec_NextSpecId());
     ASSERT_EQ(0, RMCK_IsIOError(io));
 
     Indexes_RemoveSpecFromGlobals(spec_ref, false);
@@ -658,6 +701,7 @@ TEST_F(RdbMockTest, testDuplicateIndexRdbLoadWithRegisteredAlias) {
   for (size_t i = 0; i < nCopies; i++) {
     IndexSpec_RdbSave(io, spec, 0);
   }
+  RMCK_SaveUnsigned(io, IndexSpec_NextSpecId());
   io->read_pos = 0;
 
   dirtyStackForUninitializedQueryError();
@@ -2411,6 +2455,7 @@ static void expectUnterminatedLoadFails(bool unterminatedName) {
   std::unique_ptr<RedisModuleIO, void (*)(RedisModuleIO *)> ioPtr(io, &RMCK_FreeRdbIO);
   RMCK_SaveUnsigned(io, 1);
   IndexSpec_RdbSave(io, spec, 0);
+  RMCK_SaveUnsigned(io, IndexSpec_NextSpecId());
   ASSERT_EQ(0, RMCK_IsIOError(io));
   Indexes_RemoveSpecFromGlobals(ref, false);
   io->read_pos = 0;
@@ -2455,6 +2500,7 @@ TEST_F(RdbMockTest, testRdbLoadUsesSavedNameAndAliasLengths) {
     // Unregisters the alias too, so the load below can register it again.
     Indexes_RemoveSpecFromGlobals(ref, false);
   }
+  RMCK_SaveUnsigned(io, IndexSpec_NextSpecId());
   io->read_pos = 0;
 
   ASSERT_EQ(REDISMODULE_OK, Indexes_RdbLoad(io, INDEX_CURRENT_VERSION, REDISMODULE_AUX_BEFORE_RDB));
