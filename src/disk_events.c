@@ -61,14 +61,12 @@ static void ServerReadyEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t
   }
 }
 
-// Latched true when a foreground hot-restart save runs (SYNC_RDB_START with SST,
-// see PersistenceEvent). On a successful save it stays set, because the save is
-// immediately followed by process exit and the shutdown handler below reads it
-// to decide whether the on-disk DBs must be preserved for the restart. It is
-// cleared again if the save fails (PERSISTENCE_FAILED): the process keeps
-// running after a failed save, so a later ordinary shutdown must not mistake the
-// stale latch for a successful hot restart and skip the on-disk index deletion.
-static bool g_hotRestartSave = false;
+// Whether the last foreground save started is a hot restart, which Flex marks with
+// REDISMODULE_PERSISTENCE_FLAG_HOT_RESTART. Set at every such save start, and kept after a
+// successful one, because the process exits right after it and the shutdown handler below reads it
+// to decide whether the on-disk DBs must be preserved for the restart. A failed save clears it: the
+// process keeps running, so a later ordinary shutdown must still delete the on-disk indexes.
+static bool g_sstHotRestartSave = false;
 
 // Retire disk indexes on a normal shutdown. Existing StrongRefs keep their
 // storage alive until the last query or background job releases the spec.
@@ -110,7 +108,7 @@ static void DeleteDiskIndexesOnShutdown(RedisModuleCtx *ctx) {
 void ShutdownDiskClose(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subevent, void *data) {
   SlotCleanup_StopDiskJobs();
   RedisModule_Log(ctx, "notice", "%s", "Begin releasing RediSearch DiskAPI resources on shutdown");
-  if (!g_hotRestartSave) {
+  if (!g_sstHotRestartSave) {
     RedisModule_Log(ctx, "notice", "%s",
                     "Deleting on-disk search indexes on shutdown (not a hot restart)");
     DeleteDiskIndexesOnShutdown(ctx);
@@ -209,17 +207,12 @@ typedef enum {
 
 static unsigned disk_window_held = DISK_WINDOW_NONE;
 
-static bool DiskConsistencyWindow_IsOpen(void) {
-  return disk_window_held != DISK_WINDOW_NONE;
-}
-
 bool DiskConsistencyWindow_IsIndexWindowOpen(void) {
   return (disk_window_held & DISK_WINDOW_INDEX_HOOKS) != 0;
 }
 
-// One close per open. Two End paths can fire for one failed save - PERSISTENCE_FAILED is gated
-// on DiskConsistencyWindow_IsOpen, SST ABORT is not - and the disk side no longer absorbs the
-// repeat.
+// One close per open: the disk side does not absorb a repeat, and DiskConsistencyWindow_End must
+// stay safe on a window that never opened the hooks.
 static void CloseIndexWindows(void (*how)(IndexSpec *)) {
   if (disk_window_held & DISK_WINDOW_INDEX_HOOKS) {
     ForEachIndex(how);
@@ -411,7 +404,6 @@ static void SSTReplicationEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
 static void PersistenceEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
                              uint64_t subevent, void *data) {
   REDISMODULE_NOT_USED(eid);
-  REDISMODULE_NOT_USED(data);
   RS_ASSERT(SearchDisk_IsEnabled());
   bool useSst = IS_SST_RDB_IN_PROCESS(ctx);
 
@@ -419,7 +411,7 @@ static void PersistenceEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
   case REDISMODULE_SUBEVENT_PERSISTENCE_RDB_START:
     // In a fork child this bit is COW-inherited, not a lock this process holds.
     disk_window_held &= ~(unsigned)DISK_WINDOW_VECSIM_LOCK;
-    g_hotRestartSave = false;
+    g_sstHotRestartSave = false;
     // Async (fork child) save: BGSAVE / replication. This can never be a hot
     // restart (those only happen in the foreground, main-process SYNC_ variant)
     RedisModule_Log(ctx, "notice", "SAVE start mode=%s proc=fork sst=%s",
@@ -428,50 +420,42 @@ static void PersistenceEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
       DocIdMeta_SetForgetDocIdMetadata(true);
     }
     break;
-  case REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START:
-    disk_window_held &= ~(unsigned)DISK_WINDOW_VECSIM_LOCK;
+  case REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START: {
+    const RedisModulePersistenceInfo *info = data;
+    g_sstHotRestartSave = useSst && (info->flags & REDISMODULE_PERSISTENCE_FLAG_HOT_RESTART);
     if (!useSst) {
       RedisModule_Log(ctx, "notice", "SAVE start mode=FULL_RDB proc=main sst=false");
       DocIdMeta_SetForgetDocIdMetadata(true);
+    } else if (!g_sstHotRestartSave) {
+      // The SST replication events own this save's window: POST_FORK or ABORT closes it.
+      RedisModule_Log(ctx, "notice", "SAVE start mode=SST_BACKUP proc=main sst=true");
     } else {
+      disk_window_held &= ~(unsigned)DISK_WINDOW_VECSIM_LOCK;
       // Hot restart: a RAM-only RDB (restart.rdb) is being saved in the
-      // foreground alongside the on-disk state. The replication
-      // SST_REPL_PRE_FORK consistency hook never fires for a foreground save,
-      // so open the consistency window here instead.
+      // foreground alongside the on-disk state. No SST replication event fires
+      // around it, so open the consistency window here instead.
       RedisModule_Log(ctx, "notice", "SAVE start mode=HOT_RESTART proc=main sst=true disk_index=preserved");
-      // Latch so the upcoming shutdown keeps the on-disk DBs (see ShutdownDiskClose).
-      g_hotRestartSave = true;
       DiskConsistencyWindow_Begin();
     }
     break;
+  }
   case REDISMODULE_SUBEVENT_PERSISTENCE_ENDED:
-    if (DiskConsistencyWindow_IsOpen()) {
-      // Only a real hot restart freezes: the process exits shortly, so resuming GC or
-      // reopening the gate would let the kept DBs advance past what restart.rdb captured.
-      // Any other SST save reaching here leaves the process running, so it must unwind.
-      DiskConsistencyWindow_End(g_hotRestartSave ? DISK_WINDOW_END_HOT_RESTART
-                                                 : DISK_WINDOW_END_RESUME);
-      RedisModule_Log(ctx, "notice", "SAVE end mode=%s sst=true ok=true",
-                      g_hotRestartSave ? "HOT_RESTART" : "SST_REPL");
+    if (g_sstHotRestartSave) {
+      // The process exits shortly: resuming GC or reopening the gate would let the kept
+      // DBs advance past what restart.rdb captured.
+      DiskConsistencyWindow_End(DISK_WINDOW_END_HOT_RESTART);
+      RedisModule_Log(ctx, "notice", "SAVE end mode=HOT_RESTART sst=true ok=true");
     } else if (!useSst) {
       RedisModule_Log(ctx, "notice", "SAVE end mode=FULL_RDB sst=false ok=true");
       DocIdMeta_SetForgetDocIdMetadata(false);
     }
     break;
   case REDISMODULE_SUBEVENT_PERSISTENCE_FAILED:
-    if (DiskConsistencyWindow_IsOpen()) {
-      // Unwind the hot-restart consistency window opened at SYNC_RDB_START,
-      // re-enabling compactions defensively on failure.
+    if (g_sstHotRestartSave) {
+      // Unwind the window opened at SYNC_RDB_START, re-enabling compactions.
       DiskConsistencyWindow_End(DISK_WINDOW_END_RESUME);
-      // The window may have been opened by a foreground hot-restart save
-      // (g_hotRestartSave) or by an SST-replication fork (child observing the
-      // COW-inherited flag) — log the actual mode before clearing the latch.
-      RedisModule_Log(ctx, "warning", "SAVE end mode=%s sst=true ok=false",
-                      g_hotRestartSave ? "HOT_RESTART" : "SST_REPL");
-      // Clear the latch: the save failed, so the process keeps running and a
-      // later ordinary shutdown must still delete the on-disk indexes rather
-      // than treat this as a successful hot restart (see ShutdownDiskClose).
-      g_hotRestartSave = false;
+      RedisModule_Log(ctx, "warning", "SAVE end mode=HOT_RESTART sst=true ok=false");
+      g_sstHotRestartSave = false;
     } else if (!useSst) {
       RedisModule_Log(ctx, "notice", "SAVE end mode=FULL_RDB sst=false ok=false");
       DocIdMeta_SetForgetDocIdMetadata(false);
@@ -535,22 +519,39 @@ int DiskEvents_ModuleOptions(void) {
 // ingestion wait. Latching at start lets the LOADING_ENDED handler run the
 // finish step regardless of the flag's clear-timing.
 static bool g_sstLoadStaged = false;
+// Whether LOADING_SST_RDB_BASE_READY fired in this load.
+static bool g_sstBaseReady = false;
 
 void DiskEvents_LoadingStarted(bool useSst) {
   if (useSst) {
     g_sstLoadStaged = true;
   }
+  g_sstBaseReady = false;
+}
+
+void DiskEvents_SstRdbBaseReady(RedisModuleCtx *ctx) {
+  // Flex fires this once per load that restored an SST backup or took an SST full sync, with the
+  // base RDB and the SST data in place and the SST_RDB flag still on. In the AOF model the tail
+  // replays after it, so the disk indexes must be open by then.
+  g_sstBaseReady = true;
+  if (SearchDisk_IsEnabled()) {
+    Indexes_FinishSSTReplication(ctx);
+  }
 }
 
 bool DiskEvents_HandleLoadingEnded(RedisModuleCtx *ctx, bool useSst, bool *finishSst) {
-  // The server may have cleared the SST_RDB flag before firing this event
-  // (see g_sstLoadStaged), so decide from the latch as well as the flag.
-  *finishSst = useSst || g_sstLoadStaged;
+  // The server may have cleared the SST_RDB flag by now (see g_sstLoadStaged).
+  *finishSst = g_sstBaseReady || useSst || g_sstLoadStaged;
+  // An SST load opens its disk indexes at LOADING_SST_RDB_BASE_READY. A hot restart is the
+  // exception: it reopens the local DBs and restores no backup, so Flex fires no BASE_READY for
+  // it, and its indexes open here.
+  const bool hotRestart = *finishSst && !g_sstBaseReady;
   g_sstLoadStaged = false;
+  g_sstBaseReady = false;
   if (!SearchDisk_IsEnabled()) {
     return false;
   }
-  if (*finishSst) {
+  if (hotRestart) {
     Indexes_FinishSSTReplication(ctx);
   }
   return true;
@@ -563,6 +564,7 @@ void DiskEvents_LoadingFailed(RedisModuleCtx *ctx) {
   // clean slate.
   // No-op when no specs are staged.
   g_sstLoadStaged = false;
+  g_sstBaseReady = false;
   if (SearchDisk_IsEnabled()) {
     Indexes_AbortSSTReplicationLoading(ctx);
   }

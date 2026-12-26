@@ -1402,12 +1402,17 @@ TEST_F(DiskSlotTrimTest, RestoreReinstallsTheSavedCutoffAndResumesWithoutRegistr
   EXPECT_FALSE(pendingTrim(17, 7));
 }
 
+// Flex passes one of these with every foreground save start.
+static RedisModulePersistenceInfo hotRestartSave = {REDISMODULE_PERSISTENCEINFO_VERSION,
+                                                    REDISMODULE_PERSISTENCE_FLAG_HOT_RESTART};
+static RedisModulePersistenceInfo sstPersistenceSave = {REDISMODULE_PERSISTENCEINFO_VERSION, 0};
+
 TEST_F(DiskSlotTrimTest, SuccessfulHotRestartKeepsCleanupPausedAfterSaveEnds) {
   mockConsistencyWindows();
   ServerEventHooks hooks;
   ASSERT_NE(state.persistenceEvent, nullptr);
   state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
-                         REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START, nullptr);
+                         REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START, &hotRestartSave);
   EXPECT_EQ(state.windowsOpened, 1u);
   EXPECT_EQ(state.flushes, 1u);
   EXPECT_EQ(trim(), INDEX_DISK_TRIM_RETRY);
@@ -1428,7 +1433,7 @@ TEST_F(DiskSlotTrimTest, FailedHotRestartSaveResumesCleanup) {
   ServerEventHooks hooks;
   ASSERT_NE(state.persistenceEvent, nullptr);
   state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
-                         REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START, nullptr);
+                         REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START, &hotRestartSave);
   EXPECT_EQ(trim(), INDEX_DISK_TRIM_RETRY);
   EXPECT_EQ(state.applyCalls, 0u);
   state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
@@ -1502,6 +1507,78 @@ TEST_F(DiskSlotTrimTest, SstCheckpointKeepsCleanupPausedUntilAbort) {
   EXPECT_TRUE(state.lastReopenGate);
   EXPECT_EQ(trim(), INDEX_DISK_TRIM_FINISHED);
   EXPECT_EQ(state.applyCalls, 1u);
+}
+
+// A foreground SST-persistence save (SAVE) runs between PRE_FORK and POST_FORK and carries no
+// hot-restart flag: it must neither reopen nor close the window, which POST_FORK, or ABORT on
+// failure, gives back so the process keeps running unfrozen.
+class SstPersistenceSaveTest : public DiskSlotTrimTest,
+                               public ::testing::WithParamInterface<bool> {};
+
+TEST_P(SstPersistenceSaveTest, LeavesTheWindowToTheSstEvents) {
+  const bool saveSucceeds = GetParam();
+  mockConsistencyWindows();
+  ServerEventHooks hooks;
+  ASSERT_NE(state.sstEvent, nullptr);
+  ASSERT_NE(state.persistenceEvent, nullptr);
+  for (const auto event :
+       {REDISMODULE_SUBEVENT_SST_REPL_PRE_CHECKPOINT, REDISMODULE_SUBEVENT_SST_REPL_POST_CHECKPOINT,
+        REDISMODULE_SUBEVENT_SST_REPL_PRE_FORK}) {
+    state.sstEvent(RSDummyContext, RedisModuleEvent_SSTReplication, event, nullptr);
+  }
+  state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
+                         REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START, &sstPersistenceSave);
+  state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
+                         saveSucceeds ? REDISMODULE_SUBEVENT_PERSISTENCE_ENDED
+                                      : REDISMODULE_SUBEVENT_PERSISTENCE_FAILED,
+                         nullptr);
+  EXPECT_EQ(state.windowsOpened, 1u);
+  EXPECT_EQ(state.windowsClosed, 0u);
+  EXPECT_EQ(trim(), INDEX_DISK_TRIM_RETRY);
+
+  state.sstEvent(
+      RSDummyContext, RedisModuleEvent_SSTReplication,
+      saveSucceeds ? REDISMODULE_SUBEVENT_SST_REPL_POST_FORK : REDISMODULE_SUBEVENT_SST_REPL_ABORT,
+      nullptr);
+  EXPECT_EQ(state.windowsClosed, 1u);
+  EXPECT_TRUE(state.lastReopenGate);
+  EXPECT_EQ(trim(), INDEX_DISK_TRIM_FINISHED);
+  EXPECT_EQ(state.applyCalls, 1u);
+}
+
+INSTANTIATE_TEST_SUITE_P(SaveOutcome, SstPersistenceSaveTest, ::testing::Bool(),
+                         [](const auto &info) { return info.param ? "Ended" : "Failed"; });
+
+// DEBUG RELOAD HOT keeps the process running after a hot-restart save, so a later SST
+// persistence save must not be taken for one.
+TEST_F(DiskSlotTrimTest, SstPersistenceSaveAfterHotRestartLeavesTheWindowToTheSstEvents) {
+  mockConsistencyWindows();
+  ServerEventHooks hooks;
+  ASSERT_NE(state.persistenceEvent, nullptr);
+  ASSERT_NE(state.sstEvent, nullptr);
+  state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
+                         REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START, &hotRestartSave);
+  state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
+                         REDISMODULE_SUBEVENT_PERSISTENCE_ENDED, nullptr);
+  ASSERT_EQ(state.windowsClosed, 1u);
+
+  for (uint64_t subevent :
+       {REDISMODULE_SUBEVENT_SST_REPL_PRE_CHECKPOINT, REDISMODULE_SUBEVENT_SST_REPL_POST_CHECKPOINT,
+        REDISMODULE_SUBEVENT_SST_REPL_PRE_FORK}) {
+    state.sstEvent(RSDummyContext, RedisModuleEvent_SSTReplication, subevent, nullptr);
+  }
+  state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
+                         REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START, &sstPersistenceSave);
+  state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
+                         REDISMODULE_SUBEVENT_PERSISTENCE_ENDED, nullptr);
+  EXPECT_EQ(state.windowsOpened, 2u);
+  EXPECT_EQ(state.windowsClosed, 1u);
+
+  state.sstEvent(RSDummyContext, RedisModuleEvent_SSTReplication,
+                 REDISMODULE_SUBEVENT_SST_REPL_POST_FORK, nullptr);
+  EXPECT_EQ(state.windowsClosed, 2u);
+  EXPECT_TRUE(state.lastReopenGate);
+  EXPECT_EQ(trim(), INDEX_DISK_TRIM_FINISHED);
 }
 
 TEST_F(DiskSlotTrimTest, CompactAllRepliesForSuccessCancellationPauseAndIndexDrop) {
