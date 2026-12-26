@@ -404,6 +404,10 @@ typedef uint64_t RedisModuleTimerID;
 /* Fork-specific option flags. Placed at high bits to maintain ABI compatibility
  * with OSS Redis, which allocates option flags sequentially from bit 0. */
 
+/* Declare that the module handles atomic slot migrations in the SST mode,
+ * which moves keyspace SST files only. See RM_SetModuleOptions for details. */
+#define REDISMODULE_OPTIONS_HANDLE_ASM_KEYSPACE_SST    (1<<29)
+
 /* Prevent direct-to-disk key writes during RDB loading and RESTORE in
  * BigRedis mode. See RM_SetModuleOptions for details. */
 #define REDISMODULE_OPTIONS_REQUIRE_LOADED_KEYS_IN_RAM    (1<<30)
@@ -860,7 +864,12 @@ static const RedisModuleEvent
 #define REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_MIGRATE_FAILED 4
 #define REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_MIGRATE_COMPLETED 5
 #define REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_MIGRATE_MODULE_PROPAGATE 6
-#define _REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_NEXT 7
+#define REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_MIGRATE_MODULE_PROPAGATE_END 7
+/* Import stages of a physical (SST) migration, on the importing master only. */
+#define REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_IMPORT_SST_BASE_READY 8
+#define REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_IMPORT_RAM_OVERLAY_RESTORE_START 9
+#define REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_IMPORT_RAM_OVERLAY_RESTORE_END 10
+#define _REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_NEXT 11
 
 #define REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_TRIM_STARTED 0
 #define REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_TRIM_COMPLETED 1
@@ -1249,6 +1258,14 @@ typedef enum RedisModuleAsyncScanAbortResult {
     REDISMODULE_ASYNCSCAN_ABORT_NOOP      = 1,
 } RedisModuleAsyncScanAbortResult;
 
+/* Optional slot scope for a cluster async scan. Supply one or more inclusive
+ * ranges in 0..16383. Start copies the union and fixes the admitted slots.
+ * Logical transfers prevent starts with include_importing enabled. */
+typedef struct RedisModuleAsyncScanSlotScope {
+    const RedisModuleSlotRangeArray *slots; /* Inclusive ranges in the cluster slot space. */
+    int include_importing; /* 0 for owned slots only, 1 to also admit ready local SST imports. */
+} RedisModuleAsyncScanSlotScope;
+
 /* Filter spec for RedisModule_AsyncScanStart. Prefix-set and type-set are
  * AND-ed; entries within each set are OR-ed. Input-only — the engine
  * deep-copies prefixes and resolves type names at Start; the caller may free
@@ -1258,6 +1275,8 @@ typedef struct RedisModuleAsyncScanFilter {
     size_t       num_prefixes;
     const char **types;
     size_t       num_types;
+    /* NULL keeps the existing scan scope. AsyncScanStart copies the selection. */
+    const RedisModuleAsyncScanSlotScope *slot_scope;
 } RedisModuleAsyncScanFilter;
 
 /* Per-key callback. Fires once per delivered key on the main thread, GIL held;
@@ -1691,6 +1710,9 @@ REDISMODULE_API unsigned int (*RedisModule_ClusterKeySlotC)(const char *keystr, 
 REDISMODULE_API const char *(*RedisModule_ClusterCanonicalKeyNameInSlot)(unsigned int slot) REDISMODULE_ATTR;
 REDISMODULE_API int (*RedisModule_ClusterCanAccessKeysInSlot)(int slot) REDISMODULE_ATTR;
 REDISMODULE_API int (*RedisModule_ClusterPropagateForSlotMigration)(RedisModuleCtx *ctx, const char *cmdname, const char *fmt, ...) REDISMODULE_ATTR;
+REDISMODULE_API int (*RedisModule_ClusterAcquireImportGate)(RedisModuleCtx *ctx, const char *task_id) REDISMODULE_ATTR;
+REDISMODULE_API int (*RedisModule_ClusterReleaseImportGate)(RedisModuleCtx *ctx, const char *task_id) REDISMODULE_ATTR;
+REDISMODULE_API int (*RedisModule_ClusterAbortSlotMigration)(RedisModuleCtx *ctx, const char *task_id, const char *reason) REDISMODULE_ATTR;
 REDISMODULE_API RedisModuleSlotRangeArray *(*RedisModule_ClusterGetLocalSlotRanges)(RedisModuleCtx *ctx) REDISMODULE_ATTR;
 REDISMODULE_API void (*RedisModule_ClusterFreeSlotRanges)(RedisModuleCtx *ctx, RedisModuleSlotRangeArray *slots) REDISMODULE_ATTR;
 REDISMODULE_API int (*RedisModule_ExportSharedAPI)(RedisModuleCtx *ctx, const char *apiname, void *func) REDISMODULE_ATTR;
@@ -2171,6 +2193,9 @@ static int RedisModule_Init(RedisModuleCtx *ctx, const char *name, int ver, int 
     REDISMODULE_GET_API(ClusterCanonicalKeyNameInSlot);
     REDISMODULE_GET_API(ClusterCanAccessKeysInSlot);
     REDISMODULE_GET_API(ClusterPropagateForSlotMigration);
+    REDISMODULE_GET_API(ClusterAcquireImportGate);
+    REDISMODULE_GET_API(ClusterReleaseImportGate);
+    REDISMODULE_GET_API(ClusterAbortSlotMigration);
     REDISMODULE_GET_API(ClusterGetLocalSlotRanges);
     REDISMODULE_GET_API(ClusterFreeSlotRanges);
     REDISMODULE_GET_API(ExportSharedAPI);
