@@ -13,6 +13,7 @@
 #include <assert.h>
 #include <stddef.h>
 
+#include "fnv_ffi.h"
 #include "spec.h"
 #include "indexes.h"
 #include "rdb.h"
@@ -56,10 +57,22 @@ static void docIdMetaEntryFree(void *privdata, void *entry) {
 }
 
 // dictTypeUint64 keyed by specId, owning its DocIdMetaEntry values. Filled in by DocIdMeta_Init.
+// The dict's `privdata` holds the key's import task stamp (see DocIdMeta_TaskStamp), not a
+// pointer, so none of this type's callbacks may read it.
 static dictType docIdMetaDictType;
 
 static dict *docIdMetaDictCreate(void) {
   return dictCreate(&docIdMetaDictType, NULL);
+}
+
+static_assert(sizeof(void *) >= sizeof(uint64_t), "the import task stamp lives in a void *");
+
+static uint64_t docIdMetaDictGetStamp(const dict *specIdToEntry) {
+  return (uint64_t)(uintptr_t)specIdToEntry->privdata;
+}
+
+static void docIdMetaDictSetStamp(dict *specIdToEntry, uint64_t stamp) {
+  specIdToEntry->privdata = (void *)(uintptr_t)stamp;
 }
 
 // Insert or overwrite the entry for `specId`.
@@ -96,10 +109,38 @@ static inline bool isSpecValid(uint64_t specId) {
   return dictFetchValue(specIdDict_g, SPECID_TO_KEY(specId)) != NULL;
 }
 
-// The meta value stored on a key is a `dict*` (specId -> DocIdMetaEntry*) cast to `uint64_t`.
-// Version 1 persisted (specId, docId) pairs; version 2 appends the document length so that
-// replace and delete need no doc-table read. docIdMetaRDBLoad accepts both.
-#define DOCID_META_VERSION 2
+// The meta value stored on a key is a `dict*` cast to `uint64_t`:
+//
+//   key meta (uint64_t) --> dict
+//                           |-- privdata: import task stamp (DOCID_META_NO_STAMP if none)
+//                           |-- specId A --> DocIdMetaEntry { docId, docLen }
+//                           |-- specId B --> DocIdMetaEntry { docId, docLen }
+//                           `-- ...
+//
+// Saved payload, one unsigned per cell, by version:
+//
+//   v1:  +-------+--------+-------+-----+
+//        | count | specId | docId | ... |             (specId, docId) x count
+//        +-------+--------+-------+-----+
+//   v2:  +-------+--------+-------+--------+-----+
+//        | count | specId | docId | docLen | ... |    (specId, docId, docLen) x count
+//        +-------+--------+-------+--------+-----+
+//   v3:  +--------+---------+--------+-------+--------+-----+
+//        | header | [stamp] | specId | docId | docLen | ... |
+//        +--------+---------+--------+-------+--------+-----+
+//        header is (count << 1), with DOCID_META_HEADER_HAS_STAMP set when the stamp cell follows.
+//
+// docIdMetaRDBLoad accepts every version up to DOCID_META_VERSION.
+#define DOCID_META_VERSION_DOC_ID 1
+// Each entry also saves the document length, so replace and delete need no doc-table read.
+#define DOCID_META_VERSION_WITH_DOC_LEN 2
+// The header also says whether the key's import task stamp follows it.
+#define DOCID_META_VERSION_WITH_TASK_STAMP 3
+#define DOCID_META_VERSION DOCID_META_VERSION_WITH_TASK_STAMP
+// The low bit of a DOCID_META_VERSION_WITH_TASK_STAMP header, set when the stamp follows it.
+#define DOCID_META_HEADER_HAS_STAMP 1
+// FNV-1a's 64-bit offset basis, so DocIdMeta_TaskStamp is plain FNV-1a.
+#define DOCID_META_FNV64_OFFSET_BASIS 0xcbf29ce484222325ULL
 #define KEY_OPEN_META_SET_FLAGS \
   (REDISMODULE_READ | REDISMODULE_WRITE | REDISMODULE_OPEN_KEY_NOEFFECTS)
 // ACCESS_TRIMMED: after a slot migration the source keeps serving the moved slots' docs to
@@ -233,7 +274,7 @@ static int docIdMetaPruneDeletedSpecsWithOpenKey(RedisModuleKey *key) {
 #define DOCID_META_RDB_LOAD_ERROR (-1)
 
 static int docIdMetaRDBLoad(RedisModuleIO *rdb, uint64_t *meta, int encver) {
-  if (encver < 1 || encver > DOCID_META_VERSION) {
+  if (encver < DOCID_META_VERSION_DOC_ID || encver > DOCID_META_VERSION) {
     // A reader is never older than its data (upgrades only), so this is corruption or a
     // downgrade; refuse rather than misparse the stream.
     RedisModule_Log(RSDummyContext, "warning",
@@ -254,9 +295,19 @@ static int docIdMetaRDBLoad(RedisModuleIO *rdb, uint64_t *meta, int encver) {
   // reads would desynchronize the stream and fail the EOF check.
   dict *specIdToEntry = forgetDocIDMetadata ? NULL : docIdMetaDictCreate();
   size_t numEntries;
+  uint64_t stamp = DOCID_META_NO_STAMP;
 
-  // Load the number of entries
-  numEntries = LoadUnsigned_IOError(rdb, goto cleanup);
+  // Load the number of entries, and the stamp the header announces.
+  const uint64_t header = LoadUnsigned_IOError(rdb, goto cleanup);
+  if (encver >= DOCID_META_VERSION_WITH_TASK_STAMP) {
+    numEntries = header >> 1;
+    // A stamp of DOCID_META_NO_STAMP loads the key unstamped.
+    if (header & DOCID_META_HEADER_HAS_STAMP) {
+      stamp = LoadUnsigned_IOError(rdb, goto cleanup);
+    }
+  } else {
+    numEntries = header;
+  }
 
   // Load each entry, skipping entries whose spec no longer exists.
   for (size_t i = 0; i < numEntries; i++) {
@@ -264,7 +315,7 @@ static int docIdMetaRDBLoad(RedisModuleIO *rdb, uint64_t *meta, int encver) {
     uint64_t docId = LoadUnsigned_IOError(rdb, goto cleanup);
     // Version 1 did not record the length, so the doc-table row stays its only source.
     uint32_t docLen = DOCID_META_DOCLEN_UNKNOWN;
-    if (encver >= 2) {
+    if (encver >= DOCID_META_VERSION_WITH_DOC_LEN) {
       uint64_t loadedLen = LoadUnsigned_IOError(rdb, goto cleanup);
       if (loadedLen > UINT32_MAX) {
         RedisModule_Log(RSDummyContext, "warning",
@@ -295,6 +346,10 @@ static int docIdMetaRDBLoad(RedisModuleIO *rdb, uint64_t *meta, int encver) {
     return DOCID_META_RDB_LOAD_SKIP;
   }
 
+  // As on save, a stamp with no live entry left to vouch for is dropped.
+  if (dictSize(specIdToEntry) != 0) {
+    docIdMetaDictSetStamp(specIdToEntry, stamp);
+  }
   *meta = (uint64_t)(specIdToEntry);
   return DOCID_META_RDB_LOAD_ATTACH;
 
@@ -331,11 +386,21 @@ static void docIdMetaRDBSave(RedisModuleIO *rdb, void *value, uint64_t *meta) {
   }
   dictReleaseIterator(iter);
 
-  // Save entry count. Version is handled by encver in the KeyMeta API.
-  RedisModule_SaveUnsigned(rdb, validEntries);
+  // Save the header: the entry count shifted left by one, with the low bit set when the stamp
+  // follows. Redis writes values below 64 in one byte, so an unstamped key in fewer than 32
+  // indexes costs what it did in version 2. A key with no live entry drops its stamp. The
+  // version is handled by encver in the KeyMeta API.
+  const uint64_t stamp =
+      validEntries == 0 ? DOCID_META_NO_STAMP : docIdMetaDictGetStamp(specIdToEntry);
+  const bool hasStamp = stamp != DOCID_META_NO_STAMP;
+  RedisModule_SaveUnsigned(
+      rdb, ((uint64_t)validEntries << 1) | (hasStamp ? DOCID_META_HEADER_HAS_STAMP : 0));
 
   if (validEntries == 0) {
     return;
+  }
+  if (hasStamp) {
+    RedisModule_SaveUnsigned(rdb, stamp);
   }
 
   // Second pass: save the live entries, in the layout docIdMetaRDBLoad reads for this version.
@@ -547,6 +612,54 @@ int DocIdMeta_Clear(RedisModuleCtx *ctx, RedisModuleString *keyName) {
   }
   RedisModule_CloseKey(key);
   return rc;
+}
+
+uint64_t DocIdMeta_TaskStamp(const char *taskId, size_t len) {
+  const uint64_t stamp = fnv_64a_buf(taskId, len, DOCID_META_FNV64_OFFSET_BASIS);
+  // 0 means "unstamped", so a task ID that hashes to 0 is stamped 1, like one that hashes to 1.
+  return stamp == DOCID_META_NO_STAMP ? 1 : stamp;
+}
+
+int DocIdMeta_SetStampWithOpenKey(RedisModuleKey *key, uint64_t stamp) {
+  uint64_t meta = 0;
+  if (RedisModule_GetKeyMeta(docIdKeyMetaClassId, key, &meta) != REDISMODULE_OK || meta == 0) {
+    return REDISMODULE_ERR;
+  }
+  dict *specIdToEntry = (dict *)meta;
+  if (docIdMetaDictGetStamp(specIdToEntry) == stamp) {
+    return REDISMODULE_OK;
+  }
+  docIdMetaDictSetStamp(specIdToEntry, stamp);
+  return docIdMetaMarkChanged(key, meta);
+}
+
+uint64_t DocIdMeta_GetStampWithOpenKey(RedisModuleKey *key) {
+  uint64_t meta = 0;
+  if (RedisModule_GetKeyMeta(docIdKeyMetaClassId, key, &meta) != REDISMODULE_OK || meta == 0) {
+    return DOCID_META_NO_STAMP;
+  }
+  return docIdMetaDictGetStamp((dict *)meta);
+}
+
+int DocIdMeta_SetStamp(RedisModuleCtx *ctx, RedisModuleString *keyName, uint64_t stamp) {
+  RedisModuleKey *key = RedisModule_OpenKey(ctx, keyName, KEY_OPEN_META_SET_FLAGS);
+  RS_LOG_ASSERT(key, "DocIdMeta: failed to open key for write");
+  if (!key) {
+    return REDISMODULE_ERR;
+  }
+  int result = DocIdMeta_SetStampWithOpenKey(key, stamp);
+  RedisModule_CloseKey(key);
+  return result;
+}
+
+uint64_t DocIdMeta_GetStamp(RedisModuleCtx *ctx, RedisModuleString *keyName) {
+  RedisModuleKey *key = RedisModule_OpenKey(ctx, keyName, KEY_OPEN_META_GET_FLAGS);
+  if (!key) {
+    return DOCID_META_NO_STAMP;
+  }
+  uint64_t stamp = DocIdMeta_GetStampWithOpenKey(key);
+  RedisModule_CloseKey(key);
+  return stamp;
 }
 
 int DocIdMeta_PruneDeletedSpecs(RedisModuleCtx *ctx, RedisModuleString *keyName) {

@@ -9,6 +9,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "redismodule.h"
 
@@ -21,6 +22,12 @@ extern "C" {
  * version-1 payload). Whoever needs the length then reads it from the doc-table row instead.
  */
 #define DOCID_META_DOCLEN_UNKNOWN UINT32_MAX
+
+/*
+ * The import task stamp of a key that has none. A key's stamp names the slot-migration import
+ * whose rebuild last wrote its metadata (see DocIdMeta_TaskStamp).
+ */
+#define DOCID_META_NO_STAMP 0
 
 /*
  * Initialize the DocIdMeta module by registering its key metadata class.
@@ -109,6 +116,38 @@ int DocIdMeta_GetWithOpenKey(RedisModuleKey *key, uint64_t specId, uint64_t *doc
 int DocIdMeta_GetEntryWithOpenKey(RedisModuleKey *key, uint64_t specId, uint64_t *docId,
                                   uint32_t *docLen);
 int DocIdMeta_DeleteWithOpenKey(RedisModuleKey *key, uint64_t specId);
+
+/*
+ * The import task stamp for a slot-migration task ID: its 64-bit FNV-1a hash, never
+ * DOCID_META_NO_STAMP. Every process computes the same stamp for the same task ID, so a master
+ * and its replicas agree on it.
+ * @param taskId The task ID, not necessarily NUL-terminated
+ * @param len The task ID's length in bytes
+ */
+uint64_t DocIdMeta_TaskStamp(const char *taskId, size_t len);
+
+/*
+ * Set the key's import task stamp. The stamp belongs to the key, not to one index spec, and is
+ * kept by DocIdMeta_Set; it goes away with the key's last entry (DocIdMeta_Delete,
+ * DocIdMeta_Clear). It is persisted with the entries.
+ * @param stamp A value from DocIdMeta_TaskStamp, or DOCID_META_NO_STAMP to remove the stamp
+ * @return REDISMODULE_OK if the stamp was set, REDISMODULE_ERR if the key has no DocIdMeta entry
+ * or its metadata could not be updated
+ */
+int DocIdMeta_SetStamp(RedisModuleCtx *ctx, RedisModuleString *keyName, uint64_t stamp);
+
+/*
+ * Get the key's import task stamp.
+ * @return The stamp, or DOCID_META_NO_STAMP if the key has none, has no DocIdMeta entry, or
+ * cannot be opened
+ */
+uint64_t DocIdMeta_GetStamp(RedisModuleCtx *ctx, RedisModuleString *keyName);
+
+/*
+ * Open-key variants of SetStamp/GetStamp, with the same contract as the open-key variants above.
+ */
+int DocIdMeta_SetStampWithOpenKey(RedisModuleKey *key, uint64_t stamp);
+uint64_t DocIdMeta_GetStampWithOpenKey(RedisModuleKey *key);
 
 // Set the persistence-in-progress flag. When true, RDB save/load callbacks
 // become no-ops. Called from notifications.c during persistence events.

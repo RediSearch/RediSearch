@@ -16,6 +16,10 @@
 #include "common.h"
 #include "index_utils.h"
 
+#include <cstring>
+#include <tuple>
+#include <vector>
+
 extern "C" int DropIndexCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 
 class DocIdMetaTest : public ::testing::Test {
@@ -168,6 +172,33 @@ class DocIdMetaTest : public ::testing::Test {
       RedisModule_SaveUnsigned(rdbIO, docId);
     }
     EXPECT_EQ(RMCK_IsIOError(rdbIO), 0);
+  }
+
+  // Helper: write a version-2 payload, (specId, docId, docLen) triples after a plain entry count,
+  // into rdbIO.
+  void writeVersion2Payload(const std::vector<std::tuple<uint64_t, uint64_t, uint64_t>> &entries) {
+    RedisModule_SaveUnsigned(rdbIO, entries.size());
+    for (const auto &[specId, docId, docLen] : entries) {
+      RedisModule_SaveUnsigned(rdbIO, specId);
+      RedisModule_SaveUnsigned(rdbIO, docId);
+      RedisModule_SaveUnsigned(rdbIO, docLen);
+    }
+    EXPECT_EQ(RMCK_IsIOError(rdbIO), 0);
+  }
+
+  // Helper: the n-th value RedisModule_SaveUnsigned wrote to rdbIO. The mock stores each one as 8
+  // raw bytes.
+  uint64_t savedUnsigned(size_t n) {
+    uint64_t value = 0;
+    EXPECT_LE((n + 1) * sizeof(value), rdbIO->buffer.size());
+    memcpy(&value, rdbIO->buffer.data() + n * sizeof(value), sizeof(value));
+    return value;
+  }
+
+  // Helper: how many values RedisModule_SaveUnsigned wrote to rdbIO.
+  size_t savedUnsignedCount() {
+    EXPECT_EQ(rdbIO->buffer.size() % sizeof(uint64_t), 0u);
+    return rdbIO->buffer.size() / sizeof(uint64_t);
   }
 
   // Helper: RDB save, reset, load. Returns the loaded metadata.
@@ -987,17 +1018,253 @@ TEST_F(DocIdMetaTest, TestRdbLoadRejectsNewerVersion) {
 
 TEST_F(DocIdMetaTest, TestRdbLoadRejectsDocLenAbove32Bits) {
   addTestSpec("spec1", SPEC1_ID);
-  RedisModule_SaveUnsigned(rdbIO, 1);
-  RedisModule_SaveUnsigned(rdbIO, SPEC1_ID);
-  RedisModule_SaveUnsigned(rdbIO, 1001);
-  RedisModule_SaveUnsigned(rdbIO, (uint64_t)UINT32_MAX + 1);
+  writeVersion2Payload({{SPEC1_ID, 1001, (uint64_t)UINT32_MAX + 1}});
 
   rdbIO->read_pos = 0;
   uint64_t loadedMeta = 0xDEADBEEF;
-  int result = RMCK_KeyMetaRdbLoad(getDocIdMetaClassId(), rdbIO, &loadedMeta, currentVersion());
+  int result = RMCK_KeyMetaRdbLoad(getDocIdMetaClassId(), rdbIO, &loadedMeta, 2);
 
   EXPECT_EQ(result, -1);
   EXPECT_EQ(loadedMeta, 0u);
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////
+// Import task stamp: one per key, persisted from version 3 on
+///////////////////////////////////////////////////////////////////////////////////////////////
+
+TEST_F(DocIdMetaTest, TestTaskStampIsFnv1a64AndNeverZero) {
+  // The FNV-1a 64-bit test vectors: master and replica must compute the same stamp.
+  EXPECT_EQ(DocIdMeta_TaskStamp("", 0), 0xcbf29ce484222325ULL);
+  EXPECT_EQ(DocIdMeta_TaskStamp("a", 1), 0xaf63dc4c8601ec8cULL);
+  EXPECT_EQ(DocIdMeta_TaskStamp("foobar", 6), 0x85944171f73967e8ULL);
+  // Only the first `len` bytes count.
+  EXPECT_EQ(DocIdMeta_TaskStamp("abc", 1), DocIdMeta_TaskStamp("a", 1));
+}
+
+TEST_F(DocIdMetaTest, TestKeyStartsUnstamped) {
+  EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1001, DOC_LEN), REDISMODULE_OK);
+  EXPECT_EQ(DocIdMeta_GetStamp(ctx, testKeyName), (uint64_t)DOCID_META_NO_STAMP);
+}
+
+TEST_F(DocIdMetaTest, TestSetAndGetStamp) {
+  EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1001, DOC_LEN), REDISMODULE_OK);
+  const uint64_t stamp = DocIdMeta_TaskStamp("task-a", 6);
+  EXPECT_EQ(DocIdMeta_SetStamp(ctx, testKeyName, stamp), REDISMODULE_OK);
+  EXPECT_EQ(DocIdMeta_GetStamp(ctx, testKeyName), stamp);
+  // The entries are untouched.
+  verifyEntry(testKeyName, SPEC1_ID, 1001, DOC_LEN);
+
+  EXPECT_EQ(DocIdMeta_SetStamp(ctx, testKeyName, DOCID_META_NO_STAMP), REDISMODULE_OK);
+  EXPECT_EQ(DocIdMeta_GetStamp(ctx, testKeyName), (uint64_t)DOCID_META_NO_STAMP);
+}
+
+TEST_F(DocIdMetaTest, TestSetStampWithOpenKey) {
+  EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1001, DOC_LEN), REDISMODULE_OK);
+  const uint64_t stamp = DocIdMeta_TaskStamp("task-a", 6);
+  RedisModuleKey *key = RedisModule_OpenKey(ctx, testKeyName, REDISMODULE_READ | REDISMODULE_WRITE);
+  EXPECT_EQ(DocIdMeta_SetStampWithOpenKey(key, stamp), REDISMODULE_OK);
+  EXPECT_EQ(DocIdMeta_GetStampWithOpenKey(key), stamp);
+  RedisModule_CloseKey(key);
+  EXPECT_EQ(DocIdMeta_GetStamp(ctx, testKeyName), stamp);
+}
+
+TEST_F(DocIdMetaTest, TestSetStampWithoutEntriesFails) {
+  // The key exists but holds no DocIdMeta entry, so there is nothing to stamp.
+  EXPECT_EQ(DocIdMeta_SetStamp(ctx, testKeyName, DocIdMeta_TaskStamp("task-a", 6)),
+            REDISMODULE_ERR);
+  EXPECT_EQ(DocIdMeta_GetStamp(ctx, testKeyName), (uint64_t)DOCID_META_NO_STAMP);
+}
+
+TEST_F(DocIdMetaTest, TestSetKeepsStamp) {
+  EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1001, DOC_LEN), REDISMODULE_OK);
+  const uint64_t stamp = DocIdMeta_TaskStamp("task-a", 6);
+  EXPECT_EQ(DocIdMeta_SetStamp(ctx, testKeyName, stamp), REDISMODULE_OK);
+
+  // Overwriting an entry, adding one and deleting a non-last one all keep the key's stamp.
+  EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1002, DOC_LEN), REDISMODULE_OK);
+  EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC2_ID, 2002, DOC_LEN), REDISMODULE_OK);
+  EXPECT_EQ(DocIdMeta_Delete(ctx, testKeyName, SPEC1_ID), REDISMODULE_OK);
+  EXPECT_EQ(DocIdMeta_GetStamp(ctx, testKeyName), stamp);
+}
+
+TEST_F(DocIdMetaTest, TestDeletingLastEntryDropsStamp) {
+  EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1001, DOC_LEN), REDISMODULE_OK);
+  EXPECT_EQ(DocIdMeta_SetStamp(ctx, testKeyName, DocIdMeta_TaskStamp("task-a", 6)), REDISMODULE_OK);
+
+  EXPECT_EQ(DocIdMeta_Delete(ctx, testKeyName, SPEC1_ID), REDISMODULE_OK);
+  EXPECT_EQ(DocIdMeta_GetStamp(ctx, testKeyName), (uint64_t)DOCID_META_NO_STAMP);
+  // A new entry starts a new, unstamped dict.
+  EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1003, DOC_LEN), REDISMODULE_OK);
+  EXPECT_EQ(DocIdMeta_GetStamp(ctx, testKeyName), (uint64_t)DOCID_META_NO_STAMP);
+}
+
+TEST_F(DocIdMetaTest, TestClearDropsStamp) {
+  EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1001, DOC_LEN), REDISMODULE_OK);
+  EXPECT_EQ(DocIdMeta_SetStamp(ctx, testKeyName, DocIdMeta_TaskStamp("task-a", 6)), REDISMODULE_OK);
+
+  EXPECT_EQ(DocIdMeta_Clear(ctx, testKeyName), REDISMODULE_OK);
+  EXPECT_EQ(DocIdMeta_GetStamp(ctx, testKeyName), (uint64_t)DOCID_META_NO_STAMP);
+}
+
+// A server that persists key metadata learns of the new stamp only through SetKeyMeta.
+TEST_F(DocIdMetaTest, TestSetStampMarksMetaChanged) {
+  EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1001, DOC_LEN), REDISMODULE_OK);
+  clearKeyMetaDirty(testKeyName);
+
+  EXPECT_EQ(DocIdMeta_SetStamp(ctx, testKeyName, DocIdMeta_TaskStamp("task-a", 6)), REDISMODULE_OK);
+  EXPECT_TRUE(keyMetaIsDirty(testKeyName));
+}
+
+TEST_F(DocIdMetaTest, TestSetSameStampLeavesMetaClean) {
+  const uint64_t stamp = DocIdMeta_TaskStamp("task-a", 6);
+  EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1001, DOC_LEN), REDISMODULE_OK);
+  EXPECT_EQ(DocIdMeta_SetStamp(ctx, testKeyName, stamp), REDISMODULE_OK);
+  clearKeyMetaDirty(testKeyName);
+
+  EXPECT_EQ(DocIdMeta_SetStamp(ctx, testKeyName, stamp), REDISMODULE_OK);
+  EXPECT_FALSE(keyMetaIsDirty(testKeyName));
+}
+
+TEST_F(DocIdMetaTest, TestRdbRoundTripPreservesStamp) {
+  addTestSpec("spec1", SPEC1_ID);
+  addTestSpec("spec2", SPEC2_ID);
+  EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1001, 3), REDISMODULE_OK);
+  EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC2_ID, 2002, 4), REDISMODULE_OK);
+  const uint64_t stamp = DocIdMeta_TaskStamp("task-a", 6);
+  EXPECT_EQ(DocIdMeta_SetStamp(ctx, testKeyName, stamp), REDISMODULE_OK);
+
+  uint64_t loadedMeta = rdbSaveAndLoad(getKeyMeta(testKeyName));
+  EXPECT_EQ(rdbIO->read_pos, rdbIO->buffer.size());
+  RedisModuleString *newKeyName = createKeyWithMeta("stampkey", loadedMeta);
+
+  EXPECT_EQ(DocIdMeta_GetStamp(ctx, newKeyName), stamp);
+  verifyEntry(newKeyName, SPEC1_ID, 1001, 3);
+  verifyEntry(newKeyName, SPEC2_ID, 2002, 4);
+
+  RedisModule_FreeString(ctx, newKeyName);
+}
+
+TEST_F(DocIdMetaTest, TestRdbRoundTripOfUnstampedKeyStaysUnstamped) {
+  addTestSpec("spec1", SPEC1_ID);
+  EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1001, 3), REDISMODULE_OK);
+
+  uint64_t loadedMeta = rdbSaveAndLoad(getKeyMeta(testKeyName));
+  RedisModuleString *newKeyName = createKeyWithMeta("plainkey", loadedMeta);
+
+  EXPECT_EQ(DocIdMeta_GetStamp(ctx, newKeyName), (uint64_t)DOCID_META_NO_STAMP);
+  verifyEntry(newKeyName, SPEC1_ID, 1001, 3);
+
+  RedisModule_FreeString(ctx, newKeyName);
+}
+
+// An unstamped key writes the same values as in version 2, with the count shifted left by one.
+// Redis encodes a value below 64 in one byte, so for fewer than 32 indexes the bytes are equal.
+TEST_F(DocIdMetaTest, TestRdbSaveOfUnstampedKeyWritesNoStampField) {
+  addTestSpec("spec1", SPEC1_ID);
+  addTestSpec("spec2", SPEC2_ID);
+  EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1001, 3), REDISMODULE_OK);
+  EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC2_ID, 2002, 4), REDISMODULE_OK);
+
+  rdbSave(getKeyMeta(testKeyName));
+  EXPECT_EQ(savedUnsignedCount(), 1u + 2 * 3);
+  EXPECT_EQ(savedUnsigned(0), 2u << 1);
+}
+
+TEST_F(DocIdMetaTest, TestRdbSaveOfStampedKeyWritesStampAfterHeader) {
+  addTestSpec("spec1", SPEC1_ID);
+  addTestSpec("spec2", SPEC2_ID);
+  EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1001, 3), REDISMODULE_OK);
+  EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC2_ID, 2002, 4), REDISMODULE_OK);
+  const uint64_t stamp = DocIdMeta_TaskStamp("task-a", 6);
+  EXPECT_EQ(DocIdMeta_SetStamp(ctx, testKeyName, stamp), REDISMODULE_OK);
+
+  rdbSave(getKeyMeta(testKeyName));
+  EXPECT_EQ(savedUnsignedCount(), 2u + 2 * 3);
+  EXPECT_EQ(savedUnsigned(0), (2u << 1) | 1);
+  EXPECT_EQ(savedUnsigned(1), stamp);
+}
+
+// A stamp with no live entry left to vouch for is not saved.
+TEST_F(DocIdMetaTest, TestRdbSaveDropsStampWhenNoEntryIsLive) {
+  EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1001, DOC_LEN), REDISMODULE_OK);
+  EXPECT_EQ(DocIdMeta_SetStamp(ctx, testKeyName, DocIdMeta_TaskStamp("task-a", 6)), REDISMODULE_OK);
+
+  // SPEC1_ID is not in specIdDict_g, so its entry is stale.
+  rdbSave(getKeyMeta(testKeyName));
+  EXPECT_EQ(savedUnsignedCount(), 1u);
+  EXPECT_EQ(savedUnsigned(0), 0u);
+}
+
+TEST_F(DocIdMetaTest, TestRdbLoadVersion2PayloadIsUnstamped) {
+  addTestSpec("spec1", SPEC1_ID);
+  // Under version 3 the count 1 would announce a stamp, so this checks the version gates it.
+  writeVersion2Payload({{SPEC1_ID, 1001, 3}});
+
+  uint64_t loadedMeta = rdbLoadVersion(2);
+  EXPECT_EQ(rdbIO->read_pos, rdbIO->buffer.size());
+  RedisModuleString *newKeyName = createKeyWithMeta("v2key", loadedMeta);
+
+  EXPECT_EQ(DocIdMeta_GetStamp(ctx, newKeyName), (uint64_t)DOCID_META_NO_STAMP);
+  verifyEntry(newKeyName, SPEC1_ID, 1001, 3);
+
+  RedisModule_FreeString(ctx, newKeyName);
+}
+
+TEST_F(DocIdMetaTest, TestRdbLoadOfAnnouncedZeroStampIsUnstamped) {
+  addTestSpec("spec1", SPEC1_ID);
+  RedisModule_SaveUnsigned(rdbIO, (1u << 1) | 1);
+  RedisModule_SaveUnsigned(rdbIO, DOCID_META_NO_STAMP);
+  RedisModule_SaveUnsigned(rdbIO, SPEC1_ID);
+  RedisModule_SaveUnsigned(rdbIO, 1001);
+  RedisModule_SaveUnsigned(rdbIO, 3);
+
+  uint64_t loadedMeta = rdbLoad();
+  EXPECT_EQ(rdbIO->read_pos, rdbIO->buffer.size());
+  RedisModuleString *newKeyName = createKeyWithMeta("zerostampkey", loadedMeta);
+
+  EXPECT_EQ(DocIdMeta_GetStamp(ctx, newKeyName), (uint64_t)DOCID_META_NO_STAMP);
+  verifyEntry(newKeyName, SPEC1_ID, 1001, 3);
+
+  RedisModule_FreeString(ctx, newKeyName);
+}
+
+// A stamped key whose every entry names an index this process does not have loads unstamped.
+TEST_F(DocIdMetaTest, TestRdbLoadDropsStampWhenNoEntrySurvives) {
+  addTestSpec("spec1", SPEC1_ID);
+  EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1001, 3), REDISMODULE_OK);
+  EXPECT_EQ(DocIdMeta_SetStamp(ctx, testKeyName, DocIdMeta_TaskStamp("task-a", 6)), REDISMODULE_OK);
+  rdbSave(getKeyMeta(testKeyName));
+
+  // Remove SPEC1 from specDict_g, so its entry is skipped on load.
+  freeSpec(createdSpecs[0]);
+  createdSpecs.erase(createdSpecs.begin());
+
+  uint64_t loadedMeta = rdbLoad();
+  EXPECT_EQ(rdbIO->read_pos, rdbIO->buffer.size());
+  RedisModuleString *newKeyName = createKeyWithMeta("orphankey", loadedMeta);
+
+  EXPECT_EQ(DocIdMeta_GetStamp(ctx, newKeyName), (uint64_t)DOCID_META_NO_STAMP);
+
+  RedisModule_FreeString(ctx, newKeyName);
+}
+
+TEST_F(DocIdMetaTest, TestRdbLoadDuringPersistenceConsumesStamp) {
+  addTestSpec("spec1", SPEC1_ID);
+  EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1001, 3), REDISMODULE_OK);
+  EXPECT_EQ(DocIdMeta_SetStamp(ctx, testKeyName, DocIdMeta_TaskStamp("task-a", 6)), REDISMODULE_OK);
+  rdbSave(getKeyMeta(testKeyName));
+  const size_t bytesWritten = rdbIO->buffer.size();
+
+  DocIdMeta_SetForgetDocIdMetadata(true);
+  rdbIO->read_pos = 0;
+  uint64_t loadedMeta = 0xDEADBEEF;
+  int result = RMCK_KeyMetaRdbLoad(getDocIdMetaClassId(), rdbIO, &loadedMeta, currentVersion());
+  DocIdMeta_SetForgetDocIdMetadata(false);
+
+  EXPECT_EQ(result, 0);
+  EXPECT_EQ(loadedMeta, 0u);
+  EXPECT_EQ(RMCK_IsIOError(rdbIO), 0);
+  EXPECT_EQ(rdbIO->read_pos, bytesWritten);
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////
