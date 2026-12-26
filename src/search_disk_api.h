@@ -413,6 +413,76 @@ typedef struct IndexDiskAPI {
   bool (*indexNumerics)(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchHandle *batch, const double *values, size_t numValues, t_docId docId, t_fieldIndex fieldIndex, FieldType fieldType);
 
   /**
+   * @brief Stages a document's keys for one tag terminal of a NESTED field, as `indexTags`
+   * does for the values of a TAG field.
+   *
+   * Each key is the terminal's full key: the element's routing values and its tag, joined with
+   * `0x00`. Such a key cannot travel as a C string, so each one comes with its length.
+   *
+   * A key without `levels` levels stages nothing from the call and returns false. The caller
+   * keeps the rest of the key shape: `levels` is the same in every call for `fieldIndex`, no
+   * level contains `0x00`, and the field is never written through `indexTags`. Otherwise reads
+   * find keys of the wrong shape and fail.
+   *
+   * On false for any other reason (a key that is not UTF-8, a failure to create the storage),
+   * keys of this call may already be staged; the caller aborts the batch, as for `indexTags`.
+   *
+   * @param ctx Redis module context for BigModule APIs (used to register new CFs)
+   * @param index Pointer to the index
+   * @param batch Open write batch to append the writes to (must have been returned by `createWriteBatch(index)`)
+   * @param values Array of `numValues` keys, key `i` being `lengths[i]` bytes; NULL entries are
+   *               skipped. NULL stages nothing.
+   * @param lengths Array of `numValues` key lengths. May be NULL only when `values` is NULL or
+   *                `numValues` is 0.
+   * @param numValues Number of keys
+   * @param docId Document ID to index
+   * @param fieldIndex Field index of the NESTED field
+   * @param levels The field's level count, at least 1
+   * @return true if all writes were staged, false otherwise
+   */
+  bool (*indexTagsWithLengths)(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchHandle *batch, const char *const *values, const size_t *lengths, size_t numValues, t_docId docId, t_fieldIndex fieldIndex, size_t levels);
+
+  /**
+   * @brief Stages a document's values for one numeric terminal of a NESTED field, as
+   * `indexNumerics` does for a NUMERIC field.
+   *
+   * Each terminal has its own buckets, value counts and splits. The first values staged for a
+   * terminal create its storage. `terminalId` must never have been given to another terminal of
+   * the field, including a dropped one.
+   *
+   * On false (a NaN value, more values than one entry can hold, a layout that cannot hold
+   * terminals), nothing from the call is staged; the caller aborts the batch, as for
+   * `indexNumerics`.
+   *
+   * @param ctx Redis module context for BigModule APIs (used to register new CFs)
+   * @param index Pointer to the index
+   * @param batch Open write batch to append the writes to (must have been returned by `createWriteBatch(index)`)
+   * @param values The terminal's values for the document. May be NULL only when `numValues` is 0.
+   * @param numValues Number of values; 0 stages nothing and returns true
+   * @param docId Document ID to index
+   * @param fieldIndex Field index of the NESTED field
+   * @param terminalId The terminal's id within the field
+   * @return true if the writes were staged, false if the input was rejected
+   */
+  bool (*indexNestedNumerics)(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchHandle *batch, const double *values, size_t numValues, t_docId docId, t_fieldIndex fieldIndex, uint64_t terminalId);
+
+  /**
+   * @brief Frees a numeric terminal's storage once GC has removed its last posting.
+   *
+   * Call from the disk GC thread, the one that runs `runGC`, without holding the spec lock: the
+   * call takes the spec write lock itself. The terminal stays while any of its values is still
+   * counted, while a split is creating one of its buckets, or while any of its keys is still on
+   * disk. No write for `terminalId` may be staged after a call that returns true.
+   *
+   * @param index Pointer to the index
+   * @param fieldIndex Field index of the NESTED field
+   * @param terminalId The terminal's id within the field
+   * @return true if the terminal has no storage, freed now or never created; false if it stays,
+   *         or on a storage error
+   */
+  bool (*dropNestedNumericTerminal)(RedisSearchDiskIndexSpec *index, t_fieldIndex fieldIndex, uint64_t terminalId);
+
+  /**
    * @brief Deletes a document by its doc ID directly, removing it from the doc table and marking its ID as deleted
    *
    * Used by the metadata unlink callback where the docId is already known
@@ -483,6 +553,28 @@ typedef struct IndexDiskAPI {
    * @return Pointer to the created iterator, or NULL if creation failed
    */
   QueryIterator *(*newTagIterator)(RedisSearchDiskIndexSpec* index, const RSToken* tok, int yieldRequestIdx, int yieldTagTermValueIdx, t_fieldIndex fieldIndex, double weight, size_t numDocs, RedisSearchDiskQueryView *view, QueryError* status);
+
+  /**
+   * @brief Creates an iterator over one tag terminal of a NESTED field, as `newTagIterator`
+   * does for a TAG value.
+   *
+   * `tok` is the terminal's full key, as `indexTagsWithLengths` staged it: routing values and tag
+   * joined with `0x00`. A key without `levels` levels fails, returning NULL with `status` set.
+   * Never call `newTagIterator` for a NESTED field: it would read keys of the wrong shape.
+   *
+   * @param index Pointer to the index
+   * @param tok Pointer to the token; `tok->str` points to `tok->len` bytes, even when `len` is 0
+   * @param yieldRequestIdx As for `newTagIterator`
+   * @param yieldTagTermValueIdx As for `newTagIterator`; a hit's query term carries the full key
+   * @param fieldIndex Field index of the NESTED field
+   * @param levels The field's level count, at least 1
+   * @param weight Weight for the iterator (used in scoring)
+   * @param numDocs The key's document count, reported as the iterator's estimate
+   * @param view Required per-query read view, as for `newTagIterator`
+   * @param status QueryError to populate with the cause when creation fails (may be NULL)
+   * @return Pointer to the created iterator, or NULL if creation failed
+   */
+  QueryIterator *(*newNestedTagIterator)(RedisSearchDiskIndexSpec* index, const RSToken* tok, int yieldRequestIdx, int yieldTagTermValueIdx, t_fieldIndex fieldIndex, size_t levels, double weight, size_t numDocs, RedisSearchDiskQueryView *view, QueryError* status);
 
   /**
    * @brief Open a per-query read view of this index.

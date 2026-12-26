@@ -111,6 +111,37 @@ impl SearchDiskHandle {
         api.new_numeric_on_disk(disk_spec, filter, field_index, view)
     }
 
+    /// Build an iterator over one numeric terminal of a NESTED field backed by this on-disk
+    /// index.
+    ///
+    /// Consumes the handle and delegates to the registered enterprise
+    /// [`new_nested_numeric_on_disk`](rqe_iterators::SearchEnterpriseIterators::new_nested_numeric_on_disk),
+    /// which yields one entry per document whose value in terminal `terminal_id` matches `filter`.
+    ///
+    /// # Safety
+    ///
+    /// The preconditions of [`new_numeric_iterator`](Self::new_numeric_iterator).
+    pub unsafe fn new_nested_numeric_iterator<'index>(
+        self,
+        filter: &NumericFilter,
+        field_index: FieldIndex,
+        terminal_id: u64,
+        view: NonNull<ffi::RedisSearchDiskQueryView>,
+    ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>> {
+        // SAFETY: precondition (2) — a disk-backed spec always has the
+        // enterprise iterators registered.
+        let api = SEARCH_ENTERPRISE_ITERATORS
+            .get()
+            .expect("SEARCH_ENTERPRISE_ITERATORS not initialized");
+
+        // SAFETY: `new`'s invariant guarantees `self.0` points to a valid
+        // `RedisSearchDiskIndexSpec`; preconditions (1)/(4) uphold the `'index`
+        // lifetime and exclusive access of the returned reference.
+        let disk_spec = unsafe { &mut *self.0.as_ptr() };
+
+        api.new_nested_numeric_on_disk(disk_spec, filter, field_index, terminal_id, view)
+    }
+
     /// Value-ordered access to a numeric field of this on-disk index, for the
     /// numeric top-k optimizer.
     ///
