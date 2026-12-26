@@ -259,7 +259,7 @@ const HEADERS: &[HeaderAllowlist] = &[
             "Spec_AddToDict",
         ],
         types: &[],
-        vars: &["specDict_g", "specIdDict_g"],
+        vars: &["specDict_g"],
     },
     HeaderAllowlist {
         path: "src/info/index_error.h",

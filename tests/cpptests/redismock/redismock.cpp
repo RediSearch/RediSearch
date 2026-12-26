@@ -651,6 +651,11 @@ void RMCK_SaveUnsigned(RedisModuleIO *io, uint64_t value) {
   for (size_t i = 0; i < sizeof(uint64_t); i++) {
     io->buffer.push_back(bytes[i]);
   }
+  if (io->after_next_save_unsigned) {
+    auto hook = std::move(io->after_next_save_unsigned);
+    io->after_next_save_unsigned = nullptr;
+    hook();
+  }
 }
 
 uint64_t RMCK_LoadUnsigned(RedisModuleIO *io) {
