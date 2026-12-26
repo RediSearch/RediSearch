@@ -2050,14 +2050,10 @@ name = "port_graph"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "cargo_metadata",
  "clap",
  "serde_json",
- "toml",
  "tree-sitter",
  "tree-sitter-c",
- "tree-sitter-cpp",
- "tree-sitter-rust",
  "walkdir",
 ]
 
@@ -4104,30 +4100,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "tree-sitter-cpp"
-version = "0.23.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df2196ea9d47b4ab4a31b9297eaa5a5d19a0b121dceb9f118f6790ad0ab94743"
-dependencies = [
- "cc",
- "tree-sitter-language",
-]
-
-[[package]]
 name = "tree-sitter-language"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0af592be68c579aa78a16846bd19422978c3c52e438523d45ff5d1bff1f9d4a"
-
-[[package]]
-name = "tree-sitter-rust"
-version = "0.24.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "439e577dbe07423ec2582ac62c7531120dbfccfa6e5f92406f93dd271a120e45"
-dependencies = [
- "cc",
- "tree-sitter-language",
-]
 
 [[package]]
 name = "trie_bencher"
