@@ -420,17 +420,22 @@ fn a_delta_never_lands_on_another_terminal() {
     assert_eq!(spec.index().num_records(), 1, "nothing was removed");
 }
 
+/// Index `doc_id` as the one element `color → value` of a tag index.
+fn put_tag(index: &mut CompoundFieldIndex, doc_id: u64, color: &str, value: &str) {
+    let path = [color.as_bytes()];
+    let element = Element {
+        path: &path,
+        value: TerminalValue::Tag(compound_field_index::Tag::new(value.as_bytes()).unwrap()),
+    };
+    index.index_document(doc_id, &[element], PARAMS).unwrap();
+}
+
 /// A `color` tag level over tag terminals, with document `doc_id` holding `value` under
 /// `color`.
 fn tagged(elements: impl IntoIterator<Item = (u64, String, String)>) -> CompoundFieldIndex {
     let mut index = CompoundFieldIndex::new(vec![TagLevel::new()], TerminalKind::Tag).unwrap();
     for (doc_id, color, value) in elements {
-        let path = [color.as_bytes()];
-        let element = Element {
-            path: &path,
-            value: TerminalValue::Tag(compound_field_index::Tag::new(value.as_bytes()).unwrap()),
-        };
-        index.index_document(doc_id, &[element], PARAMS).unwrap();
+        put_tag(&mut index, doc_id, &color, &value);
     }
     index
 }
@@ -658,4 +663,116 @@ fn the_fork_parent_applies_a_large_terminal_in_pieces() {
     // Three pieces of the terminal's values, then the finish that drops it.
     assert_eq!(spec.writes, 4);
     assert_eq!(spec.index().routing().num_terminals(), 0);
+}
+
+/// Terminals `a`, `c` and `e`, every document deleted. `a` holds `KEYS_PER_HOLD` values, which
+/// fill the first hold, so that hold stops right after `a` finished with `c` following; `c` and
+/// `e` hold one value each. Returns the spec and the highest document ID.
+fn stopped_after_a_terminal() -> (NestedSpec, u64) {
+    let per_hold = index_gc::thread::KEYS_PER_HOLD as u64;
+    let a = (1..=per_hold).map(|doc_id| (doc_id, "a".to_string(), format!("v{doc_id:03}")));
+    let c = (per_hold + 1, "c".to_string(), "v".to_string());
+    let e = (per_hold + 2, "e".to_string(), "v".to_string());
+    let index = tagged(a.chain([c, e]));
+    (NestedSpec::create(index, 1..=per_hold + 2), per_hold + 2)
+}
+
+/// The nested holds of the cycle that [`stopped_after_a_terminal`] sets up: the first stops
+/// after `a`, the second walks `c` and `e`.
+const HOLDS_AFTER_A: u64 = 2;
+
+#[test]
+fn a_follower_emptied_between_two_holds_is_skipped_and_the_rest_collected() {
+    let (mut spec, _) = stopped_after_a_terminal();
+    let per_hold = index_gc::thread::KEYS_PER_HOLD as u64;
+    // Before the second hold, which starts at the kept follower `c`, its value is removed.
+    spec.before_read = Some((
+        OTHER_READ_LOCKS as usize,
+        Box::new(|index: &mut CompoundFieldIndex| {
+            let removed = index
+                .terminal_at_mut(&[b"c".to_vec()])
+                .and_then(|terminal| terminal.tag_mut())
+                .expect("the follower is there")
+                .remove_value(b"v");
+            assert!(removed);
+        }),
+    ));
+    let mut recorder = Recorder::default();
+
+    let report = run_cycle(&mut spec, &mut recorder, true).unwrap();
+
+    assert!(spec.before_read.is_none(), "the writer ran");
+    assert_eq!(report.read_locks, OTHER_READ_LOCKS + HOLDS_AFTER_A);
+    assert_eq!(recorder.0.records_removed as u64, per_hold + 1);
+    assert_eq!(
+        spec.index().routing().num_terminals(),
+        1,
+        "only the emptied follower, which the writer did not drop, is left"
+    );
+}
+
+#[test]
+fn a_terminal_created_between_two_holds_keeps_its_records() {
+    let (mut spec, last_doc) = stopped_after_a_terminal();
+    let per_hold = index_gc::thread::KEYS_PER_HOLD as u64;
+    // Before the second hold, a terminal that sorts between `a` and the kept follower `c`.
+    spec.before_read = Some((
+        OTHER_READ_LOCKS as usize,
+        Box::new(move |index: &mut CompoundFieldIndex| {
+            put_tag(index, last_doc + 1, "b", "v");
+        }),
+    ));
+    let mut recorder = Recorder::default();
+
+    let report = run_cycle(&mut spec, &mut recorder, true).unwrap();
+
+    assert!(spec.before_read.is_none(), "the writer ran");
+    assert_eq!(report.read_locks, OTHER_READ_LOCKS + HOLDS_AFTER_A);
+    assert_eq!(recorder.0.records_removed as u64, per_hold + 2);
+    let index = spec.index();
+    assert_eq!(index.routing().num_terminals(), 1, "only `b` is left");
+    assert_eq!(index.num_records(), 1);
+    let b = index
+        .terminal_at_mut(&[b"b".to_vec()])
+        .and_then(|terminal| terminal.tag_mut())
+        .expect("`b` is still there");
+    assert!(b.find_value_mut(b"v").is_some(), "its record is intact");
+}
+
+#[test]
+fn a_follower_replaced_between_two_holds_loses_no_new_record() {
+    let (mut spec, last_doc) = stopped_after_a_terminal();
+    let per_hold = index_gc::thread::KEYS_PER_HOLD as u64;
+    // Before the second hold, the follower `c` is dropped and a new terminal takes its path.
+    spec.before_read = Some((
+        OTHER_READ_LOCKS as usize,
+        Box::new(move |index: &mut CompoundFieldIndex| {
+            let removed = index
+                .collect_terminal(&[b"c".to_vec()], |terminal| {
+                    let tags = terminal.tag_mut().expect("a tag terminal");
+                    assert!(tags.remove_value(b"v"));
+                    ((), 1)
+                })
+                .is_some();
+            assert!(removed);
+            let pruned = index.finish_collection(usize::MAX, |_| {});
+            assert!(pruned.terminals >= 1, "the follower was dropped");
+            put_tag(index, last_doc + 1, "c", "w");
+        }),
+    ));
+    let mut recorder = Recorder::default();
+
+    let report = run_cycle(&mut spec, &mut recorder, true).unwrap();
+
+    assert!(spec.before_read.is_none(), "the writer ran");
+    assert_eq!(report.read_locks, OTHER_READ_LOCKS + HOLDS_AFTER_A);
+    assert_eq!(recorder.0.records_removed as u64, per_hold + 1);
+    let index = spec.index();
+    assert_eq!(index.routing().num_terminals(), 1, "only the replacement");
+    assert_eq!(index.num_records(), 1);
+    let c = index
+        .terminal_at_mut(&[b"c".to_vec()])
+        .and_then(|terminal| terminal.tag_mut())
+        .expect("the replacement is still there");
+    assert!(c.find_value_mut(b"w").is_some(), "its record is intact");
 }
