@@ -19,4 +19,5 @@ mod indexing;
 mod numeric_terminals;
 mod properties;
 mod query;
+mod terminal_ids;
 mod util;

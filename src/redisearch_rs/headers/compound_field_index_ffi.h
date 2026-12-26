@@ -57,9 +57,31 @@ typedef struct CompoundIndexOutcome {
   int64_t block_delta;
 } CompoundIndexOutcome;
 
+/**
+ * Called once per terminal by [`CompoundFieldIndex_ForEachTerminalById`] with the terminal's
+ * id and path: `num_keys` routing values, the `i`-th `key_lens[i]` bytes at `keys[i]`. The
+ * arrays are valid for the call only.
+ */
+typedef void (*CompoundTerminalVisitor)(void *ctx, uint64_t id, const char *const *keys, const size_t *key_lens, size_t num_keys);
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
+
+/**
+ * Calls `visit` with every terminal's id and path, in increasing order of id, the order
+ * [`CompoundFieldIndex_RestoreTerminal`] takes them in.
+ *
+ * # Safety
+ *
+ * 1. `index` is a [valid] pointer returned by [`CompoundFieldIndex_New`], not written
+ *    concurrently, nor by `visit`.
+ * 2. `visit` is safe to call with `ctx` and the arguments described on
+ *    [`CompoundTerminalVisitor`].
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+void CompoundFieldIndex_ForEachTerminalById(const struct CompoundFieldIndex *index, CompoundTerminalVisitor visit, void *ctx);
 
 /**
  * Free an index built by [`CompoundFieldIndex_New`]. A null `index` is a no-op.
@@ -108,6 +130,18 @@ bool CompoundFieldIndex_IndexDocument(struct CompoundFieldIndex *index, t_docId 
 struct CompoundFieldIndex *CompoundFieldIndex_New(size_t num_levels, enum NestedTerminalKind terminal, bool compress_floats, char *err, size_t err_len);
 
 /**
+ * The id the next terminal created will get. Save it after the terminals, for
+ * [`CompoundFieldIndex_RestoreNextTerminalId`].
+ *
+ * # Safety
+ *
+ * 1. `index` is a [valid] pointer returned by [`CompoundFieldIndex_New`], not written concurrently.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+uint64_t CompoundFieldIndex_NextTerminalId(const struct CompoundFieldIndex *index);
+
+/**
  * The number of terminals, one per distinct path indexed.
  *
  * # Safety
@@ -117,6 +151,43 @@ struct CompoundFieldIndex *CompoundFieldIndex_New(size_t num_levels, enum Nested
  * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
  */
 size_t CompoundFieldIndex_NumTerminals(const struct CompoundFieldIndex *index);
+
+/**
+ * Restores the id the next terminal created gets, after
+ * [`CompoundFieldIndex_RestoreTerminal`] restored every terminal. Returns false when `next` is
+ * below an id in use, after writing a NUL-terminated reason into `err`; the index is then
+ * unchanged.
+ *
+ * # Safety
+ *
+ * 1. `index` is a [valid] pointer returned by [`CompoundFieldIndex_New`], not accessed
+ *    concurrently.
+ * 2. `err` is [valid] for writes of `err_len` bytes, or `err_len` is zero.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+bool CompoundFieldIndex_RestoreNextTerminalId(struct CompoundFieldIndex *index, uint64_t next, char *err, size_t err_len);
+
+/**
+ * Recreates a saved terminal, empty, with `id` at the path of `num_keys` routing values, the
+ * `i`-th `key_lens[i]` bytes at `keys[i]`. Terminals come in the order
+ * [`CompoundFieldIndex_ForEachTerminalById`] gave them; then
+ * [`CompoundFieldIndex_RestoreNextTerminalId`] restores the counter.
+ *
+ * The saved state is checked, not trusted. Returns false when it is rejected, after writing a
+ * NUL-terminated reason into `err`; the index is then unchanged.
+ *
+ * # Safety
+ *
+ * 1. `index` is a [valid] pointer returned by [`CompoundFieldIndex_New`], not accessed
+ *    concurrently.
+ * 2. `keys` and `key_lens` are [valid] for reads of `num_keys` entries, or `num_keys` is zero.
+ * 3. Each `keys[i]` is [valid] for reads of `key_lens[i]` bytes, or `key_lens[i]` is zero.
+ * 4. `err` is [valid] for writes of `err_len` bytes, or `err_len` is zero.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+bool CompoundFieldIndex_RestoreTerminal(struct CompoundFieldIndex *index, const char *const *keys, const size_t *key_lens, size_t num_keys, uint64_t id, char *err, size_t err_len);
 
 /**
  * Check every element of `rows` for a NESTED field with `num_levels` routing levels and the given

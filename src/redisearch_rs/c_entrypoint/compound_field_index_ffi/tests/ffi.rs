@@ -9,13 +9,15 @@
 
 //! The C entry points, driven as C drives them.
 
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, c_char, c_void};
 
 use inverted_index::opaque::InvertedIndex;
 
 use compound_field_index_ffi::{
-    CompoundFieldIndex_Free, CompoundFieldIndex_IndexDocument, CompoundFieldIndex_New,
-    CompoundFieldIndex_NumTerminals, CompoundIndexOutcome, NestedRows_Check,
+    CompoundFieldIndex_ForEachTerminalById, CompoundFieldIndex_Free,
+    CompoundFieldIndex_IndexDocument, CompoundFieldIndex_New, CompoundFieldIndex_NextTerminalId,
+    CompoundFieldIndex_NumTerminals, CompoundFieldIndex_RestoreNextTerminalId,
+    CompoundFieldIndex_RestoreTerminal, CompoundIndexOutcome, NestedRows_Check,
     NestedRows_DiscardElement, NestedRows_FinishNumeric, NestedRows_FinishTag, NestedRows_Free,
     NestedRows_New, NestedRows_PushTagKey, NestedTerminalKind,
 };
@@ -325,4 +327,189 @@ fn check_document_agrees_with_index_document_and_writes_nothing() {
         NestedRows_Free(bad);
         CompoundFieldIndex_Free(index);
     }
+}
+
+/// Every terminal's id and path, as [`CompoundFieldIndex_ForEachTerminalById`] reports them.
+fn terminals(index: *const compound_field_index::CompoundFieldIndex) -> Vec<(u64, Vec<Vec<u8>>)> {
+    unsafe extern "C" fn visit(
+        ctx: *mut c_void,
+        id: u64,
+        keys: *const *const c_char,
+        key_lens: *const usize,
+        num_keys: usize,
+    ) {
+        // SAFETY: `ctx` is the vector passed below, borrowed for the call.
+        let out = unsafe { &mut *ctx.cast::<Vec<(u64, Vec<Vec<u8>>)>>() };
+        // SAFETY: the callee passes `num_keys` entries in each array.
+        let keys = unsafe { std::slice::from_raw_parts(keys, num_keys) };
+        // SAFETY: as above.
+        let key_lens = unsafe { std::slice::from_raw_parts(key_lens, num_keys) };
+        let path = keys
+            .iter()
+            .zip(key_lens)
+            .map(|(&key, &len)| {
+                // SAFETY: each key is valid for its length.
+                unsafe { std::slice::from_raw_parts(key.cast::<u8>(), len) }.to_vec()
+            })
+            .collect();
+        out.push((id, path));
+    }
+    let mut out = Vec::new();
+    // SAFETY: `index` is live and not written during the call; `visit` matches the visitor
+    // contract and `ctx` points to `out`.
+    unsafe {
+        CompoundFieldIndex_ForEachTerminalById(index, visit, (&raw mut out).cast());
+    }
+    out
+}
+
+/// Restores a terminal at `path` with `id`, returning the error text on rejection.
+fn restore_terminal(
+    index: *mut compound_field_index::CompoundFieldIndex,
+    path: &[&str],
+    id: u64,
+    err_len: usize,
+) -> Result<(), String> {
+    let keys: Vec<*const c_char> = path.iter().map(|key| key.as_ptr().cast()).collect();
+    let lens: Vec<usize> = path.iter().map(|key| key.len()).collect();
+    let mut err = vec![0 as c_char; err_len.max(1)];
+    // SAFETY: `index` is live; `keys` and `lens` hold `path.len()` entries, each key valid for
+    // its length; `err` is valid for `err_len` bytes.
+    let ok = unsafe {
+        CompoundFieldIndex_RestoreTerminal(
+            index,
+            keys.as_ptr(),
+            lens.as_ptr(),
+            path.len(),
+            id,
+            err.as_mut_ptr(),
+            err_len,
+        )
+    };
+    if ok { Ok(()) } else { Err(error_text(&err)) }
+}
+
+fn free_index(index: *mut compound_field_index::CompoundFieldIndex) {
+    // SAFETY: `index` came from `CompoundFieldIndex_New` and is freed once.
+    unsafe { CompoundFieldIndex_Free(index) };
+}
+
+#[test]
+fn saved_terminals_restore_into_a_new_index_with_their_ids() {
+    let source = new_index(NestedTerminalKind::Numeric);
+    let rows = NestedRows_New(1);
+    for (color, price) in [("red", 1.0), ("blue", 2.0)] {
+        push_tag(rows, color);
+        // SAFETY: `rows` is live and holds one pushed key.
+        unsafe { NestedRows_FinishNumeric(rows, price) };
+    }
+    index_document(source, 1, rows, 64).unwrap();
+    // SAFETY: `rows` came from `NestedRows_New` and is freed once.
+    unsafe { NestedRows_Free(rows) };
+    let saved = terminals(source);
+    assert_eq!(
+        saved,
+        vec![(0, vec![b"red".to_vec()]), (1, vec![b"blue".to_vec()])]
+    );
+
+    let restored = new_index(NestedTerminalKind::Numeric);
+    for (id, path) in &saved {
+        let path: Vec<&str> = path
+            .iter()
+            .map(|key| std::str::from_utf8(key).unwrap())
+            .collect();
+        restore_terminal(restored, &path, *id, 64).unwrap();
+    }
+    let mut err = [0 as c_char; 64];
+    // SAFETY: both indexes are live and not written concurrently; `err` is valid for its length.
+    let next = unsafe { CompoundFieldIndex_NextTerminalId(source) };
+    // SAFETY: as above.
+    let ok = unsafe {
+        CompoundFieldIndex_RestoreNextTerminalId(restored, next, err.as_mut_ptr(), err.len())
+    };
+    assert!(ok, "{}", error_text(&err));
+    assert_eq!(terminals(restored), saved);
+    // SAFETY: `restored` is live.
+    assert_eq!(unsafe { CompoundFieldIndex_NextTerminalId(restored) }, 2);
+    free_index(source);
+    free_index(restored);
+}
+
+#[test]
+fn restoring_a_path_longer_than_any_index_reads_none_of_it() {
+    let index = new_index(NestedTerminalKind::Tag);
+    let mut err = [0 as c_char; 64];
+    // Five keys, over `MAX_LEVELS`: the dangling pointers prove nothing is read.
+    let dangling = std::ptr::NonNull::<*const c_char>::dangling().as_ptr();
+    let lens = std::ptr::NonNull::<usize>::dangling().as_ptr();
+    // SAFETY: `index` is live and `err` valid for its length; the key arrays are not read
+    // for a count above `MAX_LEVELS`.
+    let ok = unsafe {
+        CompoundFieldIndex_RestoreTerminal(index, dangling, lens, 5, 0, err.as_mut_ptr(), err.len())
+    };
+    assert!(!ok);
+    assert!(
+        error_text(&err).contains("5 values"),
+        "{}",
+        error_text(&err)
+    );
+    // SAFETY: `index` is live.
+    assert_eq!(unsafe { CompoundFieldIndex_NumTerminals(index) }, 0);
+    free_index(index);
+}
+
+#[test]
+fn restoring_an_empty_path_is_rejected_for_a_routed_index() {
+    let index = new_index(NestedTerminalKind::Tag);
+    let mut err = [0 as c_char; 64];
+    // SAFETY: `index` is live and `err` valid for its length; no keys are passed.
+    let ok = unsafe {
+        CompoundFieldIndex_RestoreTerminal(
+            index,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            0,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    assert!(!ok);
+    assert!(
+        error_text(&err).contains("0 values"),
+        "{}",
+        error_text(&err)
+    );
+    free_index(index);
+}
+
+#[test]
+fn a_restore_error_is_truncated_to_the_buffer() {
+    let index = new_index(NestedTerminalKind::Tag);
+    restore_terminal(index, &["red"], 3, 64).unwrap();
+    // The same id again, into a buffer of 8 bytes: 7 of text and the NUL.
+    let error = restore_terminal(index, &["blue"], 3, 8).unwrap_err();
+    assert_eq!(error, "termina");
+    // A zero-length buffer is left alone.
+    let mut err = [0 as c_char; 1];
+    // SAFETY: `index` is live; an `err_len` of zero writes nothing.
+    let ok = unsafe { CompoundFieldIndex_RestoreNextTerminalId(index, 0, err.as_mut_ptr(), 0) };
+    assert!(!ok);
+    assert_eq!(err[0], 0);
+    free_index(index);
+}
+
+#[test]
+fn a_saved_next_id_below_one_in_use_is_rejected() {
+    let index = new_index(NestedTerminalKind::Tag);
+    restore_terminal(index, &["red"], 3, 64).unwrap();
+    let mut err = [0 as c_char; 128];
+    // SAFETY: `index` is live and `err` valid for its length.
+    let ok =
+        unsafe { CompoundFieldIndex_RestoreNextTerminalId(index, 3, err.as_mut_ptr(), err.len()) };
+    assert!(!ok);
+    assert!(error_text(&err).contains("below 4"), "{}", error_text(&err));
+    // SAFETY: `index` is live.
+    assert_eq!(unsafe { CompoundFieldIndex_NextTerminalId(index) }, 4);
+    free_index(index);
 }

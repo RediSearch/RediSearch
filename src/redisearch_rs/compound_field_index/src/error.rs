@@ -34,3 +34,45 @@ pub enum IndexError {
         last: DocId,
     },
 }
+
+/// Why [`CompoundFieldIndex::restore_terminal`](crate::CompoundFieldIndex::restore_terminal) or
+/// [`CompoundFieldIndex::restore_next_terminal_id`](crate::CompoundFieldIndex::restore_next_terminal_id)
+/// rejected saved state. Saved state comes from an RDB or a RESTORE payload, so it is checked
+/// rather than trusted.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RestoreError {
+    /// The path does not have one value per routing level.
+    #[error("a terminal path has {found} values, but the index has {expected} levels")]
+    WrongDepth {
+        /// The number of routing levels.
+        expected: usize,
+        /// The number of values in the path.
+        found: usize,
+    },
+    /// Two terminals have the same path.
+    #[error("two terminals have the same path")]
+    DuplicatePath,
+    /// A terminal's id is not above every id restored or assigned before. Saved terminals come
+    /// in increasing order of id, so this also catches an id used twice.
+    #[error("terminal id {id} is below {next_free}, the next free id")]
+    IdNotIncreasing {
+        /// The rejected id.
+        id: u64,
+        /// The lowest id still free.
+        next_free: u64,
+    },
+    /// A terminal id, or the saved next id, is the largest `u64`, which leaves no id after it.
+    #[error("terminal id {id} is out of range")]
+    IdOutOfRange {
+        /// The rejected id.
+        id: u64,
+    },
+    /// The saved next id is below an id already in use, so it would be given out again.
+    #[error("the next terminal id {next} is below {next_free}, the next free id")]
+    NextIdBehind {
+        /// The saved next id.
+        next: u64,
+        /// The lowest id still free.
+        next_free: u64,
+    },
+}
