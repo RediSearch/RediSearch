@@ -20,6 +20,7 @@ members = [
     "geo_bencher",
     "hyperloglog",
     "index_result",
+    "index_result_bencher",
     "inverted_index",
     "inverted_index_bencher",
     "language",
