@@ -76,6 +76,11 @@ static InfoFieldSpec toplevelSpecs_g[] = {
     {.name = "sparse_vector_index_sz_mb", .type = InfoField_DoubleSum},
 };
 
+static InfoFieldSpec wholeIndexResourceSpecs[] = {
+    {.name = "ram_usage_bytes", .type = InfoField_WholeSum},
+    {.name = "storage_bytes", .type = InfoField_WholeSum},
+};
+
 static InfoFieldSpec docTableSpecs[] = {
     {.name = "memtable_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
@@ -178,6 +183,7 @@ typedef struct {
   InfoValue cursorValues[NUM_CURSOR_FIELDS_SPEC];
   MRReply *stopWordList;
   InfoValue dialectValues[NUM_DIALECT_FIELDS_SPEC];
+  InfoValue wholeIndexResources[ARRAY_SIZE(wholeIndexResourceSpecs)];
   InfoValue textResources[ARRAY_SIZE(textResourceSpecs)];
   InfoValue tagResources[ARRAY_SIZE(tagResourceSpecs)];
   InfoValue missingResources[ARRAY_SIZE(missingResourceSpecs)];
@@ -535,6 +541,8 @@ static void generateFieldsReply(InfoFields *fields, RedisModule_Reply *reply, bo
     RedisModule_Reply_ArrayEnd(reply); // >Field statistics
   }
 
+  replyKvArray(reply, fields, fields->wholeIndexResources, wholeIndexResourceSpecs,
+               ARRAY_SIZE(wholeIndexResourceSpecs));
   if (fields->textResources[0].isSet || fields->docTable[0].isSet ||
       fields->missingResources[0].isSet || fields->tagResources[0].isSet ||
       fields->numericResources[0].isSet || fields->geoResources[0].isSet ||
@@ -617,6 +625,8 @@ int InfoReplyReducer(struct MRCtx *mc, int count, MRReply **replies) {
     if (QueryError_HasError(&error)) {
       break;
     }
+    processKvArray(&fields, replies[ii], fields.wholeIndexResources, wholeIndexResourceSpecs,
+                   ARRAY_SIZE(wholeIndexResourceSpecs), 1, &error);
   }
 
   // Now we've received all the replies.
