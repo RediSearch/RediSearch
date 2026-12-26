@@ -14443,6 +14443,11 @@ function planChange(before, after, reason) {
     const old = planParts(before);
     const next = planParts(after);
     const parts = Object.keys(next).filter((part) => !isDeepStrictEqual(old[part], next[part]));
+    const fields = Object.fromEntries(parts.map((part) => {
+        const [a, b] = [old[part], next[part]].map((p) => (p ?? {}));
+        const keys = [...new Set([...Object.keys(a), ...Object.keys(b)])];
+        return [part, keys.filter((k) => !isDeepStrictEqual(a[k], b[k]))];
+    }));
     const diff = parts
         .map((part) => {
         const a = JSON.stringify(old[part], null, 2).split('\n');
@@ -14465,7 +14470,7 @@ function planChange(before, after, reason) {
         ].join('\n');
     })
         .join('\n\n');
-    return { reason, parts, diff };
+    return { reason, parts, fields, diff };
 }
 const blank = (text) => typeof text !== 'string' || !text.trim();
 const sides = (languages) => [languages.from, languages.to].map((l) => l.toLowerCase());
@@ -14556,11 +14561,11 @@ function describeDivergences(plan, languages) {
  * away, the plan it was admitted under, so an amendment that widens a stage or weakens its checks
  * shows, and the `record` of the run.
  */
-function pullRequest(plan, profile, stage, record, reports = '') {
+function pullRequest(plan, profile, stage, record, reports = '', 
+/** The most characters the body may hold; the run record is cut to fit, then the rest. */
+limit = Infinity) {
     const { title, body } = plan.stages[stage];
-    return {
-        title,
-        body: `${body}
+    const render = (record) => `${body}
 
 #### Behavior changes from ${profile.languages.from}
 
@@ -14572,9 +14577,17 @@ ${describePlan(plan, profile, false)}
 
 ${record}
 </details>
-`,
-    };
+`;
+    const full = render(record);
+    if (full.length <= limit)
+        return { title, body: full };
+    // Whole lines, so the record's last item is left out rather than broken.
+    const room = limit - (full.length - record.length) - CUT$1.length;
+    const kept = room > 0 ? record.slice(0, record.lastIndexOf('\n', room - 1) + 1) : '';
+    const cut = render(kept + CUT$1);
+    return { title, body: cut.length <= limit ? cut : cut.slice(0, limit - CUT$1.length) + CUT$1 };
 }
+const CUT$1 = '\n_Cut to fit the PR body limit._\n';
 /** The plan as reviewers read it; a PR shows the divergences on their own. */
 function describePlan(plan, profile, withDivergences = true) {
     const stages = profile.stages.map(({ name }) => {
@@ -14919,10 +14932,36 @@ function runReport(state) {
     ];
     if (job.retro)
         lines.push('\n### Retrospective\n', ...job.retro.mistakes.map((m) => `- Mistake: ${m.what} Cost: ${m.cost} Prevention: ${m.prevention}`), ...job.retro.cuts.map((c) => `- Cut: ${c.what} (${c.lines} lines)`), ...job.retro.improvements.map((i) => `- Improve ${i.target}: ${i.problem} Proposal: ${i.proposal}`));
+    // Newest first, so a body cut to fit loses the oldest.
     if (job.amendments?.length)
-        lines.push('\n### Plan amendments\n', ...job.amendments.map((a) => `- ${a.reason} (${a.parts.join(', ')})\n\n\`\`\`diff\n${a.diff}\n\`\`\``));
+        lines.push('\n### Plan amendments, newest first\n', ...job.amendments.toReversed().map((a) => `- ${a.reason} (${amendedFields(a)})`));
     return lines.join('\n');
 }
+/** The parts an amendment changed, each with its changed fields when they were recorded. */
+const amendedFields = (a) => a.parts.map((p) => (a.fields?.[p]?.length ? `${p}: ${a.fields[p].join(', ')}` : p)).join('; ');
+/** The amendments that changed `stage` or the header every stage shares, oldest first. */
+const stageAmendments = (job, stage) => (job.amendments ?? []).filter((a) => a.parts.includes(stage) || a.parts.includes('header'));
+/**
+ * The comment holding the full diffs of `amendments`, newest first, within `limit` characters.
+ * A diff that does not fit is left out, and named, so a later smaller one still shows; names too
+ * many to list are cut.
+ */
+function amendmentsComment(amendments, limit) {
+    const leftOut = (skipped) => `\n_Left out to fit the comment limit:_\n\n${skipped.map((a) => `- ${a.reason}\n`).join('')}`;
+    const room = limit - leftOut(amendments).length;
+    let body = '### Plan amendments\n\nThe full diff of each amendment that changed this stage, newest first.\n';
+    const skipped = [];
+    for (const a of [...amendments].reverse()) {
+        const entry = `\n- ${a.reason} (${amendedFields(a)})\n\n\`\`\`diff\n${a.diff}\n\`\`\`\n`;
+        if (body.length + entry.length > room)
+            skipped.push(a);
+        else
+            body += entry;
+    }
+    const full = skipped.length ? body + leftOut(skipped) : body;
+    return full.length <= limit ? full : full.slice(0, limit - CUT.length) + CUT;
+}
+const CUT = '\n_Cut to fit the comment limit._\n';
 /** Every list has an item, every item its fields and evidence, every improvement a target. */
 function validateRetro(retro) {
     const errors = [];
@@ -15205,6 +15244,22 @@ function github(o) {
         async replyToComment(pull_number, comment_id, body) {
             const reply = { owner, repo, pull_number, comment_id, body };
             return (await (await api()).rest.pulls.createReplyForReviewComment(reply)).data.id;
+        },
+        // GitHub refuses a longer PR body or comment.
+        bodyLimit: 65_536,
+        async comment(issue_number, body, existing) {
+            const { rest } = await api();
+            // A comment someone deleted is posted again.
+            const updated = existing
+                ? await rest.issues
+                    .updateComment({ owner, repo, comment_id: existing, body })
+                    .catch((error) => {
+                    if (error.status !== 404)
+                        throw error;
+                })
+                : undefined;
+            const { data } = updated ?? (await rest.issues.createComment({ owner, repo, issue_number, body }));
+            return { id: data.id, url: data.html_url };
         },
         resolveThread: async (thread) => void (await (await api()).graphql(RESOLVE, { id: thread })),
     };
@@ -20987,10 +21042,24 @@ function engine(o) {
             .join('\n\n');
         const overBudget = evidence && sizeBand(evidence.tokens, job.sourceTokens, sizeGranted(job)) === 'far';
         const forge = o.forge(job.plan.repository);
-        const pr = pullRequest(job.plan, profile, stage, runReport(state), reports);
+        // The full amendment diffs would outgrow the body, so they live in a comment of their own,
+        // on the PR it was written on: a PR that replaces it gets its own, which the body links from
+        // the publication after the one that posted it.
+        const amended = stageAmendments(job, stage);
+        const onPr = (n) => {
+            const c = job.amendmentComments?.[stage];
+            return c && c.pr === n ? c : undefined;
+        };
+        const linked = onPr(job.prs[stage]?.number);
+        // First, so a record cut to fit keeps it.
+        const record = (amended.length
+            ? `The full diff of each amendment that changed this stage is in ${linked ? `[a comment](${linked.url})` : 'a comment'} on this PR.\n\n`
+            : '') + runReport(state);
+        const flag = overBudget ? '**Over budget — human size review required.**\n\n' : '';
+        const limit = forge.bodyLimit - flag.length;
+        const pr = pullRequest(job.plan, profile, stage, record, reports, limit);
         job.prs[stage] = await forge.publish({
-            ...pr,
-            body: overBudget ? `**Over budget — human size review required.**\n\n${pr.body}` : pr.body,
+            ...{ ...pr, body: flag + pr.body },
             ...{ remote: job.plan.remote, branch: branch(stage), candidate, existing: job.prs[stage] },
             base: prev ? branch(prev) : job.plan.baseBranch,
         });
@@ -21000,6 +21069,23 @@ function engine(o) {
             .linkStack({ base: job.plan.baseBranch, prs: stages.flatMap((s) => job.prs[s] ?? []) })
             .catch((e) => debug(`registering the stage PRs as a stack failed: ${e}`));
         await postReplies(state);
+        // The diffs only help reviewers, so failing to write them is retried at the next publication.
+        const number = job.prs[stage].number;
+        const diffs = onPr(number);
+        if (amended.length && diffs?.amendments !== amended.length)
+            try {
+                const body = amendmentsComment(amended, forge.bodyLimit);
+                const { id, url } = await forge.comment(number, body, diffs?.id);
+                if (id !== diffs?.id)
+                    job.posted.push(id);
+                (job.amendmentComments ??= {})[stage] = {
+                    ...{ pr: number, id, url },
+                    amendments: amended.length,
+                };
+            }
+            catch (e) {
+                debug(`writing ${stage}'s amendment diffs failed: ${e}`);
+            }
     }
     // ## Waivers
     //
@@ -22086,7 +22172,7 @@ ${(plan.replacedTests ?? []).map((r) => `- \`${r.path}::${r.name}\`: by \`${r.by
  * code calls, production code of the pure crate the stage before it writes, or other Rust outside
  * the FFI crate without a mutants check.
  * A C definition left elsewhere fails to link against the Rust export of its name. The candidate
- * is the clean checkout at `root`.
+ * is the clean checkout at `root`, and `base` the revision the swap starts from.
  */
 async function checkSwap(layout, o) {
     const problems = [];
@@ -22137,7 +22223,7 @@ async function checkSwap(layout, o) {
     for (const t of deletedCTests(layout, o.files))
         if (!replaced.some((r) => r.path === t.path && r.name === t.name))
             problems.push(`${t.path}::${t.name} is deleted, but replacedTests does not name the test replacing it`);
-    for (const name of await orphanedExports(layout, o.files, tracked, read))
+    for (const name of await orphanedExports(layout, o.files, tracked, read, async (path) => (await o.vcs.readFileAt(o.base, path)) ?? ''))
         problems.push(`${name} is exported, but no production code calls it: delete it, and point any test ` +
             'that calls it at the Rust API');
     return problems;
@@ -22231,24 +22317,41 @@ async function definesRust(layout, tracked, read, path) {
  * C ABI exports without a production caller: those the stage adds, and those whose caller it
  * deleted, that no C or Rust code outside tests, generated headers and comments mentions. An
  * export only tests call keeps C ABI alive for nothing; its tests belong on the Rust API.
+ * `readBase` reads a file as the stage found it, `read` as the stage leaves it.
  */
-async function orphanedExports(layout, files, tracked, read) {
-    const touched = new Set(files.flatMap((f) => f.removed.join('\n').match(/\w+/g) ?? []));
-    for (const f of files)
-        for (const m of f.added.join('\n').matchAll(/#\[unsafe\(no_mangle\)\][^{;]*?\bfn\s+(\w+)/g))
-            touched.add(m[1]);
-    const exported = new Set();
-    for (const path of tracked.filter((f) => f.endsWith('.rs'))) {
-        const lines = (await read(path)).split('\n');
-        for (const [i, line] of lines.entries()) {
-            if (!line.includes('#[unsafe(no_mangle)]'))
-                continue;
-            const window = lines.slice(i, i + 5).join('\n');
-            for (const [, fn] of window.matchAll(/\bfn\s+(\w+)/g))
-                if (touched.has(fn))
-                    exported.add(fn);
-        }
+async function orphanedExports(layout, files, tracked, read, readBase) {
+    // A name in a comment or string is no caller, nor is one in a string an export: test fixtures
+    // quote Rust that exports nothing. Whole files are read, not the diff's lines: removed lines
+    // apart from their context can open a comment or string that swallows a deleted call.
+    const EXPORT = /#\[unsafe\(no_mangle\)\][^{;]*?\bfn\s+(\w+)/g;
+    // Production code, as callers are counted: a call moved into a test is a caller lost.
+    const production = (path, text) => layout.isTest(path) ? '' : withoutLiterals(path.endsWith('.rs') ? withoutTests(text) : text);
+    const counts = (text) => {
+        const n = new Map();
+        for (const name of text.match(/\w+/g) ?? [])
+            n.set(name, (n.get(name) ?? 0) + 1);
+        return n;
+    };
+    const exports = (text) => new Set([...text.matchAll(EXPORT)].map((m) => m[1]));
+    const touched = new Set();
+    for (const f of files) {
+        const before = production(f.oldPath ?? f.path, await readBase(f.oldPath ?? f.path));
+        const after = production(f.path, await read(f.path));
+        // A name the stage leaves fewer production mentions of lost a caller here.
+        const left = counts(after);
+        for (const [name, n] of counts(before))
+            if (n > (left.get(name) ?? 0))
+                touched.add(name);
+        const had = exports(before);
+        for (const name of exports(after))
+            if (!had.has(name))
+                touched.add(name);
     }
+    const exported = new Set();
+    for (const path of tracked.filter((f) => f.endsWith('.rs') && !layout.isTest(f)))
+        for (const [, fn] of withoutLiterals(withoutTests(await read(path))).matchAll(EXPORT))
+            if (touched.has(fn))
+                exported.add(fn);
     const callers = tracked.filter((f) => SOURCES.test(f) && !f.startsWith(layout.headers) && !layout.isTest(f));
     const result = [];
     for (const name of exported) {

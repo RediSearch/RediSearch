@@ -49,7 +49,7 @@ async function setup(
   await commit({ README: 'r\n', 'module.c': 'int x;', 'module.h': 'extern int x;' });
   // The work goes on a branch of its own, so `main` stays the base the first stage diffs against.
   await sh(['checkout', '-q', '-b', 'work']);
-  const { forge, published, linked, feedback, remotes, pulls } = fakeForge();
+  const { forge, published, linked, feedback, remotes, pulls, comments } = fakeForge();
   const port = engine({
     ...{
       root,
@@ -74,7 +74,7 @@ async function setup(
   await run('plan', { plan: planned });
   return {
     ...{ port, run, commit, state, edit, published, linked, forge, feedback, remotes, pulls },
-    root,
+    ...{ root, comments },
   };
 }
 
@@ -1003,6 +1003,70 @@ test('an existing whole-plan admission keeps its earlier evidence after an amend
   );
   assert.ok(evidenceFor(saved, 'a', saved.job.admitted.a!));
   assert.equal(saved.job.used, 2);
+});
+
+test('a PR lists amendments on one line each and keeps their diffs in one comment', async () => {
+  const { run, published, comments, state } = await bothClaimed();
+  const { stages, ...header } = plan;
+  const body = (pr: number) => published.findLast((p) => p.number === pr)!.body;
+  await run('amend', {
+    reason: 'Rewrite b',
+    stages: { b: { ...stages.b, deliverable: 'Clearer', body: 'Long. '.repeat(500) } },
+  });
+  assert.deepEqual(
+    [...comments.values()].map((c) => c.pr),
+    [2],
+  );
+  await run('amend', { reason: 'Rename the structure', header: { ...header, structure: 't' } });
+  assert.match(
+    body(2),
+    /- Rename the structure \(header: structure\)\n- Rewrite b \(b: deliverable, body\)/,
+  );
+  assert.doesNotMatch(body(2), /```diff/);
+  assert.match(body(2), /is in \[a comment\]\(https:\/\/forge\/pull\/2#issuecomment-1000\)/);
+  // b's comment, written again in place, holds both diffs newest first; a's only the header's.
+  const [b, a] = [comments.get(1000)!, comments.get(1001)!];
+  assert.equal(comments.size, 2);
+  assert.deepEqual([b.pr, a.pr], [2, 1]);
+  assert.match(b.body, /Rename the structure[\s\S]*"structure": "t"[\s\S]*Rewrite b[\s\S]*Long\. /);
+  assert.match(a.body, /Rename the structure/);
+  assert.doesNotMatch(a.body, /Rewrite b/);
+  // Feedback collection leaves the plugin's own comments out.
+  assert.deepEqual(
+    (await state()).job.posted.filter((id) => id >= 1000),
+    [1000, 1001],
+  );
+});
+
+test('a PR that replaces a stage PR gets its own amendment diffs comment', async () => {
+  const { run, published, comments, forge } = await bothClaimed();
+  const { stages } = plan;
+  const body = (pr: number) => published.findLast((p) => p.number === pr)!.body;
+  await run('amend', { reason: 'Rewrite b', stages: { b: { ...stages.b, deliverable: 'One' } } });
+  assert.deepEqual([...comments.entries()], [[1000, { pr: 2, body: comments.get(1000)!.body }]]);
+  // b's PR was closed, so its next publication opens PR 9 in its place.
+  const publish = forge.publish;
+  forge.publish = async (o) => {
+    const pr = await publish({ ...o, existing: undefined });
+    published.at(-1)!.number = 9;
+    return { ...pr, number: 9, url: 'https://forge/pull/9' };
+  };
+  const before = comments.get(1000)!.body;
+  await run('amend', {
+    reason: 'Rewrite b again',
+    stages: { b: { ...stages.b, deliverable: 'Two' } },
+  });
+  forge.publish = publish;
+  // The old PR's comment is left alone; PR 9 gets one holding both diffs.
+  assert.equal(comments.get(1000)!.body, before);
+  assert.equal(comments.get(1001)!.pr, 9);
+  assert.match(comments.get(1001)!.body, /Rewrite b again[\s\S]*Rewrite b \(/);
+  // The body, written before the forge replaced the PR, links PR 9's comment from the next one.
+  await run('amend', {
+    reason: 'Rewrite b once more',
+    stages: { b: { ...stages.b, deliverable: 'Three' } },
+  });
+  assert.match(body(9), /is in \[a comment\]\(https:\/\/forge\/pull\/9#issuecomment-1001\)/);
 });
 
 test('a plan finding on a kept stage invalidates it and its descendants', async () => {

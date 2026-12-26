@@ -85,6 +85,13 @@ export interface Forge {
   pull(number: number): Promise<{ head: string; merged?: string }>;
   /** Replies to a review thread's first comment; the reply's ID. */
   replyToComment(pr: number, comment: number, body: string): Promise<number>;
+  /** The most characters a PR body or comment may hold. */
+  bodyLimit: number;
+  /**
+   * Posts `body` as a conversation comment on PR `pr`, or replaces the text of comment `existing`,
+   * posting it anew if `existing` was deleted; the comment's ID and URL.
+   */
+  comment(pr: number, body: string, existing?: number): Promise<{ id: number; url: string }>;
   resolveThread(thread: string): Promise<void>;
 }
 

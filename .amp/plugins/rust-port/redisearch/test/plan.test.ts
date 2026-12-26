@@ -257,6 +257,28 @@ test('every PR lists the divergences, then folds away the plan and the run recor
   assert.doesNotMatch(folded, /Divergences from C/);
 });
 
+test('a PR body over the limit drops the run record’s last lines, then cuts the rest', () => {
+  const items = Array.from({ length: 10 }, (_, i) => `- item ${i} ${'y'.repeat(20)}`);
+  const record = ['### Run', ...items].join('\n');
+  const full = pullRequest(plan, profile, 'swap', record).body;
+  const limit = full.length - 40;
+  const cut = pullRequest(plan, profile, 'swap', record, '', limit).body;
+  assert.ok(cut.length <= limit);
+  // Three whole items make room for the note; the record's other lines stay, whole.
+  assert.match(cut, /- item 6 y{20}\n\n_Cut to fit the PR body limit\._\n\n<\/details>\n$/);
+  assert.doesNotMatch(cut, /item 7/);
+  // A line break exactly where the room ends still leaves whole lines and closes the details.
+  const note = '\n_Cut to fit the PR body limit._\n';
+  const brk = record.indexOf('\n', record.length / 2);
+  const exact = full.length - record.length + note.length + brk;
+  const atBreak = pullRequest(plan, profile, 'swap', record, '', exact).body;
+  assert.ok(atBreak.length <= exact);
+  assert.match(atBreak, /y{20}\n\n_Cut to fit the PR body limit\._\n\n<\/details>\n$/);
+  const tiny = pullRequest(plan, profile, 'swap', record, '', 200).body;
+  assert.equal(tiny.length, 200);
+  assert.match(tiny, /_Cut to fit the PR body limit\._\n$/);
+});
+
 test('the brief renders the stage, its limits and the plan as prose, not JSON', () => {
   const briefed = structuredClone(plan);
   briefed.contract[0].boundary = 'C frees the filter.';
