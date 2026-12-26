@@ -2393,7 +2393,8 @@ def test_range_query_basic():
 
 
 def test_range_query_basic_random_vectors():
-    env = Env(moduleArgs='DEFAULT_DIALECT 2')
+    # Keep graph construction serial so the two search bounds exercise the same fixed graph.
+    env = Env(moduleArgs='DEFAULT_DIALECT 2 MIN_OPERATION_WORKERS 0', redisConfigFile=min_maintenance_workers_conf(0))
     conn = getConnectionByEnv(env)
     dim = 128
     n = 10000
@@ -2414,7 +2415,7 @@ def test_range_query_basic_random_vectors():
                                'SORTBY', 'dist', 'PARAMS', 4, 'vec_param', query_data.tobytes(), 'r', radius,
                                'RETURN', 1, 'dist', 'LIMIT', 0, n)
 
-    # Expect getting better results when epsilon is higher
+    env.assertGreater(res_default_epsilon[0], 0)
     env.assertGreater(res_higher_epsilon[0], res_default_epsilon[0])
     for dist in res_higher_epsilon[2::2]:
         env.assertGreaterEqual(radius, float(dist[1]))
