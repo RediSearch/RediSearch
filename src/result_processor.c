@@ -1193,6 +1193,7 @@ static bool keepsScoreThreshold(const ResultProcessor *rp) {
     case RP_SAFE_LOADER:
     case RP_KEY_NAME_LOADER:
     case RP_DISK_ASYNC_LOADER:
+    case RP_KEY_COPIER:
     // Time or interrupt the chain without touching rows.
     case RP_PROFILE:
     case RP_TIMEOUT:
@@ -2208,7 +2209,7 @@ static char *RPTypeLookup[RP_MAX] = {"Index",   "Loader",    "Threadsafe-Loader"
                                      "Grouper", "Projector", "Filter",            "Profile",
                                      "Network", "Metrics Applier", "Key Name Loader", "Score Max Normalizer",
                                      "Vector Normalizer", "Hybrid Merger", "Threadsafe-Depleter", "Depleter",
-                                     "Disk Async Loader"};
+                                     "Disk Async Loader", "Key Copier"};
 
 const char *RPTypeToString(ResultProcessorType type) {
   RS_LOG_ASSERT(type >= 0 && type < RP_MAX, "enum is out of range");
@@ -2471,6 +2472,46 @@ ResultProcessor *RPVectorNormalizer_New(VectorNormFunction normFunc, const RLook
   ret->base.type = RP_VECTOR_NORMALIZER;
   ret->scoreKey = scoreKey;
 
+  return &ret->base;
+}
+
+typedef struct {
+  ResultProcessor base;
+  arrayof(const RLookupKey *) srcKeys;
+  arrayof(const RLookupKey *) dstKeys;
+} RPKeyCopier;
+
+static int RPKeyCopier_Next(ResultProcessor *rp, SearchResult *r) {
+  RPKeyCopier *self = (RPKeyCopier *)rp;
+  int rc = rp->upstream->Next(rp->upstream, r);
+  if (rc != RS_RESULT_OK) {
+    return rc;
+  }
+  for (size_t i = 0; i < array_len(self->srcKeys); i++) {
+    RSValue *value = RLookupRow_Get(self->srcKeys[i], SearchResult_GetRowData(r));
+    if (value) {
+      RLookup_WriteKey(self->dstKeys[i], SearchResult_GetRowDataMut(r), value);
+    }
+  }
+  return RS_RESULT_OK;
+}
+
+static void RPKeyCopier_Free(ResultProcessor *rp) {
+  RPKeyCopier *self = (RPKeyCopier *)rp;
+  array_free(self->srcKeys);
+  array_free(self->dstKeys);
+  rm_free(self);
+}
+
+ResultProcessor *RPKeyCopier_New(arrayof(const RLookupKey *) srcKeys,
+                                 arrayof(const RLookupKey *) dstKeys) {
+  RS_ASSERT(array_len(srcKeys) == array_len(dstKeys));
+  RPKeyCopier *ret = rm_calloc(1, sizeof(*ret));
+  ret->srcKeys = srcKeys;
+  ret->dstKeys = dstKeys;
+  ret->base.Next = RPKeyCopier_Next;
+  ret->base.Free = RPKeyCopier_Free;
+  ret->base.type = RP_KEY_COPIER;
   return &ret->base;
 }
 

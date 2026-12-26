@@ -178,6 +178,11 @@ typedef struct HybridPipelineParams {
      *  HybridRequest_BuildMergePipeline; freed via HybridPipelineParams_Cleanup if
      *  the merge pipeline is never built. NULL ⇒ no EXPLAINSCORE wrapping. */
     HybridExplainContext *explainCtx;
+
+    /** Aliases the LOAD steps give `@__score` (names point into the LOAD arguments). The merged
+     *  score is written under each, since the subqueries only know their own scores. Consumed by
+     *  HybridRequest_BuildMergePipeline; freed via HybridPipelineParams_Cleanup otherwise. */
+    arrayof(const char *) scoreAliases;
 } HybridPipelineParams;
 
 /**
@@ -199,6 +204,10 @@ typedef struct Pipeline {
    *  with data flowing through the processor chain defined by the aggregation plan. */
   QueryProcessingCtx qctx;
 
+  /** How many keys the query part put in the first lookup: the fields the query computes (the
+   *  score, the yielded vector distances) rather than loads from the document. Zero in a hybrid
+   *  subquery; `Pipeline_BuildQueryPart` says why. */
+  size_t numComputedKeys;
 } Pipeline;
 
 /**

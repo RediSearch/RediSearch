@@ -851,6 +851,52 @@ def testReducerAliasesMayReuseDocumentControlFieldNames(env):
             'REDUCE', 'COUNT', '0', 'AS', alias
         ).equal([1, [alias, '1']])
 
+def testLoadAliasOfScoreCopiesTheScore(env):
+    """LOAD `__score AS alias` exposes the computed score under the alias, like any other aliased
+    field; `__score` stays in the output only because ADDSCORES asks for it."""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+    conn = env.getClusterConnectionIfNeeded()
+    conn.execute_command('HSET', '{doc}:1', 't', 'hello')
+    conn.execute_command('HSET', '{doc}:2', 't', 'hello world')
+
+    res = env.cmd('FT.AGGREGATE', 'idx', 'hello', 'ADDSCORES',
+                  'LOAD', 6, '@__key', 'AS', 'k', '@__score', 'AS', 's', 'SORTBY', 2, '@k', 'ASC')
+    env.assertEqual(res[0], 2, message=res)
+    rows = [dict(zip(row[::2], row[1::2])) for row in res[1:]]
+    env.assertEqual([row['k'] for row in rows], ['{doc}:1', '{doc}:2'], message=res)
+    for row in rows:
+        env.assertEqual(set(row), {'k', '__score', 's'}, message=res)
+        env.assertEqual(row['s'], row['__score'], message=res)
+
+    # Without ADDSCORES there is no computed score, so the alias is as empty as `LOAD @__score`.
+    env.expect('FT.AGGREGATE', 'idx', 'hello', 'LOAD', 3, '@__score', 'AS', 's').equal([ANY, [], []])
+
+    res = env.cmd('FT.PROFILE', 'idx', 'AGGREGATE', 'QUERY', 'hello', 'ADDSCORES',
+                  'LOAD', 3, '@__score', 'AS', 's')
+    env.assertContains('Key Copier', str(res))
+
+    # The alias carries the score after normalization.
+    res = env.cmd('FT.AGGREGATE', 'idx', 'hello', 'SCORER', 'BM25STD.NORM', 'ADDSCORES',
+                  'LOAD', 3, '@__score', 'AS', 's')
+    rows = [dict(zip(row[::2], row[1::2])) for row in res[1:]]
+    env.assertEqual(len(rows), 2, message=res)
+    for row in rows:
+        env.assertEqual(row.get('s'), row['__score'], message=res)
+
+def testLoadAliasOfTakenNameOrDocumentFieldLoadsAsBefore(env):
+    """An alias keeps loading the document field when its name is already taken, or when its
+    source is a document field that an APPLY result shadows: only the score and the yielded
+    values count as computed fields."""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+    conn = env.getClusterConnectionIfNeeded()
+    conn.execute_command('HSET', '{doc}:1', 't', 'hello', 'x', 'stored')
+
+    env.expect('FT.AGGREGATE', 'idx', 'hello', 'ADDSCORES', 'LOAD', 4, '@t', '@__score', 'AS', 't').apply(
+        lambda res: [dict(zip(row[::2], row[1::2]))['t'] for row in res[1:]]).equal(['hello'])
+    env.expect('FT.AGGREGATE', 'idx', 'hello', 'LOAD', 1, '@t', 'APPLY', 'upper(@t)', 'AS', 'x',
+               'LOAD', 3, '@x', 'AS', 'orig').apply(
+        lambda res: [dict(zip(row[::2], row[1::2])).get('orig') for row in res[1:]]).equal(['stored'])
+
 def test_groupby_array(env: Env):
   env.expect('FT.CREATE', 'idx', 'SCHEMA', 't1', 'TEXT', 'SORTABLE', 't2', 'TEXT', 'SORTABLE').ok()
   with env.getClusterConnectionIfNeeded() as con:

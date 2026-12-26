@@ -18,6 +18,7 @@
 #include "rmutil/rm_assert.h"
 #include "spec.h"
 #include "util/dllist.h"
+#include "util/misc.h"
 
 static const char *steptypeToString(PLN_StepType type) {
   switch (type) {
@@ -250,6 +251,28 @@ int PLNLoadStep_ValidateArgs(const ArgsCursor *args, QueryError *status) {
       }
       AC_Advance(&ac);  // the alias
     }
+  }
+  return REDISMODULE_OK;
+}
+
+int PLNLoadStep_NextField(ArgsCursor *ac, bool strictPrefix, const char **path, const char **name,
+                          size_t *nameLen, QueryError *status) {
+  *path = ExtractKeyName(AC_GetStringNC(ac, nameLen), nameLen, status, strictPrefix, "LOAD");
+  if (!*path) {
+    return REDISMODULE_ERR;
+  }
+  if (!AC_AdvanceIfMatch(ac, SPEC_AS_STR)) {
+    *name = *path;
+    return REDISMODULE_OK;
+  }
+  if (AC_GetString(ac, name, nameLen, 0) != AC_OK) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                        "LOAD path AS name - must be accompanied with NAME");
+    return REDISMODULE_ERR;
+  }
+  if (!strcasecmp(*name, SPEC_AS_STR)) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Alias for LOAD cannot be `AS`");
+    return REDISMODULE_ERR;
   }
   return REDISMODULE_OK;
 }

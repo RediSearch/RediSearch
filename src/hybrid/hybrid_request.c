@@ -214,6 +214,27 @@ void HybridPipelineParams_Cleanup(HybridPipelineParams *params) {
         HybridExplainContext_Free(params->explainCtx);
         params->explainCtx = NULL;
     }
+    array_free(params->scoreAliases);
+    params->scoreAliases = NULL;
+}
+
+// Returns an RP writing the merged score under each alias, or NULL when there are none.
+static ResultProcessor *openScoreAliases(RLookup *tailLookup, const RLookupKey *scoreKey,
+                                         arrayof(const char *) aliases) {
+  arrayof(const RLookupKey *) src = NULL;
+  arrayof(const RLookupKey *) dst = NULL;
+  for (size_t i = 0; i < array_len(aliases); i++) {
+    // The subqueries already opened the alias, so it is usually synchronized into the tail.
+    const RLookupKey *alias = RLookup_GetKey_Write(tailLookup, aliases[i], RLOOKUP_F_NOFLAGS);
+    if (!alias) {
+      alias = RLookup_GetKey_Read(tailLookup, aliases[i], RLOOKUP_F_NOFLAGS);
+    }
+    if (alias && alias != scoreKey) {
+      array_ensure_append_1(src, scoreKey);
+      array_ensure_append_1(dst, alias);
+    }
+  }
+  return src ? RPKeyCopier_New(src, dst) : NULL;
 }
 
 int HybridRequest_BuildMergePipeline(HybridRequest *req, const RLookupKey *scoreKey, HybridPipelineParams *params, QueryError *status) {
@@ -247,6 +268,10 @@ int HybridRequest_BuildMergePipeline(HybridRequest *req, const RLookupKey *score
     // to create missing keys
     bool createMissingKeys = (req->reqflags & QEXEC_AGG_LOAD_ALL) != 0;
     HybridLookupContext *lookupCtx = HybridLookupContext_New(req->requests, tailLookup, createMissingKeys);
+    if (params->scoreAliases && !scoreKey) {
+      scoreKey = RLookup_GetKey_Write(tailLookup, UNDERSCORE_SCORE, RLOOKUP_F_HIDDEN);
+    }
+    RS_ASSERT(!params->scoreAliases || scoreKey);
     HybridExplainContext *explainCtx = params->explainCtx;
     params->explainCtx = NULL; // ownership transferred to merger (built in parseHybridCommand)
     ResultProcessor *merger = RPHybridMerger_New(params->aggregationParams.common.sctx,
@@ -255,6 +280,12 @@ int HybridRequest_BuildMergePipeline(HybridRequest *req, const RLookupKey *score
                                                  explainCtx);
     params->scoringCtx = NULL; // ownership transferred to merger
     QITR_PushRP(&req->tailPipeline->qctx, merger);
+    ResultProcessor *aliasCopier = openScoreAliases(tailLookup, scoreKey, params->scoreAliases);
+    array_free(params->scoreAliases);
+    params->scoreAliases = NULL;
+    if (aliasCopier) {
+      QITR_PushRP(&req->tailPipeline->qctx, aliasCopier);
+    }
     // Build the aggregation part of the tail pipeline for final result processing
     // This handles sorting, filtering, field loading, and output formatting of merged results
     // Skip the index-result copy unless the tail needs it. The tail misses this baseline

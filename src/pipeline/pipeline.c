@@ -20,6 +20,7 @@ void Pipeline_Initialize(Pipeline *pipeline, QueryRequest *request) {
   pipeline->qctx.limits = &request->limits;
   pipeline->qctx.oomPolicy = request->reqConfig.oomPolicy;
   pipeline->qctx.oomCut = false;
+  pipeline->numComputedKeys = 0;
 }
 
 void Pipeline_Clean(Pipeline *pipeline) {
