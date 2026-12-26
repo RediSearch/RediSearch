@@ -371,15 +371,7 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsStorageColumnFamilyResources) {
 }
 
 TEST_F(FieldDiskMetricsTest, InfoReducerSumsMissingColumnFamilyResources) {
-  static const char *const names[] = {"memtable_bytes",
-                                      "storage_bytes",
-                                      "active_memtable_bytes",
-                                      "immutable_memtable_count",
-                                      "immutable_memtable_entry_count",
-                                      "flush_pending_column_family_count",
-                                      "live_version_count",
-                                      "compaction_cycles_total",
-                                      "compaction_duration_ms_total"};
+  static const char *const names[] = {"memtable_bytes", "storage_bytes"};
   // Field k carries k * scale, so each sum is unique to its row and needs both replies.
   auto shardReply = [](bool resp3, long long scale) {
     Resp r;
@@ -403,21 +395,7 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsMissingColumnFamilyResources) {
                                              "integer:101",
                                              "string:storage_bytes",
                                              "integer:202",
-                                             "string:active_memtable_bytes",
-                                             "integer:303",
-                                             "string:immutable_memtable_count",
-                                             "integer:404",
-                                             "string:immutable_memtable_entry_count",
-                                             "integer:505",
-                                             "string:flush_pending_column_family_count",
-                                             "integer:606",
-                                             "string:live_version_count",
-                                             "integer:707",
-                                             "string:compaction_cycles_total",
-                                             "integer:808",
-                                             "string:compaction_duration_ms_total",
-                                             "integer:909",
-                                             "setmap:9",
+                                             "setmap:2",
                                              "setmap:1"};
   EXPECT_NE(std::search(output.begin(), output.end(), expected.begin(), expected.end()),
             output.end())

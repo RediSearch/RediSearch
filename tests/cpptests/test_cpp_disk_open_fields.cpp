@@ -1147,8 +1147,8 @@ TEST_F(DiskSchemaOpenTest, IndexInfoReportsTagDictionaryMemory) {
   EXPECT_EQ(readTagOverhead("info_without_tags"), 0.0);
 }
 
-// Every diagnostic carries its own value, so a reply that reads the wrong member fails.
-TEST_F(DiskSchemaOpenTest, IndexInfoReportsMissingDiagnostics) {
+// Distinct values catch replies that read the wrong resource member.
+TEST_F(DiskSchemaOpenTest, IndexInfoReportsMissingResources) {
   api.docTable.getMaxDocId = [](RedisSearchDiskIndexSpec *) -> t_docId { return 0; };
   api.metrics.getNumRecords = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
   api.metrics.getInvertedIndexTotalBlocks = [](RedisSearchDiskIndexSpec *) -> uint64_t {
@@ -1164,12 +1164,12 @@ TEST_F(DiskSchemaOpenTest, IndexInfoReportsMissingDiagnostics) {
   };
   api.metrics.collectInfoIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) {
     CachedIndexMetrics metrics{};
-    metrics.missing = {41, 42, 43, 44, 45, 46, 47, 48, 49};
+    metrics.missing = {41, 42};
     return metrics;
   };
 
   QueryError err = QueryError_Default();
-  ASSERT_NE(create("info_missing_diagnostics", {"tag", "TAG"}, &err), nullptr)
+  ASSERT_NE(create("info_missing_resources", {"tag", "TAG"}, &err), nullptr)
       << QueryError_GetUserError(&err);
 
   Restore stringHook{RedisModule_ReplyWithSimpleString};
@@ -1185,7 +1185,7 @@ TEST_F(DiskSchemaOpenTest, IndexInfoReportsMissingDiagnostics) {
 
   auto &reply = RMCK_GetReplyLog(RSDummyContext);
   reply.clear();
-  RMCK::ArgvList args(RSDummyContext, "FT.INFO", "info_missing_diagnostics");
+  RMCK::ArgvList args(RSDummyContext, "FT.INFO", "info_missing_resources");
   ASSERT_EQ(IndexInfoCommand(RSDummyContext, args.data(), args.size()), REDISMODULE_OK);
   const std::vector<std::string> expected = {"missing",
                                              "map:postponed",
@@ -1193,21 +1193,7 @@ TEST_F(DiskSchemaOpenTest, IndexInfoReportsMissingDiagnostics) {
                                              "41",
                                              "storage_bytes",
                                              "42",
-                                             "active_memtable_bytes",
-                                             "43",
-                                             "immutable_memtable_count",
-                                             "44",
-                                             "immutable_memtable_entry_count",
-                                             "45",
-                                             "flush_pending_column_family_count",
-                                             "46",
-                                             "live_version_count",
-                                             "47",
-                                             "compaction_cycles_total",
-                                             "48",
-                                             "compaction_duration_ms_total",
-                                             "49",
-                                             "setmap:9"};
+                                             "setmap:2"};
   EXPECT_NE(std::search(reply.begin(), reply.end(), expected.begin(), expected.end()), reply.end())
       << ::testing::PrintToString(reply);
   reply.clear();
