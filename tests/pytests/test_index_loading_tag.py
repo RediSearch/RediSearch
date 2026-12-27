@@ -5,7 +5,7 @@
 # (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
 # GNU Affero General Public License v3 (AGPLv3).
 
-"""Index loading on TAG clauses: `@t:{a|b} => {$as: alias}` puts the tag the clause matched into
+"""Index loading on TAG clauses: `@t:{a|b} => {$yield_value_as: alias}` puts the tag the clause matched into
 each result as `alias`, read from the index rather than the document. An unstable feature; the
 NUMERIC side is in test_index_loading.py."""
 
@@ -59,15 +59,15 @@ def hybrid_aliases(res):
 
 @with_unstable_features
 def testTagRequiresUnstableFeatures(env):
-    """With the gate off, `$as` on a TAG clause is rejected with an error naming the config that
+    """With the gate off, `$yield_value_as` on a TAG clause is rejected with an error naming the config that
     enables it."""
     setup_hash_index(env)
     set_unstable_features(env, False)
-    env.expect('FT.AGGREGATE', 'idx', '@t:{red} => {$as: c}').error() \
+    env.expect('FT.AGGREGATE', 'idx', '@t:{red} => {$yield_value_as: c}').error() \
         .contains('`CONFIG SET search-enable-unstable-features yes`')
 
     set_unstable_features(env, True)
-    env.assertEqual(loaded(env, '@t:{red} => {$as: c}'), [(1, 'red'), (4, 'red')])
+    env.assertEqual(loaded(env, '@t:{red} => {$yield_value_as: c}'), [(1, 'red'), (4, 'red')])
 
 
 @skip(cluster=True)
@@ -75,7 +75,7 @@ def testTagRequiresUnstableFeatures(env):
 def testTagLoadsTheValueThatMatched(env):
     """An IN-list loads, for each document, the value of the list it matched."""
     setup_hash_index(env)
-    env.assertEqual(loaded(env, '@t:{red|blue} => {$as: c}'),
+    env.assertEqual(loaded(env, '@t:{red|blue} => {$yield_value_as: c}'),
                     [(1, 'red'), (2, 'blue'), (4, 'red'), (6, 'blue')])
 
 
@@ -92,7 +92,7 @@ def testTagValueIsRightOnEveryRowOfManyRows(env):
     for i, t in expected.items():
         conn.execute_command('HSET', f'doc:{i}', 't', t, 'id', str(i))
 
-    rows = aggregate_rows(env, '@t:{red|blue} => {$as: c}', 'LOAD', '1', '@id',
+    rows = aggregate_rows(env, '@t:{red|blue} => {$yield_value_as: c}', 'LOAD', '1', '@id',
                           'SORTBY', '4', '@c', 'ASC', '@id', 'ASC', 'MAX', '1000')
     env.assertEqual(len(rows), len(expected))
     env.assertEqual({int(row['id']): row['c'] for row in rows}, expected)
@@ -113,7 +113,7 @@ def testTwoTagAliasesKeepTheirOwnValues(env):
     for i, (a, b) in expected.items():
         conn.execute_command('HSET', f'doc:{i}', 'a', a, 'b', b, 'id', str(i))
 
-    rows = aggregate_rows(env, '@a:{x|y} => {$as: ca} @b:{p|q} => {$as: cb}', 'LOAD', '1', '@id',
+    rows = aggregate_rows(env, '@a:{x|y} => {$yield_value_as: ca} @b:{p|q} => {$yield_value_as: cb}', 'LOAD', '1', '@id',
                           'SORTBY', '2', '@id', 'ASC', 'MAX', '1000')
     env.assertEqual({int(row['id']): (row['ca'], row['cb']) for row in rows}, expected)
 
@@ -132,7 +132,7 @@ def testTagPatternLoadsEachTagOnRandomlyInterleavedRows(env):
     for i, t in expected.items():
         conn.execute_command('HSET', f'doc:{i}', 't', t, 'id', str(i))
 
-    rows = aggregate_rows(env, '@t:{pre*} => {$as: c}', 'LOAD', '1', '@id',
+    rows = aggregate_rows(env, '@t:{pre*} => {$yield_value_as: c}', 'LOAD', '1', '@id',
                           'SORTBY', '4', '@c', 'ASC', '@id', 'ASC', 'MAX', '1000')
     env.assertEqual({int(row['id']): row['c'] for row in rows}, expected)
     env.assertEqual([row['c'] for row in rows], sorted(expected.values()))
@@ -144,9 +144,9 @@ def testTagLoadsTheIndexedValue(env):
     """The loaded value is the tag as the index holds it: case-folded without CASESENSITIVE, and
     the piece of a separated value that matched."""
     setup_hash_index(env)
-    env.assertEqual(loaded(env, '@t:{GREEN} => {$as: c}'), [(3, 'green'), (4, 'green')])
-    env.assertEqual(loaded(env, '@cs:{Green} => {$as: c}'), [(3, 'Green')])
-    env.assertEqual(loaded(env, '@cs:{green} => {$as: c}'), [(4, 'green')])
+    env.assertEqual(loaded(env, '@t:{GREEN} => {$yield_value_as: c}'), [(3, 'green'), (4, 'green')])
+    env.assertEqual(loaded(env, '@cs:{Green} => {$yield_value_as: c}'), [(3, 'Green')])
+    env.assertEqual(loaded(env, '@cs:{green} => {$yield_value_as: c}'), [(4, 'green')])
 
 
 @skip(cluster=True)
@@ -155,10 +155,10 @@ def testTagPatternLoadsTheFullTag(env):
     """Prefix, suffix, infix and wildcard patterns load the whole indexed tag that matched."""
     setup_hash_index(env)
     for query, expected in [
-        ('@t:{gr*} => {$as: c}', [(3, 'green'), (4, 'green')]),
-        ('@t:{*ow} => {$as: c}', [(5, 'yellow')]),
-        ('@t:{*ell*} => {$as: c}', [(5, 'yellow')]),
-        ("@t:{w'b?ue'} => {$as: c}", [(2, 'blue'), (6, 'blue')]),
+        ('@t:{gr*} => {$yield_value_as: c}', [(3, 'green'), (4, 'green')]),
+        ('@t:{*ow} => {$yield_value_as: c}', [(5, 'yellow')]),
+        ('@t:{*ell*} => {$yield_value_as: c}', [(5, 'yellow')]),
+        ("@t:{w'b?ue'} => {$yield_value_as: c}", [(2, 'blue'), (6, 'blue')]),
     ]:
         env.assertEqual(loaded(env, query, 'DIALECT', '2'), expected, message=query)
 
@@ -169,9 +169,9 @@ def testTagSuffixTriePatternLoadsTheFullTag(env):
     """On a WITHSUFFIXTRIE field, suffix and contains patterns, which the suffix trie answers, load
     the whole indexed tag that matched."""
     setup_hash_index(env)
-    env.assertEqual(loaded(env, '@st:{*ed} => {$as: c}'), [(1, 'red'), (4, 'red')])
-    env.assertEqual(loaded(env, '@st:{*lu*} => {$as: c}'), [(2, 'blue'), (6, 'blue')])
-    env.assertEqual(loaded(env, '@st:{*ee*} => {$as: c}'), [(3, 'green'), (4, 'green')])
+    env.assertEqual(loaded(env, '@st:{*ed} => {$yield_value_as: c}'), [(1, 'red'), (4, 'red')])
+    env.assertEqual(loaded(env, '@st:{*lu*} => {$yield_value_as: c}'), [(2, 'blue'), (6, 'blue')])
+    env.assertEqual(loaded(env, '@st:{*ee*} => {$yield_value_as: c}'), [(3, 'green'), (4, 'green')])
 
 
 @skip(cluster=True)
@@ -179,8 +179,8 @@ def testTagSuffixTriePatternLoadsTheFullTag(env):
 def testTagLexRangeLoadsTheTagInRange(env):
     """A lex-range clause loads the indexed tag that fell in the range."""
     setup_hash_index(env)
-    env.assertEqual(loaded(env, '@t:>{red} => {$as: c}'), [(5, 'yellow')])
-    env.assertEqual(loaded(env, '@t:<{c} => {$as: c}'), [(2, 'blue'), (6, 'blue')])
+    env.assertEqual(loaded(env, '@t:>{red} => {$yield_value_as: c}'), [(5, 'yellow')])
+    env.assertEqual(loaded(env, '@t:<{c} => {$yield_value_as: c}'), [(2, 'blue'), (6, 'blue')])
 
 
 @skip(cluster=True)
@@ -192,7 +192,7 @@ def testTagPhraseLoadsTheWholeValue(env):
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TAG', 'id', 'NUMERIC', 'SORTABLE').ok()
     conn.execute_command('HSET', 'doc:1', 't', 'red apple', 'id', '1')
     conn.execute_command('HSET', 'doc:2', 't', 'red', 'id', '2')
-    env.assertEqual(loaded(env, '@t:{red apple} => {$as: c}'), [(1, 'red apple')])
+    env.assertEqual(loaded(env, '@t:{red apple} => {$yield_value_as: c}'), [(1, 'red apple')])
 
 
 @skip(cluster=True)
@@ -204,7 +204,7 @@ def testTagWildcardLoadsTheEmptyValue(env):
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TAG', 'INDEXEMPTY', 'id', 'NUMERIC', 'SORTABLE').ok()
     conn.execute_command('HSET', 'doc:1', 't', '', 'id', '1')
     conn.execute_command('HSET', 'doc:2', 't', 'red', 'id', '2')
-    env.assertEqual(loaded(env, "@t:{w'*'} => {$as: c}", 'DIALECT', '2'), [(1, ''), (2, 'red')])
+    env.assertEqual(loaded(env, "@t:{w'*'} => {$yield_value_as: c}", 'DIALECT', '2'), [(1, ''), (2, 'red')])
 
 
 @skip(cluster=True)
@@ -213,7 +213,7 @@ def testTagWithWeightZeroStillLoads(env):
     """A clause with weight 0, whose union may report a single matching reader, still loads the
     value each document matched."""
     setup_hash_index(env)
-    env.assertEqual(loaded(env, '@t:{red|blue} => {$weight: 0; $as: c}'),
+    env.assertEqual(loaded(env, '@t:{red|blue} => {$weight: 0; $yield_value_as: c}'),
                     [(1, 'red'), (2, 'blue'), (4, 'red'), (6, 'blue')])
 
 
@@ -222,7 +222,7 @@ def testTagWithWeightZeroStillLoads(env):
 def testTagUnderOptional(env):
     """Under an optional node, only the results the clause matched have the value."""
     setup_hash_index(env)
-    env.assertEqual(loaded(env, '@title:hello ~(@t:{red} => {$as: c})'),
+    env.assertEqual(loaded(env, '@title:hello ~(@t:{red} => {$yield_value_as: c})'),
                     [(1, 'red'), (2, None), (3, None), (4, 'red'), (5, None), (6, None)])
 
 
@@ -238,11 +238,11 @@ def tag_cursor_reads_after_revalidation(env):
     conn = getConnectionByEnv(env)
     # (query, the tag each id loads once doc:4 reads "blue", or None when it matches otherwise)
     cases = [
-        ('@t:{red|blue} => {$as: c}', {4: 'blue', 6: 'blue'}),
-        ('@title:hello @t:{red|blue} => {$as: c} | @n:[50 50]', {4: 'blue', 5: None, 6: 'blue'}),
+        ('@t:{red|blue} => {$yield_value_as: c}', {4: 'blue', 6: 'blue'}),
+        ('@title:hello @t:{red|blue} => {$yield_value_as: c} | @n:[50 50]', {4: 'blue', 5: None, 6: 'blue'}),
         # Quick-exit unions: weight 0, and the expansion of a lex range.
-        ('@t:{red|blue} => {$weight: 0; $as: c}', {4: 'blue', 6: 'blue'}),
-        ('@t:>{a} => {$as: c}', {3: 'green', 4: 'blue', 5: 'yellow', 6: 'blue'}),
+        ('@t:{red|blue} => {$weight: 0; $yield_value_as: c}', {4: 'blue', 6: 'blue'}),
+        ('@t:>{a} => {$yield_value_as: c}', {3: 'green', 4: 'blue', 5: 'yellow', 6: 'blue'}),
     ]
     for query, expected in cases:
         setup_hash_index(env)
@@ -278,7 +278,7 @@ def testTagSeveralMatchingValuesLoadOneWithoutWarning():
 
 def several_matching_values_load_one(env):
     setup_hash_index(env)
-    res = env.cmd('FT.AGGREGATE', 'idx', '@t:{red|green} => {$as: c}', 'LOAD', '1', '@id',
+    res = env.cmd('FT.AGGREGATE', 'idx', '@t:{red|green} => {$yield_value_as: c}', 'LOAD', '1', '@id',
                   'SORTBY', '2', '@id', 'ASC')
     env.assertEqual(res['warning'], [])
     values = {row['extra_attributes']['id']: row['extra_attributes']['c'] for row in res['results']}
@@ -299,7 +299,7 @@ def testTagLoadsMatchedElementOnJsonArray(env):
     conn.execute_command('JSON.SET', 'j:1', '$', '{"t": ["red", "blue"], "id": 1}')
     conn.execute_command('JSON.SET', 'j:2', '$', '{"t": ["yellow"], "id": 2}')
     conn.execute_command('JSON.SET', 'j:3', '$', '{"t": ["green", "BLUE"], "id": 3}')
-    env.assertEqual(loaded(env, '@t:{blue} => {$as: c}'), [(1, 'blue'), (3, 'blue')])
+    env.assertEqual(loaded(env, '@t:{blue} => {$yield_value_as: c}'), [(1, 'blue'), (3, 'blue')])
 
 
 @skip(cluster=True)
@@ -307,9 +307,9 @@ def testTagLoadsMatchedElementOnJsonArray(env):
 def testTagPlacementUnderOr(env):
     """Under OR only the results matched through the loading clause have the value."""
     setup_hash_index(env)
-    env.assertEqual(loaded(env, '@t:{yellow} => {$as: c} | @n:[10 20]'),
+    env.assertEqual(loaded(env, '@t:{yellow} => {$yield_value_as: c} | @n:[10 20]'),
                     [(1, None), (2, None), (5, 'yellow')])
-    env.assertEqual(loaded(env, '@title:hello @t:{blue} => {$as: c}'), [(2, 'blue'), (6, 'blue')])
+    env.assertEqual(loaded(env, '@title:hello @t:{blue} => {$yield_value_as: c}'), [(2, 'blue'), (6, 'blue')])
 
 
 @with_unstable_features
@@ -317,7 +317,7 @@ def testTagSortByAliasPutsMissingValuesLast(env):
     """SORTBY orders the loaded tags as strings, rows without one last in both directions, also
     after a cluster merge."""
     setup_hash_index(env)
-    query = '@t:{red|blue} => {$as: c} | @n:[50 50]'
+    query = '@t:{red|blue} => {$yield_value_as: c} | @n:[50 50]'
     rows = aggregate_rows(env, query, 'LOAD', '1', '@id', 'SORTBY', '4', '@c', 'ASC', '@id', 'ASC')
     env.assertEqual([(row['id'], row.get('c')) for row in rows],
                     [('2', 'blue'), ('6', 'blue'), ('1', 'red'), ('4', 'red'), ('5', None)])
@@ -330,13 +330,13 @@ def testTagSortByAliasPutsMissingValuesLast(env):
 def testTagApplyAndFilterReadTheAlias(env):
     """APPLY and FILTER read the loaded tag like any string field."""
     setup_hash_index(env)
-    rows = aggregate_rows(env, '@t:{red|blue} => {$as: c} | @n:[50 50]', 'LOAD', '1', '@id',
+    rows = aggregate_rows(env, '@t:{red|blue} => {$yield_value_as: c} | @n:[50 50]', 'LOAD', '1', '@id',
                           'APPLY', 'exists(@c)', 'AS', 'has', 'FILTER', '@id <= 5',
                           'SORTBY', '2', '@id', 'ASC')
     env.assertEqual([(row['id'], row['has']) for row in rows],
                     [('1', '1'), ('2', '1'), ('4', '1'), ('5', '0')])
 
-    rows = aggregate_rows(env, '@t:{red|blue} => {$as: c}', 'LOAD', '1', '@id',
+    rows = aggregate_rows(env, '@t:{red|blue} => {$yield_value_as: c}', 'LOAD', '1', '@id',
                           'APPLY', 'upper(@c)', 'AS', 'up', 'FILTER', '@c == "red"',
                           'SORTBY', '2', '@id', 'ASC')
     env.assertEqual(rows, [{'id': '1', 'c': 'red', 'up': 'RED'}, {'id': '4', 'c': 'red', 'up': 'RED'}])
@@ -347,8 +347,8 @@ def testTagAndNumericAliasesInOneQuery(env):
     """TAG and NUMERIC loading clauses each fill their own alias, in either order: the TAG
     clause's yield request is first or second."""
     setup_hash_index(env)
-    for query in ['@t:{red|blue} => {$as: c} @n:[15 45] => {$as: v}',
-                  '@n:[15 45] => {$as: v} @t:{red|blue} => {$as: c}']:
+    for query in ['@t:{red|blue} => {$yield_value_as: c} @n:[15 45] => {$yield_value_as: v}',
+                  '@n:[15 45] => {$yield_value_as: v} @t:{red|blue} => {$yield_value_as: c}']:
         rows = aggregate_rows(env, query, 'SORTBY', '2', '@v', 'ASC')
         env.assertEqual(rows, [{'c': 'blue', 'v': '20'}, {'c': 'red', 'v': '40'}], message=query)
 
@@ -357,8 +357,8 @@ def testTagAndNumericAliasesInOneQuery(env):
 def testTagAliasDefinedWhenNothingMatches(env):
     """The alias exists for SORTBY and APPLY even when the clause matches nothing."""
     setup_hash_index(env)
-    env.assertEqual(aggregate_rows(env, '@t:{purple} => {$as: c}', 'SORTBY', '1', '@c'), [])
-    env.assertEqual(aggregate_rows(env, '@t:{pur*} => {$as: c}', 'APPLY', 'upper(@c)', 'AS', 'u',
+    env.assertEqual(aggregate_rows(env, '@t:{purple} => {$yield_value_as: c}', 'SORTBY', '1', '@c'), [])
+    env.assertEqual(aggregate_rows(env, '@t:{pur*} => {$yield_value_as: c}', 'APPLY', 'upper(@c)', 'AS', 'u',
                                    'SORTBY', '1', '@c'), [])
 
 
@@ -366,9 +366,9 @@ def testTagAliasDefinedWhenNothingMatches(env):
 def testTagParamValueLoadsTheValue(env):
     """A tag given as a query parameter loads the value it names."""
     setup_hash_index(env)
-    env.assertEqual(loaded(env, '@t:{$v} => {$as: c}', 'PARAMS', '2', 'v', 'red', 'DIALECT', '2'),
+    env.assertEqual(loaded(env, '@t:{$v} => {$yield_value_as: c}', 'PARAMS', '2', 'v', 'red', 'DIALECT', '2'),
                     [(1, 'red'), (4, 'red')])
-    env.assertEqual(loaded(env, '@t:{$a|$b} => {$as: c}', 'PARAMS', '4', 'a', 'red', 'b', 'blue',
+    env.assertEqual(loaded(env, '@t:{$a|$b} => {$yield_value_as: c}', 'PARAMS', '4', 'a', 'red', 'b', 'blue',
                            'DIALECT', '2'),
                     [(1, 'red'), (2, 'blue'), (4, 'red'), (6, 'blue')])
 
@@ -377,7 +377,7 @@ def testTagParamValueLoadsTheValue(env):
 def testTagSearchReturnsTheAliasAmongTheDocumentFields(env):
     """Without RETURN, FT.SEARCH returns the alias next to the document's fields."""
     setup_hash_index(env)
-    res = env.cmd('FT.SEARCH', 'idx', '@cs:{Green} => {$as: c}')
+    res = env.cmd('FT.SEARCH', 'idx', '@cs:{Green} => {$yield_value_as: c}')
     env.assertEqual(res[:2], [1, 'doc:3'], message=res)
     env.assertEqual(to_dict(res[2]), {'c': 'Green', 't': 'Green', 'cs': 'Green', 'st': 'Green',
                                       'n': '30', 'id': '3', 'title': 'hello'}, message=res)
@@ -387,7 +387,7 @@ def testTagSearchReturnsTheAliasAmongTheDocumentFields(env):
 def testTagSearchReturnsTheAlias(env):
     """FT.SEARCH sorts by the loaded tag and returns it when RETURN lists it."""
     setup_hash_index(env)
-    res = env.cmd('FT.SEARCH', 'idx', '@cs:{Green|yellow} => {$as: c}', 'SORTBY', 'c', 'DESC',
+    res = env.cmd('FT.SEARCH', 'idx', '@cs:{Green|yellow} => {$yield_value_as: c}', 'SORTBY', 'c', 'DESC',
                   'RETURN', '1', 'c')
     env.assertEqual(res, [2, 'doc:5', ['c', 'yellow'], 'doc:3', ['c', 'Green']])
 
@@ -396,7 +396,7 @@ def testTagSearchReturnsTheAlias(env):
 def testTagHybridSearchSubqueryLoadsTheAlias(env):
     """The search subquery of FT.HYBRID keeps the loaded tag through the merge."""
     blob = setup_vector_index(env)
-    res = env.cmd('FT.HYBRID', 'idx', 'SEARCH', '@t:{red|yellow} => {$as: c}',
+    res = env.cmd('FT.HYBRID', 'idx', 'SEARCH', '@t:{red|yellow} => {$yield_value_as: c}',
                   'VSIM', '@vec', '$BLOB', 'LOAD', '2', '@__key', '@c', 'PARAMS', '2', 'BLOB', blob)
     env.assertEqual(hybrid_aliases(res), {'doc:1': 'red', 'doc:4': 'red', 'doc:5': 'yellow'},
                     message=res)
@@ -408,7 +408,7 @@ def testTagHybridVectorFilterLoadsTheAlias(env):
     result matched."""
     blob = setup_vector_index(env)
     res = env.cmd('FT.HYBRID', 'idx', 'SEARCH', '@t:{red|blue|yellow}', 'VSIM', '@vec', '$BLOB',
-                  'FILTER', '@t:{blue|yellow} => {$as: c}', 'LOAD', '2', '@__key', '@c',
+                  'FILTER', '@t:{blue|yellow} => {$yield_value_as: c}', 'LOAD', '2', '@__key', '@c',
                   'PARAMS', '2', 'BLOB', blob)
     env.assertEqual(hybrid_aliases(res), {'doc:2': 'blue', 'doc:5': 'yellow', 'doc:6': 'blue'},
                     message=res)
@@ -420,7 +420,7 @@ def testTagHybridVectorRangeFilterLoadsTheAlias(env):
     range, next to the range query's own distances."""
     blob = setup_vector_index(env)
     res = env.cmd('FT.HYBRID', 'idx', 'SEARCH', '@t:{red|blue|yellow}', 'VSIM', '@vec', '$BLOB',
-                  'RANGE', '2', 'RADIUS', '30', 'FILTER', '@t:{blue|yellow} => {$as: c}',
+                  'RANGE', '2', 'RADIUS', '30', 'FILTER', '@t:{blue|yellow} => {$yield_value_as: c}',
                   'LOAD', '2', '@__key', '@c', 'PARAMS', '2', 'BLOB', blob)
     env.assertEqual(hybrid_aliases(res), {'doc:2': 'blue', 'doc:5': 'yellow'}, message=res)
 
@@ -432,9 +432,9 @@ def testTagKnnFilterLoadsTheAlias(env):
     blob = setup_vector_index(env)
     # (filter, docs the KNN returns nearest first, each with the tag it loads or None)
     cases = [
-        ('@t:{blue|yellow} => {$as: c}', [(2, 'blue'), (5, 'yellow'), (6, 'blue')]),
+        ('@t:{blue|yellow} => {$yield_value_as: c}', [(2, 'blue'), (5, 'yellow'), (6, 'blue')]),
         # doc:5 passes the filter through the unaliased branch only, so it loads nothing.
-        ('(@t:{blue} => {$as: c}) | @t:{yellow}', [(2, 'blue'), (5, None), (6, 'blue')]),
+        ('(@t:{blue} => {$yield_value_as: c}) | @t:{yellow}', [(2, 'blue'), (5, None), (6, 'blue')]),
     ]
     for policy in ['ADHOC_BF', 'BATCHES']:
         for flt, expected in cases:
@@ -457,7 +457,7 @@ def testTagOptimizedQueryKeepsTheAlias(env):
     """With the query optimizer on (DIALECT 4, or WITHOUTCOUNT on FT.SEARCH) and a numeric SORTBY,
     a query with a loading TAG clause runs unoptimized and keeps the alias."""
     setup_hash_index(env)
-    query = '@t:{red|blue} => {$as: c} @n:[15 65]'
+    query = '@t:{red|blue} => {$yield_value_as: c} @n:[15 65]'
     rows = aggregate_rows(env, query, 'LOAD', '1', '@id', 'SORTBY', '2', '@n', 'ASC',
                           'DIALECT', '4')
     env.assertEqual([(row['id'], row['c']) for row in rows], [('2', 'blue'), ('4', 'red'), ('6', 'blue')])
@@ -472,8 +472,8 @@ def testTagOptimizedQueryKeepsTheAlias(env):
 def testTagRejectedUnderNegation(env):
     """The documents a NOT yields are those its child did not match, so there is no tag to load."""
     setup_hash_index(env)
-    env.expect('FT.AGGREGATE', 'idx', '-(@t:{red} => {$as: c})').error() \
-        .contains('`$as` is not supported under a negation')
+    env.expect('FT.AGGREGATE', 'idx', '-(@t:{red} => {$yield_value_as: c})').error() \
+        .contains('`$yield_value_as` is not supported under a negation')
 
 
 @skip(cluster=True)
@@ -482,12 +482,12 @@ def testTagAliasErrors(env):
     """A TAG alias follows the NUMERIC alias rules: it may not collide with a schema field or
     another alias, nor take the `__` prefix the pipeline reserves."""
     setup_hash_index(env)
-    env.expect('FT.AGGREGATE', 'idx', '@t:{red} => {$as: n}').error() \
+    env.expect('FT.AGGREGATE', 'idx', '@t:{red} => {$yield_value_as: n}').error() \
         .contains('Property `n` already exists in schema')
-    env.expect('FT.AGGREGATE', 'idx', '@t:{red} => {$as: c} | @n:[10 20] => {$as: c}').error() \
+    env.expect('FT.AGGREGATE', 'idx', '@t:{red} => {$yield_value_as: c} | @n:[10 20] => {$yield_value_as: c}').error() \
         .contains('Property `c` specified more than once')
-    env.expect('FT.AGGREGATE', 'idx', '@t:{red} => {$as: __c}').error() \
-        .contains('`$as` aliases starting with `__` are reserved')
+    env.expect('FT.AGGREGATE', 'idx', '@t:{red} => {$yield_value_as: __c}').error() \
+        .contains('`$yield_value_as` aliases starting with `__` are reserved')
 
 
 @skip(cluster=True)
@@ -495,21 +495,21 @@ def testTagAliasErrors(env):
 def testTagExplainShowsTheAlias(env):
     """FT.EXPLAIN prints the alias on the TAG clause that loads it."""
     setup_hash_index(env)
-    res = env.cmd('FT.EXPLAIN', 'idx', '@t:{red|blue} => {$as: c}')
-    env.assertEqual(res, 'TAG:@t {\n  red\n  blue\n} => {$as: c}\n')
+    res = env.cmd('FT.EXPLAIN', 'idx', '@t:{red|blue} => {$yield_value_as: c}')
+    env.assertEqual(res, 'TAG:@t {\n  red\n  blue\n} => {$yield_value_as: c}\n')
 
 
 @skip(cluster=True)
 @with_unstable_features
 def testTagProfileIteratorTreeIsUnchanged(env):
     """Loading a tag leaves FT.PROFILE unchanged: the iterator tree is the one the clause builds
-    without `$as`."""
+    without `$yield_value_as`."""
     setup_hash_index(env)
 
     for clause in ['@t:{red}', '@t:{red|blue}', '@t:{gr*}']:
         for query in [clause, f'@title:hello {clause}']:
             plain = env.cmd('FT.PROFILE', 'idx', 'AGGREGATE', 'QUERY', query)
             loading = env.cmd('FT.PROFILE', 'idx', 'AGGREGATE', 'QUERY',
-                              query.replace(clause, f'{clause} => {{$as: c}}'))
+                              query.replace(clause, f'{clause} => {{$yield_value_as: c}}'))
             env.assertIsNotNone(iterators_profile(plain), message=plain)
             env.assertEqual(iterators_profile(loading), iterators_profile(plain), message=query)

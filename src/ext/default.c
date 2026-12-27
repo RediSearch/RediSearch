@@ -257,7 +257,9 @@ static double bm25StdRecursive(const ScoringFunctionArgs *ctx, const RSIndexResu
   static const float k1 = 1.2f;
   double f = (double)r->freq;
   double ret = 0;
-  if (r->data.tag == RSResultData_Term) {
+  // A term of frequency 0 (a disk tag hit that also yields its value) adds nothing, as a
+  // `Virtual` one of frequency 0 does.
+  if (r->data.tag == RSResultData_Term && f) {
     // Compute IDF based on total number of docs in the index and the term's total frequency.
     const RSQueryTerm *term = IndexResult_QueryTermRef(r);
     double idf = QueryTerm_GetBM25_IDF(term);

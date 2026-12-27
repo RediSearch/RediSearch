@@ -2413,15 +2413,15 @@ def testDefaultScorerConfig(env):
 @skip(cluster=True)
 def test_flex_disk_resource_configs(env):
     configs = {
-        'search-disk-cache-limit-percentage': '30',
+        'search-disk-buffer-cache-percentage': '20',
         'search-disk-sst-reader-pool-size': '50000',
         'search-disk-memory-limit-percentage': '60',
         'search-disk-write-buffer-min-percentage': '20',
         'search-disk-write-buffer-per-index-mb': '3',
         'search-disk-max-open-files': '200',
     }
-    mutable = 'search-disk-cache-limit-percentage'
-    visible = ('search-disk-cache-limit-percentage', 'search-disk-sst-reader-pool-size')
+    mutable = 'search-disk-buffer-cache-percentage'
+    visible = ('search-disk-buffer-cache-percentage', 'search-disk-sst-reader-pool-size')
     wildcard_result = env.cmd('CONFIG', 'GET', 'search-disk-*')
     for name, default in configs.items():
         env.expect('CONFIG', 'GET', name).equal([name, default])
@@ -2434,8 +2434,9 @@ def test_flex_disk_resource_configs(env):
 
     env.expect('CONFIG', 'SET', mutable, '45').ok()
     env.expect('CONFIG', 'GET', mutable).equal([mutable, '45'])
-    env.expect('CONFIG', 'SET', mutable, '101').error()
-    env.expect('CONFIG', 'GET', mutable).equal([mutable, '45'])
+    for out_of_range in ('4', '101'):
+        env.expect('CONFIG', 'SET', mutable, out_of_range).error()
+        env.expect('CONFIG', 'GET', mutable).equal([mutable, '45'])
     env.expect('CONFIG', 'SET', mutable, configs[mutable]).ok()
 
 
@@ -2462,11 +2463,11 @@ def _disk_resource_startup_log(log_dir):
 def test_flex_disk_resource_config_startup_boundaries():
     accepted = (
         {
-            'search-disk-cache-limit-percentage': '1',
+            'search-disk-buffer-cache-percentage': '5',
             'search-disk-sst-reader-pool-size': str(DISK_SST_READER_POOL_SIZE_MIN),
         },
         {
-            'search-disk-cache-limit-percentage': '100',
+            'search-disk-buffer-cache-percentage': '100',
             'search-disk-sst-reader-pool-size': str(DISK_SST_READER_POOL_SIZE_MAX),
         },
     )
@@ -2507,8 +2508,8 @@ def test_flex_ignored_disk_resource_configs_at_startup():
     )
     try:
         env.assertTrue(env.isUp())
-        env.expect('CONFIG', 'GET', 'search-disk-cache-limit-percentage').equal(
-            ['search-disk-cache-limit-percentage', '30']
+        env.expect('CONFIG', 'GET', 'search-disk-buffer-cache-percentage').equal(
+            ['search-disk-buffer-cache-percentage', '20']
         )
         env.expect('CONFIG', 'GET', 'search-disk-sst-reader-pool-size').equal(
             ['search-disk-sst-reader-pool-size', '50000']
@@ -2549,14 +2550,14 @@ def _assert_disk_resource_startup_rejected(directives, diagnostic, config_issue=
 def test_flex_disk_resource_config_startup_rejections():
     invalid = (
         (
-            (('search-disk-cache-limit-percentage', '0'),),
-            'argument must be between 1 and 100 inclusive',
-            'search-disk-cache-limit-percentage',
+            (('search-disk-buffer-cache-percentage', '4'),),
+            'argument must be between 5 and 100 inclusive',
+            'search-disk-buffer-cache-percentage',
         ),
         (
-            (('search-disk-cache-limit-percentage', '101'),),
-            'argument must be between 1 and 100 inclusive',
-            'search-disk-cache-limit-percentage',
+            (('search-disk-buffer-cache-percentage', '101'),),
+            'argument must be between 5 and 100 inclusive',
+            'search-disk-buffer-cache-percentage',
         ),
         (
             (('search-disk-sst-reader-pool-size', str(DISK_SST_READER_POOL_SIZE_MIN - 1)),),

@@ -250,10 +250,32 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         self.index.size()
     }
 
-    /// Ask VecSim whether adhoc-BF is preferred over batches for the given
-    /// filter-subset size and k.
-    pub fn prefer_adhoc(&self, subset_size: usize, k: usize, initial_check: bool) -> bool {
-        self.index.prefer_adhoc(subset_size, k, initial_check)
+    /// Whether a query starts in adhoc-BF, given the filter-subset size and k.
+    ///
+    /// The index's heuristic decides. It is told the batch the query would
+    /// start with.
+    pub fn starts_in_adhoc(&self, subset_size: usize, k: usize) -> bool {
+        let next_batch_size = self.expected_batch_size(k, subset_size);
+        self.index
+            .prefer_adhoc_over_batch(subset_size, k, true, next_batch_size, 0)
+    }
+
+    /// Whether a query running in batches switches to adhoc-BF after a batch
+    /// that left `heap_count` of the `k` results collected.
+    ///
+    /// Call it once `batch_strategy` has brought
+    /// [`k_remaining`](Self::k_remaining) and
+    /// [`child_num_estimated`](Self::child_num_estimated) up to date with that
+    /// batch: the index's heuristic judges the batch they call for next.
+    fn switches_to_adhoc(&self, heap_count: usize, k: usize) -> bool {
+        let next_batch_size = self.expected_batch_size(self.k_remaining, self.child_num_estimated);
+        self.index.prefer_adhoc_over_batch(
+            self.child_num_estimated,
+            k,
+            false,
+            next_batch_size,
+            heap_count,
+        )
     }
 
     /// The hybrid search policy the user pinned explicitly via the
@@ -271,18 +293,28 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         let requested = if self.fixed_batch_size != 0 {
             self.fixed_batch_size
         } else {
-            // `max(1)` guards the divide; `k_remaining` can reach MAX_KNN_K, so form
-            // the ratio in floating point first to keep the product from overflowing
-            // `usize` before the divide brings it back down.
-            let child_est = self.child_num_estimated.max(1);
-            let estimate = self.k_remaining as f64 * (self.index_size() as f64 / child_est as f64);
-            // Saturating cast clamps an oversized estimate into `usize`.
-            (estimate as usize).saturating_add(1)
+            self.expected_batch_size(self.k_remaining, self.child_num_estimated)
         };
         // An index cannot return more than it holds, and a backend may reserve
         // result memory for the full requested size up front. The floor keeps
         // the size non-zero for an empty index.
         NonZeroUsize::new(requested.min(self.index_size())).unwrap_or(NonZeroUsize::MIN)
+    }
+
+    /// Number of vectors a batch has to ask the index for to be expected to
+    /// hold `k_remaining` results, when `child_est` of the index's vectors pass
+    /// the filter.
+    ///
+    /// It follows from the filter alone: neither a pinned `BATCH_SIZE` nor the
+    /// index size bounds it.
+    fn expected_batch_size(&self, k_remaining: usize, child_est: usize) -> usize {
+        // `max(1)` guards the divide; `k_remaining` can reach MAX_KNN_K, so form
+        // the ratio in floating point first to keep the product from overflowing
+        // `usize` before the divide brings it back down.
+        let child_est = child_est.max(1);
+        let estimate = k_remaining as f64 * (self.index_size() as f64 / child_est as f64);
+        // Saturating cast clamps an oversized estimate into `usize`.
+        (estimate as usize).saturating_add(1)
     }
 }
 
@@ -618,8 +650,7 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
             return BatchStrategy::Continue;
         }
 
-        let prefer_adhoc = self.index.prefer_adhoc(self.child_num_estimated, k, false);
-        if prefer_adhoc {
+        if self.switches_to_adhoc(heap_count, k) {
             BatchStrategy::SwitchToAdhoc
         } else {
             BatchStrategy::Continue
@@ -940,6 +971,21 @@ mod tests {
         source.k_remaining = 1_000_000;
         source.child_num_estimated = 1;
         assert_eq!(source.compute_next_batch_size().get(), 20);
+    }
+
+    /// The batch size handed to the index's heuristic is the same whatever
+    /// `BATCH_SIZE` the query pins, and may exceed the index size.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+    fn expected_batch_size_follows_the_filter_alone() {
+        let index = TestIndex::flat(20, 1);
+        let mut source = flat_source(&index, 3, 20);
+        // Three results from a filter that two of the twenty vectors pass.
+        assert_eq!(source.expected_batch_size(3, 2), 31);
+
+        source.fixed_batch_size = 7;
+        assert_eq!(source.expected_batch_size(3, 2), 31);
+        assert_eq!(source.compute_next_batch_size().get(), 7);
     }
 
     /// The floor on the batch size keeps it non-zero for an empty index, e.g.

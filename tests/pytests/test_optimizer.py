@@ -825,12 +825,15 @@ def testOptimizedWithoutDrivingRange(env):
     # Two predicates on the sortby field: neither can be singled out to drive
     # the iteration.
     two_ranges = ['ft.search', 'idx', '@n:[0 60] @n:[20 80]', 'SORTBY', 'n', 'DIALECT', 2]
+    # The same two predicates, kept as an intersection of their own.
+    nested_ranges = ['ft.search', 'idx', '(@t:foo @t:foo) (@n:[0 60] @n:[20 80])', 'SORTBY', 'n', 'DIALECT', 2]
     # A weighted intersection has to be scored, so the range stays in the tree.
     weighted = ['ft.search', 'idx', '(@n:[0 60] foo)=>{$weight: 2.0}', 'SORTBY', 'n', 'DIALECT', 2]
     # No numeric predicate at all.
     wildcard = ['ft.search', 'idx', '*', 'SORTBY', 'n']
 
     for query, msg in [(two_ranges, 'two numeric predicates'),
+                       (nested_ranges, 'nested numeric predicates'),
                        (weighted, 'weighted phrase'),
                        (wildcard, 'wildcard')]:
         env.assertContains('OPTIMIZER', profile_iterator_types(env, query, params + ['WITHOUTCOUNT']),

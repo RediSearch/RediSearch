@@ -267,11 +267,22 @@ typedef struct TextResourceMetrics {
 typedef struct DocTableResourceMetrics {
   uint64_t memtable_bytes;
   uint64_t storage_bytes;
+  uint64_t deleted_ids_count;
 } DocTableResourceMetrics;
 
+/* In the MISSING metrics, the `compaction_*` counters cover explicit full-column-family
+ * compactions that have returned, failed ones included. They are kept in RAM, so they restart
+ * from zero when the index is reopened. */
 typedef struct MissingResourceMetrics {
   uint64_t memtable_bytes;
   uint64_t storage_bytes;
+  uint64_t active_memtable_bytes;
+  uint64_t immutable_memtable_count;
+  uint64_t immutable_memtable_entry_count;
+  uint64_t flush_pending_column_family_count;
+  uint64_t live_version_count;
+  uint64_t compaction_cycles_total;
+  uint64_t compaction_duration_ms_total;
 } MissingResourceMetrics;
 
 typedef struct NumericResourceMetrics {

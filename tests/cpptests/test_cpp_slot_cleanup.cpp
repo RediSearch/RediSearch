@@ -35,6 +35,7 @@ extern RedisSearchDisk *disk_db;
 }
 
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <string>
 #include <utility>
@@ -804,4 +805,31 @@ TEST_F(DiskSlotAsyncVisibilityTest, MetadataFailuresDoNotReclassifyAsyncCandidat
   }
   EXPECT_EQ(pool.decoded.size(), 3u);
   EXPECT_EQ(pool.frees, 2u);
+}
+
+static void markRan(void *arg) {
+  static_cast<std::atomic<int> *>(arg)->store(1);
+}
+
+// Callers run the work themselves when the queue says no, so a missing pool must say no.
+TEST(CleanPoolAddWork, RejectsWorkWithoutAPoolAndAcceptsItOnceStarted) {
+  CleanPool_ThreadPoolDestroy();
+  std::atomic<int> ran{0};
+  EXPECT_NE(CleanPool_AddWork(markRan, &ran), 0);
+  EXPECT_EQ(ran.load(), 0);
+
+  CleanPool_ThreadPoolStart();
+  EXPECT_EQ(CleanPool_AddWork(markRan, &ran), 0);
+  CleanPool_Wait();
+  EXPECT_EQ(ran.load(), 1);
+}
+
+TEST(CleanPoolAddWork, RejectsWorkInAForkChild) {
+  CleanPool_ThreadPoolStart();
+  std::atomic<int> ran{0};
+
+  // Fork without re-executing the binary so the child inherits the parent's pool.
+  GTEST_FLAG_SET(death_test_style, "fast");
+  EXPECT_EXIT(RedisModule_ExitFromChild(CleanPool_AddWork(markRan, &ran) != 0 ? 0 : 1),
+              ::testing::ExitedWithCode(0), "");
 }

@@ -41,7 +41,14 @@ fn sort_weight_of_c_wrapped_intersection() {
 /// union children are prioritised.
 #[test]
 fn sort_weight_of_c_wrapped_union() {
-    let ptr = build_union(c_leaves(3), false, usize::MAX, QueryNodeType::Union, 1.0);
+    let ptr = build_union(
+        c_leaves(3),
+        false,
+        usize::MAX,
+        QueryNodeType::Union,
+        1.0,
+        rqe_iterators::score_bound::BoundComposition::Conservative,
+    );
     // SAFETY: `build_union` returns a uniquely-owned header with every
     // required callback populated.
     let it = unsafe { CRQEIterator::new(ptr) };
@@ -81,7 +88,14 @@ fn sort_weight_of_c_wrapped_type_erased_union() {
 /// such an iterator gets the neutral weight instead of its own.
 #[test]
 fn sort_weight_of_header_without_callback() {
-    let ptr = build_union(c_leaves(3), false, usize::MAX, QueryNodeType::Union, 1.0);
+    let ptr = build_union(
+        c_leaves(3),
+        false,
+        usize::MAX,
+        QueryNodeType::Union,
+        1.0,
+        rqe_iterators::score_bound::BoundComposition::Conservative,
+    );
     // SAFETY: `ptr` was just produced by a wrapper constructor and is not aliased.
     unsafe { rqe_iterators::interop::patch_vtable(ptr, |h| h.IntersectionSortWeight = None) };
     // SAFETY: `build_union` returns a uniquely-owned header with every

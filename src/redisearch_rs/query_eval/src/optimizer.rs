@@ -218,7 +218,7 @@ impl QueryIteratorTree<'_> {
     ) -> Result<(), OptimizeError> {
         let mode = NumericOptimizerMode::PartialRange;
         let field = sort_field(spec, sort_by);
-        if let QueryNode::Numeric { nf } = ast_root.as_enum()
+        if let QueryNode::Numeric { nf, .. } = ast_root.as_enum()
             && nf.field_index == field.index
             && !index_load::loads(ast_root)
         {

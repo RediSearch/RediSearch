@@ -3366,6 +3366,16 @@ def testMatchedTerms(env):
     env.expect('ft.aggregate', 'idx', 'foo', 'LOAD', '1', '@test', 'APPLY', 'matched_terms(-100)', 'as', 'a').equal([1, ['test', 'foo', 'a', ['foo']]])
     env.expect('ft.aggregate', 'idx', 'foo', 'LOAD', '1', '@test', 'APPLY', 'matched_terms("test")', 'as', 'a').equal([1, ['test', 'foo', 'a', ['foo']]])
 
+@skip(cluster=True)
+def test_matched_terms_limit_keeps_the_first_matching_child(env):
+    """A cap truncates the terms returned from a nested union under a numeric filter."""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'body', 'TEXT', 'NOSTEM', 'n', 'NUMERIC').ok()
+    getConnectionByEnv(env).hset('doc', mapping={'body': 'beta alpha', 'n': 1})
+    query = '(@body:alpha|@body:beta) @n:[1 1]'
+    for cap, expected in [(2, ['alpha', 'beta']), (1, ['alpha'])]:
+        env.expect('FT.AGGREGATE', 'idx', query, 'APPLY', f'matched_terms({cap})', 'AS', 'terms',
+                   'DIALECT', '2').equal([1, ['terms', expected]])
+
 def testMatchedTermsAfterSort(env):
     # matched_terms() reads the index result. When it runs after a buffering step
     # (SORTBY/GROUPBY) the buffering RP must keep the index result alive, even

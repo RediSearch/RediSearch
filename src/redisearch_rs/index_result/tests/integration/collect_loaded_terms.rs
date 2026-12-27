@@ -8,12 +8,13 @@
 */
 
 //! Tests for [`RSIndexResult::collect_loaded_terms`], which the pipeline uses to read the tags
-//! `$as` clauses marked off a hit tree.
+//! `$yield_value_as` clauses marked off a hit tree.
 
 use index_result::{RSIndexResult, RSOffsetSlice, RSQueryTerm, YieldedValues};
 use query_term::YieldTarget;
 
-/// A term leaf as a tag reader of a `$as` clause produces it, its term loading under `request`.
+/// A term leaf as a tag reader of a `$yield_value_as` clause produces it, its term loading under
+/// `request`.
 fn marked(term: &str, request: u32) -> RSIndexResult<'static> {
     leaf(RSQueryTerm::new_bytes_with_yield_target(
         term.as_bytes(),
@@ -119,7 +120,8 @@ fn a_union_child_fills_its_entry_past_unmarked_siblings() {
 
 #[test]
 fn two_clauses_fill_their_own_entries() {
-    // intersection(numeric, `@a:{x} => {$as: a}`, `@b:{y} => {$as: b}`), requests 1 and 2.
+    // intersection(numeric, `@a:{x} => {$yield_value_as: a}`, `@b:{y} => {$yield_value_as: b}`),
+    // requests 1 and 2.
     let numeric = RSIndexResult::build_numeric(3.0).build();
     let a = marked("x", 1);
     let b = marked("y", 2);
