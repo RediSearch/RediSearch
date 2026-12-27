@@ -2633,6 +2633,7 @@ int IndexListCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int a
   MRCommand_SetProtocol(&cmd, ctx);
   MRCommand_SetPrefix(&cmd, "_FT");
   struct MRCtx *mrctx = IndexList_CreateRequest(ctx, GetNumShards_UnSafe());
+  MRCtx_AllowPartialFanout(mrctx);
   MR_Fanout(mrctx, IndexListClusterStateReducer, cmd);
   return REDISMODULE_OK;
 }
@@ -3579,8 +3580,6 @@ int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
   if (useBlockedClientTimeout) {
     MRCtx_SetAbortFlag(mrctx, QueryRequestLimits_GetBlockedClientFlag(&req->base.limits));
   }
-  // FT.SEARCH coordinator should validate connections before sending the command to the cluster
-  MRCtx_SetValidateConnections(mrctx, true);
 
   req->mrctx = mrctx;
   // Block client with the base request available to every search callback.
