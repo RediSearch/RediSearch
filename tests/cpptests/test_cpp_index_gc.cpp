@@ -27,6 +27,8 @@
 #include "redis_index.h"
 #include "index_utils.h"
 #include "notifications.h"
+#include "rmalloc.h"
+#include "util/module_timer.h"
 extern "C" {
 #include "util/dict.h"
 }
@@ -39,6 +41,7 @@ extern "C" {
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <vector>
 
 #ifdef ENABLE_ASSERT
 extern "C" {
@@ -922,6 +925,355 @@ TEST_F(ThreadGCTest, testRunScannersReportsADroppedSpec) {
   WeakRef_Release(dropped);
   ASSERT_EQ(THREAD_GC_SPEC_DELETED, result);
   ASSERT_EQ(0, pruned);
+}
+
+// A THREAD cycle never forks, so whatever it does leaves nothing to retry -- but only a scheduled
+// cycle says so; a forced one is its caller's, as under FORK.
+TEST_F(ThreadGCTest, testScheduledCycleClearsAFailedFork) {
+  fgc->schedState = INDEX_GC_SCHED_FORK_FAILED;
+  ASSERT_TRUE(RS::addDocument(ctx, ism, "doc1", "f1", "hello"));
+  ASSERT_TRUE(RS::deleteDocument(ctx, ism, "doc1"));
+
+  // A skipped cycle clears the state too, so only a cycle that runs tests the THREAD path.
+  size_t &threshold = RSGlobalConfig.gcConfigParams.gcSettings.threadGcCleanThreshold;
+  const size_t savedThreshold = threshold;
+  threshold = 0;
+  const bool rescheduled = IndexGC_RunCycle(fgc, nullptr, nullptr);
+  threshold = savedThreshold;
+  ASSERT_TRUE(rescheduled);
+  ASSERT_EQ(fgc->stats.numCycles, (size_t)1);
+  EXPECT_EQ(fgc->schedState, INDEX_GC_SCHED_OK);
+}
+
+TEST_F(ThreadGCTest, testForcedCycleLeavesTheSchedulingState) {
+  fgc->schedState = INDEX_GC_SCHED_FORK_FAILED;
+  ASSERT_TRUE(RS::addDocument(ctx, ism, "doc1", "f1", "hello"));
+  ASSERT_TRUE(RS::deleteDocument(ctx, ism, "doc1"));
+
+  runGC();
+  ASSERT_EQ(fgc->stats.numCycles, (size_t)1);
+  EXPECT_EQ(fgc->schedState, INDEX_GC_SCHED_FORK_FAILED);
+}
+
+TEST(GCTimerDelayTest, testJitterRange) {
+  EXPECT_EQ(GC_TimerDelayMs(0, 12345), 0);
+  EXPECT_EQ(GC_TimerDelayMs(-1000, 12345), 0);  // not a config value, but never a negative delay
+  EXPECT_EQ(GC_TimerDelayMs(10000, 0), 10000);
+  EXPECT_EQ(GC_TimerDelayMs(10000, 7), 10007);
+  EXPECT_EQ(GC_TimerDelayMs(10000, 19999), 19999);  // almost twice the interval, never twice
+  EXPECT_EQ(GC_TimerDelayMs(10000, 20000), 10000);
+}
+
+// Redis cannot serve a module timer past RS_MAX_TIMER_DELAY_MS (MOD-21060), so a longer delay,
+// from the interval or its jitter, is cut to it.
+TEST(GCTimerDelayTest, testCapsAtOneTimer) {
+  static_assert(RS_MAX_TIMER_DELAY_MS <= INT_MAX);
+  EXPECT_EQ(GC_TimerDelayMs(1073741823, 1073741822), 2147483645LL);  // just under the cap
+  EXPECT_EQ(GC_TimerDelayMs(GC_IntervalSecToMs(1073742), 1073741999), RS_MAX_TIMER_DELAY_MS);
+  EXPECT_EQ(GC_TimerDelayMs(GC_IntervalSecToMs(2147484), 0), RS_MAX_TIMER_DELAY_MS);
+  EXPECT_EQ(GC_TimerDelayMs(GC_IntervalSecToMs(2592000), 2591999999UL), RS_MAX_TIMER_DELAY_MS);
+  EXPECT_EQ(GC_TimerDelayMs(GC_IntervalSecToMs(SIZE_MAX), ULONG_MAX), RS_MAX_TIMER_DELAY_MS);
+  EXPECT_EQ(GC_TimerDelayMs(LLONG_MAX, ULONG_MAX), RS_MAX_TIMER_DELAY_MS);
+}
+
+TEST(ModuleTimerTest, testDelayToDeadline) {
+  const uint64_t now = 1000;
+  EXPECT_EQ(RS_TimerDelayToDeadlineMs(0, now), 0);  // past
+  EXPECT_EQ(RS_TimerDelayToDeadlineMs(now, now), 0);
+  EXPECT_EQ(RS_TimerDelayToDeadlineMs(now + 1, now), 1);
+  EXPECT_EQ(RS_TimerDelayToDeadlineMs(now + RS_MAX_TIMER_DELAY_MS, now), RS_MAX_TIMER_DELAY_MS);
+  // Further out, the timer fires at the cap and re-arms for what is left.
+  EXPECT_EQ(RS_TimerDelayToDeadlineMs(now + RS_MAX_TIMER_DELAY_MS + 1, now), RS_MAX_TIMER_DELAY_MS);
+  EXPECT_EQ(RS_TimerDelayToDeadlineMs(UINT64_MAX, now), RS_MAX_TIMER_DELAY_MS);
+}
+
+/**
+ * Timer arming and interval restarts. A hand-built GCContext with a fake GC behind its
+ * callbacks and fake timers, so each scheduling state is set up directly rather than raced.
+ */
+
+namespace {
+struct FakeGCTimers {
+  static inline std::vector<mstime_t> armed;  // the delay of each arm, in order
+  static inline std::vector<RedisModuleTimerID> stopped;
+  static inline RedisModuleTimerID lastId = 0;
+  static inline RedisModuleTimerProc lastProc = nullptr;
+  static inline void *lastData = nullptr;
+  static inline GCTimerPlan plan;  // what the fake GC asks for next
+  static inline std::atomic<bool> terminated{false};
+
+  static RedisModuleTimerID Create(RedisModuleCtx *, mstime_t period, RedisModuleTimerProc proc,
+                                   void *data) {
+    armed.push_back(period);
+    lastProc = proc;
+    lastData = data;
+    return ++lastId;
+  }
+  // What Redis does when the last timer armed expires.
+  static void Fire() {
+    lastProc(RSDummyContext, lastData);
+  }
+  static int Stop(RedisModuleCtx *, RedisModuleTimerID id, void **) {
+    stopped.push_back(id);
+    return REDISMODULE_OK;
+  }
+  static GCTimerPlan NextTimer(void *) {
+    return plan;
+  }
+  // A run that ends the GC: no reschedule, and the context is freed after onTerm.
+  static bool LastRun(void *, GCForcedRun *) {
+    return false;
+  }
+  static void OnTerm(void *) {
+    terminated = true;
+  }
+};
+}  // namespace
+
+class GCSchedulerTest : public ::testing::Test {
+ protected:
+  // Heap-allocated like a real context, since the run that ends it frees it.
+  GCContext *gc = nullptr;
+  const decltype(RedisModule_CreateTimer) savedCreateTimer = RedisModule_CreateTimer;
+  const decltype(RedisModule_StopTimer) savedStopTimer = RedisModule_StopTimer;
+
+  void SetUp() override {
+    // Installing a timer API makes RS_IsMock false for the whole process, so a GC job still
+    // running from an earlier test would take the real path into an event loop the mock has not.
+    ASSERT_EQ(GC_ThreadPoolJobsInProgress(), (size_t)0);
+    FakeGCTimers::armed.clear();
+    FakeGCTimers::stopped.clear();
+    FakeGCTimers::lastId = 0;
+    FakeGCTimers::plan = {GC_TIMER_RUN_INTERVAL, 1000000};
+    FakeGCTimers::terminated = false;
+    // Installing a timer API also turns RS_IsMock off for the scheduler, which is what lets
+    // it arm at all.
+    RedisModule_CreateTimer = FakeGCTimers::Create;
+    RedisModule_StopTimer = FakeGCTimers::Stop;
+    gc = static_cast<GCContext *>(rm_calloc(1, sizeof(GCContext)));
+    gc->callbacks.nextTimer = FakeGCTimers::NextTimer;
+    gc->callbacks.periodicCallback = FakeGCTimers::LastRun;
+    gc->callbacks.onTerm = FakeGCTimers::OnTerm;
+  }
+
+  void TearDown() override {
+    if (!FakeGCTimers::terminated) {
+      rm_free(gc);  // never run, so never freed
+    }
+    RedisModule_CreateTimer = savedCreateTimer;
+    RedisModule_StopTimer = savedStopTimer;
+  }
+
+  void expectArmedWith(GCTimerKind kind, long long intervalMs) {
+    ASSERT_NE(gc->timerID, 0);
+    EXPECT_EQ(gc->timerID, FakeGCTimers::lastId);
+    EXPECT_EQ(gc->armedPlan.kind, kind);
+    EXPECT_EQ(gc->armedPlan.intervalMs, intervalMs);
+    const mstime_t delay = FakeGCTimers::armed.back();
+    EXPECT_GE(delay, intervalMs);
+    EXPECT_LT(delay, intervalMs * 2);
+  }
+};
+
+TEST_F(GCSchedulerTest, testArmRecordsThePlan) {
+  GCContext_Start(gc);
+  ASSERT_EQ(FakeGCTimers::armed.size(), (size_t)1);
+  expectArmedWith(GC_TIMER_RUN_INTERVAL, 1000000);
+}
+
+// The CONFIG SET scenario: the effective interval changes after the arm with no call, and the
+// later call must still see that the timer is armed with something else.
+TEST_F(GCSchedulerTest, testRestartsWhenTheIntervalDiffersFromTheArmedOne) {
+  GCContext_Start(gc);
+  const RedisModuleTimerID first = gc->timerID;
+  FakeGCTimers::plan.intervalMs = 10000;
+
+  GCContext_OnIntervalChanged(gc);
+  EXPECT_EQ(FakeGCTimers::stopped, std::vector<RedisModuleTimerID>{first});
+  ASSERT_EQ(FakeGCTimers::armed.size(), (size_t)2);
+  expectArmedWith(GC_TIMER_RUN_INTERVAL, 10000);
+}
+
+// Repeated calls with the same value must not keep pushing the run back.
+TEST_F(GCSchedulerTest, testNoRestartWhenTheIntervalMatchesTheArmedOne) {
+  GCContext_Start(gc);
+  GCContext_OnIntervalChanged(gc);
+  GCContext_OnIntervalChanged(gc);
+  EXPECT_TRUE(FakeGCTimers::stopped.empty());
+  EXPECT_EQ(FakeGCTimers::armed.size(), (size_t)1);
+
+  // Nor a repeat of the value a restart just armed.
+  FakeGCTimers::plan.intervalMs = 10000;
+  GCContext_OnIntervalChanged(gc);
+  GCContext_OnIntervalChanged(gc);
+  EXPECT_EQ(FakeGCTimers::stopped.size(), (size_t)1);
+  EXPECT_EQ(FakeGCTimers::armed.size(), (size_t)2);
+}
+
+TEST_F(GCSchedulerTest, testNoOpWithoutAGCContext) {
+  GCContext_OnIntervalChanged(nullptr);  // an index created with NOGC
+  EXPECT_TRUE(FakeGCTimers::armed.empty());
+}
+
+TEST_F(GCSchedulerTest, testNoOpWithNoTimer) {
+  FakeGCTimers::plan.intervalMs = 10000;
+  GCContext_OnIntervalChanged(gc);  // never started
+  EXPECT_TRUE(FakeGCTimers::armed.empty());
+  EXPECT_EQ(gc->timerID, 0);
+}
+
+TEST_F(GCSchedulerTest, testNoOpWhenStopped) {
+  GCContext_Start(gc);
+  GCContext_StopFutureRuns(gc);
+  FakeGCTimers::plan.intervalMs = 10000;
+  GCContext_OnIntervalChanged(gc);
+  EXPECT_EQ(FakeGCTimers::armed.size(), (size_t)1);
+  EXPECT_EQ(gc->timerID, 0);
+}
+
+TEST_F(GCSchedulerTest, testNoOpWhilePausedAndResumeArmsTheNewInterval) {
+  GCContext_Start(gc);
+  GCContext_PauseScheduling(gc);
+  FakeGCTimers::plan.intervalMs = 10000;
+  GCContext_OnIntervalChanged(gc);
+  EXPECT_EQ(FakeGCTimers::armed.size(), (size_t)1);
+  EXPECT_EQ(gc->timerID, 0);
+
+  GCContext_ResumeScheduling(gc);
+  ASSERT_EQ(FakeGCTimers::armed.size(), (size_t)2);
+  expectArmedWith(GC_TIMER_RUN_INTERVAL, 10000);
+}
+
+TEST_F(GCSchedulerTest, testNoOpWhileARunIsPending) {
+  // What a fired timer leaves once its run is queued: enabled, no timer, RUN_PENDING held.
+  // That run's re-arm is the one to pick up the new interval; arming here would be a second.
+  gc->enabled = true;
+  RS_AtomicUintFetchOrRelaxed(&gc->schedFlags, GC_SCHED_RUN_PENDING);
+  FakeGCTimers::plan.intervalMs = 10000;
+
+  GCContext_OnIntervalChanged(gc);
+  EXPECT_TRUE(FakeGCTimers::armed.empty());
+  EXPECT_EQ(gc->timerID, 0);
+}
+
+// A delay past RS_MAX_TIMER_DELAY_MS is armed at the cap, and that timer's firing is a run, not a
+// step toward the configured interval.
+TEST_F(GCSchedulerTest, testLongDelayRunsAtTheCap) {
+  FakeGCTimers::plan.intervalMs = 5000000000LL;  // about 58 days
+  GCContext_Start(gc);
+  ASSERT_EQ(FakeGCTimers::armed.size(), (size_t)1);
+  EXPECT_EQ(FakeGCTimers::armed.back(), RS_MAX_TIMER_DELAY_MS);
+  EXPECT_EQ(gc->armedPlan.intervalMs, 5000000000LL);  // the plan, not the capped delay
+
+  FakeGCTimers::Fire();
+  for (int i = 0; i < 5000 && !FakeGCTimers::terminated; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_TRUE(FakeGCTimers::terminated);
+  EXPECT_EQ(FakeGCTimers::armed.size(), (size_t)1);  // no further timer
+}
+
+// A capped timer is still the run-interval timer the restart is about, and a lowered interval
+// takes over at once rather than at the cap.
+TEST_F(GCSchedulerTest, testRestartOfACappedTimerArmsTheNewInterval) {
+  FakeGCTimers::plan.intervalMs = 5000000000LL;
+  GCContext_Start(gc);
+  const RedisModuleTimerID capped = gc->timerID;
+  FakeGCTimers::plan.intervalMs = 10000;
+
+  GCContext_OnIntervalChanged(gc);
+  EXPECT_EQ(FakeGCTimers::stopped, std::vector<RedisModuleTimerID>{capped});
+  expectArmedWith(GC_TIMER_RUN_INTERVAL, 10000);
+}
+
+TEST_F(GCSchedulerTest, testNoOpOnARetryTimer) {
+  FakeGCTimers::plan = {GC_TIMER_RETRY, 5000};
+  GCContext_Start(gc);
+  expectArmedWith(GC_TIMER_RETRY, 5000);
+
+  FakeGCTimers::plan = {GC_TIMER_RUN_INTERVAL, 10000};
+  GCContext_OnIntervalChanged(gc);
+  EXPECT_TRUE(FakeGCTimers::stopped.empty());
+  EXPECT_EQ(FakeGCTimers::armed.size(), (size_t)1);
+}
+
+/**
+ * The fork GC's scheduling state, which picks the next timer. Driven through real cycles.
+ */
+
+static GCTimerPlan nextForkGCTimer(RefManager *ism) {
+  GCContext *gc = get_spec(ism)->gc;
+  return gc->callbacks.nextTimer(gc->gcCtx);
+}
+
+TEST_F(IndexGCTestTag, testForcedRunLeavesTheSchedulingState) {
+  fgc->schedState = INDEX_GC_SCHED_FORK_FAILED;
+  ASSERT_TRUE(RS::addDocument(ctx, ism, "doc1", "f1", "hello"));
+  ASSERT_TRUE(RS::deleteDocument(ctx, ism, "doc1"));
+
+  runGC();
+  ASSERT_EQ(fgc->stats.numCycles, (size_t)1);  // the fork succeeded
+  EXPECT_EQ(fgc->schedState, INDEX_GC_SCHED_FORK_FAILED);
+  EXPECT_EQ(nextForkGCTimer(ism).kind, GC_TIMER_RETRY);
+}
+
+TEST_F(IndexGCTestTag, testForcedFailedForkLeavesTheSchedulingState) {
+  ASSERT_TRUE(RS::addDocument(ctx, ism, "doc1", "f1", "hello"));
+  ASSERT_TRUE(RS::deleteDocument(ctx, ism, "doc1"));
+  // A budget spent before the run starts: the forced cycle gives up without forking.
+  GCForcedRun forced = GCForcedRun_New(1, GC_FORCED_RUN_RETRY_INTERVAL_MS);
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+  ASSERT_TRUE(IndexGC_RunCycle(fgc, &forced, nullptr));
+  ASSERT_EQ(forced.outcome, GC_FORCED_RUN_NO_FORK);
+  EXPECT_EQ(fgc->schedState, INDEX_GC_SCHED_OK);
+  EXPECT_EQ(nextForkGCTimer(ism).kind, GC_TIMER_RUN_INTERVAL);
+}
+
+TEST_F(IndexGCTestTag, testScheduledForkClearsAFailedFork) {
+  fgc->schedState = INDEX_GC_SCHED_FORK_FAILED;
+  ASSERT_TRUE(RS::addDocument(ctx, ism, "doc1", "f1", "hello"));
+  ASSERT_TRUE(RS::deleteDocument(ctx, ism, "doc1"));
+
+  ASSERT_TRUE(IndexGC_RunCycle(fgc, nullptr, nullptr));
+  ASSERT_EQ(fgc->stats.numCycles, (size_t)1);
+  EXPECT_EQ(fgc->schedState, INDEX_GC_SCHED_OK);
+}
+
+TEST_F(IndexGCTest, testThresholdSkipAfterAFailedForkArmsTheRunInterval) {
+  const GCSettings *settings = &RSGlobalConfig.gcConfigParams.gcSettings;
+  fgc->schedState = INDEX_GC_SCHED_FORK_FAILED;
+  GCTimerPlan next = nextForkGCTimer(ism);
+  EXPECT_EQ(next.kind, GC_TIMER_RETRY);
+  EXPECT_EQ(next.intervalMs, GC_IntervalSecToMs(settings->forkGcRetryInterval));
+
+  RSGlobalConfig.gcConfigParams.gcSettings.forkGcCleanThreshold = 100;
+  const bool rescheduled = IndexGC_RunCycle(fgc, nullptr, nullptr);
+  RSGlobalConfig.gcConfigParams.gcSettings.forkGcCleanThreshold = 0;
+  ASSERT_TRUE(rescheduled);
+  ASSERT_EQ(fgc->stats.numCycles, (size_t)0);  // skipped, not forked
+
+  next = nextForkGCTimer(ism);
+  EXPECT_EQ(next.kind, GC_TIMER_RUN_INTERVAL);
+  EXPECT_EQ(next.intervalMs, GC_IntervalSecToMs(settings->forkGcRunIntervalSec));
+}
+
+// The interval is read when arming, so a change since the last cycle is what the next timer gets.
+TEST_F(IndexGCTest, testNextTimerReadsTheCurrentInterval) {
+  GCSettings *settings = &RSGlobalConfig.gcConfigParams.gcSettings;
+  const size_t savedRun = settings->forkGcRunIntervalSec;
+  const size_t savedRetry = settings->forkGcRetryInterval;
+  settings->forkGcRunIntervalSec = savedRun + 7;
+  settings->forkGcRetryInterval = savedRetry + 3;
+
+  const GCTimerPlan run = nextForkGCTimer(ism);
+  fgc->schedState = INDEX_GC_SCHED_FORK_FAILED;
+  const GCTimerPlan retry = nextForkGCTimer(ism);
+  settings->forkGcRunIntervalSec = savedRun;
+  settings->forkGcRetryInterval = savedRetry;
+
+  EXPECT_EQ(run.intervalMs, GC_IntervalSecToMs(savedRun + 7));
+  EXPECT_EQ(retry.intervalMs, GC_IntervalSecToMs(savedRetry + 3));
 }
 
 TEST(GCTimerPeriod, OnlyForkAddsJitterToTheSuppliedDelay) {

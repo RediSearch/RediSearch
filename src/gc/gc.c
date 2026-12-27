@@ -24,6 +24,7 @@
 #include "redisearch.h"
 #include "result_processor.h"
 #include "debug_commands.h"
+#include "util/module_timer.h"
 #include "spec.h"
 
 static redisearch_thpool_t *gcThreadpool_g = NULL;
@@ -83,6 +84,25 @@ static bool GCContext_IsSchedulingPaused(GCContext* gc) {
   return (RS_AtomicUintLoadRelaxed(&gc->schedFlags) & GC_SCHED_PAUSED) != 0;
 }
 
+long long GC_TimerDelayMs(long long intervalMs, unsigned long draw) {
+  if (intervalMs <= 0) {
+    return 0;
+  }
+  // A longer timer cannot be armed, so the cycle runs early. That costs little: a cycle that finds
+  // nothing to collect is skipped cheaply.
+  if (intervalMs >= RS_MAX_TIMER_DELAY_MS) {
+    return RS_MAX_TIMER_DELAY_MS;
+  }
+  // Randomness avoids congestion by GCs from different shards. Both terms are below INT_MAX, so
+  // the sum cannot overflow.
+  const long long delayMs = intervalMs + (long long)(draw % (unsigned long)intervalMs);
+  return delayMs < RS_MAX_TIMER_DELAY_MS ? delayMs : RS_MAX_TIMER_DELAY_MS;
+}
+
+static bool GCTimerPlan_Equal(GCTimerPlan a, GCTimerPlan b) {
+  return a.kind == b.kind && a.intervalMs == b.intervalMs;
+}
+
 bool GC_MeetsCleanThreshold(IndexSpec* sp, size_t changes, size_t threshold, size_t ppm) {
   if (changes < threshold) return false;
   if (ppm == 0) return true;
@@ -98,37 +118,40 @@ bool GC_MeetsCleanThreshold(IndexSpec* sp, size_t changes, size_t threshold, siz
 }
 
 long long GCContext_NextPeriodMs(const GCContext* gc, long long intervalMs) {
-  // Disk GC bounds its jitter in its interval callback.
-  if (gc->diskGC || RSGlobalConfig.gcConfigParams.gcPolicy == GCPolicy_Thread) return intervalMs;
-  return intervalMs > 0 ? intervalMs + rand() % intervalMs : intervalMs;
-}
-
-static RedisModuleTimerID scheduleNextIn(GCContext* gc, long long intervalMs) {
-  if (RS_IsMock) return 0;
-
-  IncrementGCTimerArm();
-  return RedisModule_CreateTimer(RSDummyContext, GCContext_NextPeriodMs(gc, intervalMs), timerCallback, gc);
+  // Disk GC bounds its jitter in its interval callback. In-memory thread cycles fork nothing, and
+  // the pool already bounds how many run at once.
+  if (gc->diskGC || RSGlobalConfig.gcConfigParams.gcPolicy == GCPolicy_Thread) {
+    return GC_TimerDelayMs(intervalMs, 0);
+  }
+  // Spread forks of indexes and shards that would otherwise start together. The jitter needs no
+  // strong randomness; Redis's generator is just the one at hand.
+  unsigned long draw;
+  RedisModule_GetRandomBytes((unsigned char*)&draw, sizeof(draw));
+  return GC_TimerDelayMs(intervalMs, draw);
 }
 
 // Main thread only -- arming off it is unsafe even under the GIL (MOD-17309). Callable blindly;
 // the no-timer-while-a-run-is-pending invariant comes from QueueRun declining, timerCallback
-// zeroing timerID and a forced run disarming it, not from the RunPending check here. A spec paused for a consistency window
-// arms nothing; the window's resume re-arms it.
-static bool GCContext_ArmTimerIn(GCContext* gc, long long intervalMs) {
+// zeroing timerID and a forced run disarming it, not from the RunPending check here. A spec
+// paused for a consistency window arms nothing; the window's resume re-arms it.
+static bool GCContext_ArmTimer(GCContext* gc) {
   if (!gc->enabled || gc->timerID || GCContext_RunPending(gc) ||
       GCContext_IsSchedulingPaused(gc)) {
     return false;
   }
-  gc->timerID = scheduleNextIn(gc, intervalMs);
+  if (RS_IsMock) {
+    return false;  // the unit-test harness has no timers
+  }
+  const GCTimerPlan plan = gc->callbacks.nextTimer(gc->gcCtx);
+  IncrementGCTimerArm();
+  gc->timerID = RedisModule_CreateTimer(RSDummyContext, GCContext_NextPeriodMs(gc, plan.intervalMs),
+                                        timerCallback, gc);
   if (gc->timerID == 0) {
     RedisModule_Log(RSDummyContext, "warning", "GC did not schedule next collection");
     return false;
   }
+  gc->armedPlan = plan;
   return true;
-}
-
-static void GCContext_ArmTimer(GCContext* gc) {
-  GCContext_ArmTimerIn(gc, gc->callbacks.getIntervalMs(gc->gcCtx));
 }
 
 static void GCContext_DisarmTimer(GCContext* gc) {
@@ -209,12 +232,13 @@ static void GCDebugTask_Finish(GCDebugTask *task) {
 }
 
 // Posted from the GC thread, run on the main thread. The pass keeps RUN_PENDING until here,
-// so nothing could arm a timer or queue a run while the post was in flight.
+// so nothing could arm a timer or queue a run while the post was in flight. The interval is
+// read here rather than by the pass, so a change that lands while the post is in flight is
+// not missed.
 static void rearmOneShotCb(void* data) {
   GCContext* gc = data;
   RS_AtomicUintFetchAndRelaxed(&gc->schedFlags, ~(unsigned)GC_SCHED_RUN_PENDING);
-  const long long interval = gc->diskGC ? gc->callbacks.getIntervalMs(gc->gcCtx) : gc->pendingIntervalMs;
-  if (GCContext_ArmTimerIn(gc, interval)) {
+  if (GCContext_ArmTimer(gc)) {
     IncrementGCTimerArmFromOneShot();
   }
 }
@@ -249,9 +273,6 @@ static void runPass(GCContext* gc, GCDebugTask *task) {
         GCDebugTask_Finish(task);
       }
       return;
-    }
-    if (!gc->diskGC) {
-      gc->pendingIntervalMs = gc->callbacks.getIntervalMs(gc->gcCtx);
     }
 
     // Test hook (ENABLE_ASSERT): park with the pass over but the re-arm not yet posted -- the
@@ -358,6 +379,24 @@ void GCContext_StopFutureRuns(GCContext* gc) {
 
 bool GCContext_IsEnabled(const GCContext* gc) {
   return gc->enabled;
+}
+
+void GCContext_OnIntervalChanged(GCContext* gc) {
+  if (!gc) {
+    return;
+  }
+  // A live timer means no run holds RUN_PENDING, GC is enabled and scheduling is not paused --
+  // every path that leaves those states disarms -- so the re-arm below cannot decline.
+  if (!gc->timerID || gc->armedPlan.kind != GC_TIMER_RUN_INTERVAL) {
+    return;
+  }
+  // Compared with what the timer was armed with, not with the interval before the change: a
+  // repeated change must not postpone GC, and a CONFIG SET since the arm still counts.
+  if (GCTimerPlan_Equal(gc->callbacks.nextTimer(gc->gcCtx), gc->armedPlan)) {
+    return;
+  }
+  GCContext_DisarmTimer(gc);
+  GCContext_ArmTimer(gc);
 }
 
 void GCContext_PauseScheduling(GCContext* gc) {
