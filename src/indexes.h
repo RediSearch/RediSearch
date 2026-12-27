@@ -123,11 +123,9 @@ void Indexes_ReplyWithClusterStatePayload(RedisModule_Reply *reply, const char *
 
 // Collect the specs whose schema rules match `key` (of document `type`) into a
 // freshly allocated SpecOpIndexingCtx. `runFilters` controls whether FILTER
-// expressions are evaluated; `keyToReadData` overrides the key the document
-// data is read from (defaults to `key`).
+// expressions are evaluated.
 SpecOpIndexingCtx *Indexes_FindMatchingSchemaRules(RedisModuleCtx *ctx, RedisModuleString *key,
-                                                   DocumentType type, bool runFilters,
-                                                   RedisModuleString *keyToReadData);
+                                                   DocumentType type, bool runFilters);
 void Indexes_SpecOpsIndexingCtxFree(SpecOpIndexingCtx *specs);
 
 //---------------------------------------------------------------------------------------------
