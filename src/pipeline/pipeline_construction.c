@@ -903,9 +903,9 @@ int Pipeline_BuildAggregationPart(Pipeline *pipeline, const AggregationPipelineP
         (terminal->type == RP_COUNTER || (terminal->type == RP_GROUP && AGPLN_IsGlobalCount(pln)));
     const bool hybridSubquery = IsHybridSearchSubquery(&params->common) ||
                                 IsHybridVectorSubquery(&params->common);
-    const bool sendsKeys = (IsSearch(&params->common) && !IsCount(&params->common)) || hybridSubquery;
-
-    RPQueryIterator_ConfigureResidentRows(&pipeline->qctx, sctx, sendsKeys, countOnly);
+    const bool sendsKeyNames = (IsSearch(&params->common) && !IsCount(&params->common)) || hybridSubquery;
+    // AGGREGATE requests names through LOAD @__key, detected by the processor walk.
+    RPQueryIterator_ConfigureResidentRows(&pipeline->qctx, sctx, sendsKeyNames, countOnly);
   }
 
   // In profile mode, we need to add RP_Profile before each RP
