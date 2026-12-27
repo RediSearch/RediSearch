@@ -1354,16 +1354,17 @@ _DOC_TABLE_MODES = ('DISK', 'RAM_SLIM')
 @with_simulate_in_flex(True)
 def test_simulated_flex_accepts_doc_table_modes(env):
     """The simulated Flex parser accepts the mode while Redis indexes real documents in RAM."""
-    env.expect('FT.CREATE', 'obsolete', 'DOCTABLE', 'DISK', 'SCHEMA', 'value', 'TEXT').error()
+    env.expect('FT.CREATE', 'obsolete', 'DOCTABLE', 'DISK',
+               'SCHEMA', 'value', 'TEXT').error().contains('Unknown argument')
     env.expect('FT.CREATE', 'default', 'SCHEMA', 'value', 'TEXT').ok()
     for mode in _DOC_TABLE_MODES:
         env.expect('FT.CREATE', mode, 'DOCTABLE-MODE', mode, 'SCHEMA', 'value', 'TEXT').ok()
 
     getConnectionByEnv(env).hset('doc:1', 'value', 'hello')
-    env.dumpAndReload()
-    for index in ('default', *_DOC_TABLE_MODES):
-        waitForIndex(env, index)
-        env.expect('FT.SEARCH', index, 'hello', 'NOCONTENT').equal([1, 'doc:1'])
+    for _ in env.reloadingIterator():
+        for index in ('default', *_DOC_TABLE_MODES):
+            waitForIndex(env, index)
+            env.expect('FT.SEARCH', index, 'hello', 'NOCONTENT').equal([1, 'doc:1'])
 
 
 @skip(cluster=True)
