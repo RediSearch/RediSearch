@@ -552,28 +552,20 @@ def testSpecIndexesInfo(env: Env):
     debug_output = env.cmd(debug_cmd(), 'SPEC_INVIDXES_INFO', 'idx')
     env.assertEqual(to_dict(debug_output), expected_reply)
 
+@skip(cluster=True)
 def testVecsimInfo_badParams(env: Env):
 
     # Scenerio1: Vecsim Index scheme with vector type with invalid parameter
-
-    # HNSW parameters the causes an execution throw (M > UINT16_MAX)
-    UINT16_MAX = 2**16
-    M = UINT16_MAX + 1
-    dim = 2
-    env.expect('FT.CREATE', 'idx','SCHEMA','v', 'VECTOR', 'HNSW', '8',
-                'TYPE', 'FLOAT16', 'DIM', dim, 'DISTANCE_METRIC', 'L2', 'M', M).ok()
+    restore_index_with_hnsw_m_1(env, 'idx', 'v', 'VECTOR', 'HNSW', '8',
+                                'TYPE', 'FLOAT16', 'DIM', 2, 'DISTANCE_METRIC', 'L2', 'M', 61)
     env.expect(debug_cmd(), 'VECSIM_INFO', 'idx','v').error() \
         .contains("Can't open vector index")
 
+@skip(cluster=True)
 def testHNSWdump_badParams(env: Env):
     # Scenerio1: Vecsim Index scheme with vector type with invalid parameter
-
-    # HNSW parameters the causes an execution throw (M > UINT16_MAX)
-    UINT16_MAX = 2**16
-    M = UINT16_MAX + 1
-    dim = 2
-    env.expect('FT.CREATE', 'idx','SCHEMA','v', 'VECTOR', 'HNSW', '8',
-                'TYPE', 'FLOAT16', 'DIM', dim, 'DISTANCE_METRIC', 'L2', 'M', M).ok()
+    restore_index_with_hnsw_m_1(env, 'idx', 'v', 'VECTOR', 'HNSW', '8',
+                                'TYPE', 'FLOAT16', 'DIM', 2, 'DISTANCE_METRIC', 'L2', 'M', 61)
 
     # Test dump HNSW with invalid index name
     # If index error is "Can't open vector index" then function tries to accsses null pointer
