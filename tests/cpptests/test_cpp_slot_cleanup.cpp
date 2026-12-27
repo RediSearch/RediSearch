@@ -1048,25 +1048,39 @@ TEST_F(DiskSlotAsyncVisibilityTest, FatalStopDoesNotResolveABufferedKey) {
   }
 }
 
-TEST_F(DiskSlotAsyncVisibilityTest, CompletedTrimInvalidatesResidentAdmission) {
+TEST_F(DiskSlotAsyncVisibilityTest, ActiveTrimChecksOwnershipForCountsAndRows) {
   spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
-  api.docTable.getResidentMetadata =
-      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId,
-         const t_expirationTimePoint *, bool, RSDocumentMetadata *, bool *visible) {
-        IndexSpec_SetTrimming(true);
-        IndexSpec_SetTrimming(false);
-        *visible = false;
-        return true;
-      };
-  {
-    BufferedDiskQuery count(ctx, spec, view(), false, true);
-    EXPECT_EQ(count.remaining().size(), 6u);
-    EXPECT_EQ(pool.adds, 6);
+  const bool savedTrimming = isTrimming;
+  auto savedKeySlot = RedisModule_ShardingGetKeySlot;
+  auto savedRange = RedisModule_ShardingGetSlotRange;
+  // The shard now owns only {a}. The async pool still has {b} keys for IDs 1 and 5.
+  RedisModule_ShardingGetKeySlot = [](RedisModuleString *key) {
+    return RedisModule_StringPtrLen(key, nullptr)[1] == 'a' ? SLOT_A : 0;
+  };
+  RedisModule_ShardingGetSlotRange = [](int *first, int *last) { *first = *last = SLOT_A; };
+  api.docTable.getResidentMetadata = [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *,
+                                        t_docId id, const t_expirationTimePoint *, bool,
+                                        RSDocumentMetadata *row, bool *visible) {
+    // Start trimming during the first lookup. Later IDs should go straight to the pool.
+    EXPECT_EQ(id, 1);
+    isTrimming = true;
+    if (row) row->id = id;
+    *visible = true;
+    return true;
+  };
+  for (bool countOnly : {true, false}) {
+    isTrimming = false;
+    BufferedDiskQuery query(ctx, spec, view(), false, countOnly);
+    if (!countOnly) query.enableResidentRows();
+    auto ids = query.remaining();
+    std::sort(ids.begin(), ids.end());
+    EXPECT_EQ(ids, (std::vector<t_docId>{2, 3, 4, 6}));
+    EXPECT_EQ(query.totalResults(), 4);
   }
-  BufferedDiskQuery rows(ctx, spec, view());
-  ASSERT_EQ(rows.sortAndResolveKeys(2), RP_DOCUMENT_KEY_RESOLVER);
-  EXPECT_EQ(rows.remaining().size(), 2u);
   EXPECT_EQ(pool.adds, 12);
+  isTrimming = savedTrimming;
+  RedisModule_ShardingGetKeySlot = savedKeySlot;
+  RedisModule_ShardingGetSlotRange = savedRange;
 }
 
 TEST_F(DiskSlotAsyncVisibilityTest, ProfilePreservesResolverTimeoutDrain) {
