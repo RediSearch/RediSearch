@@ -131,10 +131,8 @@ static void renderIndexDefinitions(RedisModule_Reply *reply, const IndexSpec *sp
 
   if (sp->diskSpec) {
     const DocTableMode placement = IndexFlags_DocTableMode(sp->flags);
-    const char *mode = placement == DocTableMode_RamSlim ? "RAM_SLIM" : "DISK";
-    if (placement == DocTableMode_RamFull) {
-      mode = "RAM_FULL";
-    }
+    const char *mode = placement == DocTableMode_RamFull ? "RAM_FULL" :
+                       placement == DocTableMode_RamSlim ? "RAM_SLIM" : "DISK";
     REPLY_KVSTR("doc_table_storage_mode", mode);
   }
   RedisModule_Reply_MapEnd(reply); // index_definition
