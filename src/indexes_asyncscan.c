@@ -22,6 +22,7 @@
 #include "doc_types.h"
 #include "doc_id_meta.h"
 #include "debug_commands.h"
+#include "indexes_scan.h"
 #include "rmutil/rm_assert.h"
 #include "rmalloc.h"
 #include "rs_wall_clock.h"
@@ -509,6 +510,7 @@ static RedisModuleAsyncScanResult Indexes_AsyncScanDriveNextBatch(
 
 void Indexes_AsyncScanAndReindexTask(IndexesScanner *scanner) {
   RS_LOG_ASSERT(scanner, "invalid IndexesScanner");
+  ReindexPool_WaitForImports(scanner);
 
   RedisModuleCtx *ctx = RedisModule_GetDetachedThreadSafeContext(RSDummyContext);
   // Name the cursor after the index, for INFO observability.
