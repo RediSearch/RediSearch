@@ -438,6 +438,57 @@ def testNumpowby(env):
     # Distance 0 from [4, 3]: the index holds the new vector, not [2, 3].
     env.expect(*_knn_query('vec', 4, 3)).equal([1, 'doc:1', ['score', '0']])
 
+def _skip_without_json_copy(env):
+    """Older RedisJSON builds have no JSON.COPY. `binary_has_command` cannot answer for a module
+    command, so ask the running server. Not through `COMMAND`: redis-py parses every `COMMAND`
+    reply as `COMMAND INFO` and fails on the others. Called with no arguments, an existing
+    command fails on arity, a missing one as unknown."""
+    try:
+        env.cmd('JSON.COPY')
+    except redis_exceptions.ResponseError as e:
+        if 'unknown command' in str(e).lower():
+            env.skip()
+
+@skip(cluster=True, msan=True, no_json=True)
+def testCopy(env):
+    """JSON.COPY emits `json.copy` on the destination key, which must reindex it like the other
+    JSON write events: the copied TAG and NUMERIC values match and the overwritten ones stop
+    matching, a destination key the copy creates under the prefix is indexed, and a copy within
+    one key reindexes that key."""
+    _skip_without_json_copy(env)
+    env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'PREFIX', '1', 'doc:', 'SCHEMA',
+               '$.name', 'AS', 'name', 'TAG', '$.n', 'AS', 'n', 'NUMERIC').ok()
+    env.expect('JSON.SET', 'doc:1', '$', r'{"name":"old","alt":"same","n":1}').ok()
+    # Outside the prefix, so the source is never a document itself.
+    env.expect('JSON.SET', 'src', '$', r'{"name":"new","n":99}').ok()
+    doc_id = get_internal_id(env, 'doc:1')
+
+    env.cmd('JSON.COPY', 'src', '$.name', 'doc:1', '$.name')
+    doc_id = _assert_reindexed(env, 'doc:1', doc_id, 'JSON.COPY $.name')
+    env.expect('FT.SEARCH', 'idx', '@name:{new}', 'NOCONTENT').equal([1, 'doc:1'])
+    env.expect('FT.SEARCH', 'idx', '@name:{old}', 'NOCONTENT').equal([0])
+
+    env.cmd('JSON.COPY', 'src', '$.n', 'doc:1', '$.n')
+    doc_id = _assert_reindexed(env, 'doc:1', doc_id, 'JSON.COPY $.n')
+    env.expect('FT.SEARCH', 'idx', '@n:[99 99]', 'NOCONTENT').equal([1, 'doc:1'])
+    env.expect('FT.SEARCH', 'idx', '@n:[1 1]', 'NOCONTENT').equal([0])
+
+    env.cmd('JSON.COPY', 'doc:1', '$.alt', 'doc:1', '$.name')
+    doc_id = _assert_reindexed(env, 'doc:1', doc_id, 'same-key JSON.COPY')
+    env.expect('FT.SEARCH', 'idx', '@name:{same}', 'NOCONTENT').equal([1, 'doc:1'])
+    env.expect('FT.SEARCH', 'idx', '@name:{new}', 'NOCONTENT').equal([0])
+
+    # NX on an existing path writes nothing, so RedisJSON sends no event and the document keeps
+    # both its value and its internal id.
+    env.cmd('JSON.COPY', 'src', '$.name', 'doc:1', '$.name', 'NX')
+    env.expect('JSON.GET', 'doc:1', '$.name').equal('["same"]')
+    env.assertEqual(get_internal_id(env, 'doc:1'), doc_id,
+                    message='a JSON.COPY that wrote nothing reindexed doc:1')
+
+    env.cmd('JSON.COPY', 'src', '$', 'doc:2', '$', 'NX')
+    env.assertEqual(index_info(env, 'idx')['num_docs'], 2)
+    env.expect('FT.SEARCH', 'idx', '@name:{new}', 'NOCONTENT').equal([1, 'doc:2'])
+
 @skip(cluster=True, msan=True, no_json=True)
 def testClear(env):
     """JSON.CLEAR emits `json.clear`, which must reindex the document like the other JSON write
