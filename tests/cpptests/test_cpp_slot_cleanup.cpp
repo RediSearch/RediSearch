@@ -942,6 +942,12 @@ TEST_F(DiskSlotAsyncVisibilityTest, CoordinatorDoesNotResolveKeysFromShardReplie
   sorter.type = RP_SORTER;
   QueryProcessingCtx pipeline{};
   pipeline.timeoutPolicy = TimeoutPolicy_Fail;
+  // Distributed Hybrid builds the sorter before attaching the shard reply stream.
+  pipeline.endProc = &sorter;
+  RPQueryIterator_ConfigureResidentRows(&pipeline, &context.sctx, true, false, true);
+  EXPECT_EQ(pipeline.endProc, &sorter);
+  EXPECT_EQ(sorter.upstream, nullptr);
+
   QITR_PushRP(&pipeline, &network);
   QITR_PushRP(&pipeline, &sorter);
   RPQueryIterator_ConfigureResidentRows(&pipeline, &context.sctx, true, false, true);
