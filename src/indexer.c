@@ -257,11 +257,8 @@ void Indexer_HandleReplacedDocVectorAndGeometry(const IndexSpec *spec, t_docId o
 
 // Contract documented on the declaration in indexer_internal.h.
 void Indexer_RemoveOldDocStats(IndexSpec *spec, uint32_t oldDocLen) {
-  RS_LOG_ASSERT(spec->stats.scoring.numDocuments > 0, "numDocuments cannot be negative");
-  --spec->stats.scoring.numDocuments;
-  RS_LOG_ASSERT(spec->stats.scoring.totalDocsLen >= oldDocLen,
-                "totalDocsLen is smaller than oldDocLen");
-  spec->stats.scoring.totalDocsLen -= oldDocLen;
+  IndexSpec_SubtractScoringStat(&spec->stats.scoring.numDocuments, 1, "numDocuments");
+  IndexSpec_SubtractScoringStat(&spec->stats.scoring.totalDocsLen, oldDocLen, "totalDocsLen");
 }
 
 // Contract documented on the declaration in indexer_internal.h.

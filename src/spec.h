@@ -1030,6 +1030,11 @@ bool IndexSpec_DecrementTrieTermCount(IndexSpec* sp, const char* term, size_t te
  */
 void IndexSpec_DecrementNumTerms(IndexSpec* sp, uint64_t num_terms_removed);
 
+// Subtracts `delta` from a scoring stat. Removing more than was added is a bookkeeping bug,
+// asserted where assertions are enabled. Elsewhere it is logged and the stat is clamped to 0:
+// a wrapped counter would skew every later score.
+void IndexSpec_SubtractScoringStat(size_t *stat, size_t delta, const char *name);
+
 #ifdef __cplusplus
 }
 #endif
