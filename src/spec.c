@@ -2389,15 +2389,17 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
       return REDISMODULE_ERR;
     }
   }
-  if (docTableMode) {
-    if (STR_EQCASE(docTableMode, docTableModeLen, "RAM_SLIM")) {
-      options->flags |= Index_DiskDocTableRamSlim;
-    } else if (!STR_EQCASE(docTableMode, docTableModeLen, "DISK")) {
-      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, modeError);
-      return REDISMODULE_ERR;
+  if (flex) {
+    DocTableMode mode = DocTableMode_RamSlim;
+    if (docTableMode) {
+      if (STR_EQCASE(docTableMode, docTableModeLen, "DISK")) {
+        mode = DocTableMode_Disk;
+      } else if (!STR_EQCASE(docTableMode, docTableModeLen, "RAM_SLIM")) {
+        QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, modeError);
+        return REDISMODULE_ERR;
+      }
     }
-  } else if (flex) {
-    options->flags |= Index_DiskDocTableRamSlim;
+    IndexFlags_SetDocTableMode(&options->flags, mode);
   }
   if (scoreSkipping) {
     if (!strcasecmp(scoreSkipping, "YES")) {
