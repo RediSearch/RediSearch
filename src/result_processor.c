@@ -313,34 +313,30 @@ enum KeySlotValidation {
   ValidateQuerySlots = 1 << 1,     // Recheck the query's slot set after a keyspace change.
 };
 
-// Use the trim state sampled before the lookup so a racing transition is detectable.
-static unsigned keySlotValidation(const RPQueryIterator *self, uint64_t trim) {
-  return ((trim & 1) && RedisModule_ShardingGetKeySlot ? ValidateShardingRange : 0) |
+static unsigned keySlotValidation(const RPQueryIterator *self) {
+  return (RedisModule_ShardingGetKeySlot && isTrimming ? ValidateShardingRange : 0) |
          (querySlotsNeedValidation(self) ? ValidateQuerySlots : 0);
 }
 
 // False requests a key-aware read. On success, visible decides whether to count the ID.
 static bool tryResidentCount(const RPQueryIterator *self, t_docId docId, bool *visible) {
-  const uint64_t trim = IndexSpec_TrimState();
-  if (keySlotValidation(self, trim) ||
-      !SearchDisk_GetResidentVisibility(self->sctx, docId, visible)) {
-    return false;
-  }
-  // Migration or the keyspace version may change while visibility is looked up.
-  return trim == IndexSpec_TrimState() && !querySlotsNeedValidation(self);
+  // Ownership can change while we read the row.
+  return !keySlotValidation(self) && SearchDisk_GetResidentVisibility(self->sctx, docId, visible) &&
+         !keySlotValidation(self);
 }
 
 // False requests a key-aware read. On success, a null row means the candidate was filtered.
 static bool tryResidentRow(RPQueryIterator *self, t_docId docId, const RSDocumentMetadata **dmd) {
-  RSDocumentMetadata row = { .id = docId, .ref_count = 1, .sortVector = RSSortingVector_Empty() };
+  RSDocumentMetadata row = {.id = docId, .ref_count = 1, .sortVector = RSSortingVector_Empty()};
   bool visible;
-  const uint64_t trim = IndexSpec_TrimState();
-  if (keySlotValidation(self, trim) ||
-      !SearchDisk_GetResidentMetadata(self->sctx, docId, self->residentKeyBinding, &row, &visible) ||
-      trim != IndexSpec_TrimState() || querySlotsNeedValidation(self)) {
-    // Try RAM on the next ID after an isolated fallback. Two in a row, a slot check or
-    // a trim transition justify switching back to early reads for the rest of the query.
-    if (self->retryResidentRow || keySlotValidation(self, trim) || trim != IndexSpec_TrimState()) {
+  const bool admitted =
+      !keySlotValidation(self) &&
+      SearchDisk_GetResidentMetadata(self->sctx, docId, self->residentKeyBinding, &row, &visible);
+  const bool checkSlots = keySlotValidation(self);
+  if (!admitted || checkSlots) {
+    // Try RAM again after an isolated fallback. Repeated fallbacks or an active
+    // slot check favor overlapping early reads for the rest of the query.
+    if (self->retryResidentRow || checkSlots) {
       self->residentRows = false;
     }
     self->retryResidentRow = true;
@@ -451,7 +447,7 @@ static bool validateDmdSlot(const RPQueryIterator *self, const RSDocumentMetadat
     return false;
   }
 
-  const unsigned validation = keySlotValidation(self, IndexSpec_TrimState());
+  const unsigned validation = keySlotValidation(self);
   if (validation & ValidateShardingRange) {
     RedisModuleString *key = RedisModule_CreateString(NULL, dmd->keyPtr, sdslen(dmd->keyPtr));
     int slot = RedisModule_ShardingGetKeySlot(key);
