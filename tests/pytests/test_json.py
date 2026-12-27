@@ -489,6 +489,51 @@ def testCopy(env):
     env.assertEqual(index_info(env, 'idx')['num_docs'], 2)
     env.expect('FT.SEARCH', 'idx', '@name:{new}', 'NOCONTENT').equal([1, 'doc:2'])
 
+_JSON_WRITES_DOC = r'{"n":2,"s":"a","b":true,"arr":[1,2,3]}'
+
+# One call per RedisJSON write command, keyed by the name the server lists it under. Each call
+# must change `_JSON_WRITES_DOC`: a write that changes nothing may send no event.
+_JSON_WRITES = {
+    'json.set':       ('JSON.SET', 'doc:1', '$.n', '3'),
+    'json.merge':     ('JSON.MERGE', 'doc:1', '$', '{"n":3}'),
+    'json.mset':      ('JSON.MSET', 'doc:1', '$.n', '3'),
+    'json.del':       ('JSON.DEL', 'doc:1', '$.s'),
+    'json.forget':    ('JSON.FORGET', 'doc:1', '$.s'),
+    'json.numincrby': ('JSON.NUMINCRBY', 'doc:1', '$.n', '1'),
+    'json.nummultby': ('JSON.NUMMULTBY', 'doc:1', '$.n', '2'),
+    'json.numpowby':  ('JSON.NUMPOWBY', 'doc:1', '$.n', '2'),
+    'json.toggle':    ('JSON.TOGGLE', 'doc:1', '$.b'),
+    'json.strappend': ('JSON.STRAPPEND', 'doc:1', '$.s', '"x"'),
+    'json.arrappend': ('JSON.ARRAPPEND', 'doc:1', '$.arr', '4'),
+    'json.arrinsert': ('JSON.ARRINSERT', 'doc:1', '$.arr', '0', '0'),
+    'json.arrpop':    ('JSON.ARRPOP', 'doc:1', '$.arr'),
+    'json.arrtrim':   ('JSON.ARRTRIM', 'doc:1', '$.arr', '0', '0'),
+    'json.clear':     ('JSON.CLEAR', 'doc:1', '$.arr'),
+    'json.copy':      ('JSON.COPY', 'doc:1', '$.n', 'doc:1', '$.m'),
+}
+
+@skip(cluster=True, msan=True, no_json=True)
+def testEveryJsonWriteReindexes(env):
+    """Every RedisJSON write command must reindex the document. One whose event is missing from
+    the notification handler is dropped silently and leaves every index over the key stale. The
+    commands come from the server's `@write` category, so a write command RedisJSON adds later
+    fails here until it has a row in `_JSON_WRITES`, which then checks that it reindexes. Rows
+    the server lacks belong to newer RedisJSON builds and are not run."""
+    writes = sorted(c for c in env.cmd('ACL', 'CAT', 'write') if c.startswith('json.'))
+    # A module command is in `@write` only if the module declares it, so a RedisJSON build
+    # that declares no ACL categories would leave nothing to check.
+    env.assertContains('json.set', writes, message='RedisJSON declares no @write commands')
+    env.assertEqual([c for c in writes if c not in _JSON_WRITES], [],
+                    message='RedisJSON write commands with no row in _JSON_WRITES')
+    env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'SCHEMA', '$.n', 'AS', 'n', 'NUMERIC').ok()
+    for command in writes:
+        if command not in _JSON_WRITES:
+            continue
+        env.expect('JSON.SET', 'doc:1', '$', _JSON_WRITES_DOC).ok()
+        doc_id = get_internal_id(env, 'doc:1')
+        env.cmd(*_JSON_WRITES[command])
+        _assert_reindexed(env, 'doc:1', doc_id, command)
+
 @skip(cluster=True, msan=True, no_json=True)
 def testClear(env):
     """JSON.CLEAR emits `json.clear`, which must reindex the document like the other JSON write
