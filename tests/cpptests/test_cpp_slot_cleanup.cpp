@@ -604,10 +604,13 @@ class BufferedDiskQuery {
     processing.resultLimit = batchSize;
     for (size_t i = 0; i < successfulRows; ++i) {
       EXPECT_EQ(processor->Next(processor, &result), RS_RESULT_OK);
+      EXPECT_TRUE(QueryError_IsOk(&error));
       SearchResult_Clear(&result);
     }
     EXPECT_EQ(processor->Next(processor, &result), RS_RESULT_ERROR);
-    EXPECT_TRUE(QueryError_HasError(&error));
+    EXPECT_EQ(QueryError_GetCode(&error), QUERY_ERROR_CODE_GENERIC);
+    EXPECT_STREQ(QueryError_GetUserError(&error),
+                 "SEARCH_GENERIC Could not resolve the keys of admitted documents");
     processing.err = nullptr;
     QueryError_ClearError(&error);
   }
