@@ -69,17 +69,28 @@ int GetJSONAPIs(RedisModuleCtx *ctx, int subscribeToModuleChange) {
     return 0;
 }
 
-RedisJSON JSON_GetJsonFromHandleCompat(RedisModuleKey *key) {
+RedisJSON JSON_GetJsonFromHandleCompat(RedisModuleCtx *ctx, RedisModuleKey *key,
+                                       RedisModuleString *keyName) {
+  RS_LOG_ASSERT(!ctx == !keyName, "pass both ctx and keyName, or neither");
   if (!japi || !key) {
     return NULL;
   }
   // getJsonFromHandle is a V8 addition; only read that vtable slot when the
-  // acquired API is V8+. On V7, fall back to the module value after confirming
-  // the key holds JSON.
+  // acquired API is V8+.
   if (japi_ver >= 8) {
     return japi->getJsonFromHandle(key);
   }
-  return japi->isJSON(key) ? RedisModule_ModuleTypeGetValue(key) : NULL;
+  if (!japi->isJSON(key)) {
+    return NULL;
+  }
+  if (ctx && keyName) {
+    // The query flags never expire, delete or hide the key, so the reopen sees the same
+    // value as `key`.
+    return japi->openKeyWithFlags(ctx, keyName, DOCUMENT_OPEN_KEY_QUERY_FLAGS);
+  }
+  // A pinned async scan handle. The async scan runs only on Redis Flex, which does not
+  // support Active-Active, so no CRDT module owns the value and it is the JSON root.
+  return RedisModule_ModuleTypeGetValue(key);
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////

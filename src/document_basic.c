@@ -280,9 +280,10 @@ int Document_LoadSchemaFieldJson(Document *doc, RedisSearchCtx *sctx, RedisModul
     doc->docExpirationTime = GetKeyExpirationTime(k);
   }
 
-  // Fetch the JSON root straight off the open handle: RedisJSON validates it is a JSON
-  // module type and returns the root without opening the key a second time by name.
-  jsonRoot = JSON_GetJsonFromHandleCompat(k);
+  // Fetch the JSON root off the open handle. A key opened here is addressable by name; the
+  // caller's `openKey` is the async scan's pinned handle, which is not.
+  jsonRoot = openKey ? JSON_GetJsonFromHandleCompat(NULL, k, NULL)
+                     : JSON_GetJsonFromHandleCompat(sctx->redisCtx, k, doc->docKey);
   if (!jsonRoot) {
     QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_INVAL, "Key does not exist or is not a json", ": %s", RedisModule_StringPtrLen(doc->docKey, NULL));
     goto done;
@@ -365,10 +366,11 @@ static DocumentFieldsProbeResult probeHashFieldsPresent(RedisModuleKey *key,
 // JSON half of Document_ProbeFieldsPresent. Mirrors the per-field resolution in
 // Document_LoadSchemaFieldJson's field loop: a NULL iterator, or a zero-length result (as can
 // happen after JSON.DEL), means the field is absent.
-static DocumentFieldsProbeResult probeJsonFieldsPresent(RedisModuleKey *key,
+static DocumentFieldsProbeResult probeJsonFieldsPresent(RedisModuleCtx *ctx, RedisModuleKey *key,
+                                                        RedisModuleString *keyName,
                                                         const FieldSpec *fields, t_fieldIndex start,
                                                         t_fieldIndex end) {
-  RedisJSON jsonRoot = JSON_GetJsonFromHandleCompat(key);
+  RedisJSON jsonRoot = JSON_GetJsonFromHandleCompat(ctx, key, keyName);
   if (!jsonRoot) {
     return DOCUMENT_FIELDS_PROBE_FAILED;
   }
@@ -389,7 +391,9 @@ static DocumentFieldsProbeResult probeJsonFieldsPresent(RedisModuleKey *key,
   return DOCUMENT_FIELDS_ABSENT;
 }
 
-DocumentFieldsProbeResult Document_ProbeFieldsPresent(const IndexSpec *spec, RedisModuleKey *key,
+DocumentFieldsProbeResult Document_ProbeFieldsPresent(RedisModuleCtx *ctx, const IndexSpec *spec,
+                                                      RedisModuleKey *key,
+                                                      RedisModuleString *keyName,
                                                       DocumentType type, t_fieldIndex start,
                                                       t_fieldIndex end) {
   RS_ASSERT(start <= end && end <= spec->numFields);
@@ -397,7 +401,7 @@ DocumentFieldsProbeResult Document_ProbeFieldsPresent(const IndexSpec *spec, Red
     case DocumentType_Hash:
       return probeHashFieldsPresent(key, spec->fields, start, end);
     case DocumentType_Json:
-      return probeJsonFieldsPresent(key, spec->fields, start, end);
+      return probeJsonFieldsPresent(ctx, key, keyName, spec->fields, start, end);
     default:
       // Disk indexes never reach the selective scan path that calls this probe; any other
       // type is unexpected here.

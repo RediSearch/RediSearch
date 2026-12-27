@@ -36,6 +36,11 @@ class DocumentProbeFieldsPresentTest : public ::testing::Test {
   IndexSpec *spec = nullptr;
   std::string indexName;
 
+  // These cases never reach the RedisJSON reopen, so no context or key name is passed.
+  DocumentFieldsProbeResult probeAll(RedisModuleKey *key, DocumentType type) {
+    return Document_ProbeFieldsPresent(nullptr, spec, key, nullptr, type, 0, spec->numFields);
+  }
+
   void SetUp() override {
     ctx = RedisModule_GetThreadSafeContext(nullptr);
     RMCK::flushdb(ctx);
@@ -61,8 +66,7 @@ class DocumentProbeFieldsPresentTest : public ::testing::Test {
 // The async scan passes an already-open key; a NULL here means opening it failed. The Hash
 // branch must fail closed rather than dereference it.
 TEST_F(DocumentProbeFieldsPresentTest, hashProbeWithNullKeyFails) {
-  EXPECT_EQ(Document_ProbeFieldsPresent(spec, nullptr, DocumentType_Hash, 0, spec->numFields),
-            DOCUMENT_FIELDS_PROBE_FAILED);
+  EXPECT_EQ(probeAll(nullptr, DocumentType_Hash), DOCUMENT_FIELDS_PROBE_FAILED);
 }
 
 // A key that exists but is not a hash (e.g. overwritten by SET since the rule last matched it)
@@ -76,8 +80,7 @@ TEST_F(DocumentProbeFieldsPresentTest, hashProbeAgainstWrongKeyTypeFails) {
 
   RedisModuleKey *key = RedisModule_OpenKey(ctx, RMCK::RString("doc:string"), REDISMODULE_READ);
   ASSERT_TRUE(key != nullptr);
-  EXPECT_EQ(Document_ProbeFieldsPresent(spec, key, DocumentType_Hash, 0, spec->numFields),
-            DOCUMENT_FIELDS_PROBE_FAILED);
+  EXPECT_EQ(probeAll(key, DocumentType_Hash), DOCUMENT_FIELDS_PROBE_FAILED);
   RedisModule_CloseKey(key);
 }
 
@@ -85,17 +88,14 @@ TEST_F(DocumentProbeFieldsPresentTest, hashProbeAgainstWrongKeyTypeFails) {
 // passes; DocumentType_Unsupported only reaches this function through the switch's default
 // arm, which is otherwise unexercised.
 TEST_F(DocumentProbeFieldsPresentTest, unsupportedDocumentTypeFails) {
-  EXPECT_EQ(
-      Document_ProbeFieldsPresent(spec, nullptr, DocumentType_Unsupported, 0, spec->numFields),
-      DOCUMENT_FIELDS_PROBE_FAILED);
+  EXPECT_EQ(probeAll(nullptr, DocumentType_Unsupported), DOCUMENT_FIELDS_PROBE_FAILED);
 }
 
 // RedisJSON is always loaded in the Python flow-test suite, so the `!japi` branch is only
 // reachable where it is not: the C++ unit harness never registers the JSON module API.
 TEST_F(DocumentProbeFieldsPresentTest, jsonProbeWithoutJapiFails) {
   ASSERT_EQ(japi, nullptr) << "this test exercises the !japi branch; it requires japi unset";
-  EXPECT_EQ(Document_ProbeFieldsPresent(spec, nullptr, DocumentType_Json, 0, spec->numFields),
-            DOCUMENT_FIELDS_PROBE_FAILED);
+  EXPECT_EQ(probeAll(nullptr, DocumentType_Json), DOCUMENT_FIELDS_PROBE_FAILED);
 }
 
 // Positive controls: without at least one case that is not PROBE_FAILED, a probe that always
@@ -104,8 +104,7 @@ TEST_F(DocumentProbeFieldsPresentTest, hashProbeFindsPresentField) {
   RMCK::hset(ctx, "doc:present", "title", "hello");
   RedisModuleKey *key = RedisModule_OpenKey(ctx, RMCK::RString("doc:present"), REDISMODULE_READ);
   ASSERT_TRUE(key != nullptr);
-  EXPECT_EQ(Document_ProbeFieldsPresent(spec, key, DocumentType_Hash, 0, spec->numFields),
-            DOCUMENT_FIELDS_PRESENT);
+  EXPECT_EQ(probeAll(key, DocumentType_Hash), DOCUMENT_FIELDS_PRESENT);
   RedisModule_CloseKey(key);
 }
 
@@ -113,8 +112,7 @@ TEST_F(DocumentProbeFieldsPresentTest, hashProbeConfirmsAbsentField) {
   RMCK::hset(ctx, "doc:absent", "unread", "x");
   RedisModuleKey *key = RedisModule_OpenKey(ctx, RMCK::RString("doc:absent"), REDISMODULE_READ);
   ASSERT_TRUE(key != nullptr);
-  EXPECT_EQ(Document_ProbeFieldsPresent(spec, key, DocumentType_Hash, 0, spec->numFields),
-            DOCUMENT_FIELDS_ABSENT);
+  EXPECT_EQ(probeAll(key, DocumentType_Hash), DOCUMENT_FIELDS_ABSENT);
   RedisModule_CloseKey(key);
 }
 
@@ -122,7 +120,6 @@ TEST_F(DocumentProbeFieldsPresentTest, hashProbeFindsEmptyField) {
   RMCK::hset(ctx, "doc:empty", "title", "");
   RedisModuleKey *key = RedisModule_OpenKey(ctx, RMCK::RString("doc:empty"), REDISMODULE_READ);
   ASSERT_TRUE(key != nullptr);
-  EXPECT_EQ(Document_ProbeFieldsPresent(spec, key, DocumentType_Hash, 0, spec->numFields),
-            DOCUMENT_FIELDS_PRESENT);
+  EXPECT_EQ(probeAll(key, DocumentType_Hash), DOCUMENT_FIELDS_PRESENT);
   RedisModule_CloseKey(key);
 }

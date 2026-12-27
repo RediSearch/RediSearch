@@ -47,16 +47,23 @@ void JSONIterable_Clean(JSONIterable *iterable); // Like free, but does not free
 
 int GetJSONAPIs(RedisModuleCtx *ctx, int subscribeToModuleChange);
 
-/* Get the RedisJSON root from an already-open RedisModuleKey handle, handling
- * both the V8+ `getJsonFromHandle` API and the V7 `isJSON` +
- * `RedisModule_ModuleTypeGetValue` fallback. The V8-only vtable slot is only
- * read when the acquired RedisJSON API is V8 or later, so this is safe to call
- * against a genuine V7 provider.
+/* Get the RedisJSON root from an already-open RedisModuleKey handle. On V8+ this
+ * is `getJsonFromHandle`. On V7 the handle's module value is not always the JSON
+ * root (on an Active-Active database it is the CRDT module's value), so RedisJSON
+ * reopens the key by `keyName` instead.
+ *
+ * `ctx` and `keyName` are the caller's context and the key's name. Pass NULL for
+ * both when `key` is the pinned handle of an async scan callback, which is not
+ * addressable by name; on V7 the module value is then returned as the root.
+ *
+ * The V8-only vtable slot is only read when the acquired RedisJSON API is V8 or
+ * later, so this is safe to call against a genuine V7 provider.
  *
  * Returns NULL if RedisJSON is not loaded, the key is NULL, or it does not
  * hold JSON. The caller owns the key handle and must keep it open while using
  * the returned root. */
-RedisJSON JSON_GetJsonFromHandleCompat(RedisModuleKey *key);
+RedisJSON JSON_GetJsonFromHandleCompat(RedisModuleCtx *ctx, RedisModuleKey *key,
+                                       RedisModuleString *keyName);
 
 int jsonIterToValue(RedisModuleCtx *ctx, JSONResultsIterator iter, unsigned int apiVersion, RSValue **rsv);
 
