@@ -302,18 +302,16 @@ TEST_F(RdbMockTest, testIndexSpecRdbDocTableMode) {
   ASSERT_NE(original, nullptr) << QueryError_GetUserError(&status);
   std::unique_ptr<IndexSpec, std::function<void(IndexSpec *)>> originalPtr(
       original, [](IndexSpec *spec) { IndexSpec_Unlink(spec->own_ref, false); });
-  const auto defaultFlags = original->flags;
-  for (auto placement : {Index_DiskDocTableRamSlim, Index_DiskDocTableRamFull,
-                         static_cast<IndexFlags>(INDEX_RESIDENT_DOC_TABLE)}) {
+  for (auto placement : {DocTableMode_RamSlim, DocTableMode_RamFull, DocTableMode_Invalid}) {
     SCOPED_TRACE(placement);
-    original->flags = static_cast<IndexFlags>(defaultFlags | placement);
+    IndexFlags_SetDocTableMode(&original->flags, placement);
     std::unique_ptr<RedisModuleIO, decltype(&RMCK_FreeRdbIO)> io(RMCK_CreateRdbIO(), RMCK_FreeRdbIO);
     IndexSpec_RdbSave(io.get(), original, 0);
     ASSERT_EQ(RMCK_IsIOError(io.get()), 0);
 
     io->read_pos = 0;
     IndexSpec *loaded = IndexSpec_RdbLoad(io.get(), INDEX_CURRENT_VERSION, false, &status);
-    if (placement == INDEX_RESIDENT_DOC_TABLE) {
+    if (placement == DocTableMode_Invalid) {
       EXPECT_EQ(nullptr, loaded);
       ASSERT_TRUE(QueryError_HasError(&status));
       EXPECT_NE(nullptr, strstr(QueryError_GetUserError(&status), "Conflicting DocTable modes"));
@@ -321,7 +319,7 @@ TEST_F(RdbMockTest, testIndexSpecRdbDocTableMode) {
     } else {
       ASSERT_NE(nullptr, loaded) << QueryError_GetUserError(&status);
       EXPECT_EQ(nullptr, loaded->diskSpec);
-      EXPECT_EQ(placement, loaded->flags & INDEX_RESIDENT_DOC_TABLE);
+      EXPECT_EQ(placement, IndexFlags_DocTableMode(loaded->flags));
 
       // Direct loads bypass the registry's pending-drop accounting for discarded specs.
       addPendingIndexDrop();

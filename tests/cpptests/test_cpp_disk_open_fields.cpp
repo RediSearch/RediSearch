@@ -308,7 +308,7 @@ TEST_F(DiskSchemaOpenTest, ExplicitFullRamSurvivesReplay) {
   ASSERT_NE(createFull("full"), nullptr);
   EXPECT_EQ(IndexFlags_DocTableMode(flagsAtOpen.back()), DocTableMode_RamFull);
   ASSERT_NE(create("still_slim", {"title", "TEXT"}, &err), nullptr);
-  EXPECT_EQ(flagsAtOpen.back() & INDEX_RESIDENT_DOC_TABLE, Index_DiskDocTableRamSlim);
+  EXPECT_EQ(IndexFlags_DocTableMode(flagsAtOpen.back()), DocTableMode_RamSlim);
 
   RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
   ASSERT_NE(createFull("replicated_full"), nullptr);
