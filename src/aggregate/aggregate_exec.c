@@ -1704,8 +1704,8 @@ static int QueryTimeoutFailCallback(RedisModuleCtx *ctx, RedisModuleString **arg
 }
 
 void AREQ_SetCanYieldPartialResults(AREQ *req) {
-  AREQ_QueryProcessingCtx(req)->canYieldPartialResults =
-      pipelineCanYieldPartialResults(req);
+  QueryProcessingCtx *qctx = AREQ_QueryProcessingCtx(req);
+  qctx->canYieldPartialResults = pipelineCanYieldPartialResults(qctx);
 }
 
 #ifdef ENABLE_ASSERT
