@@ -1299,8 +1299,7 @@ void Indexes_ReplaceMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleStri
     return;
   }
 
-  // DocIdMeta records which indexes contained the source. Rechecking its FILTER
-  // against the destination would give @__key the wrong name.
+  // DocIdMeta determines source membership, so only prefix matching is needed.
   SpecOpIndexingCtx *from_specs = Indexes_FindMatchingSchemaRules(ctx, from_key, type, false);
   SpecOpIndexingCtx *to_specs = Indexes_FindMatchingSchemaRules(ctx, to_key, type, true);
 
