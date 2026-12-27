@@ -13,6 +13,7 @@ extern "C" {
 #include "util/dict.h"
 }
 #include "common.h"
+#include "redismock/internal.h"
 #include "redismock/redismock.h"
 #include "synonym_map.h"
 #include "../charbuf_test_utils.h"
@@ -586,6 +587,40 @@ TEST_F(RdbMockTest, testInvalidSavedSpecIdCounterFailsLoad) {
   EXPECT_EQ(REDISMODULE_ERR, loadSavedSpecIdCounter(0));
   EXPECT_EQ(REDISMODULE_ERR, loadSavedSpecIdCounter((uint64_t)INT64_MAX + 2));
   EXPECT_EQ(current, IndexSpec_NextSpecId());
+}
+
+// Once the last index is dropped, the aux payload is the only place the counter survives.
+TEST_F(RdbMockTest, testAuxSaveKeepsSpecIdCounterAfterLastIndexDropped) {
+  ASSERT_EQ(0, dictSize(specDict_g));
+  const char *args[] = {"ON", "HASH", "SCHEMA", "title", "TEXT"};
+  QueryError err = QueryError_Default();
+  StrongRef spec_ref =
+      IndexSpec_ParseC(NULL, "test_aux_save_counter_idx", args, std::size(args), &err);
+  ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+  Indexes_RemoveSpecFromGlobals(spec_ref, false);
+  ASSERT_EQ(0, dictSize(specDict_g));
+  const uint64_t next = IndexSpec_NextSpecId();
+
+  const auto type = RedisModuleType::typemap.find("ft_index0");
+  ASSERT_NE(type, RedisModuleType::typemap.end());
+  const auto auxSave2 = type->second->typemeths.aux_save2;
+  ASSERT_NE(auxSave2, nullptr);
+
+  using Io = std::unique_ptr<RedisModuleIO, void (*)(RedisModuleIO *)>;
+  Io diskIo(RMCK_CreateRdbIO(), RMCK_FreeRdbIO);
+  Io ramIo(RMCK_CreateRdbIO(), RMCK_FreeRdbIO);
+  const bool savedFlex = isFlex;
+  isFlex = true;
+  auxSave2(diskIo.get(), REDISMODULE_AUX_BEFORE_RDB);
+  isFlex = false;
+  auxSave2(ramIo.get(), REDISMODULE_AUX_BEFORE_RDB);
+  isFlex = savedFlex;
+
+  ASSERT_EQ(2 * sizeof(uint64_t), diskIo->buffer.size());
+  EXPECT_EQ(0, RMCK_LoadUnsigned(diskIo.get()));
+  EXPECT_EQ(next, RMCK_LoadUnsigned(diskIo.get()));
+  // Without disk mode an RDB with no indexes still holds no module data.
+  EXPECT_TRUE(ramIo->buffer.empty());
 }
 
 namespace {
