@@ -1151,7 +1151,7 @@ static bool requiresDocumentKey(const ResultProcessor *rp) {
 }
 
 void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearchCtx *sctx,
-                                           bool needsKeyAtOutput, bool countOnly, bool allowDeferredKeys) {
+                                           bool needsKeyAtOutput, bool countOnly) {
   if (!qctx->rootProc || qctx->rootProc->type != RP_INDEX ||
       !sctx->spec || !sctx->spec->diskSpec || !(sctx->spec->flags & INDEX_RESIDENT_DOC_TABLE)) {
     return;
@@ -1173,15 +1173,15 @@ void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearch
     return;
   }
 
-  // Full RAM joins at admission. Inline execution and strict timeout drains
-  // must not run the deferred disk reader. Cursors must not retain the key view.
-  if (!allowDeferredKeys || qctx->timeoutPolicy == TimeoutPolicy_ReturnStrict ||
-      (sctx->spec->flags & Index_DiskDocTableRamFull)) {
+  // FULL already owns the key at admission.
+  if (sctx->spec->flags & Index_DiskDocTableRamFull) {
     return;
   }
 
-  // Once a streaming reply starts, a later key batch cannot report an error.
-  if (!Pipeline_BuffersReply(qctx->timeoutPolicy, qctx->oomPolicy)) {
+  // A strict timeout can return the remaining sorted names on the main thread.
+  // A resolver above that sorter would hide it from the drain or require new I/O.
+  if (qctx->timeoutPolicy == TimeoutPolicy_ReturnStrict && keyInput == &qctx->endProc &&
+      pipelineCanYieldPartialResults(qctx)) {
     return;
   }
 

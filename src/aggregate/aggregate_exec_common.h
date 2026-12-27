@@ -89,11 +89,6 @@ typedef struct CommonPipelineCtx {
   struct AREQ *areq;
 } CommonPipelineCtx;
 
-// A deferred key error can still fail the request only while the reply is buffered.
-static inline bool Pipeline_BuffersReply(RSTimeoutPolicy timeout, RSOomPolicy oom) {
-  return timeout != TimeoutPolicy_Return || oom == OomPolicy_Fail;
-}
-
 void startPipelineCommon(CommonPipelineCtx *ctx, ResultProcessor *rp, SearchResult ***results, SearchResult *r, int *rc);
 
 /**
@@ -129,10 +124,9 @@ void startPipelineCommon(CommonPipelineCtx *ctx, ResultProcessor *rp, SearchResu
  * results path in `serializeAndReplyResults_*`; that path is independent
  * of this classifier.
  *
- * Profile is excluded: it wraps every RP and is not yet supported under
- * RETURN-STRICT drain.
+ * Profile wrappers delegate to their upstream and are transparent to the check.
  */
-bool pipelineCanYieldPartialResults(struct AREQ *r);
+bool pipelineCanYieldPartialResults(const QueryProcessingCtx *qctx);
 
 /**
  * Drain results buffered post-timeout into `stored->results`. Generic
