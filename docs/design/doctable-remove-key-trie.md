@@ -26,14 +26,8 @@ These record where the implementation refined the plan below:
   matches, REPLACE cleanup). It is unified across modes: resolve docId via
   DocIdMeta, delete (DocTable/disk), then `dropDocIdMeta`. Physical key removal
   goes through the `unlink` callback → `IndexSpec_DeleteDocById`.
-- **Rename uses Redis' default key-meta behavior.** DocIdMeta does not register
-  a key-meta `rename` callback; Redis therefore keeps the metadata attached
-  across `RENAME`. Redis keyspace `rename_from`/`rename_to` notifications are
-  the RediSearch logical rename path: after Redis moves the key metadata to
-  `to_key`, `Indexes_ReplaceMatchingWithSchemaRules` resolves
-  `DocIdMeta_Get(to_key)` and updates the stored document key (RAM
-  `DocTable_SetKeyById`, disk `SearchDisk_ReplaceKey`) or deletes the document
-  when the new key no longer matches.
+- **Rename uses Redis' default key-meta behavior.** The destination notification
+  carries enough information to reconcile memberships. See [Rename](#44-rename).
 - **Q1 (legacy RDB) — resolved:** `DocTable_LegacyRdbLoad` no longer populates a
   key→docId structure. During `LOADING_ENDED`, `Indexes_UpgradeLegacyIndexes()`
   drops the old legacy index keyspace state, frees the loaded DocTable, resets
@@ -249,13 +243,16 @@ Replace the RAM `DocTable_GetId`-family calls with `DocIdMeta_Get(...)`:
 
 ### 4.4 Rename
 
-RAM `DocTable_Replace` is removed. Redis key metadata rides with the key during
-`RENAME`, so after `rename_to` both modes resolve `DocIdMeta_Get(to_key)` →
-docId. If the document still belongs in the same index, update the stored key:
-disk via `SearchDisk_ReplaceKey`, RAM by rewriting `dmd->keyPtr`
-(`DocTable_SetKeyById(docId, to_str, to_len)`). If the renamed key no longer
-matches that index, delete by docId and drop that spec's `DocIdMeta` entry from
-the surviving key.
+On `rename_to`, `Indexes_OnRename` matches the destination against schema rules.
+`DocIdMeta_Retain` visits the indexes that contained the document and prunes
+dropped indexes. If the destination no longer matches, delete the document by
+ID. On failure, retain the ID for retry and mark the row for full replacement
+because edits outside the prefix may never reach the index.
+
+For matching destinations, update the stored key with `SearchDisk_ReplaceKey`
+or `DocTable_SetKeyById` only when the indexed contents are current. Add new
+documents and replace pending rows after iteration so indexing can safely
+modify the metadata.
 
 DocIdMeta intentionally leaves the Redis key-metadata `rename` callback NULL.
 Per the Redis module API, NULL means the metadata is kept during rename; the

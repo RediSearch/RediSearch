@@ -199,28 +199,33 @@ static int docIdMetaMarkChanged(RedisModuleKey *key, uint64_t meta) {
   return RedisModule_SetKeyMeta(docIdKeyMetaClassId, key, meta);
 }
 
-static int docIdMetaPruneDeletedSpecsWithOpenKey(RedisModuleKey *key) {
+static int docIdMetaRetainWithOpenKey(RedisModuleKey *key, DocIdMetaPredicate keep, void *data) {
   uint64_t meta = 0;
-  if (RedisModule_GetKeyMeta(docIdKeyMetaClassId, key, &meta) != REDISMODULE_OK) {
-    return REDISMODULE_ERR;
-  }
-  if (meta == 0) {
+  // A key that has never been indexed has no metadata slot yet.
+  if (RedisModule_GetKeyMeta(docIdKeyMetaClassId, key, &meta) != REDISMODULE_OK || meta == 0) {
     return REDISMODULE_OK;
   }
 
   dict *specIdToEntry = (dict *)meta;
-  bool removed = false;
+  bool changed = false;
   dictIterator *iter = dictGetSafeIterator(specIdToEntry);
   dictEntry *de;
   while ((de = dictNext(iter))) {
-    if (docIdMetaEntryIsStale(de)) {
+    DocIdMetaEntry *entry = dictGetVal(de);
+    IndexSpec *spec = findSpecBySpecId(KEY_TO_SPECID(dictGetKey(de)));
+    bool needsReindex = entry->needsReindex;
+    if (!spec || entry->docId == DOCID_META_INVALID ||
+        (keep && !keep(spec, entry->docId, entry->docLen, &needsReindex, data))) {
       dictDelete(specIdToEntry, dictGetKey(de));
-      removed = true;
+      changed = true;
+    } else if (needsReindex && !entry->needsReindex) {
+      entry->needsReindex = true;
+      changed = true;
     }
   }
   dictReleaseIterator(iter);
 
-  if (removed && dictSize(specIdToEntry) != 0) {
+  if (changed && dictSize(specIdToEntry) != 0) {
     return docIdMetaMarkChanged(key, meta);
   }
   return docIdMetaResetIfEmpty(key);
@@ -456,17 +461,6 @@ void DocIdMeta_MarkForReindex(RedisModuleCtx *ctx, RedisModuleString *keyName,
   if (!openKey) RedisModule_CloseKey(key);
 }
 
-bool DocIdMeta_GetForRename(RedisModuleCtx *ctx, RedisModuleString *keyName, uint64_t specId,
-                            uint64_t *docId) {
-  RedisModuleKey *key = RedisModule_OpenKey(ctx, keyName, KEY_OPEN_META_GET_FLAGS);
-  if (!key) return false;
-  const DocIdMetaEntry *entry = docIdMetaFindWithOpenKey(key, specId);
-  bool current = entry && !entry->needsReindex;
-  if (current) *docId = entry->docId;
-  RedisModule_CloseKey(key);
-  return current;
-}
-
 // Get docId from an already-open key. The caller owns `key` and must have opened
 // it with read access. The name-based DocIdMeta_Get delegates here.
 int DocIdMeta_GetWithOpenKey(RedisModuleKey *key, uint64_t specId, uint64_t *docId) {
@@ -580,13 +574,14 @@ int DocIdMeta_Clear(RedisModuleCtx *ctx, RedisModuleString *keyName) {
   return rc;
 }
 
-int DocIdMeta_PruneDeletedSpecs(RedisModuleCtx *ctx, RedisModuleString *keyName) {
+int DocIdMeta_Retain(RedisModuleCtx *ctx, RedisModuleString *keyName, DocIdMetaPredicate keep,
+                     void *data) {
   RedisModuleKey *key = RedisModule_OpenKey(ctx, keyName, KEY_OPEN_META_SET_FLAGS);
   RS_LOG_ASSERT(key, "DocIdMeta: failed to open key for write");
   if (!key) {
     return REDISMODULE_ERR;
   }
-  int result = docIdMetaPruneDeletedSpecsWithOpenKey(key);
+  int result = docIdMetaRetainWithOpenKey(key, keep, data);
   RedisModule_CloseKey(key);
   return result;
 }

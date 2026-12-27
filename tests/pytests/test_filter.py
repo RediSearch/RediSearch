@@ -157,6 +157,22 @@ def testIssue1571WithRename(env):
     env.assertEqual(toSortedFlatList(env.cmd('ft.search', 'idx1', 'foo*')), toSortedFlatList([1, 'idx1:{doc}1', ['t', 'foo1', 'index', 'yes']]))
     env.expect('ft.search', 'idx2', 'foo*').equal([0])
 
+def testRenameOverlappingMemberships(env):
+    conn = getConnectionByEnv(env)
+    for index, prefix in [('source', 'old:'), ('shared', ''), ('target', 'new:')]:
+        env.expect('FT.CREATE', index, 'ON', 'HASH', 'PREFIX', 1, prefix,
+                   'SKIPINITIALSCAN', 'SCHEMA', 't', 'TEXT').ok()
+
+    conn.execute_command('HSET', 'old:{x}', 't', 'amber')
+    conn.execute_command('RENAME', 'old:{x}', 'new:{x}')
+    env.expect('FT.SEARCH', 'source', 'amber', 'NOCONTENT').equal([0])
+    for index in ('shared', 'target'):
+        env.expect('FT.SEARCH', index, 'amber', 'NOCONTENT').equal([1, 'new:{x}'])
+
+    conn.execute_command('DEL', 'new:{x}')
+    for index in ('shared', 'target'):
+        env.expect('FT.SEARCH', index, 'amber', 'NOCONTENT').equal([0])
+
 def testRenameAcrossKeyFilter(env):
     conn = getConnectionByEnv(env)
     env.expect('FT.CREATE', 'idx', 'ON', 'HASH',

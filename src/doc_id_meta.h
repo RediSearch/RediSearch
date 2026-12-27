@@ -66,10 +66,6 @@ int DocIdMeta_GetEntry(RedisModuleCtx *ctx, RedisModuleString *keyName, uint64_t
 void DocIdMeta_MarkForReindex(RedisModuleCtx *ctx, RedisModuleString *keyName,
                               RedisModuleKey *openKey, uint64_t specId);
 
-// Returns true only for rows whose indexed contents can be reused.
-bool DocIdMeta_GetForRename(RedisModuleCtx *ctx, RedisModuleString *keyName, uint64_t specId,
-                            uint64_t *docId);
-
 /*
  * Delete the docId entry for the given key and index spec.
  * Unlike soft-delete, this removes the spec entry from the metadata map.
@@ -80,14 +76,15 @@ bool DocIdMeta_GetForRename(RedisModuleCtx *ctx, RedisModuleString *keyName, uin
  */
 int DocIdMeta_Delete(RedisModuleCtx *ctx, RedisModuleString *keyName, uint64_t specId);
 
-/*
- * Prune stale DocIdMeta entries for specs that are no longer registered.
- * Used after Redis moves key metadata during RENAME, before RediSearch handles
- * live rename updates from the keyspace notification path.
- * @return REDISMODULE_OK if the key metadata was inspected, REDISMODULE_ERR on
- * failure to open/update the key metadata.
- */
-int DocIdMeta_PruneDeletedSpecs(RedisModuleCtx *ctx, RedisModuleString *keyName);
+struct IndexSpec;
+typedef bool (*DocIdMetaPredicate)(struct IndexSpec *spec, uint64_t docId, uint32_t docLen,
+                                   bool *needsReindex, void *data);
+
+// Prune stale entries and retain only live memberships accepted by keep (NULL keeps all live
+// entries). The predicate may set *needsReindex to request replacement on the next match.
+// It must not edit the metadata dictionary or unregister specs during iteration.
+int DocIdMeta_Retain(RedisModuleCtx *ctx, RedisModuleString *keyName, DocIdMetaPredicate keep,
+                     void *data);
 
 /*
  * Drop every DocIdMeta entry on the key, whatever its spec.

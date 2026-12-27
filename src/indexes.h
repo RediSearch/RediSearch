@@ -105,8 +105,7 @@ void Indexes_UpdateMatchingHashFieldExpiration(RedisModuleCtx *ctx, RedisModuleS
 void Indexes_UpdateMatchingDocExpiration(RedisModuleCtx *ctx, RedisModuleString *key, DocumentType type);
 void Indexes_DeleteMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleString *key,
                                            DocumentType type);
-void Indexes_ReplaceMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleString *from_key,
-                                            RedisModuleString *to_key);
+void Indexes_OnRename(RedisModuleCtx *ctx, RedisModuleString *key);
 // Callback for Indexes_ForEachSpec: one spec, plus the caller's opaque user data.
 typedef void (*IndexesSpecVisitor)(IndexSpec *sp, void *ud);
 

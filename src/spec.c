@@ -5010,17 +5010,17 @@ bool IndexSpec_DeleteDocById_Unsafe(IndexSpec *spec, const RedisModuleString *ke
   return true;
 }
 
-// The de-indexing entry point driven by the DocIdMeta `unlink` callback on physical key removal
-// (both modes).
-void IndexSpec_DeleteDocById(IndexSpec *spec, const RedisModuleString *key, t_docId docId,
+bool IndexSpec_DeleteDocById(IndexSpec *spec, const RedisModuleString *key, t_docId docId,
                              uint32_t docLen) {
   IndexSpec_IncrActiveWrites(spec);
   IndexSpec_LockWrite(spec);
-  if (IndexSpec_DeleteDocById_Unsafe(spec, key, docId, docLen) && spec->gc) {
+  bool deleted = IndexSpec_DeleteDocById_Unsafe(spec, key, docId, docLen);
+  if (deleted && spec->gc) {
     GCContext_OnDelete(spec->gc);
   }
   IndexSpec_DecrActiveWrites(spec);
   IndexSpec_Unlock(spec);
+  return deleted;
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////

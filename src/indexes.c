@@ -1286,59 +1286,60 @@ void Indexes_UpdateMatchingHashFieldExpiration(RedisModuleCtx *ctx, RedisModuleS
   Indexes_SpecOpsIndexingCtxFree(specs);
 }
 
-void Indexes_ReplaceMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleString *from_key,
-                                            RedisModuleString *to_key) {
-  // Redis keeps DocIdMeta on RENAME because the key-meta rename callback is NULL.
-  // Before live rename handling reads to_key, prune entries for specs already
-  // dropped with KEEPDOCS so they cannot escape DocTable-based background cleanup
-  // by moving away from their old key name.
-  DocIdMeta_PruneDeletedSpecs(ctx, to_key);
+typedef struct {
+  RedisModuleString *key;
+  SpecOpIndexingCtx *matches;
+  const char *name;
+  size_t len;
+} RenameCtx;
 
-  DocumentType type = getDocTypeFromString(to_key);
+static bool retainRenamedDoc(IndexSpec *spec, uint64_t docId, uint32_t docLen,
+                             bool *needsReindex, void *data) {
+  RenameCtx *rename = data;
+  dictEntry *entry = dictFind(rename->matches->specs, spec->specName);
+  SpecOpCtx *op = entry ? &rename->matches->specsOps[entry->v.u64] : NULL;
+  if (!op || op->op == SpecOp_Del) {
+    if (IndexSpec_DeleteDocById(spec, rename->key, (t_docId)docId, docLen)) return false;
+    *needsReindex = true;
+    return true;
+  }
+
+  // Keep SpecOp_Add pending so the indexer replaces the retained row after iteration.
+  if (*needsReindex) return true;
+
+  IndexSpec_LockWrite(spec);
+  if (SearchDisk_IsEnabled()) {
+    SearchDisk_ReplaceKey(spec->diskSpec, docId, rename->name, rename->len);
+  } else {
+    DocTable_SetKeyById(&spec->docs, (t_docId)docId, rename->name, rename->len);
+  }
+  IndexSpec_Unlock(spec);
+  op->op = SpecOp_Renamed;
+  return true;
+}
+
+void Indexes_OnRename(RedisModuleCtx *ctx, RedisModuleString *key) {
+  DocumentType type = getDocTypeFromString(key);
   if (type == DocumentType_Unsupported) {
+    DocIdMeta_Retain(ctx, key, NULL, NULL);
     return;
   }
 
-  // DocIdMeta determines source membership, so only prefix matching is needed.
-  SpecOpIndexingCtx *from_specs = Indexes_FindMatchingSchemaRules(ctx, from_key, type, false);
-  SpecOpIndexingCtx *to_specs = Indexes_FindMatchingSchemaRules(ctx, to_key, type, true);
+  SpecOpIndexingCtx *matches = Indexes_FindMatchingSchemaRules(ctx, key, type, true);
+  RenameCtx rename = {.key = key, .matches = matches};
+  rename.name = RedisModule_StringPtrLen(key, &rename.len);
 
-  size_t to_len;
-  const char *to_str = RedisModule_StringPtrLen(to_key, &to_len);
-
-  for (size_t i = 0; i < array_len(from_specs->specsOps); ++i) {
-    IndexSpec *spec = from_specs->specsOps[i].spec;
-    dictEntry *entry = dictFind(to_specs->specs, spec->specName);
-    if (entry && to_specs->specsOps[entry->v.u64].op == SpecOp_Add) {
-      RedisSearchCtx sctx = SEARCH_CTX_STATIC(ctx, spec);
-      IndexSpec_LockWrite(sctx.spec);
-
-      // Unscanned keys and rows retained after failed deletes need full indexing below.
-      uint64_t docId;
-      if (DocIdMeta_GetForRename(ctx, to_key, spec->specId, &docId)) {
-        if (SearchDisk_IsEnabled()) {
-          SearchDisk_ReplaceKey(spec->diskSpec, docId, to_str, to_len);
-        } else {
-          DocTable_SetKeyById(&spec->docs, (t_docId)docId, to_str, to_len);
-        }
-        // Keep dictionary offsets stable across overlapping indexes.
-        to_specs->specsOps[entry->v.u64].op = SpecOp_Renamed;
+  // Redis moves DocIdMeta with the value. Only add new memberships after the
+  // iterator has released the old ones, including entries for dropped indexes.
+  if (DocIdMeta_Retain(ctx, key, retainRenamedDoc, &rename) == REDISMODULE_OK) {
+    for (size_t i = 0; i < array_len(matches->specsOps); ++i) {
+      SpecOpCtx *op = matches->specsOps + i;
+      if (op->op == SpecOp_Add) {
+        IndexSpec_UpdateDoc(op->spec, ctx, key, type, NULL, NULL, 0);
       }
-
-      IndexSpec_Unlock(sctx.spec);
-    } else {
-      IndexSpec_DeleteDoc(spec, ctx, to_key, NULL);
     }
   }
-
-  for (size_t i = 0; i < array_len(to_specs->specsOps); ++i) {
-    SpecOpCtx *specOp = to_specs->specsOps + i;
-    if (specOp->op == SpecOp_Add) {
-      IndexSpec_UpdateDoc(specOp->spec, ctx, to_key, type, NULL, NULL, 0);
-    }
-  }
-  Indexes_SpecOpsIndexingCtxFree(from_specs);
-  Indexes_SpecOpsIndexingCtxFree(to_specs);
+  Indexes_SpecOpsIndexingCtxFree(matches);
 }
 
 void Indexes_ForEachSpec(IndexesSpecVisitor visit, void *ud) {

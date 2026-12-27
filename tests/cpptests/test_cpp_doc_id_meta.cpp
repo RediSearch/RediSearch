@@ -439,7 +439,6 @@ TEST_F(DocIdMetaTest, RenameFilterRejectionKeepsMetadataUntilDiskDeleteSucceeds)
   ASSERT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 42, DOC_LEN), REDISMODULE_OK);
   spec->stats.scoring.numDocuments = 1;
   spec->stats.scoring.totalDocsLen = DOC_LEN;
-  RedisModuleString *fromKey = RedisModule_CreateString(ctx, "live:1", 6);
 
   int attempts = 0;
   RedisSearchDiskAPI api{};
@@ -455,7 +454,7 @@ TEST_F(DocIdMetaTest, RenameFilterRejectionKeepsMetadataUntilDiskDeleteSucceeds)
   isFlex = true;
   spec->diskSpec = reinterpret_cast<RedisSearchDiskIndexSpec *>(&attempts);
 
-  Indexes_ReplaceMatchingWithSchemaRules(ctx, fromKey, testKeyName);
+  Indexes_OnRename(ctx, testKeyName);
   EXPECT_EQ(attempts, 1);
   verifyEntry(testKeyName, SPEC1_ID, 42, DOC_LEN);
   EXPECT_EQ(spec->stats.scoring.numDocuments, 1u);
@@ -468,7 +467,6 @@ TEST_F(DocIdMetaTest, RenameFilterRejectionKeepsMetadataUntilDiskDeleteSucceeds)
   spec->diskSpec = nullptr;
   isFlex = savedFlex;
   disk = savedDisk;
-  RedisModule_FreeString(ctx, fromKey);
 }
 
 TEST_F(DocIdMetaTest, FailedDeletionSurvivesMetadataReload) {
@@ -479,8 +477,13 @@ TEST_F(DocIdMetaTest, FailedDeletionSurvivesMetadataReload) {
   EXPECT_TRUE(keyMetaIsDirty(testKeyName));
   auto *restored = createKeyWithMeta("restored", rdbSaveAndLoad(getKeyMeta(testKeyName)));
   verifyEntry(restored, SPEC1_ID, 42, DOCID_META_DOCLEN_UNKNOWN);
-  uint64_t id;
-  EXPECT_FALSE(DocIdMeta_GetForRename(ctx, restored, SPEC1_ID, &id));
+  bool pending = false;
+  auto check = [](IndexSpec *, uint64_t, uint32_t, bool *needsReindex, void *data) {
+    *static_cast<bool *>(data) = *needsReindex;
+    return true;
+  };
+  EXPECT_EQ(DocIdMeta_Retain(ctx, restored, check, &pending), REDISMODULE_OK);
+  EXPECT_TRUE(pending);
   RedisModule_FreeString(ctx, restored);
 }
 
@@ -561,7 +564,7 @@ TEST_P(RenameReentryTest, ReplacesStalePostingsAfterFailedDelete) {
     RedisModule_SetKeyMeta(id, dst, meta);
     RedisModule_CloseKey(src);
     RedisModule_CloseKey(dst);
-    Indexes_ReplaceMatchingWithSchemaRules(ctx, from, to);
+    Indexes_OnRename(ctx, to);
   };
 
   auto *live = createHashKey("live:1");
@@ -598,7 +601,7 @@ TEST_F(DocIdMetaTest, TestPruneDeletedSpecsKeepsLiveEntries) {
   EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1001, DOC_LEN), REDISMODULE_OK);
   EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC2_ID, 2002, DOC_LEN), REDISMODULE_OK);
 
-  EXPECT_EQ(DocIdMeta_PruneDeletedSpecs(ctx, testKeyName), REDISMODULE_OK);
+  EXPECT_EQ(DocIdMeta_Retain(ctx, testKeyName, nullptr, nullptr), REDISMODULE_OK);
 
   EXPECT_NE(readKeyMetaAllowZero(testKeyName), 0u);
   verifyDocId(testKeyName, SPEC1_ID, 1001);
@@ -609,24 +612,44 @@ TEST_F(DocIdMetaTest, TestPruneDeletedSpecsResetsMetaWhenAllEntriesAreStale) {
   EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1001, DOC_LEN), REDISMODULE_OK);
   EXPECT_NE(readKeyMetaAllowZero(testKeyName), 0u);
 
-  EXPECT_EQ(DocIdMeta_PruneDeletedSpecs(ctx, testKeyName), REDISMODULE_OK);
+  EXPECT_EQ(DocIdMeta_Retain(ctx, testKeyName, nullptr, nullptr), REDISMODULE_OK);
 
   EXPECT_TRUE(keyMetaSlotExists(testKeyName));
   EXPECT_EQ(readKeyMetaAllowZero(testKeyName), 0u);
   verifyDocIdMissing(testKeyName, SPEC1_ID);
 }
 
+TEST_F(DocIdMetaTest, TestRetainVisitsOnlyLiveSpecsAndRemovesRejectedEntries) {
+  addTestSpec("first", SPEC1_ID);
+  addTestSpec("second", SPEC2_ID);
+  ASSERT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1001, DOC_LEN), REDISMODULE_OK);
+  ASSERT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC2_ID, 2002, DOC_LEN), REDISMODULE_OK);
+  ASSERT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC3_ID, 3003, DOC_LEN), REDISMODULE_OK);
+  clearKeyMetaDirty(testKeyName);
+
+  int visits = 0;
+  auto keep = [](IndexSpec *spec, uint64_t docId, uint32_t docLen, bool *, void *data) {
+    ++*static_cast<int *>(data);
+    EXPECT_EQ(docId, spec->specId == SPEC1_ID ? 1001u : 2002u);
+    EXPECT_EQ(docLen, DOC_LEN);
+    return spec->specId == SPEC1_ID;
+  };
+  ASSERT_EQ(DocIdMeta_Retain(ctx, testKeyName, keep, &visits), REDISMODULE_OK);
+  EXPECT_EQ(visits, 2);
+  EXPECT_TRUE(keyMetaIsDirty(testKeyName));
+  verifyDocId(testKeyName, SPEC1_ID, 1001);
+  verifyDocIdMissing(testKeyName, SPEC2_ID);
+  verifyDocIdMissing(testKeyName, SPEC3_ID);
+}
+
 TEST_F(DocIdMetaTest, TestRenameToPrunesDeletedSpecEntries) {
   EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1001, DOC_LEN), REDISMODULE_OK);
   EXPECT_NE(readKeyMetaAllowZero(testKeyName), 0u);
 
-  RedisModuleString *fromKey = createHashKey("oldkey");
-  Indexes_ReplaceMatchingWithSchemaRules(ctx, fromKey, testKeyName);
+  Indexes_OnRename(ctx, testKeyName);
 
   EXPECT_TRUE(keyMetaSlotExists(testKeyName));
   EXPECT_EQ(readKeyMetaAllowZero(testKeyName), 0u);
-
-  RedisModule_FreeString(ctx, fromKey);
 }
 
 // Deleting the last entry must reset the KeyMeta value and free the now-empty
@@ -719,7 +742,7 @@ TEST_F(DocIdMetaTest, TestPruneKeepingLiveEntriesMarksMetaChanged) {
   EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC2_ID, 2002, DOC_LEN), REDISMODULE_OK);
   clearKeyMetaDirty(testKeyName);
 
-  EXPECT_EQ(DocIdMeta_PruneDeletedSpecs(ctx, testKeyName), REDISMODULE_OK);
+  EXPECT_EQ(DocIdMeta_Retain(ctx, testKeyName, nullptr, nullptr), REDISMODULE_OK);
   EXPECT_TRUE(keyMetaIsDirty(testKeyName));
   verifyDocId(testKeyName, SPEC1_ID, 1001);
 }
@@ -729,7 +752,7 @@ TEST_F(DocIdMetaTest, TestPruneWithNothingStaleLeavesMetaClean) {
   EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1001, DOC_LEN), REDISMODULE_OK);
   clearKeyMetaDirty(testKeyName);
 
-  EXPECT_EQ(DocIdMeta_PruneDeletedSpecs(ctx, testKeyName), REDISMODULE_OK);
+  EXPECT_EQ(DocIdMeta_Retain(ctx, testKeyName, nullptr, nullptr), REDISMODULE_OK);
   EXPECT_FALSE(keyMetaIsDirty(testKeyName));
 }
 

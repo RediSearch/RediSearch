@@ -44,7 +44,6 @@
 #include "util/dict/dict.h"
 #include "util/references.h"
 
-RedisModuleString *global_RenameFromKey = NULL;
 extern RedisModuleCtx *RSDummyContext;
 
 // The list of events we handle in the notification callback.
@@ -57,7 +56,6 @@ extern RedisModuleCtx *RSDummyContext;
   X(hdel)                                 \
   X(del)                                  \
   X(set)                                  \
-  X(rename_from)                          \
   X(rename_to)                            \
   X(restore)                              \
   X(hexpire)                              \
@@ -199,7 +197,6 @@ static bool ShouldDeferKeyspaceNotification(enum RedisCmd redisCommand) {
   switch (redisCommand) {
     case _null_cmd:
     case loaded_cmd:
-    case rename_from_cmd:
       return false;
     default:
       return true;
@@ -211,9 +208,7 @@ int KeySpaceNotificationCallback(RedisModuleCtx *ctx, int type, const char *even
   REDISMODULE_NOT_USED(type);
   enum RedisCmd redisCommand = GetRedisCmd(event);
   // Post-notification jobs run after the mutating command/module callback returns and any open
-  // RedisModuleKey handles it held during notification emission are closed. Defer all handled
-  // non-loaded notifications except rename_from, which only stores an owned source-key copy for
-  // the following rename_to job.
+  // RedisModuleKey handles it held during notification emission are closed.
   if (ShouldDeferKeyspaceNotification(redisCommand)) {
     int rc = RedisModule_AddPostNotificationJobForKey(ctx, HandlePerKeyJobFunc, key,
                                                      (void *)(uintptr_t)redisCommand, NULL);
@@ -248,9 +243,7 @@ void KeySpaceNotificationWithSubkeysCallback(RedisModuleCtx *ctx, int type, cons
     return;
   }
 
-  // Hash events are always deferred (ShouldDeferKeyspaceNotification only
-  // exempts _null_cmd / loaded / rename_from, none of which reach here), so the
-  // subkeys must outlive this callback.
+  // Hash events are deferred, so the subkeys must outlive this callback.
   RS_LOG_ASSERT(ShouldDeferKeyspaceNotification(redisCommand),
                 "hash subkey notifications are expected to be deferred");
 
@@ -355,19 +348,8 @@ int HandleKeyspaceNotification(RedisModuleCtx *ctx, enum RedisCmd redisCommand,
       Indexes_UpdateMatchingWithSchemaRules(ctx, key, DocumentType_Json, changedFields, numChangedFields);
       break;
 
-    case rename_from_cmd:
-      if (global_RenameFromKey) {
-        RedisModule_FreeString(ctx, global_RenameFromKey);
-      }
-      global_RenameFromKey = RedisModule_CreateStringFromString(ctx, key);
-      break;
-
     case rename_to_cmd:
-      if (global_RenameFromKey) {
-        Indexes_ReplaceMatchingWithSchemaRules(ctx, global_RenameFromKey, key);
-        RedisModule_FreeString(ctx, global_RenameFromKey);
-        global_RenameFromKey = NULL;
-      }
+      Indexes_OnRename(ctx, key);
       break;
 
 /********************************************************

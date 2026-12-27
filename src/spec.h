@@ -694,7 +694,8 @@ void IndexSpec_RemoveDocFromMemoryIndexes(IndexSpec *spec, t_docId docId);
 // trim already removed from a live one (unused, and may be NULL, in memory mode).
 // `docLen` is the document's length as recorded in DocIdMeta, or DOCID_META_DOCLEN_UNKNOWN,
 // in which case the disk path reads it from the doc-table row.
-void IndexSpec_DeleteDocById(IndexSpec *spec, const RedisModuleString *key, t_docId docId,
+// Returns false if the document was already absent or storage failed to delete it.
+bool IndexSpec_DeleteDocById(IndexSpec *spec, const RedisModuleString *key, t_docId docId,
                              uint32_t docLen);
 
 // Same as IndexSpec_DeleteDocById, for a caller already holding the spec write lock, except that it
