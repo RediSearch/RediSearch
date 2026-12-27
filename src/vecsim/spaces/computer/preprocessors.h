@@ -738,13 +738,17 @@ void QuantPreprocessor<DataType, Metric, WithNorm, StorageType>::preprocessQuery
             }
             memcpy(metadata_dst, &y_sum, sizeof(y_sum));
             if constexpr (WithNorm) {
-                std::array<double, 4> m{};
-                const size_t end = dim - dim % m.size();
-                for (size_t i = 0; i < end; i += m.size())
-                    for (size_t j = 0; j < m.size(); ++j)
-                        m[j] += mean[i + j] * query_values[i + j];
-                double ip = (m[0] + m[1]) + (m[2] + m[3]);
-                for (size_t i = end; i < dim; ++i)
+                double m0{}, m1{}, m2{}, m3{};
+                size_t i = 0;
+                const size_t dim_round_down = dim & ~size_t(3);
+                for (; i < dim_round_down; i += 4) {
+                    m0 += mean[i] * query_values[i];
+                    m1 += mean[i + 1] * query_values[i + 1];
+                    m2 += mean[i + 2] * query_values[i + 2];
+                    m3 += mean[i + 3] * query_values[i + 3];
+                }
+                double ip = (m0 + m1) + (m2 + m3);
+                for (; i < dim; ++i)
                     ip += mean[i] * query_values[i];
                 query_values[dim + StorageType::template query_mean_ip_index<Metric>()] = ip;
             }
