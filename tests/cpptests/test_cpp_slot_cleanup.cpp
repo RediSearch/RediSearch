@@ -590,6 +590,21 @@ class BufferedDiskQuery {
     RLookup_Cleanup(&tailLookup);
   }
 
+  // Split the six matches across two refills. Only complete batches may reach the caller.
+  void expectResolverFailureAfter(size_t successfulRows, uint32_t batchSize) {
+    QueryError error = QueryError_Default();
+    processing.err = &error;
+    processing.resultLimit = batchSize;
+    for (size_t i = 0; i < successfulRows; ++i) {
+      EXPECT_EQ(processor->Next(processor, &result), RS_RESULT_OK);
+      SearchResult_Clear(&result);
+    }
+    EXPECT_EQ(processor->Next(processor, &result), RS_RESULT_ERROR);
+    EXPECT_TRUE(QueryError_HasError(&error));
+    processing.err = nullptr;
+    QueryError_ClearError(&error);
+  }
+
   // Interrupt a resolver refill after one row to exercise partial-batch cleanup.
   int stopAfterFirstSortedRow() {
     auto *sorter = processor->upstream;
@@ -934,6 +949,43 @@ TEST_F(DiskSlotAsyncVisibilityTest, StreamingRepliesCannotDeferKeys) {
     BufferedDiskQuery query(ctx, spec, view());
     EXPECT_EQ(query.sortAndResolveKeys(2, true, TimeoutPolicy_Return, oom),
               oom == OomPolicy_Fail ? RP_DOCUMENT_KEY_RESOLVER : RP_SORTER);
+  }
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, FailedKeyBatchReleasesResolvedAndUnresolvedRows) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  api.docTable.getResidentMetadata = [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *,
+                                        t_docId id, const t_expirationTimePoint *, bool,
+                                        RSDocumentMetadata *row, bool *visible) {
+    row->id = id;
+    *visible = true;
+    return true;
+  };
+  static constexpr uint32_t batchSize = 3;
+  static int batchesBeforeFailure;
+  api.docTable.resolveDocumentKeys = [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *,
+                                        RSDocumentMetadata *const *rows, size_t count,
+                                        AllocateKeyCallback allocate) {
+    EXPECT_EQ(count, batchSize);
+    const bool fail = batchesBeforeFailure-- == 0;
+    for (size_t i = 0; i < count; ++i) {
+      if (!fail || i == 0) {
+        rows[i]->keyPtr = allocate("key", 3);
+      }
+      // TearDown checks that each row has only this reference after the query is destroyed.
+      DMD_Incref(rows[i]);
+      bufferedAsyncPool->decoded.push_back(rows[i]);
+    }
+    return !fail;
+  };
+
+  for (int successfulBatches : {0, 1}) {
+    SCOPED_TRACE(successfulBatches);
+    batchesBeforeFailure = successfulBatches;
+    BufferedDiskQuery query(ctx, spec, view());
+    ASSERT_EQ(query.sortAndResolveKeys(6), RP_DOCUMENT_KEY_RESOLVER);
+    query.expectResolverFailureAfter(batchSize * successfulBatches, batchSize);
+    EXPECT_EQ(batchesBeforeFailure, -1);
   }
 }
 
