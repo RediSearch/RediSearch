@@ -47,7 +47,6 @@
 #include "trie/rune_util.h"
 #include "trie/trie_node.h"
 #include "util/dict/dict.h"
-#include "spec_id_registry_ffi.h"
 
 extern DebugCTX globalDebugCtx;
 
@@ -656,9 +655,7 @@ void Indexes_UpgradeLegacyIndexes() {
     // Init the index error
     sp->stats.indexError = IndexError_Init();
 
-    // put the new index in the global spec dictionaries (by name and by specId)
-    dictAdd(specDict_g, (void*)sp->specName, spec_ref.rm);
-    SpecIdRegistry_Insert(sp->specId, spec_ref.rm);
+    RS_ASSERT_ALWAYS(Indexes_RegisterSpec(spec_ref));
     SearchDisk_ActivateUsage(sp);
   }
   dictReleaseIterator(iter);

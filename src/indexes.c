@@ -140,18 +140,10 @@ IndexSpec *Indexes_CreateNewSpec(RedisModuleCtx *ctx, RedisModuleString **argv, 
   // mid-window. No-op when no window is open, or for a memory-only spec.
   quiesceSpecIfWindowOpen(sp);
 
-  // Add the spec to the global spec dictionaries (by name and by specId)
-  if (dictAdd(specDict_g, (void *)sp->specName, spec_ref.rm) != DICT_OK) {
-    RedisModule_Log(ctx, "warning", "Failed adding index to global dictionary");
+  if (!Indexes_RegisterSpec(spec_ref)) {
+    RedisModule_Log(ctx, "warning", "Failed adding index to the global registry");
     StrongRef_Release(spec_ref);
-    RS_ABORT("dictAdd shouldn't fail here - index shouldn't exists in the dictionary");
-    return NULL;
-  }
-  if (!SpecIdRegistry_Insert(sp->specId, spec_ref.rm)) {
-    dictDelete(specDict_g, sp->specName);
-    RedisModule_Log(ctx, "warning", "Failed adding index to global spec ID dictionary");
-    StrongRef_Release(spec_ref);
-    RS_ABORT("dictAdd shouldn't fail here - index shouldn't exists in the dictionary");
+    RS_ABORT("registration shouldn't fail here - the index name and spec id are new");
     return NULL;
   }
 
@@ -163,11 +155,21 @@ IndexSpec *Indexes_CreateNewSpec(RedisModuleCtx *ctx, RedisModuleString **argv, 
   return sp;
 }
 
+bool Indexes_RegisterSpec(StrongRef spec_ref) {
+  IndexSpec *sp = StrongRef_Get(spec_ref);
+  if (dictAdd(specDict_g, (void *)sp->specName, spec_ref.rm) != DICT_OK) {
+    return false;
+  }
+  if (!SpecIdRegistry_Insert(sp->specId, spec_ref.rm)) {
+    dictDelete(specDict_g, sp->specName);
+    return false;
+  }
+  return true;
+}
+
 // For testing purposes only
 void Spec_AddToDict(RefManager *rm) {
-  IndexSpec *spec = ((IndexSpec *)__RefManager_Get_Object(rm));
-  dictAdd(specDict_g, (void *)spec->specName, (void *)rm);
-  SpecIdRegistry_Insert(spec->specId, rm);
+  RS_ASSERT_ALWAYS(Indexes_RegisterSpec((StrongRef){rm}));
 }
 
 // Assumes this is called from the main thread with no competing threads.
@@ -394,8 +396,8 @@ int Indexes_StoreSpecAfterRdbLoad(IndexSpec *sp) {
     }
     // See the call in the create path above.
     quiesceSpecIfWindowOpen(sp);
-    dictAdd(specDict_g, (void *)sp->specName, spec_ref.rm);
-    SpecIdRegistry_Insert(sp->specId, spec_ref.rm);
+    // Indexes_LoadSpecFromRdb rejected a spec id in use, and a name in use made this a duplicate.
+    RS_ASSERT_ALWAYS(Indexes_RegisterSpec(spec_ref));
     SearchDisk_ActivateUsage(sp);
 
     for (int i = 0; i < sp->numFields; i++) {

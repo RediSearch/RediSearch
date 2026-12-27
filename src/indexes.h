@@ -38,6 +38,13 @@ IndexSpec *Indexes_CreateNewSpec(RedisModuleCtx *ctx, RedisModuleString **argv, 
                              QueryError *status);
 
 /**
+ * Add the spec to the global registry (specDict_g and the spec-id registry), or to neither:
+ * returns false, leaving both unchanged, if its name or spec id is already registered. On
+ * success the registry owns the reference passed in, until Indexes_RemoveSpecFromGlobals.
+ */
+bool Indexes_RegisterSpec(StrongRef spec_ref);
+
+/**
  * Add an already-built spec to the global registry directly. For testing only.
  */
 void Spec_AddToDict(RefManager *w_spec);
