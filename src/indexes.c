@@ -1340,9 +1340,9 @@ void Indexes_ReplaceMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleStri
       }
 
       IndexSpec_Unlock(sctx.spec);
-      size_t index = entry->v.u64;
+      // Handled: drop it from the dict only. The dict stores array positions,
+      // which removing from the array would invalidate for the other entries.
       dictDelete(to_specs->specs, spec->specName);
-      array_del_fast(to_specs->specsOps, index);
     } else {
       // Not indexed by the new key: delete it. After RENAME the metadata lives
       // on to_key, so look up the docId there, delete by id, and drop the mapping.
@@ -1358,6 +1358,10 @@ void Indexes_ReplaceMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleStri
   // Handle specs that didn't match the old key but match the new key
   for (size_t i = 0; i < array_len(to_specs->specsOps); ++i) {
     SpecOpCtx *specOp = to_specs->specsOps + i;
+    if (!dictFind(to_specs->specs, specOp->spec->specName)) {
+      // Already handled with the specs that match the old key.
+      continue;
+    }
     if (specOp->op == SpecOp_Del) {
       // not need to index
       // also no need to delete because we know that the document is
