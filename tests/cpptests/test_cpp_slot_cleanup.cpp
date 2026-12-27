@@ -551,6 +551,11 @@ class BufferedDiskQuery {
     processing.oomPolicy = oomPolicy;
     processing.resultLimit = limit;
     processing.timeoutPolicy = timeoutPolicy;
+    processing.limits = sctx.limits;
+    processing.limits->timeout.config.timeoutPolicy = timeoutPolicy;
+    if (timeoutPolicy == TimeoutPolicy_ReturnStrict) {
+      QueryRequestLimits_BeginCycle(processing.limits, QUERY_REQUEST_TIMEOUT_BLOCKED_CLIENT);
+    }
     QITR_PushRP(&processing, RPSorter_NewByScore(limit, nullptr, true));
     RPQueryIterator_ConfigureResidentRows(&processing, &sctx, true, false);
     processor = processing.endProc;
@@ -606,6 +611,12 @@ class BufferedDiskQuery {
                  "SEARCH_GENERIC Could not resolve the keys of admitted documents");
     processing.err = nullptr;
     QueryError_ClearError(&error);
+  }
+
+  // A callback must see neither the unbound rows of a failed batch nor a new refill.
+  void expectNoRowsOnTimeout() {
+    QueryRequestLimits_MarkTimedOut(processing.limits);
+    EXPECT_EQ(processor->Next(processor, &result), RS_RESULT_STOPPED);
   }
 
   // Interrupt a resolver refill after one row to exercise partial-batch cleanup.
@@ -916,26 +927,13 @@ TEST_F(DiskSlotAsyncVisibilityTest, SingleConflictResumesAfterOrderedRead) {
   EXPECT_EQ(resolved, selected);
 }
 
-TEST_F(DiskSlotAsyncVisibilityTest, ResidentKeyResolverKeepsKeysEagerUnderStrictTimeout) {
+TEST_F(DiskSlotAsyncVisibilityTest, ReplyPoliciesDoNotChangeResolverPlacement) {
   spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
-  api.docTable.getResidentMetadata =
-      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId,
-         const t_expirationTimePoint *, bool, RSDocumentMetadata *, bool *) {
-        ADD_FAILURE() << "A strict timeout drain needs keys at admission";
-        return false;
-      };
-
-  BufferedDiskQuery query(ctx, spec, view());
-  EXPECT_EQ(query.sortAndResolveKeys(2, TimeoutPolicy_ReturnStrict), RP_SORTER);
-  EXPECT_EQ(query.remaining().size(), 2);
-  EXPECT_EQ(pool.adds, 6);
-}
-
-TEST_F(DiskSlotAsyncVisibilityTest, StreamingAndBufferedRepliesResolveOnlyWinners) {
-  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
-  for (auto oom : {OomPolicy_Return, OomPolicy_Ignore, OomPolicy_Fail}) {
-    BufferedDiskQuery query(ctx, spec, view());
-    EXPECT_EQ(query.sortAndResolveKeys(2, TimeoutPolicy_Return, oom), RP_DOCUMENT_KEY_RESOLVER);
+  for (auto timeout : {TimeoutPolicy_Fail, TimeoutPolicy_Return, TimeoutPolicy_ReturnStrict}) {
+    for (auto oom : {OomPolicy_Return, OomPolicy_Ignore, OomPolicy_Fail}) {
+      BufferedDiskQuery query(ctx, spec, view());
+      EXPECT_EQ(query.sortAndResolveKeys(2, timeout, oom), RP_DOCUMENT_KEY_RESOLVER);
+    }
   }
 }
 
@@ -967,7 +965,7 @@ TEST_F(DiskSlotAsyncVisibilityTest, FailedKeyBatchReleasesResolvedAndUnresolvedR
   };
 
   // A stream may already have delivered a batch when the next lookup fails.
-  for (auto policy : {TimeoutPolicy_Fail, TimeoutPolicy_Return}) {
+  for (auto policy : {TimeoutPolicy_Fail, TimeoutPolicy_Return, TimeoutPolicy_ReturnStrict}) {
     SCOPED_TRACE(policy);
     for (int successfulBatches : {0, 1}) {
       SCOPED_TRACE(successfulBatches);
@@ -975,6 +973,9 @@ TEST_F(DiskSlotAsyncVisibilityTest, FailedKeyBatchReleasesResolvedAndUnresolvedR
       BufferedDiskQuery query(ctx, spec, view());
       ASSERT_EQ(query.sortAndResolveKeys(6, policy), RP_DOCUMENT_KEY_RESOLVER);
       query.expectResolverFailureAfter(batchSize * successfulBatches, batchSize);
+      if (policy == TimeoutPolicy_ReturnStrict) {
+        query.expectNoRowsOnTimeout();
+      }
       EXPECT_EQ(batchesBeforeFailure, -1);
     }
   }
@@ -995,9 +996,14 @@ TEST_F(DiskSlotAsyncVisibilityTest, FatalStopDoesNotResolveABufferedKey) {
         ADD_FAILURE() << "A failing request must not fetch buffered keys";
         return false;
       };
-  BufferedDiskQuery query(ctx, spec, view());
-  ASSERT_EQ(query.sortAndResolveKeys(2), RP_DOCUMENT_KEY_RESOLVER);
-  EXPECT_EQ(query.stopAfterFirstSortedRow(), RS_RESULT_STOPPED);
+  for (auto policy : {TimeoutPolicy_Fail, TimeoutPolicy_ReturnStrict}) {
+    BufferedDiskQuery query(ctx, spec, view());
+    ASSERT_EQ(query.sortAndResolveKeys(2, policy), RP_DOCUMENT_KEY_RESOLVER);
+    EXPECT_EQ(query.stopAfterFirstSortedRow(), RS_RESULT_STOPPED);
+    if (policy == TimeoutPolicy_ReturnStrict) {
+      query.expectNoRowsOnTimeout();
+    }
+  }
 }
 
 TEST_F(DiskSlotAsyncVisibilityTest, CompletedTrimInvalidatesResidentAdmission) {
@@ -1021,7 +1027,7 @@ TEST_F(DiskSlotAsyncVisibilityTest, CompletedTrimInvalidatesResidentAdmission) {
   EXPECT_EQ(pool.adds, 12);
 }
 
-TEST_F(DiskSlotAsyncVisibilityTest, ResidentKeyResolverProfilesWithoutEnteringTimeoutDrain) {
+TEST_F(DiskSlotAsyncVisibilityTest, ProfilePreservesResolverTimeoutDrain) {
   ResultProcessor root = {};
   root.type = RP_INDEX;
   ResultProcessor sorter = {};
@@ -1034,11 +1040,11 @@ TEST_F(DiskSlotAsyncVisibilityTest, ResidentKeyResolverProfilesWithoutEnteringTi
   auto *qctx = AREQ_QueryProcessingCtx(&request);
   qctx->rootProc = &root;
   qctx->endProc = &resolver;
-  EXPECT_FALSE(pipelineCanYieldPartialResults(qctx));
-  qctx->endProc = &sorter;
   EXPECT_TRUE(pipelineCanYieldPartialResults(qctx));
 
   auto *profile = RPProfile_New(&resolver, qctx);
+  qctx->endProc = profile;
+  EXPECT_TRUE(pipelineCanYieldPartialResults(qctx));
   resolver.upstream = nullptr;
   RedisModule_Reply reply = RedisModule_NewReply(ctx);
   RedisModule_Reply_Array(&reply);

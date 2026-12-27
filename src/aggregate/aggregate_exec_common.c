@@ -282,9 +282,8 @@ static inline void debugCheckAndPauseAfterAggregateResult(AREQ *areq) {}
 
    switch (root->type) {
      case RP_INDEX:
-       // Shard: RPIndex / RPPager don't buffer; only RPSorter does. Reject
-       // shapes (1) and (2) so the drain never re-enters the QI.
-       return rp->type == RP_SORTER;
+       // Both stop at their buffered rows. Neither may re-enter the iterator.
+       return rp->type == RP_SORTER || rp->type == RP_DOCUMENT_KEY_RESOLVER;
      case RP_NETWORK:
        return rp == root || rp->type == RP_SORTER;
      default:

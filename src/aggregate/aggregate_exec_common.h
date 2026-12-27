@@ -112,9 +112,9 @@ void startPipelineCommon(CommonPipelineCtx *ctx, ResultProcessor *rp, SearchResu
  * Shard (root is `RP_INDEX`): RPIndex pulls fresh from the query iterator
  * on every call and RPPager has no buffer of its own, so shapes (1) and
  * (2) have nothing to harvest -- draining them would re-enter the QI for
- * no useful work. Only shape (3) is accepted: rpsortNext_Yield (the state
- * RPSorter enters on TIMEDOUT) pops from the sorter's heap without
- * re-entering its upstream.
+ * no useful work. A sorter can pop its heap. A terminal document key
+ * resolver can return the remaining rows of its completed batch, even
+ * when its upstream sorter still holds winners without names.
  *
  * Any other root type returns false.
  *

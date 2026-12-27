@@ -17,7 +17,6 @@
 #include <sys/param.h>
 
 #include "aggregate/aggregate.h"
-#include "aggregate/aggregate_exec_common.h"
 #include "types_ffi.h"
 #include "query_term_ffi.h"
 #include "value_ffi.h"
@@ -1067,10 +1066,23 @@ static RSDocumentMetadata *missingDocumentKey(SearchResult *result) {
   return (RSDocumentMetadata *)dmd;
 }
 
+// Failed or interrupted refills must never be visible to the timeout callback.
+static void discardKeyBatch(RPDocumentKeyResolver *self) {
+  while (self->read < self->len) {
+    SearchResult_Destroy(&self->rows[self->read++]);
+  }
+}
+
 // Batch the selected keys without reordering rows or exposing a partially resolved batch.
 static int resolveDocumentKeyNext(ResultProcessor *base, SearchResult *result) {
   RPDocumentKeyResolver *self = (RPDocumentKeyResolver *)base;
   if (self->read == self->len) {
+    // The strict timeout callback can drain a completed batch, but never pull
+    // another row from the sorter or start a lookup on the Redis main thread.
+    const QueryRequestLimits *limits = base->parent->limits;
+    if (limits && QueryRequestLimits_IsBlockedClientTimedOut(limits)) {
+      return RS_RESULT_STOPPED;
+    }
     self->read = 0;
     self->len = 0;
     // Report a stop after yielding prefetched rows so the upstream can be drained on retry.
@@ -1109,12 +1121,19 @@ static int resolveDocumentKeyNext(ResultProcessor *base, SearchResult *result) {
 
     if (self->upstreamStatus == RS_RESULT_ERROR ||
         (self->upstreamStatus == RS_RESULT_STOPPED && RP_StopPolicy(base) != TimeoutPolicy_Return)) {
+      discardKeyBatch(self);
       return self->upstreamStatus;
+    }
+    // A timeout or disconnect can arrive while the worker collects winners.
+    if (limits && QueryRequestLimits_IsBlockedClientTimedOut(limits)) {
+      discardKeyBatch(self);
+      return RS_RESULT_STOPPED;
     }
     if (self->upstreamStatus == RS_RESULT_STOPPED) {
       RP_HoldStop(base);
     }
     if (!SearchDisk_ResolveDocumentKeys(self->sctx, missing, numMissing)) {
+      discardKeyBatch(self);
       QueryError_SetError(base->parent->err, QUERY_ERROR_CODE_GENERIC,
                           "Could not resolve the keys of admitted documents");
       return RS_RESULT_ERROR;
@@ -1128,9 +1147,7 @@ static int resolveDocumentKeyNext(ResultProcessor *base, SearchResult *result) {
 // A timeout or early stop can leave prefetched rows that never reached the consumer.
 static void freeDocumentKeyResolver(ResultProcessor *base) {
   RPDocumentKeyResolver *self = (RPDocumentKeyResolver *)base;
-  for (size_t i = self->read; i < self->len; ++i) {
-    SearchResult_Destroy(&self->rows[i]);
-  }
+  discardKeyBatch(self);
   rm_free(self->rows);
   rm_free(self);
 }
@@ -1172,13 +1189,6 @@ void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearch
 
   if (!keyInput) {
     ((RPQueryIterator *)qctx->rootProc)->residentRows = true;
-    return;
-  }
-
-  // A strict timeout can return the remaining sorted names on the main thread.
-  // A resolver above that sorter would hide it from the drain or require new I/O.
-  if (qctx->timeoutPolicy == TimeoutPolicy_ReturnStrict && keyInput == &qctx->endProc &&
-      pipelineCanYieldPartialResults(qctx)) {
     return;
   }
 
