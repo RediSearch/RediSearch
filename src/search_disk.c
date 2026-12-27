@@ -634,16 +634,14 @@ bool SearchDisk_GetResidentVisibility(const RedisSearchCtx *sctx, t_docId docId,
 
 bool SearchDisk_GetResidentMetadata(const RedisSearchCtx *sctx, t_docId docId, bool pinKey,
                                     RSDocumentMetadata *dmd, bool *visible) {
-    return disk->docTable.getResidentMetadata &&
-           disk->docTable.getResidentMetadata(sctx->spec->diskSpec, sctx->diskQueryView, docId,
-                                             &sctx->currentTime, pinKey, dmd, visible);
+  return disk->docTable.getResidentMetadata(sctx->spec->diskSpec, sctx->diskQueryView, docId,
+                                            &sctx->currentTime, pinKey, dmd, visible);
 }
 
 bool SearchDisk_ResolveDocumentKeys(const RedisSearchCtx *sctx, RSDocumentMetadata *const *rows,
                                     size_t count) {
-    return disk->docTable.resolveDocumentKeys &&
-           disk->docTable.resolveDocumentKeys(sctx->spec->diskSpec, sctx->diskQueryView, rows,
-                                            count, &sdsnewlen);
+  return disk->docTable.resolveDocumentKeys(sctx->spec->diskSpec, sctx->diskQueryView, rows, count,
+                                            &sdsnewlen);
 }
 
 

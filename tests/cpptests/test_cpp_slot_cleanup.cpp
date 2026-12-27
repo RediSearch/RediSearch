@@ -901,6 +901,35 @@ TEST_F(DiskSlotAsyncVisibilityTest, ReadyFallbackPrecedesNextResidentRow) {
   EXPECT_EQ(pool.adds, 1);
 }
 
+TEST_F(DiskSlotAsyncVisibilityTest, HiddenRowSeparatesFallbacksBeforeSwitchToAsyncReads) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  api.docTable.getResidentMetadata = [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *,
+                                        t_docId id, const t_expirationTimePoint *, bool,
+                                        RSDocumentMetadata *row, bool *visible) {
+    // ID 3 is expired. Rejecting it in RAM ends the fallback streak started by ID 2.
+    // The conflicts on IDs 4 and 5 then switch the rest of the scan to early reads.
+    EXPECT_LT(id, 6);
+    if (id == 2 || id == 4 || id == 5) return false;
+    *visible = id != 3;
+    if (*visible) row->id = id;
+    return true;
+  };
+
+  BufferedDiskQuery query(ctx, spec, view());
+  query.enableResidentRows();
+  EXPECT_EQ(query.first(), 1);
+  EXPECT_EQ(pool.adds, 0);
+  EXPECT_EQ(query.first(), 2);
+  EXPECT_EQ(pool.adds, 1);
+  EXPECT_EQ(query.first(), 4);
+  EXPECT_EQ(pool.adds, 2);
+  // The pool can submit IDs 5 and 6 together once resident reads are disabled.
+  EXPECT_EQ(query.first(), 5);
+  EXPECT_EQ(pool.adds, 4);
+  EXPECT_EQ(query.remaining(), (std::vector<t_docId>{6}));
+  EXPECT_EQ(query.totalResults(), 5);
+}
+
 TEST_F(DiskSlotAsyncVisibilityTest, SingleConflictResumesAfterOrderedRead) {
   conflictOnSecondRow();
   static std::vector<t_docId> resolved;

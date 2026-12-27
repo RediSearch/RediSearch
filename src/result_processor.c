@@ -366,7 +366,8 @@ static void countResidentDocument(ResultProcessor *base, SearchResult *res, t_do
 
 /**
  * Refill the IndexResult queue from the iterator.
- * Fills up to current capacity, doesn't grow the queue.
+ * Pass NULL for ordinary async reads. Otherwise stop on the first resident match
+ * so the caller can borrow the current iterator result before it is overwritten.
  * Returns RS_RESULT_OK on success, RS_RESULT_STOPPED on timeout.
  */
 static inline __attribute__((always_inline)) int refillQueueUsingIterator(RPQueryIterator *self,
@@ -403,7 +404,7 @@ static inline __attribute__((always_inline)) int refillQueueUsingIterator(RPQuer
     }
 
     bool visible;
-    if (self->residentCount && tryResidentCount(self, docId, &visible)) {
+    if (resident && self->residentCount && tryResidentCount(self, docId, &visible)) {
       if (visible) {
         resident->id = docId;
         break;
@@ -412,7 +413,7 @@ static inline __attribute__((always_inline)) int refillQueueUsingIterator(RPQuer
     }
 
     const RSDocumentMetadata *dmd;
-    if (self->residentRows && tryResidentRow(self, docId, &dmd)) {
+    if (resident && self->residentRows && tryResidentRow(self, docId, &dmd)) {
       if (dmd) {
         *resident = (ResidentRow){ .id = docId, .dmd = dmd };
         break;
@@ -429,7 +430,8 @@ static inline __attribute__((always_inline)) int refillQueueUsingIterator(RPQuer
     node->result = copy;
     dllist_append(&self->async.iteratorResults, &node->node);
     self->async.iteratorResultCount++;
-    if (self->residentRows) {
+    // An isolated fallback must finish before a later RAM row can overtake it.
+    if (resident && self->residentRows) {
       break;
     }
   }
@@ -726,16 +728,22 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
 
     // Step 1: Refill the IndexResult queue if needed (cheap iterator reads)
     ResidentRow resident = {0};
-    const bool hasReady = self->residentCount && IndexResultAsyncRead_HasReadyResults(&self->async);
-    // A fallback stays in pendingResults until popped, even after the poll reports it
-    // ready. Consume it before admitting another resident row.
-    const bool draining = self->residentRows &&
-        (self->async.iteratorResultCount || !DLLIST_IS_EMPTY(&self->async.pendingResults));
-    if (!hasReady && !draining) {
-      int refillResult = refillQueueUsingIterator(self, withThreshold, isProfiled, &resident);
-      if (refillResult == RS_RESULT_STOPPED) {
-        return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_STOPPED);
+    int refillResult = RS_RESULT_OK;
+    if (!self->residentCount && !self->residentRows) {
+      // A constant NULL lets the inliner omit resident checks from the candidate loop.
+      refillResult = refillQueueUsingIterator(self, withThreshold, isProfiled, NULL);
+    } else {
+      // Counts can overlap pending reads, but polling again would overwrite ready results.
+      // Rows preserve order. A ready fallback stays pending until it is popped.
+      const bool drain = self->residentCount ? IndexResultAsyncRead_HasReadyResults(&self->async)
+                                             : self->async.iteratorResultCount ||
+                                                   !DLLIST_IS_EMPTY(&self->async.pendingResults);
+      if (!drain) {
+        refillResult = refillQueueUsingIterator(self, withThreshold, isProfiled, &resident);
       }
+    }
+    if (refillResult == RS_RESULT_STOPPED) {
+      return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_STOPPED);
     }
 
     // Step 1b: Submit any queued results to async pool (keep pipeline full)
@@ -1176,6 +1184,8 @@ void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearch
     return;
   }
 
+  // Walk backwards so the last input we record feeds the first key consumer.
+  // The reply itself is the consumer when no processor needs a name earlier.
   ResultProcessor **keyInput = needsKeyAtOutput ? &qctx->endProc : NULL;
   for (ResultProcessor *rp = qctx->endProc; rp && rp != qctx->rootProc; rp = rp->upstream) {
     if (requiresDocumentKey(rp)) {
@@ -1183,12 +1193,13 @@ void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearch
     }
   }
 
+  // A keyless pipeline can use metadata alone without pinning a key iterator.
   if (!keyInput) {
     ((RPQueryIterator *)qctx->rootProc)->residentRows = true;
     return;
   }
 
-  // When every candidate needs a key, keep individual Gets (asynchronous when enabled).
+  // Only stages before the first key consumer can save lookups.
   bool reducesRows = false;
   for (ResultProcessor *rp = *keyInput; rp && rp != qctx->rootProc; rp = rp->upstream) {
     if (rp->type == RP_SORTER || rp->type == RP_PAGER_LIMITER || rp->type == RP_FILTER) {
@@ -1197,6 +1208,8 @@ void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearch
     }
   }
   if (!reducesRows) {
+    // Every candidate needs a name. Keep individual Gets (async when enabled)
+    // instead of buffering the same rows for a second pass.
     return;
   }
 
