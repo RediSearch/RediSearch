@@ -294,6 +294,7 @@ TEST_F(RdbMockTest, testIndexSpecRdbLoadNormalizesInvalidStorageFlags) {
 }
 
 TEST_F(RdbMockTest, testIndexSpecRdbDocTableMode) {
+  const auto pendingBefore = CleanInProgressOrPending();
   const char *args[] = {"SCHEMA", "title", "TEXT"};
   QueryError status = QueryError_Default();
   auto originalRef = IndexSpec_ParseC(nullptr, "doc_table_mode", args, std::size(args), &status);
@@ -311,7 +312,12 @@ TEST_F(RdbMockTest, testIndexSpecRdbDocTableMode) {
   ASSERT_NE(nullptr, loaded) << QueryError_GetUserError(&status);
   EXPECT_EQ(nullptr, loaded->diskSpec);
   EXPECT_TRUE(loaded->flags & Index_DiskDocTableRamSlim);
+
+  // Direct loads bypass the registry's pending-drop accounting for discarded specs.
+  addPendingIndexDrop();
   IndexSpec_RdbLoadDiscard(loaded->own_ref);
+  originalPtr.reset();
+  EXPECT_EQ(CleanInProgressOrPending(), pendingBefore);
 }
 
 TEST_F(RdbMockTest, testIndexSpecRdbLoadRejectsNumericStorageFlag) {
