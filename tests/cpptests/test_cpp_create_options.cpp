@@ -9,6 +9,7 @@
 
 #include "gtest/gtest.h"
 #include "spec.h"
+#include <cstring>
 #include <vector>
 
 class CreateOptionsTest : public ::testing::Test {
@@ -103,6 +104,19 @@ TEST_F(CreateOptionsTest, FlexDocTablePlacement) {
   EXPECT_EQ(REDISMODULE_ERR, parse({"DOCTABLE-MODE", "DISK", "PREFIX", "1", "DOCTABLE-MODE",
                                    "doctable-mode", "RAM_SLIM"}, true));
   EXPECT_STREQ("SEARCH_QUERY_BAD DOCTABLE-MODE may only be specified once", QueryError_GetUserError(&error));
+}
+
+// The TTL is kept in ms as a long long, so larger values used to wrap and drop the index at once.
+TEST_F(CreateOptionsTest, TemporaryMustFitInMilliseconds) {
+  ASSERT_EQ(REDISMODULE_OK, parse({"TEMPORARY", "9223372036854775", "SCHEMA"}));
+  EXPECT_EQ(9223372036854775000LL, options.timeout);
+  ASSERT_EQ(REDISMODULE_OK, parse({"TEMPORARY", "-9223372036854775", "SCHEMA"}));
+  EXPECT_EQ(-9223372036854775000LL, options.timeout);
+  for (const char* tooFar : {"9223372036854776", "9223372036854775806", "-9223372036854776"}) {
+    ASSERT_EQ(REDISMODULE_ERR, parse({"TEMPORARY", tooFar, "SCHEMA"})) << tooFar;
+    EXPECT_NE(nullptr, strstr(QueryError_GetUserError(&error), "TEMPORARY value out of range"))
+        << QueryError_GetUserError(&error);
+  }
 }
 
 TEST_F(CreateOptionsTest, ScoreSkippingIsAFlexOptionTakingYesOrNo) {

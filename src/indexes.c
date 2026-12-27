@@ -1323,13 +1323,11 @@ void Indexes_ReplaceMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleStri
     }
     dictEntry *entry = dictFind(to_specs->specs, spec->specName);
     if (entry) {
-      // The document should be indexed by the new key as well, so we need to update the key name in the index.
       RedisSearchCtx sctx = SEARCH_CTX_STATIC(ctx, spec);
       IndexSpec_LockWrite(sctx.spec);
 
-      // After RENAME the docId metadata rides to to_key (Redis keeps key-meta
-      // on rename when no rename callback is registered), so look it up there
-      // and just update the stored key name.
+      // RENAME carries metadata to the destination. If the scan hasn't reached
+      // the source yet, leave the destination pending for indexing below.
       uint64_t docId;
       if (DocIdMeta_Get(ctx, to_key, spec->specId, &docId) == REDISMODULE_OK) {
         if (SearchDisk_IsEnabled()) {
@@ -1337,12 +1335,11 @@ void Indexes_ReplaceMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleStri
         } else {
           DocTable_SetKeyById(&spec->docs, (t_docId)docId, to_str, to_len);
         }
+        // Keep dictionary offsets stable across overlapping indexes.
+        to_specs->specsOps[entry->v.u64].op = SpecOp_Renamed;
       }
 
       IndexSpec_Unlock(sctx.spec);
-      size_t index = entry->v.u64;
-      dictDelete(to_specs->specs, spec->specName);
-      array_del_fast(to_specs->specsOps, index);
     } else {
       // Not indexed by the new key: delete it. After RENAME the metadata lives
       // on to_key, so look up the docId there, delete by id, and drop the mapping.
@@ -1355,17 +1352,11 @@ void Indexes_ReplaceMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleStri
     }
   }
 
-  // Handle specs that didn't match the old key but match the new key
   for (size_t i = 0; i < array_len(to_specs->specsOps); ++i) {
     SpecOpCtx *specOp = to_specs->specsOps + i;
-    if (specOp->op == SpecOp_Del) {
-      // not need to index
-      // also no need to delete because we know that the document is
-      // not in the index because if it was there we would handle it
-      // on the spec from section.
-      continue;
+    if (specOp->op == SpecOp_Add) {
+      IndexSpec_UpdateDoc(specOp->spec, ctx, to_key, type, NULL, NULL, 0);
     }
-    IndexSpec_UpdateDoc(specOp->spec, ctx, to_key, type, NULL, NULL, 0);
   }
   Indexes_SpecOpsIndexingCtxFree(from_specs);
   Indexes_SpecOpsIndexingCtxFree(to_specs);

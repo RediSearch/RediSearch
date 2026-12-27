@@ -366,6 +366,9 @@ typedef struct IndexSpec {
   struct IndexSpecCache *spcache;
   // For index expiration
   long long timeout;
+  // Monotonic ms at which the index expires. Kept apart from the timer, which may fire first: see
+  // RS_TimerDelayToDeadlineMs.
+  uint64_t timeoutDeadlineMs;
   RedisModuleTimerID timerId;
   bool isTimerSet;
 
@@ -419,7 +422,7 @@ typedef struct IndexSpec {
   IndexDropMode dropMode;
 } IndexSpec;
 
-typedef enum SpecOp { SpecOp_Add, SpecOp_Del } SpecOp;
+typedef enum SpecOp { SpecOp_Add, SpecOp_Del, SpecOp_Renamed } SpecOp;
 typedef enum TimerOp { TimerOp_Add, TimerOp_Del } TimerOp;
 
 typedef struct SpecOpCtx {
@@ -872,6 +875,8 @@ bool CheckRdbSstPersistence(RedisModuleCtx *ctx, const char *prefix);
 
 // Temporary-index timeout timer management for a single spec.
 void IndexSpec_SetTimeoutTimer(IndexSpec *sp, WeakRef spec_ref);
+// The ms left until a TEMPORARY index expires, which its timer may not cover in one step.
+uint64_t IndexSpec_TimeoutRemainingMs(const IndexSpec *sp);
 void IndexSpec_ResetTimeoutTimer(IndexSpec *sp);
 
 // Open a disk index from its pending SST/RDB state and materialize its
