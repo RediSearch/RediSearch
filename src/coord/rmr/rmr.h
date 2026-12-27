@@ -139,8 +139,8 @@ void MRCtx_SetBlockedClient(struct MRCtx *ctx, RedisModuleBlockedClient *bc);
 void MRCtx_SetAbortFlag(struct MRCtx *ctx, const RS_Atomic(bool) * abortFlag);
 bool MRCtx_IsAborted(const struct MRCtx *ctx);
 
-void MRCtx_SetValidateConnections(struct MRCtx *ctx, bool validateConnections);
-bool MRCtx_GetValidateConnections(struct MRCtx *ctx);
+// Only for commands that can report missing shards to the caller.
+void MRCtx_AllowPartialFanout(struct MRCtx *ctx);
 
 // Runs on the IO thread immediately before dispatch. The topology is borrowed
 // only for the callback; retain any needed snapshot in the command's private data.
