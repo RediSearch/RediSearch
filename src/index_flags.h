@@ -50,4 +50,21 @@ typedef enum {
   Index_DiskDocTableRamFull = 0x800000,
 } IndexFlags;
 
-#define INDEX_RESIDENT_DOC_TABLE (Index_DiskDocTableRamSlim | Index_DiskDocTableRamFull)
+#define INDEX_DOC_TABLE_MODE_MASK (Index_DiskDocTableRamSlim | Index_DiskDocTableRamFull)
+
+// The mode occupies one field in the saved flags. DISK has no placement bits.
+typedef enum {
+  DocTableMode_Disk = 0,
+  DocTableMode_RamSlim = Index_DiskDocTableRamSlim,
+  DocTableMode_RamFull = Index_DiskDocTableRamFull,
+  DocTableMode_Invalid = INDEX_DOC_TABLE_MODE_MASK,
+} DocTableMode;
+
+static inline DocTableMode IndexFlags_DocTableMode(IndexFlags flags) {
+  return (DocTableMode)(flags & INDEX_DOC_TABLE_MODE_MASK);
+}
+
+// Replace the whole field so an explicit DISK also clears any previous mode.
+static inline void IndexFlags_SetDocTableMode(IndexFlags *flags, DocTableMode mode) {
+  *flags = (IndexFlags)((*flags & ~INDEX_DOC_TABLE_MODE_MASK) | mode);
+}

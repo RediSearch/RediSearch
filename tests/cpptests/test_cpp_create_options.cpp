@@ -80,6 +80,16 @@ TEST_F(CreateOptionsTest, DeferredUnknownAndUnsupportedOptions) {
   }
 }
 
+TEST_F(CreateOptionsTest, DocTableModeReplacesOnlyPlacementBits) {
+  IndexFlags flags = Index_StoreFreqs;
+  IndexFlags_SetDocTableMode(&flags, DocTableMode_RamFull);
+  EXPECT_EQ(IndexFlags_DocTableMode(flags), DocTableMode_RamFull);
+  IndexFlags_SetDocTableMode(&flags, DocTableMode_RamSlim);
+  EXPECT_EQ(IndexFlags_DocTableMode(flags), DocTableMode_RamSlim);
+  IndexFlags_SetDocTableMode(&flags, DocTableMode_Disk);
+  EXPECT_EQ(flags, Index_StoreFreqs);
+}
+
 TEST_F(CreateOptionsTest, FlexDocTablePlacement) {
   ASSERT_EQ(REDISMODULE_OK,
             parse({"ON", "HASH", "doctable-mode", "ram_slim", "SKIPINITIALSCAN", "SCHEMA"}, true));

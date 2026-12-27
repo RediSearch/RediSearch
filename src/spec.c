@@ -2399,17 +2399,19 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
       return REDISMODULE_ERR;
     }
   }
-  if (docTableMode) {
-    if (STR_EQCASE(docTableMode, docTableModeLen, "RAM_SLIM")) {
-      options->flags |= Index_DiskDocTableRamSlim;
-    } else if (STR_EQCASE(docTableMode, docTableModeLen, "RAM_FULL")) {
-      options->flags |= Index_DiskDocTableRamFull;
-    } else if (!STR_EQCASE(docTableMode, docTableModeLen, "DISK")) {
-      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, modeError);
-      return REDISMODULE_ERR;
+  if (flex) {
+    DocTableMode mode = DocTableMode_RamSlim;
+    if (docTableMode) {
+      if (STR_EQCASE(docTableMode, docTableModeLen, "DISK")) {
+        mode = DocTableMode_Disk;
+      } else if (STR_EQCASE(docTableMode, docTableModeLen, "RAM_FULL")) {
+        mode = DocTableMode_RamFull;
+      } else if (!STR_EQCASE(docTableMode, docTableModeLen, "RAM_SLIM")) {
+        QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, modeError);
+        return REDISMODULE_ERR;
+      }
     }
-  } else if (flex) {
-    options->flags |= Index_DiskDocTableRamSlim;
+    IndexFlags_SetDocTableMode(&options->flags, mode);
   }
   if (scoreSkipping) {
     if (!strcasecmp(scoreSkipping, "YES")) {
@@ -4151,7 +4153,7 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
   RedisModule_Free(rawName);
 
   flags = (IndexFlags)LoadUnsigned_IOError(rdb, goto cleanup_name);
-  if ((flags & INDEX_RESIDENT_DOC_TABLE) == INDEX_RESIDENT_DOC_TABLE) {
+  if (IndexFlags_DocTableMode(flags) == DocTableMode_Invalid) {
     QueryError_SetError(status, QUERY_ERROR_CODE_DISK_CREATION, "Conflicting DocTable modes in RDB");
     goto cleanup_name;
   }

@@ -897,7 +897,8 @@ void RPQueryIterator_EnableResidentCount(ResultProcessor *rp) {
   RS_ASSERT(rp->type == RP_INDEX);
   RPQueryIterator *self = (RPQueryIterator *)rp;
   const IndexSpec *spec = self->sctx->spec;
-  self->residentCount = spec->diskSpec && (spec->flags & INDEX_RESIDENT_DOC_TABLE);
+  self->residentCount = spec->diskSpec &&
+                        IndexFlags_DocTableMode(spec->flags) != DocTableMode_Disk;
 }
 
 void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp) {
@@ -905,7 +906,7 @@ void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp) {
   RPQueryIterator *self = (RPQueryIterator *)rp;
   RS_ASSERT(!self->async.asyncPool);
   RedisSearchCtx *sctx = self->sctx;
-  if (!sctx->spec->diskSpec || (sctx->spec->flags & Index_DiskDocTableRamFull) ||
+  if (!sctx->spec->diskSpec || (IndexFlags_DocTableMode(sctx->spec->flags) == DocTableMode_RamFull) ||
       !SearchDisk_IsAsyncIOSupported() || !SearchDisk_GetAsyncIOEnabled()) {
     return;
   }
@@ -1153,7 +1154,8 @@ static bool requiresDocumentKey(const ResultProcessor *rp) {
 void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearchCtx *sctx,
                                            bool needsKeyAtOutput, bool countOnly) {
   if (!qctx->rootProc || qctx->rootProc->type != RP_INDEX ||
-      !sctx->spec || !sctx->spec->diskSpec || !(sctx->spec->flags & INDEX_RESIDENT_DOC_TABLE)) {
+      !sctx->spec || !sctx->spec->diskSpec ||
+      IndexFlags_DocTableMode(sctx->spec->flags) == DocTableMode_Disk) {
     return;
   }
   if (countOnly) {
@@ -1174,7 +1176,7 @@ void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearch
   }
 
   // FULL already owns the key at admission.
-  if (sctx->spec->flags & Index_DiskDocTableRamFull) {
+  if (IndexFlags_DocTableMode(sctx->spec->flags) == DocTableMode_RamFull) {
     return;
   }
 

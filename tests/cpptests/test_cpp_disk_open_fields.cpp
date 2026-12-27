@@ -306,17 +306,17 @@ TEST_F(DiskSchemaOpenTest, ExplicitFullRamSurvivesReplay) {
     return create(name, {"title", "TEXT"}, &err, {"DOCTABLE-MODE", "ram_full"});
   };
   ASSERT_NE(createFull("full"), nullptr);
-  EXPECT_EQ(flagsAtOpen.back() & INDEX_RESIDENT_DOC_TABLE, Index_DiskDocTableRamFull);
+  EXPECT_EQ(IndexFlags_DocTableMode(flagsAtOpen.back()), DocTableMode_RamFull);
   ASSERT_NE(create("still_slim", {"title", "TEXT"}, &err), nullptr);
   EXPECT_EQ(flagsAtOpen.back() & INDEX_RESIDENT_DOC_TABLE, Index_DiskDocTableRamSlim);
 
   RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
   ASSERT_NE(createFull("replicated_full"), nullptr);
-  EXPECT_EQ(flagsAtOpen.back() & INDEX_RESIDENT_DOC_TABLE, Index_DiskDocTableRamFull);
+  EXPECT_EQ(IndexFlags_DocTableMode(flagsAtOpen.back()), DocTableMode_RamFull);
   RedisModule_GetContextFlags = [](RedisModuleCtx *) { return 0; };
   RedisModule_GetClientId = [](RedisModuleCtx *) -> unsigned long long { return UINT64_MAX; };
   ASSERT_NE(createFull("aof_full"), nullptr);
-  EXPECT_EQ(flagsAtOpen.back() & INDEX_RESIDENT_DOC_TABLE, Index_DiskDocTableRamFull);
+  EXPECT_EQ(IndexFlags_DocTableMode(flagsAtOpen.back()), DocTableMode_RamFull);
 }
 
 class DiskTurboQuantReplayTest : public DiskSchemaOpenTest,
@@ -801,9 +801,23 @@ TEST_F(DiskSchemaOpenLoadTest, RdbLoadFailsWhenOpeningFieldsFails) {
   EXPECT_EQ(closeOnMainThreadCalls, 0);
 }
 
+TEST_F(DiskSchemaOpenLoadTest, ConflictingDocTableModesFailBeforeOpen) {
+  ASSERT_NO_FATAL_FAILURE(saveAndDrop("conflicting_modes", {"title", "TEXT"}, {}));
+  // The first unsigned value following the name holds the saved index flags.
+  Restore loadUnsigned{RedisModule_LoadUnsigned};
+  RedisModule_LoadUnsigned = [](RedisModuleIO *io) -> uint64_t {
+    return RMCK_LoadUnsigned(io) | Index_DiskDocTableRamSlim | Index_DiskDocTableRamFull;
+  };
+  QueryError err = QueryError_Default();
+  loaded = IndexSpec_RdbLoad(io, INDEX_CURRENT_VERSION, false, &err);
+  EXPECT_EQ(loaded, nullptr);
+  EXPECT_EQ(QueryError_GetCode(&err), QUERY_ERROR_CODE_DISK_CREATION);
+  QueryError_ClearError(&err);
+}
+
 TEST_F(DiskSchemaOpenLoadTest, SavedFullRamModeOverridesNewDefault) {
   ASSERT_NO_FATAL_FAILURE(saveAndLoad("full_mode", {"title", "TEXT"}, {"DOCTABLE-MODE", "RAM_FULL"}));
-  EXPECT_EQ(loaded->flags & INDEX_RESIDENT_DOC_TABLE, Index_DiskDocTableRamFull);
+  EXPECT_EQ(IndexFlags_DocTableMode(loaded->flags), DocTableMode_RamFull);
 }
 
 TEST_F(DiskSchemaOpenLoadTest, SavedDiskModeOverridesNewDefault) {
