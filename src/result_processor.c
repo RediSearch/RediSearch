@@ -128,10 +128,10 @@ typedef struct {
 
   // Async disk I/O state (only used when async disk I/O is enabled)
   IndexResultAsyncReadState async;
-  bool residentCount;       // Visibility suffices, even when async reads complete out of order.
-  bool residentRows;        // Admit keyless rows while the query view remains usable.
-  bool residentKeyBinding;  // A later processor needs the key, so pin a fallback before admission.
-  bool retryResidentRow;    // Retry after one ordered read before switching to batched disk reads.
+  bool residentCount;       // Count visible IDs in any order without building metadata rows.
+  bool residentRows;        // Pass RAM metadata downstream without fetching names up front.
+  bool residentKeyBinding;  // Pin a key view so the resolver can recover names after deletion.
+  bool retryResidentRow;    // Last lookup needed a key. Check its slot before trying RAM again.
 #ifdef ENABLE_ASSERT
   bool firstRead;  // Debug only: tracks if this is the first read for sync point testing
 #endif
@@ -338,8 +338,8 @@ static bool tryResidentRow(RPQueryIterator *self, t_docId docId, const RSDocumen
   if (keySlotValidation(self, trim) ||
       !SearchDisk_GetResidentMetadata(self->sctx, docId, self->residentKeyBinding, &row, &visible) ||
       trim != IndexSpec_TrimState() || querySlotsNeedValidation(self)) {
-    // A single retiring ID only needs one ordered read. Persistent conflicts (e.g. a
-    // changed key view) should still use the full async pool.
+    // Try RAM on the next ID after an isolated fallback. Two in a row, a slot check or
+    // a trim transition justify switching back to early reads for the rest of the query.
     if (self->retryResidentRow || keySlotValidation(self, trim) || trim != IndexSpec_TrimState()) {
       self->residentRows = false;
     }
@@ -1197,7 +1197,7 @@ void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearch
     return;
   }
 
-  // A plan that needs every candidate's key keeps its existing batched disk reads.
+  // When every candidate needs a key, keep individual Gets (asynchronous when enabled).
   bool reducesRows = false;
   for (ResultProcessor *rp = *keyInput; rp && rp != qctx->rootProc; rp = rp->upstream) {
     if (rp->type == RP_SORTER || rp->type == RP_PAGER_LIMITER || rp->type == RP_FILTER) {
