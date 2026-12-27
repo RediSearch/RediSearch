@@ -31,6 +31,7 @@ extern "C" {
 #include "vector_index.h"
 #include "indexes.h"
 #include "indexer.h"
+#include "indexes_scanner.h"
 #include "query_error_ffi.h"
 #include "rules.h"
 #include "alias.h"
@@ -622,6 +623,53 @@ TEST_F(RdbMockTest, testFailedRestoreCapacityUnpublishesSpec) {
 TEST_F(RdbMockTest, testFailedDiskOpenUnpublishesSpec) {
     ScopedMockDisk mockDisk;
     ExpectFailedLoadUnpublishes();
+}
+
+// The bytes an SST-backed snapshot saves for `spec`, which has a disk index.
+static std::vector<uint8_t> saveDiskSpecRdb(IndexSpec *spec) {
+    std::unique_ptr<RedisModuleIO, void (*)(RedisModuleIO *)> io(RMCK_CreateRdbIO(), RMCK_FreeRdbIO);
+    // A child process saves without taking the spec lock.
+    IndexSpec_RdbSave(io.get(), spec,
+                      REDISMODULE_CTX_FLAGS_SST_RDB | REDISMODULE_CTX_FLAGS_IS_CHILD);
+    EXPECT_EQ(0, RMCK_IsIOError(io.get()));
+    return io->buffer;
+}
+
+// A background scan that ends on a failure other than OOM leaves the index incomplete, so a
+// node loading the snapshot must rescan, exactly as for a scan that was still running.
+TEST_F(RdbMockTest, testFailedScanIsSavedAsNeedingRescan) {
+    const char *args[] = {"SCHEMA", "title", "TEXT"};
+    QueryError err = QueryError_Default();
+    StrongRef ref = IndexSpec_ParseC(NULL, "failed_scan_idx", args, std::size(args), &err);
+    ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+    IndexSpec *spec = (IndexSpec *)StrongRef_Get(ref);
+
+    RedisSearchDiskAPI api{};
+    api.basic.indexSpecRdbSave = [](RedisModuleIO *, RedisSearchDiskIndexSpec *) {};
+    RedisSearchDiskAPI *savedDisk = disk;
+    disk = &api;
+    // Opaque to the stubbed disk layer, which never dereferences it.
+    spec->diskSpec = reinterpret_cast<RedisSearchDiskIndexSpec *>(spec);
+
+    const std::vector<uint8_t> complete = saveDiskSpecRdb(spec);
+    spec->scan_in_progress = true;
+    const std::vector<uint8_t> needsRescan = saveDiskSpecRdb(spec);
+    spec->scan_in_progress = false;
+    ASSERT_NE(complete, needsRescan);
+
+    IndexesScanner *scanner = IndexesScanner_New(ref);
+    IndexesScanner_RecordBackgroundFailure(ctx, scanner, "I/O error", /*oom=*/false);
+    IndexesScanner_Free(scanner);
+    ASSERT_FALSE(spec->scan_in_progress);
+    EXPECT_EQ(saveDiskSpecRdb(spec), needsRescan);
+
+    // A later scan that completes repairs the index.
+    IndexesScanner_Free(IndexesScanner_New(ref));
+    EXPECT_EQ(saveDiskSpecRdb(spec), complete);
+
+    spec->diskSpec = nullptr;
+    disk = savedDisk;
+    Indexes_RemoveSpecFromGlobals(ref, false);
 }
 
 // Leaves stack slots that, read as an uninitialized QueryError, carry an OK code and non-null

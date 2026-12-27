@@ -353,6 +353,10 @@ typedef struct IndexSpec {
   // build is distinguishable from a completed one (which reports 1.0). Only meaningful
   // when scan_failed_OOM is set.
   size_t scan_failed_OOM_scanned_keys;
+  // The last background scan ended on a failure other than OOM (e.g. an I/O error), so
+  // the index may be incomplete. Persisted with the disk spec so that a loading node
+  // rescans. Read and written under the GIL.
+  bool scan_failed;
   bool monitorDocumentExpiration;
   bool monitorFieldExpiration;
   bool isDuplicate;               // Marks that this index is a duplicate of an existing one
@@ -407,7 +411,7 @@ typedef struct IndexSpec {
   bool diskRegistered;
 
   // True when the SST+RDB stream indicated the source node was still
-  // background-indexing (scan in progress, or a previous scan failed on OOM)
+  // background-indexing (scan in progress, or a previous scan failed)
   // when the snapshot was taken. Set at RDB load (SST path only) and consumed at
   // Indexes_FinishSSTReplication, which restarts the async scan so the loading
   // node (replica / hot-restart) finishes the partially populated index.
