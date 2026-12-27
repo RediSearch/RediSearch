@@ -300,7 +300,7 @@ TEST_F(RdbMockTest, testIndexSpecRdbDocTableMode) {
   auto *original = static_cast<IndexSpec *>(StrongRef_Get(originalRef));
   ASSERT_NE(original, nullptr) << QueryError_GetUserError(&status);
   std::unique_ptr<IndexSpec, std::function<void(IndexSpec *)>> originalPtr(
-      original, [](IndexSpec *spec) { StrongRef_Release(spec->own_ref); });
+      original, [](IndexSpec *spec) { IndexSpec_Unlink(spec->own_ref, false); });
   original->flags = static_cast<IndexFlags>(original->flags | Index_DiskDocTableRamSlim);
   std::unique_ptr<RedisModuleIO, decltype(&RMCK_FreeRdbIO)> io(RMCK_CreateRdbIO(), RMCK_FreeRdbIO);
   IndexSpec_RdbSave(io.get(), original, 0);

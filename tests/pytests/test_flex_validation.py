@@ -6,6 +6,7 @@
 # GNU Affero General Public License v3 (AGPLv3).
 
 from common import *
+from itertools import combinations
 import json
 import threading
 
@@ -1347,18 +1348,41 @@ def test_doc_table_mode_keyword_is_length_checked(env):
     env.expect('FT.CREATE', 'idx', 'doctable-mode', 'DISK', 'SCHEMA', 'value', 'TEXT').ok()
 
 
+_DOC_TABLE_MODES = ('DISK', 'RAM_SLIM')
+
+
 @with_simulate_in_flex(True)
 def test_simulated_flex_accepts_doc_table_modes(env):
-    env.expect('FT.CREATE', 'default', 'SCHEMA', 'value', 'TEXT').ok()
-    # Simulation validates Flex syntax while the index still uses ordinary Redis storage.
+    """The simulated Flex parser accepts the mode while Redis indexes real documents in RAM."""
     env.expect('FT.CREATE', 'obsolete', 'DOCTABLE', 'DISK', 'SCHEMA', 'value', 'TEXT').error()
-    modes = ('DISK', 'RAM_SLIM')
-    for mode in modes:
+    env.expect('FT.CREATE', 'default', 'SCHEMA', 'value', 'TEXT').ok()
+    for mode in _DOC_TABLE_MODES:
         env.expect('FT.CREATE', mode, 'DOCTABLE-MODE', mode, 'SCHEMA', 'value', 'TEXT').ok()
 
+    getConnectionByEnv(env).hset('doc:1', 'value', 'hello')
     env.dumpAndReload()
-    for mode in modes:
-        env.expect('FT.SEARCH', mode, '*').equal([0])
+    for index in ('default', *_DOC_TABLE_MODES):
+        waitForIndex(env, index)
+        env.expect('FT.SEARCH', index, 'hello', 'NOCONTENT').equal([1, 'doc:1'])
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True)
+def test_simulated_flex_preserves_doc_table_mode_in_schema(env):
+    """Search results alone cannot distinguish modes when the disk backend is simulated."""
+    schemas = {}
+    # The schema includes the index name. Reuse it to isolate the placement flags.
+    for mode in (None, *_DOC_TABLE_MODES):
+        args = [] if mode is None else ['DOCTABLE-MODE', mode]
+        env.expect('FT.CREATE', 'idx', *args, 'SCHEMA', 'value', 'TEXT').ok()
+        schemas[mode] = env.cmd(debug_cmd(), 'DUMP_SCHEMA', 'idx', NEVER_DECODE=True)
+        env.dumpAndReload()
+        env.assertEqual(env.cmd(debug_cmd(), 'DUMP_SCHEMA', 'idx', NEVER_DECODE=True), schemas[mode])
+        env.expect('FT.DROPINDEX', 'idx').ok()
+
+    env.assertEqual(schemas[None], schemas['RAM_SLIM'])
+    for mode, other in combinations(_DOC_TABLE_MODES, 2):
+        env.assertNotEqual(schemas[mode], schemas[other], message=f'{mode} and {other}')
 
 
 @skip(cluster=True)
