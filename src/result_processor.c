@@ -897,7 +897,8 @@ void RPQueryIterator_EnableResidentCount(ResultProcessor *rp) {
   RS_ASSERT(rp->type == RP_INDEX);
   RPQueryIterator *self = (RPQueryIterator *)rp;
   const IndexSpec *spec = self->sctx->spec;
-  self->residentCount = spec->diskSpec && (spec->flags & Index_DiskDocTableRamSlim);
+  self->residentCount = spec->diskSpec &&
+                        IndexFlags_DocTableMode(spec->flags) != DocTableMode_Disk;
 }
 
 void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp) {
@@ -1153,7 +1154,8 @@ static bool requiresDocumentKey(const ResultProcessor *rp) {
 void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearchCtx *sctx,
                                            bool needsKeyAtOutput, bool countOnly) {
   if (!qctx->rootProc || qctx->rootProc->type != RP_INDEX ||
-      !sctx->spec || !sctx->spec->diskSpec || !(sctx->spec->flags & Index_DiskDocTableRamSlim)) {
+      !sctx->spec || !sctx->spec->diskSpec ||
+      IndexFlags_DocTableMode(sctx->spec->flags) == DocTableMode_Disk) {
     return;
   }
   if (countOnly) {
