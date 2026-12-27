@@ -420,6 +420,12 @@ pub(crate) fn drain_above<'index>(
     docs
 }
 
+/// Whether `bound` is `sum`, the exact sum of a composite's children's bounds, widened by no
+/// more than the few roundings a summing composite adds to stay above the scorer.
+pub(crate) fn is_widened_sum(bound: f64, sum: f64) -> bool {
+    (sum..=sum * (1.0 + 1e-12)).contains(&bound)
+}
+
 /****************************** random trees ******************************/
 
 /// A leaf to build: its blocks, and whether it reports their boundaries.

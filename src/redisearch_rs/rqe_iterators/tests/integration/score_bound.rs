@@ -24,7 +24,7 @@ use rqe_iterators::{
     utils::NoTimeoutChecker,
 };
 
-use crate::utils::blocked::{Block, Blocked, drain_above};
+use crate::utils::blocked::{Block, Blocked, drain_above, is_widened_sum};
 
 type DynIterator = TypeErasedRQEIterator<'static>;
 
@@ -89,7 +89,7 @@ fn intersection_sums_children() {
         false,
     );
     assert_eq!(read_doc(&mut it), 2);
-    assert_eq!(it.current_max_score(), 3.5);
+    assert!(is_widened_sum(it.current_max_score(), 3.5));
 }
 
 #[test]
@@ -112,17 +112,17 @@ fn weight_scales_up_but_never_down() {
 
     let mut heavy = Intersection::new(children(), 2.0, false);
     read_doc(&mut heavy);
-    assert_eq!(heavy.current_max_score(), 6.0);
+    assert!(is_widened_sum(heavy.current_max_score(), 6.0));
 
     // DOCSCORE ignores the weight, so a weight below 1 must not shrink the bound.
     let mut light = Intersection::new(children(), 0.5, false);
     read_doc(&mut light);
-    assert_eq!(light.current_max_score(), 3.0);
+    assert!(is_widened_sum(light.current_max_score(), 3.0));
 
     let mut union = UnionFullFlat::new(children());
     union.current().expect("unread union holds a result").weight = 2.0;
     read_doc(&mut union);
-    assert_eq!(union.current_max_score(), 6.0);
+    assert!(is_widened_sum(union.current_max_score(), 6.0));
 }
 
 /// Every union variant sums only the children positioned on the current document.
@@ -131,9 +131,9 @@ fn union_sums_children_on_current_doc() {
     fn check<'index, I: RQEIterator<'index>>(mut it: I, on_shared_doc: impl Fn(f64) -> bool) {
         // Children: a = {1, 3} bound 1, b = {2, 3} bound 2, c = {3} bound 4.
         assert_eq!(read_doc(&mut it), 1);
-        assert_eq!(it.current_max_score(), 1.0);
+        assert!(is_widened_sum(it.current_max_score(), 1.0));
         assert_eq!(read_doc(&mut it), 2);
-        assert_eq!(it.current_max_score(), 2.0);
+        assert!(is_widened_sum(it.current_max_score(), 2.0));
         assert_eq!(read_doc(&mut it), 3);
         let bound = it.current_max_score();
         assert!(on_shared_doc(bound), "bound {bound} on the shared document");
@@ -145,8 +145,12 @@ fn union_sums_children_on_current_doc() {
             Blocked::single([3], 4.0),
         ]
     };
-    check(UnionFullFlat::new(children()), |bound| bound == 7.0);
-    check(UnionFullHeap::new(children()), |bound| bound == 7.0);
+    check(UnionFullFlat::new(children()), |bound| {
+        is_widened_sum(bound, 7.0)
+    });
+    check(UnionFullHeap::new(children()), |bound| {
+        is_widened_sum(bound, 7.0)
+    });
     // A quick-exit union stops at the first child on the document and leaves the others behind,
     // so only that child is in its result. The bound covers at least that child.
     check(UnionQuickFlat::new(children()), |bound| {
