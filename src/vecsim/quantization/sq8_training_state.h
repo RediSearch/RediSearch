@@ -20,17 +20,10 @@ static const size_t MAX_QUANT_NORMALIZATION_SET_SIZE = 100 * DEFAULT_BLOCK_SIZE;
 
 /** Writer-owned SQ8 training state. Inputs must be the stored, preprocessed vectors.
  * Callers synchronize mutations and subtract a vector before overwriting or deleting it.
- * Sums accumulate in double for every input type.
  */
 class SQ8TrainingState {
-    template <typename T>
-    static double widen(T value) {
-        if constexpr (std::same_as<T, double>) {
-            return value;
-        } else {
-            return to_fp32(value);
-        }
-    }
+    static double widen(double value) { return value; }
+    static double widen(vecsim_types::float16 value) { return to_fp32(value); }
 
     size_t normalizationSetSize;
     vecsim_stl::vector<double> runningSumVec;
@@ -65,9 +58,8 @@ public:
 
     bool shouldFinalize() const { return count > 0 && count >= normalizationSetSize; }
 
-    /// Requires at least one live training vector. MeanType is the quantizer's metadata type.
-    template <typename MeanType = float>
-        requires std::same_as<MeanType, float> || std::same_as<MeanType, double>
+    /// Requires at least one live training vector.
+    template <std::floating_point MeanType = float>
     [[nodiscard]] vecsim_stl::vector<MeanType> calculateMean() const {
         assert(count > 0);
         vecsim_stl::vector<MeanType> mean(runningSumVec.size(), runningSumVec.getAllocator());

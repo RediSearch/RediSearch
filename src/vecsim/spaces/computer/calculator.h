@@ -129,8 +129,7 @@ public:
 // An index built with its mean and one that receives the same mean later must score
 // identically, so every path computes this term here. std::fma rounds each step exactly once,
 // which leaves the compiler no choice of fusing or splitting the multiply-add per call site.
-template <typename T>
-    requires std::floating_point<T>
+template <std::floating_point T>
 [[nodiscard]] inline T MeanSumSquares(std::span<const T> mean) noexcept {
     T sum = 0;
     for (T value : mean) {
@@ -162,22 +161,19 @@ template <typename T>
  * Note: IP dist functions return 1 - IP(x',y'), not raw inner product. L2 dist functions
  * return ||x'-y'||² directly.
  *
- * DataType is float or float16 with DistType float, or double with sq8_fp64 and DistType double.
- * The correction terms use StorageType::metadata_type.
  */
 template <typename DataType, typename DistType, VecSimMetric Metric,
           typename StorageType = vecsim_types::sq8>
 class DistanceCalculatorWithNorm : public IndexCalculatorInterface<DistType> {
+    static_assert(std::same_as<DistType, typename StorageType::metadata_type>);
     static_assert(Metric == VecSimMetric_L2 || Metric == VecSimMetric_IP,
                   "DistanceCalculatorWithNorm only supports L2 and IP metrics");
 
 private:
-    using MetadataType = typename StorageType::metadata_type;
-
     struct WithNormDistanceContext {
         spaces::dist_func_t<DistType> stored_func;
         spaces::dist_func_t<DistType> query_func;
-        MetadataType mean_sum_squares;
+        DistType mean_sum_squares;
     };
 
     // HNSW may install the accumulated mean before storing the first vector.
@@ -191,12 +187,12 @@ private:
             // base = 1 - IP(x', y'). We want 1 - IP(x, y).
             // IP(x, y) = IP(x', y') + x_mean_ip + y_mean_ip - mean_sum_squares
             // => 1 - IP(x, y) = base - x_mean_ip - y_mean_ip + mean_sum_squares
-            const MetadataType x_mean_ip = load_unaligned<MetadataType>(
+            const DistType x_mean_ip = load_unaligned<DistType>(
                 static_cast<const uint8_t *>(v1) + StorageType::data_bytes_count(dim) +
-                StorageType::template mean_ip_index<Metric>() * sizeof(MetadataType));
-            const MetadataType y_mean_ip = load_unaligned<MetadataType>(
+                StorageType::template mean_ip_index<Metric>() * sizeof(DistType));
+            const DistType y_mean_ip = load_unaligned<DistType>(
                 static_cast<const uint8_t *>(v2) + StorageType::data_bytes_count(dim) +
-                StorageType::template mean_ip_index<Metric>() * sizeof(MetadataType));
+                StorageType::template mean_ip_index<Metric>() * sizeof(DistType));
             return base - x_mean_ip - y_mean_ip + context->mean_sum_squares;
         } else { // L2: ||x - y||² = ||x' - y'||² (mean terms cancel exactly)
             return base;
@@ -208,9 +204,9 @@ private:
         const auto *context = static_cast<const WithNormDistanceContext *>(opaque_context);
         DistType base = context->query_func(candidate, query, dim);
         if constexpr (Metric == VecSimMetric_IP) {
-            const MetadataType y_mean_ip = load_unaligned<MetadataType>(
+            const DistType y_mean_ip = load_unaligned<DistType>(
                 static_cast<const uint8_t *>(query) + dim * sizeof(DataType) +
-                StorageType::template query_mean_ip_index<Metric>() * sizeof(MetadataType));
+                StorageType::template query_mean_ip_index<Metric>() * sizeof(DistType));
             // base = 1 - IP(x', y). We want 1 - IP(x, y).
             // IP(x, y) = IP(x', y) + y_mean_ip
             // => 1 - IP(x, y) = base - y_mean_ip
@@ -223,8 +219,7 @@ private:
 public:
     DistanceCalculatorWithNorm(std::shared_ptr<VecSimAllocator> allocator,
                                spaces::dist_func_t<DistType> asym_func,
-                               spaces::dist_func_t<DistType> sym_func,
-                               MetadataType mean_sum_squares)
+                               spaces::dist_func_t<DistType> sym_func, DistType mean_sum_squares)
         : IndexCalculatorInterface<DistType>(allocator), context_(WithNormDistanceContext{
                                                              .stored_func = sym_func,
                                                              .query_func = asym_func,
@@ -233,7 +228,7 @@ public:
 
     // Written once, before any stored vector, under the exclusive tiered main lock. The caller
     // also updates the preprocessor's mean; cached distance dispatches keep this context address.
-    void setMeanSumSquares(std::span<const MetadataType> mean) noexcept {
+    void setMeanSumSquares(std::span<const DistType> mean) noexcept {
         if constexpr (Metric == VecSimMetric_IP) {
             context_.mean_sum_squares = MeanSumSquares(mean);
         }
