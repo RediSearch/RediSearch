@@ -300,7 +300,7 @@ TEST_F(RdbMockTest, testIndexSpecRdbDocTableMode) {
   auto *original = static_cast<IndexSpec *>(StrongRef_Get(originalRef));
   ASSERT_NE(original, nullptr) << QueryError_GetUserError(&status);
   std::unique_ptr<IndexSpec, std::function<void(IndexSpec *)>> originalPtr(
-      original, [](IndexSpec *spec) { StrongRef_Release(spec->own_ref); });
+      original, [](IndexSpec *spec) { IndexSpec_Unlink(spec->own_ref, false); });
   const auto defaultFlags = original->flags;
   for (auto placement : {Index_DiskDocTableRamSlim, Index_DiskDocTableRamFull,
                          static_cast<IndexFlags>(INDEX_RESIDENT_DOC_TABLE)}) {
