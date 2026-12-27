@@ -222,7 +222,6 @@ void RPQueryIterator_EnableResidentCount(ResultProcessor *rp);
  * countOnly requires a direct consumer that needs only visibility. Otherwise
  * needsKeyAtOutput includes the reply itself among possible key consumers.
  * A paused cursor may retain its key view until the pipeline is released.
- * Sorters drained by the strict timeout callback must already have names.
  */
 void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearchCtx *sctx,
                                            bool needsKeyAtOutput, bool countOnly);
