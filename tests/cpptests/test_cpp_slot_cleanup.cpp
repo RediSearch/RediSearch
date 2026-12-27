@@ -544,6 +544,13 @@ class BufferedDiskQuery {
     processor = sorter;
   }
 
+  void addScorer(RSScoringFunction scorer) {
+    ExtScoringFunctionCtx extension{};
+    extension.sf = scorer;
+    ScoringFunctionArgs args{};
+    QITR_PushRP(&processing, RPScorer_New(&extension, &args, nullptr));
+  }
+
   // Return the final processor type so a test can distinguish deferred and eager key reads.
   ResultProcessorType sortAndResolveKeys(size_t limit, bool allowDeferredKeys = true,
                                          RSTimeoutPolicy timeoutPolicy = TimeoutPolicy_Fail,
@@ -896,6 +903,35 @@ TEST_F(DiskSlotAsyncVisibilityTest, SingleConflictResumesAfterOrderedRead) {
   ASSERT_NE(eager, selected.end());
   selected.erase(eager);
   EXPECT_EQ(resolved, selected);
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, ExtensionScorerSeesKeysBeforeSorting) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  BufferedDiskQuery query(ctx, spec, view());
+  query.addScorer([](const ScoringFunctionArgs *, const RSIndexResult *,
+                     const RSDocumentMetadata *dmd, double) -> double {
+    EXPECT_NE(dmd->keyPtr, nullptr);
+    return dmd->id;
+  });
+  ASSERT_EQ(query.sortAndResolveKeys(2), RP_SORTER);
+  EXPECT_EQ(query.remaining(), (std::vector<t_docId>{6, 5}));
+  EXPECT_EQ(pool.adds, 6);
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, CoordinatorDoesNotResolveKeysFromShardReplies) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  MockQueryEvalCtx context;
+  context.sctx.spec = spec;
+  ResultProcessor network{}, sorter{};
+  network.type = RP_NETWORK;
+  sorter.type = RP_SORTER;
+  QueryProcessingCtx pipeline{};
+  pipeline.timeoutPolicy = TimeoutPolicy_Fail;
+  QITR_PushRP(&pipeline, &network);
+  QITR_PushRP(&pipeline, &sorter);
+  RPQueryIterator_ConfigureResidentRows(&pipeline, &context.sctx, true, false, true);
+  EXPECT_EQ(pipeline.endProc, &sorter);
+  EXPECT_EQ(sorter.upstream, &network);
 }
 
 TEST_F(DiskSlotAsyncVisibilityTest, ResidentKeyResolverKeepsKeysEagerWhenRequired) {
