@@ -2945,7 +2945,7 @@ void IndexSpec_Free(IndexSpec *spec) {
 // Tear down a spec's non-registry global state: aliases, schema prefixes, the
 // temporary-index timer, and global field statistics, then consume the strong
 // reference it is given. Does NOT remove the spec from the global registry
-// (specDict_g/specIdDict_g) - that is owned by indexes.c. Indexes_RemoveSpecFromGlobals
+// (specDict_g and the spec-id registry) - that is owned by indexes.c. Indexes_RemoveSpecFromGlobals
 // calls this after deleting the registry entries; the create/parse failure path
 // calls it directly (the spec was never registered there).
 // Assumes this is called from the main thread with no competing threads.
@@ -3121,6 +3121,22 @@ static bool adoptSavedSpecId(IndexSpec *sp, uint64_t savedSpecId) {
   sp->specId = savedSpecId;
   if (nextSpecId_g <= savedSpecId) {
     nextSpecId_g = savedSpecId + 1;
+  }
+  return true;
+}
+
+uint64_t IndexSpec_NextSpecId(void) {
+  return nextSpecId_g;
+}
+
+bool IndexSpec_AdoptSavedNextSpecId(uint64_t savedNext) {
+  // Same bounds as adoptSavedSpecId: the counter starts at 1 and an adopted id moves
+  // it to at most INT64_MAX + 1.
+  if (savedNext == 0 || savedNext > (uint64_t)INT64_MAX + 1) {
+    return false;
+  }
+  if (nextSpecId_g < savedNext) {
+    nextSpecId_g = savedNext;
   }
   return true;
 }
