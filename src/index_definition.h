@@ -57,20 +57,20 @@ IndexSpecCache *IndexDefinition_New(const IndexDefinitionParams *params);
 IndexSpecCache *IndexSpecCache_Incref(IndexSpecCache *cache);
 void IndexSpecCache_Decref(IndexSpecCache *cache);
 
-typedef struct IndexDefinitions IndexDefinitions;
+typedef struct IndexDefRegistry IndexDefRegistry;
 
 // Local metadata registry for a coordinator that has no index storage. Serialize access to
 // the registry on the owning thread or under the caller's lock.
-IndexDefinitions *IndexDefinitions_New(void);
-void IndexDefinitions_Free(IndexDefinitions *definitions);
+IndexDefRegistry *IndexDefRegistry_New(void);
+void IndexDefRegistry_Free(IndexDefRegistry *definitions);
 
 // Register a definition and its aliases as one operation. Returns false on a name or alias
 // collision and leaves the registry unchanged. The registry retains its own references.
-bool IndexDefinitions_Load(IndexDefinitions *definitions, IndexSpecCache *definition,
+bool IndexDefRegistry_Load(IndexDefRegistry *definitions, IndexSpecCache *definition,
                            const HiddenString *const *aliases, size_t num_aliases);
 
 // Returns an owning reference, or NULL when the name or alias is unknown.
-IndexSpecCache *IndexDefinitions_Get(const IndexDefinitions *definitions, const HiddenString *name);
+IndexSpecCache *IndexDefRegistry_Get(const IndexDefRegistry *definitions, const HiddenString *name);
 
 #ifdef __cplusplus
 }

@@ -1452,16 +1452,16 @@ TEST_F(IndexTest, testMetadataRegistryLoadsDefinitionsWithoutIndexStorage) {
     HiddenUnicodeString_Free(prefix);
   }
 
-  std::unique_ptr<IndexDefinitions, decltype(&IndexDefinitions_Free)> registry(IndexDefinitions_New(),
-                                                                              IndexDefinitions_Free);
+  std::unique_ptr<IndexDefRegistry, decltype(&IndexDefRegistry_Free)> registry(
+      IndexDefRegistry_New(), IndexDefRegistry_Free);
   const HiddenString *aliases[] = {alias.get()};
-  ASSERT_TRUE(IndexDefinitions_Load(registry.get(), definition.get(), aliases, std::size(aliases)));
-  EXPECT_FALSE(IndexDefinitions_Load(registry.get(), collision.get(), aliases, std::size(aliases)));
-  EXPECT_EQ(IndexDefinitions_Get(registry.get(), other.get()), nullptr);
+  ASSERT_TRUE(IndexDefRegistry_Load(registry.get(), definition.get(), aliases, std::size(aliases)));
+  EXPECT_FALSE(IndexDefRegistry_Load(registry.get(), collision.get(), aliases, std::size(aliases)));
+  EXPECT_EQ(IndexDefRegistry_Get(registry.get(), other.get()), nullptr);
   std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> byName(
-      IndexDefinitions_Get(registry.get(), name.get()), IndexSpecCache_Decref);
+      IndexDefRegistry_Get(registry.get(), name.get()), IndexSpecCache_Decref);
   std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> byAlias(
-      IndexDefinitions_Get(registry.get(), alias.get()), IndexSpecCache_Decref);
+      IndexDefRegistry_Get(registry.get(), alias.get()), IndexSpecCache_Decref);
   EXPECT_EQ(byName.get(), definition.get());
   ASSERT_EQ(byAlias.get(), definition.get());
   registry.reset();

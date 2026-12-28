@@ -12,7 +12,7 @@
 #include "rmalloc.h"
 #include "util/dict.h"
 
-struct IndexDefinitions {
+struct IndexDefRegistry {
   dict *by_name;
 };
 
@@ -128,13 +128,13 @@ void IndexSpecCache_Decref(IndexSpecCache *cache) {
   rm_free(cache);
 }
 
-IndexDefinitions *IndexDefinitions_New(void) {
-  IndexDefinitions *definitions = rm_malloc(sizeof(*definitions));
+IndexDefRegistry *IndexDefRegistry_New(void) {
+  IndexDefRegistry *definitions = rm_malloc(sizeof(*definitions));
   definitions->by_name = dictCreate(&dictTypeHeapHiddenStrings, NULL);
   return definitions;
 }
 
-void IndexDefinitions_Free(IndexDefinitions *definitions) {
+void IndexDefRegistry_Free(IndexDefRegistry *definitions) {
   dictIterator *iter = dictGetIterator(definitions->by_name);
   dictEntry *entry;
   while ((entry = dictNext(iter))) {
@@ -145,7 +145,7 @@ void IndexDefinitions_Free(IndexDefinitions *definitions) {
   rm_free(definitions);
 }
 
-bool IndexDefinitions_Load(IndexDefinitions *definitions, IndexSpecCache *definition,
+bool IndexDefRegistry_Load(IndexDefRegistry *definitions, IndexSpecCache *definition,
                            const HiddenString *const *aliases, size_t num_aliases) {
   dict *by_name = definitions->by_name;
   if (dictAdd(by_name, (void *)definition->name, definition) != DICT_OK) {
@@ -164,7 +164,7 @@ bool IndexDefinitions_Load(IndexDefinitions *definitions, IndexSpecCache *defini
   return true;
 }
 
-IndexSpecCache *IndexDefinitions_Get(const IndexDefinitions *definitions,
+IndexSpecCache *IndexDefRegistry_Get(const IndexDefRegistry *definitions,
                                      const HiddenString *name) {
   return IndexSpecCache_Incref(dictFetchValue(definitions->by_name, name));
 }
