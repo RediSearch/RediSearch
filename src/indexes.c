@@ -175,7 +175,10 @@ bool Indexes_RegisterSpec(StrongRef spec_ref) {
                                            array_len(sp->aliases)));
     sp->definitionRegistry = definitionRegistry;
   }
-  // Restored aliases become visible only after both registries contain the index.
+  // A per-key RDB load can return before the index is registered. Publishing aliases during
+  // decode let IndexAlias_Get resolve an alias while Indexes_GetDefinition returned NULL,
+  // even under the GIL. Publish here under the same GIL as registration so both lookups agree
+  // and a discarded load leaves no alias behind.
   IndexSpec_PublishRestoredAliases(spec_ref);
   return true;
 }
