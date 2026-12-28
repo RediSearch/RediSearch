@@ -47,8 +47,7 @@ void DocIdMeta_SetForgetDocIdMetadata(bool inProgress) {
 // Value of the per-key dict: what one index knows about the key.
 typedef struct {
   uint64_t docId;   // DOCID_META_INVALID once the key has been unlinked
-  uint32_t docLen;
-  bool needsReindex;  // A failed delete left a row that may no longer match the document.
+  uint32_t docLen;  // DOCID_META_DOCLEN_UNKNOWN for entries loaded from a version-1 payload
 } DocIdMetaEntry;
 
 static void docIdMetaEntryFree(void *privdata, void *entry) {
@@ -76,7 +75,6 @@ static void docIdMetaDictPut(dict *specIdToEntry, uint64_t specId, uint64_t docI
   }
   entry->docId = docId;
   entry->docLen = docLen;
-  entry->needsReindex = docLen == DOCID_META_DOCLEN_UNKNOWN;
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////
@@ -349,9 +347,7 @@ static void docIdMetaRDBSave(RedisModuleIO *rdb, void *value, uint64_t *meta) {
     const DocIdMetaEntry *entry = dictGetVal(de);
     RedisModule_SaveUnsigned(rdb, KEY_TO_SPECID(dictGetKey(de)));
     RedisModule_SaveUnsigned(rdb, entry->docId);
-    // An unknown length makes restored rows take the full replacement path without
-    // changing the payload layout. The disk table still owns the old length.
-    RedisModule_SaveUnsigned(rdb, entry->needsReindex ? DOCID_META_DOCLEN_UNKNOWN : entry->docLen);
+    RedisModule_SaveUnsigned(rdb, entry->docLen);
   }
   dictReleaseIterator(iter);
 }
@@ -438,33 +434,6 @@ static const DocIdMetaEntry *docIdMetaFindWithOpenKey(RedisModuleKey *key, uint6
   }
   const DocIdMetaEntry *entry = dictGetVal(de);
   return entry->docId == DOCID_META_INVALID ? NULL : entry;
-}
-
-void DocIdMeta_MarkForReindex(RedisModuleCtx *ctx, RedisModuleString *keyName,
-                              RedisModuleKey *openKey, uint64_t specId) {
-  RedisModuleKey *key =
-      openKey ? openKey : RedisModule_OpenKey(ctx, keyName, KEY_OPEN_META_SET_FLAGS);
-  if (!key) return;
-  uint64_t meta = 0;
-  if (RedisModule_GetKeyMeta(docIdKeyMetaClassId, key, &meta) == REDISMODULE_OK && meta) {
-    DocIdMetaEntry *entry = dictFetchValue((dict *)meta, SPECID_TO_KEY(specId));
-    if (entry && !entry->needsReindex) {
-      entry->needsReindex = true;
-      docIdMetaMarkChanged(key, meta);
-    }
-  }
-  if (!openKey) RedisModule_CloseKey(key);
-}
-
-bool DocIdMeta_GetForRename(RedisModuleCtx *ctx, RedisModuleString *keyName, uint64_t specId,
-                            uint64_t *docId) {
-  RedisModuleKey *key = RedisModule_OpenKey(ctx, keyName, KEY_OPEN_META_GET_FLAGS);
-  if (!key) return false;
-  const DocIdMetaEntry *entry = docIdMetaFindWithOpenKey(key, specId);
-  bool current = entry && !entry->needsReindex;
-  if (current) *docId = entry->docId;
-  RedisModule_CloseKey(key);
-  return current;
 }
 
 // Get docId from an already-open key. The caller owns `key` and must have opened

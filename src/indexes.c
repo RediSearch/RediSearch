@@ -599,7 +599,8 @@ size_t Indexes_Count() {
 }
 
 SpecOpIndexingCtx *Indexes_FindMatchingSchemaRules(RedisModuleCtx *ctx, RedisModuleString *key,
-                                                   DocumentType type, bool runFilters) {
+                                                   DocumentType type, bool runFilters,
+                                                   RedisModuleString *keyToReadData) {
   SpecOpIndexingCtx *res = rm_malloc(sizeof(*res));
   res->specs = dictCreate(&dictTypeHeapHiddenStrings, NULL);
   res->specsOps = array_new(SpecOpCtx, 10);
@@ -653,6 +654,8 @@ SpecOpIndexingCtx *Indexes_FindMatchingSchemaRules(RedisModuleCtx *ctx, RedisMod
   TrieMapResultBuf_Free(prefixes);
 
   if (runFilters) {
+    // RENAME moves the fields to the destination, but @__key must still use the name being matched.
+    RedisModuleKey *openKey = NULL;
     EvalCtx *r = NULL;
     for (size_t i = 0; i < array_len(res->specsOps); ++i) {
       SpecOpCtx *specOp = res->specsOps + i;
@@ -664,11 +667,14 @@ SpecOpIndexingCtx *Indexes_FindMatchingSchemaRules(RedisModuleCtx *ctx, RedisMod
       // load document only if required
       if (!r) {
         r = EvalCtx_Create(EVAL_MODE_INDEX);
+        if (keyToReadData) {
+          openKey = RedisModule_OpenKey(ctx, keyToReadData, DOCUMENT_OPEN_KEY_QUERY_FLAGS);
+        }
       }
 
       RedisSearchCtx sctx = { .redisCtx = ctx };
       QueryError status = QueryError_Default();
-      RLookup_LoadRuleFields(&sctx, &r->lk, &r->row, spec, key_p, NULL, &status);
+      RLookup_LoadRuleFields(&sctx, &r->lk, &r->row, spec, key_p, openKey, &status);
       QueryError_ClearError(&status); // TODO: report errors
 
       if (!SchemaRule_FilterPasses(r, spec->rule->filter_exp)) {
@@ -683,6 +689,7 @@ SpecOpIndexingCtx *Indexes_FindMatchingSchemaRules(RedisModuleCtx *ctx, RedisMod
       RLookupRow_Reset(&r->row);
     }
 
+    if (openKey) RedisModule_CloseKey(openKey);
     if (r) {
       EvalCtx_Destroy(r);
     }
@@ -998,7 +1005,7 @@ void Indexes_UpdateMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleStrin
     return;
   }
 
-  SpecOpIndexingCtx *specs = Indexes_FindMatchingSchemaRules(ctx, key, type, true);
+  SpecOpIndexingCtx *specs = Indexes_FindMatchingSchemaRules(ctx, key, type, true, NULL);
 
   for (size_t i = 0; i < array_len(specs->specsOps); ++i) {
     SpecOpCtx *specOp = specs->specsOps + i;
@@ -1042,7 +1049,7 @@ void Indexes_UpdateMatchingDocExpiration(RedisModuleCtx *ctx, RedisModuleString 
   // returns the existing DMD when the doc is currently indexed, and NULL
   // otherwise. Re-evaluating the filter here would re-read hash/JSON fields
   // on the main thread for a result the loop would ignore.
-  SpecOpIndexingCtx *specs = Indexes_FindMatchingSchemaRules(ctx, key, type, false);
+  SpecOpIndexingCtx *specs = Indexes_FindMatchingSchemaRules(ctx, key, type, false, NULL);
 
   // EXPIRE/PERSIST notifications fire for every key in the keyspace. When no
   // spec prefix matches we have nothing to update, so skip the OpenKey/TTL
@@ -1102,7 +1109,7 @@ void Indexes_UpdateMatchingDocExpiration(RedisModuleCtx *ctx, RedisModuleString 
 
 void Indexes_DeleteMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleString *key,
                                            DocumentType type) {
-  SpecOpIndexingCtx *specs = Indexes_FindMatchingSchemaRules(ctx, key, type, false);
+  SpecOpIndexingCtx *specs = Indexes_FindMatchingSchemaRules(ctx, key, type, false, NULL);
 
   for (size_t i = 0; i < array_len(specs->specsOps); ++i) {
     SpecOpCtx *specOp = specs->specsOps + i;
@@ -1164,7 +1171,7 @@ void Indexes_UpdateMatchingHashFieldExpiration(RedisModuleCtx *ctx, RedisModuleS
   }
   RS_ASSERT(type == DocumentType_Hash);
 
-  SpecOpIndexingCtx *specs = Indexes_FindMatchingSchemaRules(ctx, key, DocumentType_Hash, false);
+  SpecOpIndexingCtx *specs = Indexes_FindMatchingSchemaRules(ctx, key, DocumentType_Hash, false, NULL);
 
   // HEXPIRE/HPERSIST notifications fire for every hash in the keyspace. When
   // no spec prefix matches we have nothing to update, so skip the OpenKey /
@@ -1299,23 +1306,27 @@ void Indexes_ReplaceMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleStri
     return;
   }
 
-  // DocIdMeta determines source membership, so only prefix matching is needed.
-  SpecOpIndexingCtx *from_specs = Indexes_FindMatchingSchemaRules(ctx, from_key, type, false);
-  SpecOpIndexingCtx *to_specs = Indexes_FindMatchingSchemaRules(ctx, to_key, type, true);
+  SpecOpIndexingCtx *from_specs = Indexes_FindMatchingSchemaRules(ctx, from_key, type, true, to_key);
+  SpecOpIndexingCtx *to_specs = Indexes_FindMatchingSchemaRules(ctx, to_key, type, true, NULL);
 
   size_t to_len;
   const char *to_str = RedisModule_StringPtrLen(to_key, &to_len);
 
+  // Handle specs that match the old key (whether they match the new key or not)
   for (size_t i = 0; i < array_len(from_specs->specsOps); ++i) {
-    IndexSpec *spec = from_specs->specsOps[i].spec;
+    SpecOpCtx *specOp = from_specs->specsOps + i;
+    IndexSpec *spec = specOp->spec;
     dictEntry *entry = dictFind(to_specs->specs, spec->specName);
     if (entry && to_specs->specsOps[entry->v.u64].op == SpecOp_Add) {
+      // A failed delete can leave a stale docId. Reindex the destination on reentry.
+      if (specOp->op == SpecOp_Del) continue;
       RedisSearchCtx sctx = SEARCH_CTX_STATIC(ctx, spec);
       IndexSpec_LockWrite(sctx.spec);
 
-      // Unscanned keys and rows retained after failed deletes need full indexing below.
+      // RENAME carries metadata to the destination. If the scan hasn't reached
+      // the source yet, leave the destination pending for indexing below.
       uint64_t docId;
-      if (DocIdMeta_GetForRename(ctx, to_key, spec->specId, &docId)) {
+      if (DocIdMeta_Get(ctx, to_key, spec->specId, &docId) == REDISMODULE_OK) {
         if (SearchDisk_IsEnabled()) {
           SearchDisk_ReplaceKey(spec->diskSpec, docId, to_str, to_len);
         } else {

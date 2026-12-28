@@ -436,6 +436,11 @@ TEST_F(DocIdMetaTest, RenameFilterRejectionKeepsMetadataUntilDiskDeleteSucceeds)
   ASSERT_EQ(createdSpecs.size(), 1u);
   IndexSpec *spec = get_spec(createdSpecs.back());
   ASSERT_NE(spec->rule, nullptr);
+  ASSERT_NE(
+      RediSearch_CreateField(createdSpecs.back(), "field", RSFLDTYPE_FULLTEXT, RSFLDOPT_TXTNOSTEM),
+      RSFIELD_INVALID);
+
+  SchemaRule_FilterFields(spec);
   ASSERT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 42, DOC_LEN), REDISMODULE_OK);
   spec->stats.scoring.numDocuments = 1;
   spec->stats.scoring.totalDocsLen = DOC_LEN;
@@ -469,19 +474,6 @@ TEST_F(DocIdMetaTest, RenameFilterRejectionKeepsMetadataUntilDiskDeleteSucceeds)
   isFlex = savedFlex;
   disk = savedDisk;
   RedisModule_FreeString(ctx, fromKey);
-}
-
-TEST_F(DocIdMetaTest, FailedDeletionSurvivesMetadataReload) {
-  addTestSpec("idx", SPEC1_ID);
-  ASSERT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 42, DOC_LEN), REDISMODULE_OK);
-  clearKeyMetaDirty(testKeyName);
-  DocIdMeta_MarkForReindex(ctx, testKeyName, nullptr, SPEC1_ID);
-  EXPECT_TRUE(keyMetaIsDirty(testKeyName));
-  auto *restored = createKeyWithMeta("restored", rdbSaveAndLoad(getKeyMeta(testKeyName)));
-  verifyEntry(restored, SPEC1_ID, 42, DOCID_META_DOCLEN_UNKNOWN);
-  uint64_t id;
-  EXPECT_FALSE(DocIdMeta_GetForRename(ctx, restored, SPEC1_ID, &id));
-  RedisModule_FreeString(ctx, restored);
 }
 
 class RenameReentryTest : public DocIdMetaTest, public ::testing::WithParamInterface<bool> {};

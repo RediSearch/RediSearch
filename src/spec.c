@@ -4953,7 +4953,7 @@ void IndexSpec_DeleteDoc_Unsafe(IndexSpec *spec, RedisModuleCtx *ctx, RedisModul
 
   if (SearchDisk_IsEnabled()) {
     if (!deleteDiskDocument(spec, key, docId, &docLen)) {
-      DocIdMeta_MarkForReindex(ctx, key, openKey, spec->specId);
+      // Already removed, or failed to delete
       return;
     }
   } else {

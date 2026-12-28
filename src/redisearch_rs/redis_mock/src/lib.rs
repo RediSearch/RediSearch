@@ -392,8 +392,6 @@ macro_rules! mock_or_stub_missing_redis_c_symbols {
             DocIdMeta_Get,
             DocIdMeta_Set,
             DocIdMeta_Delete,
-            DocIdMeta_MarkForReindex,
-            DocIdMeta_GetForRename,
             DocIdMeta_Init,
             DocIdMeta_PruneDeletedSpecs,
             DocIdMeta_SetForgetDocIdMetadata,
