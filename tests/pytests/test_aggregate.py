@@ -1863,6 +1863,23 @@ def testAggregateBadLoadArgs(env):
         env.expect('FT.AGGREGATE', 'idx', '*', 'LOAD', '3', '@title', 'AS', alias).error() \
             .contains("Alias for LOAD cannot be `AS`")
 
+@skip(cluster=False)
+def testAggregateForwardsBinaryPrefixesThroughAlias(env):
+    prefix = 'tenant:\x00:active:'
+    env.expect('FT.CREATE', 'idx', 'PREFIX', 2, prefix, 'public:',
+               'SCHEMA', 'title', 'TEXT').ok()
+    env.expect('FT.ALIASADD', 'catalog', 'idx').ok()
+
+    conn = env.getClusterConnectionIfNeeded()
+    conn.execute_command('HSET', prefix + 'one', 'title', 'private')
+    conn.execute_command('HSET', 'public:one', 'title', 'public')
+    conn.execute_command('HSET', 'tenant:other', 'title', 'excluded')
+
+    env.expect('FT.AGGREGATE', 'catalog', '*', 'LOAD', 1, '@title',
+               'SORTBY', 2, '@title', 'ASC').equal(
+        [2, ['title', 'private'], ['title', 'public']])
+
+
 def testAggregateLoadAliasWithASPrefix(env):
     """Tests that a LOAD alias merely starting with `AS` is not mistaken for the reserved `AS`"""
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'title', 'TEXT').ok()

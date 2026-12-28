@@ -2928,10 +2928,16 @@ int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int a
     }
   }
 
+  HiddenString *name = NewHiddenString(idx, strlen(idx), false);
+  IndexSpecCache *definition = Indexes_GetDefinition(name);
+  HiddenString_Free(name, false);
+  RS_ASSERT_ALWAYS(definition);  // The name was resolved above under the same GIL.
+
   DistQueryDispatchCtx *dispatch = rm_new(DistQueryDispatchCtx);
   *dispatch = (DistQueryDispatchCtx){
       .request = &r->base,
       .spec_ref = StrongRef_Demote(spec_ref),
+      .definition = definition,
       .numShards = NumShards,
       .bc = BlockQueryClientWithTimeout(ctx, &r->base, reply_cb, timeout_cb, timeout_ms),
   };
