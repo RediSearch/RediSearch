@@ -10,7 +10,12 @@
 //! Build a [`NumericTopKIterator`] for a query, over an in-memory or an on-disk
 //! index, and lower it to an owning [`CRQEIterator`] handle.
 
-use std::{cmp::Ordering, ffi::c_void, ptr::NonNull, sync::Arc};
+use std::{
+    cmp::Ordering,
+    ffi::c_void,
+    ptr::NonNull,
+    sync::{Arc, OnceLock},
+};
 
 use document_metadata::OwnedDocumentMetadata;
 use ffi::{
@@ -309,26 +314,99 @@ impl DiskNumericTopKError {
     }
 }
 
-/// [`new_numeric_top_k_query_iterator`] for an index backed by search-on-disk,
-/// reading the sort field through
-/// [`SearchEnterpriseIterators::numeric_ranges_on_disk`](rqe_iterators::SearchEnterpriseIterators::numeric_ranges_on_disk).
+/// The query inputs needed by the disk backend to build numeric top-k.
+pub struct DiskNumericTopKRequest {
+    /// The query context, including the disk index and its read view.
+    pub sctx: NonNull<RedisSearchCtx>,
+    /// The sort field, direction, and optional range restriction.
+    pub filter: NumericFilter,
+    /// Maximum number of documents to retain.
+    pub k: usize,
+    /// Number of documents in the index, used by the score source.
+    pub num_docs: usize,
+    /// Strategy selected by the query optimizer.
+    pub mode: NumericOptimizerMode,
+    /// The filter iterator, if the plan needs one.
+    pub child: Option<CRQEIterator>,
+    /// The expiration predicate for the sort field.
+    pub field_filter: FieldFilterContext,
+}
+
+impl DiskNumericTopKRequest {
+    /// Build the query iterator over a backend's numeric ranges and visibility predicate.
+    ///
+    /// # Errors
+    /// Returns [`HeapReserveError`], with the original filter child, if the heap allocation fails.
+    ///
+    /// # Safety
+    /// The caller must satisfy the preconditions of [`new_disk_numeric_top_k_query_iterator`].
+    /// All data borrowed by `ranges` or `validity` must remain valid until the returned
+    /// [`CRQEIterator`] is dropped, because that handle erases their Rust lifetimes.
+    /// Both inputs must be safe to use after releasing the spec read lock. The ranges must
+    /// use the query's disk read view and honor [`rqe_iterators::RQEIterator::Suspended`]
+    /// when the query suspends across lock releases.
+    pub unsafe fn build<'index>(
+        self,
+        ranges: impl NumericRangeIndex<'index> + 'index,
+        validity: impl DocValidity + 'index,
+    ) -> Result<CRQEIterator, HeapReserveError> {
+        // The sort field is a single index, never a mask.
+        // SAFETY: the request's context and timeout outlive the iterator by the caller's contract.
+        let expiration = unsafe { FieldExpirationChecker::new(self.sctx, self.field_filter, 0) };
+        // SAFETY: same context and timeout lifetime as above.
+        let timeout =
+            unsafe { AnyTimeoutContext::from_sctx(self.sctx, CANDIDATE_TIMEOUT_CHECK_GRANULARITY) };
+        let reduced = new_numeric_top_k_over(
+            ranges,
+            self.k,
+            self.num_docs,
+            self.mode,
+            validity,
+            expiration,
+            timeout,
+            self.child,
+        )?;
+        Ok(box_reduced(reduced))
+    }
+}
+
+/// A constructor registered by the disk backend. Its caller satisfies the safety contract of
+/// [`new_disk_numeric_top_k_query_iterator`]. On failure it returns the original filter child.
+pub type DiskNumericTopKFactory =
+    unsafe fn(DiskNumericTopKRequest) -> Result<CRQEIterator, DiskNumericTopKError>;
+
+static DISK_NUMERIC_TOP_K_FACTORY: OnceLock<DiskNumericTopKFactory> = OnceLock::new();
+
+/// Install the disk backend's constructor during module initialization.
 ///
-/// The sort field is `filter.field_index`. Deletions are checked against the
-/// disk index's deletion set rather than the doc table, which a disk index does
-/// not fill: the disk readers still yield deleted documents until GC reclaims
-/// them.
-///
-/// # Errors
-///
-/// Returns [`DiskNumericTopKError`], holding `child`, when the disk backend
-/// cannot provide the field's ranges or the heap's initial reservation fails.
+/// # Panics
+/// Panics if a constructor is already registered.
 ///
 /// # Safety
+/// For every request that satisfies [`new_disk_numeric_top_k_query_iterator`]'s preconditions,
+/// `factory` must return an iterator valid through its destruction or return the original
+/// filter child in the error. The constructor must open readers without performing disk I/O
+/// under the spec read lock.
+pub unsafe fn register_disk_numeric_top_k_factory(factory: DiskNumericTopKFactory) {
+    DISK_NUMERIC_TOP_K_FACTORY
+        .set(factory)
+        .expect("the disk numeric top-k factory can only be registered once");
+}
+
+/// Build numeric top-k for a disk-backed query.
 ///
-/// 1. `sctx` satisfies precondition 1 of [`new_numeric_top_k_query_iterator`],
-///    with a non-null `spec.diskSpec` and `diskQueryView` that stay valid for
-///    the returned iterator's lifetime, and no other live Rust reference to the
-///    disk spec.
+/// When a backend registered a [`DiskNumericTopKFactory`], it supplies the ranges and visibility.
+/// Otherwise use the [`rqe_iterators::SearchEnterpriseIterators`] range provider.
+///
+/// # Errors
+/// Returns [`DiskNumericTopKError`], holding `child`, when the backend cannot provide the
+/// field's ranges or the heap's initial reservation fails.
+///
+/// # Safety
+/// `sctx` satisfies precondition 1 of [`new_numeric_top_k_query_iterator`]. Its disk spec and
+/// query view must be non-null and outlive the returned iterator. Call while holding the index
+/// spec read lock. When using the fallback, satisfy the exclusivity and registration requirements
+/// of [`SearchDiskHandle::numeric_ranges`] for the lifetime of the returned iterator.
 pub unsafe fn new_disk_numeric_top_k_query_iterator(
     sctx: NonNull<RedisSearchCtx>,
     filter: NumericFilter,
@@ -338,47 +416,47 @@ pub unsafe fn new_disk_numeric_top_k_query_iterator(
     child: Option<CRQEIterator>,
     field_filter: FieldFilterContext,
 ) -> Result<CRQEIterator, DiskNumericTopKError> {
-    // SAFETY: guaranteed by 1.
+    let request = DiskNumericTopKRequest {
+        sctx,
+        filter,
+        k,
+        num_docs,
+        mode,
+        child,
+        field_filter,
+    };
+    if let Some(factory) = DISK_NUMERIC_TOP_K_FACTORY.get() {
+        // SAFETY: the caller meets the registered factory's context and read-lock requirements.
+        return unsafe { factory(request) };
+    }
+
+    // SAFETY: the caller guarantees the context and its spec are live.
     let sctx_ref = unsafe { sctx.as_ref() };
-    debug_assert!(!sctx_ref.spec.is_null(), "sctx.spec must be non-null");
-    // SAFETY: guaranteed by 1.
+    // SAFETY: the caller guarantees a live spec under its read lock.
     let disk_spec = unsafe { (*sctx_ref.spec).diskSpec };
-    let view = NonNull::new(sctx_ref.diskQueryView).expect("sctx.diskQueryView must be non-null");
+    let view = NonNull::new(sctx_ref.diskQueryView).expect("sctx.diskQueryView is non-null");
     let field_index: FieldIndex = filter.field_index;
 
-    // SAFETY: guaranteed by 1.
+    // SAFETY: the caller guarantees the disk spec outlives any returned iterator.
     let disk = unsafe { SearchDiskHandle::new(disk_spec) }.expect("sctx.spec.diskSpec is non-null");
-    // SAFETY: guaranteed by 1; a disk-backed spec always has the enterprise
-    // iterators registered.
+    // SAFETY: the caller holds the spec read lock and guarantees the disk spec and view lifetimes.
     let ranges = match unsafe { disk.numeric_ranges(field_index, &filter, view) } {
         Ok(ranges) => DiskRangeIndex::new(ranges),
         Err(err) => {
             return Err(DiskNumericTopKError::Ranges {
                 message: err.to_string(),
-                child,
+                child: request.child,
             });
         }
     };
 
-    // The sort field is a single index, never a mask: no wide-schema flag.
-    // SAFETY: guaranteed by 1.
-    let expiration = unsafe { FieldExpirationChecker::new(sctx, field_filter, 0) };
-    // SAFETY: guaranteed by 1.
-    let timeout =
-        unsafe { AnyTimeoutContext::from_sctx(sctx, CANDIDATE_TIMEOUT_CHECK_GRANULARITY) };
-    // SAFETY: valid for the iterator's lifetime by 1. This handle aliases the
-    // `&mut` the provider holds, as every disk iterator of one query aliases the
-    // others' over the same spec: it is an opaque C handle that Rust never reads
-    // or writes through, and only C dereferences it.
+    // SAFETY: the caller keeps the disk spec live. The deletion probe uses an opaque handle
+    // and does not create another Rust reference to the spec borrowed by the range provider.
     let deletions =
         unsafe { SearchDiskHandle::new(disk_spec) }.expect("sctx.spec.diskSpec is non-null");
     let validity = move |doc_id| !deletions.doc_id_deleted(doc_id);
-
-    let reduced = new_numeric_top_k_over(
-        ranges, k, num_docs, mode, validity, expiration, timeout, child,
-    )
-    .map_err(DiskNumericTopKError::HeapReserve)?;
-    Ok(box_reduced(reduced))
+    // SAFETY: the caller guarantees the context, timeout, disk spec and query view lifetimes.
+    unsafe { request.build(ranges, validity) }.map_err(DiskNumericTopKError::HeapReserve)
 }
 
 /// Box a reduced numeric top-k into an owning [`CRQEIterator`] handle with its

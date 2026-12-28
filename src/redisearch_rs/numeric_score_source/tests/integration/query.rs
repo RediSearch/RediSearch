@@ -18,7 +18,12 @@ use field::{FieldExpirationPredicate, FieldFilterContext, FieldMaskOrIndex};
 use index_result::RSIndexResult;
 use inverted_index::NumericFilter;
 use numeric_score_source::{
-    NumericOptimizerMode, new_numeric_top_k_query_iterator, range_iterator::NumericTreeRef,
+    NumericOptimizerMode, new_numeric_top_k_query_iterator,
+    query::{
+        DiskNumericTopKError, DiskNumericTopKRequest, new_disk_numeric_top_k_query_iterator,
+        register_disk_numeric_top_k_factory,
+    },
+    range_iterator::NumericTreeRef,
 };
 use rqe_core::DocId;
 use rqe_iterators::{
@@ -245,4 +250,61 @@ fn an_expired_request_deadline_stops_the_scan() {
         "the scan ignored the deadline after {read} documents"
     );
     assert!(read < num_docs);
+}
+
+#[test]
+fn registered_disk_factory_receives_the_filter_child_and_can_return_it_on_error() {
+    unsafe fn fail(request: DiskNumericTopKRequest) -> Result<CRQEIterator, DiskNumericTopKError> {
+        assert_eq!(request.k, 3);
+        assert_eq!(request.filter.min, 2.0);
+        Err(DiskNumericTopKError::Ranges {
+            message: "ranges unavailable".to_owned(),
+            child: request.child,
+        })
+    }
+
+    let _guard = GlobalGuard::default();
+    // SAFETY: the factory returns the original child on every invocation and does no I/O.
+    unsafe { register_disk_numeric_top_k_factory(fail) };
+    let context = TestContext::numeric(std::iter::empty(), false);
+    let mut disk_spec: ffi::RedisSearchDiskIndexSpec = std::ptr::null();
+    let mut view: ffi::RedisSearchDiskQueryView = std::ptr::null();
+    // SAFETY: the test context owns the spec. Both opaque handles stay live during the call,
+    // and the mock factory only reads the request's numeric inputs and returns its child.
+    let outcome = unsafe {
+        let sctx = context.sctx.as_ptr();
+        (*(*sctx).spec).diskSpec = &raw mut disk_spec;
+        (*sctx).diskQueryView = &raw mut view;
+        let child = CRQEIterator::from_rust_leaf(IdListSorted::new(vec![1]));
+        let child_ptr = child.as_raw();
+        let filter = NumericFilter {
+            min: 2.0,
+            field_index: context.field_spec().index,
+            ..NumericFilter::default()
+        };
+        let field_filter = FieldFilterContext {
+            field: FieldMaskOrIndex::Index(filter.field_index),
+            predicate: FieldExpirationPredicate::Default,
+        };
+        let outcome = new_disk_numeric_top_k_query_iterator(
+            context.sctx,
+            filter,
+            3,
+            1,
+            NumericOptimizerMode::PartialRange,
+            Some(child),
+            field_filter,
+        );
+        (*(*sctx).spec).diskSpec = std::ptr::null_mut();
+        (*sctx).diskQueryView = std::ptr::null_mut();
+        (outcome, child_ptr)
+    };
+    let (Err(DiskNumericTopKError::Ranges { message, child }), child_ptr) = outcome else {
+        panic!("the backend's range error must be returned");
+    };
+    assert_eq!(message, "ranges unavailable");
+    assert_eq!(
+        child.expect("the original child is returned").as_raw(),
+        child_ptr
+    );
 }
