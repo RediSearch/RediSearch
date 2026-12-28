@@ -621,6 +621,26 @@ class BufferedDiskQuery {
     EXPECT_EQ(processor->Next(processor, &result), RS_RESULT_STOPPED);
   }
 
+  // Interrupt the scan after one match, while the sorter owns the only row.
+  void expectStrictStopBeforeFirstKeyBatch() {
+    auto *root = processing.rootProc;
+    static decltype(root->Next) readFirst;
+    readFirst = root->Next;
+    root->Next = [](ResultProcessor *rp, SearchResult *row) {
+      const int rc = readFirst(rp, row);
+      rp->Next = [](ResultProcessor *source, SearchResult *) -> int {
+        QueryRequestLimits_MarkTimedOut(source->parent->limits);
+        return RS_RESULT_STOPPED;
+      };
+      return rc;
+    };
+
+    ASSERT_EQ(processor->Next(processor, &result), RS_RESULT_STOPPED);
+    EXPECT_EQ(totalResults(), 1);
+    // The callback may drain completed batches only. The sorter's prefix has no names yet.
+    EXPECT_EQ(processor->Next(processor, &result), RS_RESULT_STOPPED);
+  }
+
   // Interrupt a resolver refill after one row to exercise partial-batch cleanup.
   int stopAfterFirstSortedRow() {
     auto *sorter = processor->upstream;
@@ -1028,6 +1048,26 @@ TEST_F(DiskSlotAsyncVisibilityTest, FailedKeyBatchReleasesResolvedAndUnresolvedR
       EXPECT_EQ(batchesBeforeFailure, -1);
     }
   }
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, StrictScanTimeoutHasMatchesButNoResolvedNames) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  api.docTable.getResidentMetadata =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
+         const t_expirationTimePoint *, bool, RSDocumentMetadata *row, bool *visible) {
+        row->id = id;
+        *visible = true;
+        return true;
+      };
+  api.docTable.resolveDocumentKeys =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *,
+         RSDocumentMetadata *const *, size_t, AllocateKeyCallback) {
+        ADD_FAILURE() << "The timeout drain must not start the first key batch";
+        return false;
+      };
+  BufferedDiskQuery query(ctx, spec, view());
+  ASSERT_EQ(query.sortAndResolveKeys(2, TimeoutPolicy_ReturnStrict), RP_DOCUMENT_KEY_RESOLVER);
+  query.expectStrictStopBeforeFirstKeyBatch();
 }
 
 TEST_F(DiskSlotAsyncVisibilityTest, FatalStopDoesNotResolveABufferedKey) {
