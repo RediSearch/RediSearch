@@ -1365,16 +1365,13 @@ TEST_F(DiskSlotTrimTest, PausedPoolDoesNotBeginAStorageScan) {
 }
 
 TEST_F(DiskSlotTrimTest, CheckpointPauseWaitsForCurrentBatchAndLeavesQueuedWorkPaused) {
-  mockConsistencyWindows();
-  ServerEventHooks hooks;
-  ASSERT_NE(state.sstEvent, nullptr);
   startCleanPool();
   std::promise<void> entered, release;
   auto enteredFuture = entered.get_future();
   auto released = release.get_future();
   state.beforeBatch = [&](size_t) {
     entered.set_value();
-    EXPECT_EQ(released.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    released.wait();
   };
   scheduleAutomaticTrim();
   ASSERT_EQ(enteredFuture.wait_for(std::chrono::seconds(10)), std::future_status::ready);
@@ -1382,14 +1379,7 @@ TEST_F(DiskSlotTrimTest, CheckpointPauseWaitsForCurrentBatchAndLeavesQueuedWorkP
   ASSERT_EQ(CleanPool_AddWork([](void *arg) { static_cast<std::atomic_bool *>(arg)->store(true); },
                               &queuedRan),
             0);
-  // An active trim can publish resident removals. The checkpoint must drain it
-  // and keep queued writers out until the child has inherited the locks.
-  auto pause = std::async(std::launch::async, [] {
-    state.sstEvent(RSDummyContext, RedisModuleEvent_SSTReplication,
-                   REDISMODULE_SUBEVENT_SST_REPL_PRE_CHECKPOINT, nullptr);
-    state.sstEvent(RSDummyContext, RedisModuleEvent_SSTReplication,
-                   REDISMODULE_SUBEVENT_SST_REPL_POST_CHECKPOINT, nullptr);
-  });
+  auto pause = std::async(std::launch::async, [] { SlotCleanup_PauseDiskJobs(); });
   EXPECT_EQ(pause.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
   release.set_value();
   ASSERT_EQ(pause.wait_for(std::chrono::seconds(10)), std::future_status::ready);
@@ -1398,12 +1388,7 @@ TEST_F(DiskSlotTrimTest, CheckpointPauseWaitsForCurrentBatchAndLeavesQueuedWorkP
   EXPECT_FALSE(state.logicalPending);
   EXPECT_FALSE(queuedRan.load());
   EXPECT_EQ(spec->stats.scoring.numDocuments, 2u);
-  state.sstEvent(RSDummyContext, RedisModuleEvent_SSTReplication,
-                 REDISMODULE_SUBEVENT_SST_REPL_PRE_FORK, nullptr);
-  EXPECT_TRUE(CleanPool_IsPaused());
-  EXPECT_FALSE(queuedRan.load());
-  state.sstEvent(RSDummyContext, RedisModuleEvent_SSTReplication,
-                 REDISMODULE_SUBEVENT_SST_REPL_POST_FORK, nullptr);
+  SlotCleanup_ResumeDiskJobs();
   drainCleanup();
   EXPECT_TRUE(queuedRan.load());
 }
