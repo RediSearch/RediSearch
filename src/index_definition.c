@@ -13,17 +13,21 @@
 #include "util/arr/arr.h"
 #include "util/dict.h"
 
+// Both dictionaries point to this entry, so an alias follows definition replacements.
 typedef struct {
-  IndexSpecCache *definition;
-  // Alias keys are owned by the registry's alias dictionary.
+  IndexSpecCache *definition;  // One reference owned by the entry.
+  // Borrowed keys let removal unlink this index's aliases directly.
   arrayof(const HiddenString *) aliases;
 } IndexDefEntry;
 
 struct IndexDefRegistry {
+  // A canonical name can shadow an alias. Removing that name reveals the alias again.
   dict *by_name;
   dict *by_alias;
 };
 
+// Copy schema metadata into a zero-initialized field so the definition can outlive
+// the storage, compiled paths, and indexing state attached to the source.
 static void copyFieldDefinition(FieldSpec *dst, const FieldSpec *src) {
   dst->fieldName = HiddenString_Duplicate(src->fieldName);
   dst->fieldPath =
@@ -231,6 +235,7 @@ bool IndexDefRegistry_Replace(IndexDefRegistry *registry, IndexSpecCache *defini
   if (!entry || entry->definition->generation != definition->generation) {
     return false;
   }
+  // Release only the registry's reference. Readers can still hold the old definition.
   IndexSpecCache *previous = entry->definition;
   entry->definition = IndexSpecCache_Incref(definition);
   IndexSpecCache_Decref(previous);
