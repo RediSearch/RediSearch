@@ -1481,6 +1481,12 @@ TEST_F(DiskSstFinishFallbackTest, FailedOpenRebuildsTheIndexUnderAFreshId) {
   HiddenString_Free(alias, false);
   const uint64_t stagedId = loaded->specId;
   stage();
+  Restore gcEnabled{RSGlobalConfig.gcConfigParams.enableGC};
+  RSGlobalConfig.gcConfigParams.enableGC = true;
+  api.docTable.getDeletedIdsCount = [](RedisSearchDiskIndexSpec *) { return uint64_t{0}; };
+  static std::vector<const void *> activated;
+  activated.clear();
+  api.metrics.activateTarget = [](RedisSearchDiskIndexSpec *index) { activated.push_back(index); };
 
   IndexSpec *rebuilt = finish("sst_rebuild");
 
@@ -1493,6 +1499,8 @@ TEST_F(DiskSstFinishFallbackTest, FailedOpenRebuildsTheIndexUnderAFreshId) {
   EXPECT_EQ(rebuilt->pendingDiskRdbState, nullptr);
   EXPECT_EQ(openCalls.back(), (std::vector<Desc>{{0, INDEXFLD_T_FULLTEXT}, {1, INDEXFLD_T_TAG}}));
   EXPECT_EQ(StrongRef_Get(Indexes_LoadIndexSpecUnsafe("sst_rebuild_alias")), rebuilt);
+  EXPECT_NE(rebuilt->gc, nullptr);
+  EXPECT_EQ(activated, std::vector<const void *>{rebuilt});
 }
 
 TEST_F(DiskSstFinishFallbackTest, FailureAfterTheOpenDeletesTheOpenedIndex) {

@@ -75,6 +75,8 @@ static void rebuildSpecFromKeyspace(RedisModuleCtx *ctx, StrongRef spec_ref) {
     rebuilt = IndexSpec_Deserialize(schema, INDEX_CURRENT_VERSION);
     RedisModule_FreeString(NULL, schema);
   }
+  // Deserializing opens the disk index, so storing the spec starts its GC and activates its
+  // usage, as after a plain RDB load.
   if (!rebuilt || Indexes_StoreSpecAfterRdbLoad(rebuilt) != REDISMODULE_OK) {
     RedisModule_Log(ctx, "warning", "SST load: dropped index %s, whose disk index could not be opened or rebuilt", name);
   } else {
