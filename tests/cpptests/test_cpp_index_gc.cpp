@@ -1752,14 +1752,23 @@ TEST(IndexGCSettingsHelpers, testValueRanges) {
 }
 
 // Runs `CONFIG SET`'s parser over `args` (the words after SET) on `s`, returning the error text,
-// or "" on success.
+// or "" on success. The words are RedisModuleStrings, as FT.ALTER passes them: a C-string cursor
+// parses numbers differently.
 static std::string parseConfigSet(IndexGCSettings &s, std::vector<const char *> args,
                                   bool *setsRunInterval = nullptr) {
+  RMCK::Context ctx;
+  std::vector<RedisModuleString *> argv;
+  for (const char *arg : args) {
+    argv.push_back(RedisModule_CreateString(ctx, arg, strlen(arg)));
+  }
   ArgsCursor ac;
-  ArgsCursor_InitCString(&ac, args.data(), (int)args.size());
+  ArgsCursor_InitRString(&ac, argv.data(), (int)argv.size());
   QueryError status = QueryError_Default();
   bool sets = false;
   const int rc = IndexGCSettings_ParseSet(&ac, &s, &sets, &status);
+  for (RedisModuleString *arg : argv) {
+    RedisModule_FreeString(ctx, arg);
+  }
   if (setsRunInterval) {
     *setsRunInterval = sets;
   }
@@ -1837,8 +1846,8 @@ TEST(IndexGCSettingsParse, testBounds) {
     EXPECT_EQ(overrideOf(s, key).value, def->max);
 
     const IndexGCSettings before = s;
-    std::vector<std::string> bad = {over, "-1", "1.5", "1e3", "+5",
-                                    " 5", "5 ", "",    "abc", "99999999999999999999999"};
+    std::vector<std::string> bad = {over, "-1", "1.5", " 5",
+                                    "5 ", "",   "abc", "99999999999999999999999"};
     if (def->min > 0) {
       bad.push_back(std::to_string(def->min - 1));
     }

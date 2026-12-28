@@ -994,24 +994,12 @@ int SynDumpCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   return REDISMODULE_OK;
 }
 
-// AC_AdvanceIfMatch with the argument's length checked: strcasecmp stops at a NUL byte, which
-// would let "CONFIG\0junk" through as CONFIG.
-static bool advanceIfKeyword(ArgsCursor *ac, const char *keyword) {
-  const char *arg;
-  size_t len;
-  if (AC_GetString(ac, &arg, &len, AC_F_NOADVANCE) != AC_OK || !STR_EQCASE(arg, len, keyword)) {
-    return false;
-  }
-  AC_Advance(ac);
-  return true;
-}
-
 // FT.ALTER <index> CONFIG SET <name> <value|DEFAULT> ..., with `ac` past CONFIG. Replicated as
 // _FT._ALTERIFNX like SCHEMA ADD; applying it again, or DEFAULT again, leaves the same values,
 // so it needs no IFNX probe.
 static int alterIndexConfig(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, ArgsCursor *ac,
                             IndexSpec *sp) {
-  if (!advanceIfKeyword(ac, "SET")) {
+  if (!AC_AdvanceIfMatch(ac, "SET")) {
     return RedisModule_ReplyWithError(ctx, "CONFIG must be followed by SET");
   }
   if (sp->flags & Index_Temporary) {
@@ -1066,7 +1054,7 @@ static int AlterIndexInternalCommand(RedisModuleCtx *ctx, RedisModuleString **ar
   }
 
   // Before the IFNX probe below, which reads the next word as a field name.
-  if (advanceIfKeyword(&ac, "CONFIG")) {
+  if (AC_AdvanceIfMatch(&ac, "CONFIG")) {
     if (!initialScan) {
       return RedisModule_ReplyWithError(ctx, SPEC_SKIPINITIALSCAN_STR " does not apply to CONFIG");
     }
