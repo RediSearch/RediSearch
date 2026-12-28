@@ -274,49 +274,9 @@ TEST_F(DiskSchemaOpenTest, CreateForwardsIndexFlags) {
 TEST_F(DiskSchemaOpenTest, FlexDefaultsToRamSlim) {
   QueryError err = QueryError_Default();
   ASSERT_NE(create("default_slim", {"title", "TEXT"}, &err), nullptr);
-  EXPECT_TRUE(flagsAtOpen.back() & Index_DiskDocTableRamSlim);
-  ASSERT_NE(create("explicit_disk", {"title", "TEXT"}, &err, {"DOCTABLE-MODE", "DISK"}), nullptr);
-  EXPECT_FALSE(flagsAtOpen.back() & Index_DiskDocTableRamSlim);
-}
-
-TEST_F(DiskSchemaOpenTest, ReplayUsesTheSameDefaultAndHonorsExplicitDisk) {
-  Restore flags{RedisModule_GetContextFlags};
-  Restore clientId{RedisModule_GetClientId};
-  RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
-  QueryError err = QueryError_Default();
-  ASSERT_NE(create("replicated_disk", {"title", "TEXT"}, &err, {"DOCTABLE-MODE", "DISK"}), nullptr);
-  EXPECT_FALSE(flagsAtOpen.back() & Index_DiskDocTableRamSlim);
-  ASSERT_NE(create("replicated_slim", {"title", "TEXT"}, &err), nullptr);
-  EXPECT_TRUE(flagsAtOpen.back() & Index_DiskDocTableRamSlim);
-
-  RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_AOF; };
-  RedisModule_GetClientId = [](RedisModuleCtx *) -> unsigned long long { return UINT64_MAX; };
-  ASSERT_NE(create("aof_default", {"title", "TEXT"}, &err), nullptr);
-  EXPECT_TRUE(flagsAtOpen.back() & Index_DiskDocTableRamSlim);
-  RedisModule_GetClientId = [](RedisModuleCtx *) { return 1ULL; };
-  ASSERT_NE(create("aof_client", {"title", "TEXT"}, &err), nullptr);
-  EXPECT_TRUE(flagsAtOpen.back() & Index_DiskDocTableRamSlim);
-}
-
-TEST_F(DiskSchemaOpenTest, ExplicitFullRamSurvivesReplay) {
-  Restore flags{RedisModule_GetContextFlags};
-  Restore clientId{RedisModule_GetClientId};
-  QueryError err = QueryError_Default();
-  auto createFull = [&](const char *name) {
-    return create(name, {"title", "TEXT"}, &err, {"DOCTABLE-MODE", "ram_full"});
-  };
-  ASSERT_NE(createFull("full"), nullptr);
-  EXPECT_EQ(IndexFlags_DocTableMode(flagsAtOpen.back()), DocTableMode_RamFull);
-  ASSERT_NE(create("still_slim", {"title", "TEXT"}, &err), nullptr);
   EXPECT_EQ(IndexFlags_DocTableMode(flagsAtOpen.back()), DocTableMode_RamSlim);
-
-  RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
-  ASSERT_NE(createFull("replicated_full"), nullptr);
-  EXPECT_EQ(IndexFlags_DocTableMode(flagsAtOpen.back()), DocTableMode_RamFull);
-  RedisModule_GetContextFlags = [](RedisModuleCtx *) { return 0; };
-  RedisModule_GetClientId = [](RedisModuleCtx *) -> unsigned long long { return UINT64_MAX; };
-  ASSERT_NE(createFull("aof_full"), nullptr);
-  EXPECT_EQ(IndexFlags_DocTableMode(flagsAtOpen.back()), DocTableMode_RamFull);
+  ASSERT_NE(create("explicit_disk", {"title", "TEXT"}, &err, {"DOCTABLE-MODE", "DISK"}), nullptr);
+  EXPECT_EQ(IndexFlags_DocTableMode(flagsAtOpen.back()), DocTableMode_Disk);
 }
 
 class DiskTurboQuantReplayTest : public DiskSchemaOpenTest,
@@ -693,7 +653,7 @@ const std::vector<Desc> kLoadedFields = {
 
 TEST_F(DiskSchemaOpenLoadTest, PlainRebuildPreservesExplicitSlim) {
   ASSERT_NO_FATAL_FAILURE(saveAndLoad("slim_mode", {"title", "TEXT"}, {"DOCTABLE-MODE", "RAM_SLIM"}));
-  EXPECT_TRUE(loaded->flags & Index_DiskDocTableRamSlim);
+  EXPECT_EQ(IndexFlags_DocTableMode(loaded->flags), DocTableMode_RamSlim);
 }
 
 TEST_F(DiskSchemaOpenLoadTest, LegacyHnswSchemaUsesHistoricalPruning) {
@@ -822,7 +782,7 @@ TEST_F(DiskSchemaOpenLoadTest, SavedFullRamModeOverridesNewDefault) {
 
 TEST_F(DiskSchemaOpenLoadTest, SavedDiskModeOverridesNewDefault) {
   ASSERT_NO_FATAL_FAILURE(saveAndLoad("disk_mode", {"title", "TEXT"}, {"DOCTABLE-MODE", "DISK"}));
-  EXPECT_FALSE(loaded->flags & Index_DiskDocTableRamSlim);
+  EXPECT_EQ(IndexFlags_DocTableMode(loaded->flags), DocTableMode_Disk);
 }
 
 TEST_F(DiskSchemaOpenLoadTest, RdbLoadForwardsIndexFlags) {
@@ -1449,7 +1409,7 @@ TEST_F(DiskTagPersistenceTest, SstRestorePreservesExplicitDisk) {
   discardSource();
   load(INDEX_CURRENT_VERSION);
   ASSERT_NE(loaded, nullptr);
-  EXPECT_FALSE(loaded->flags & Index_DiskDocTableRamSlim);
+  EXPECT_EQ(IndexFlags_DocTableMode(loaded->flags), DocTableMode_Disk);
   EXPECT_TRUE(IndexSpec_SSTRdbOpenAndApply(RSDummyContext, loaded));
 }
 

@@ -17,3 +17,11 @@ All placements use the existing disk indexing contract. Failure to open a batch 
 ## Full residency
 
 `DOCTABLE-MODE RAM_FULL` keeps the binary Redis keys alongside the metadata in RAM. It avoids the key read at the cost of additional memory proportional to key count and length. Only an explicit request selects FULL. Search preserves the chosen layout on create, replication, AOF replay and restore. No module setting selects or enables this mode.
+
+## Representation and alternatives
+
+Search encoding 36 assigns `Index_DiskDocTableRamSlim` and `Index_DiskDocTableRamFull` in the existing flags word. Clear placement bits select DISK. There is no new conditional field to read. Masking the bits by version could silently reinterpret the saved backend layout.
+
+- Defaulting to DISK would avoid the RAM cost but leave key-independent reads on the storage path. Operators can select DISK explicitly.
+- Injecting a default into the replicated command would freeze it across versions. Matched deployments can preserve the caller's arguments and apply the same parser on replay.
+- A backend capability probe would duplicate the supported mode list. The parser and backend ship together.

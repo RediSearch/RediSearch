@@ -14,6 +14,21 @@ New Flex indexes SHALL default to `RAM_SLIM`. A caller MAY explicitly select `DI
 - **WHEN** a caller specifies `DOCTABLE-MODE DISK` on Flex
 - **THEN** Search keeps the disk layout across save and restore
 
+#### Scenario: Invalid placement
+
+- **WHEN** a caller repeats `DOCTABLE-MODE` or supplies an unsupported mode on Flex
+- **THEN** Search rejects the create command
+
+#### Scenario: Non-Flex creation
+
+- **WHEN** a caller specifies `DOCTABLE-MODE` outside Flex and simulated Flex
+- **THEN** Search rejects the unknown argument
+
+#### Scenario: Inspect placement
+
+- **WHEN** a caller runs `FT.INFO` on a Flex index
+- **THEN** the final field of `index_definition` is `doc_table_storage_mode` with the effective mode
+
 #### Scenario: Simulated Flex
 
 - **WHEN** a validation-only environment accepts a Flex placement option
