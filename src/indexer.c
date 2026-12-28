@@ -378,12 +378,10 @@ static void assignDocId(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx) {
       aCtx->sv = RSSortingVector_Empty();
     }
 
-    if (aCtx->fspecs) {
-      const Document *doc = aCtx->doc;
-      for (size_t ii = 0; ii < doc->numFields; ++ii) {
-        if (aCtx->fspecs[ii].fieldName && doc->fields[ii].unionType == FLD_VAR_T_ARRAY) {
-          spec->fields[aCtx->fspecs[ii].index].hasNonScalarValues = true;
-        }
+    for (size_t ii = 0; ii < aCtx->doc->numFields; ++ii) {
+      const DocumentField *field = &aCtx->doc->fields[ii];
+      if (field->unionType == FLD_VAR_T_ARRAY) {
+        spec->fields[field->schemaIndex].hasNonScalarValues = true;
       }
     }
 
