@@ -18,7 +18,7 @@ use field::{FieldExpirationPredicate, FieldFilterContext, FieldMaskOrIndex};
 use index_result::RSIndexResult;
 use inverted_index::NumericFilter;
 use numeric_score_source::{
-    NumericOptimizerMode, new_numeric_top_k_query_iterator,
+    DiskRangeIndex, NumericOptimizerMode, new_numeric_top_k_query_iterator,
     query::{
         DiskNumericTopKError, DiskNumericTopKRequest, new_disk_numeric_top_k_query_iterator,
         register_disk_numeric_top_k_factory,
@@ -32,6 +32,8 @@ use rqe_iterators::{
 };
 use rqe_iterators_test_utils::{GlobalGuard, TestContext};
 use slots_tracker::SlotRange;
+
+use super::disk::MockDiskRanges;
 
 /// The cluster slot of the `{a}` hash tag.
 const SLOT_A: u16 = 15495;
@@ -253,53 +255,77 @@ fn an_expired_request_deadline_stops_the_scan() {
 }
 
 #[test]
-fn registered_disk_factory_receives_the_filter_child_and_can_return_it_on_error() {
-    unsafe fn fail(request: DiskNumericTopKRequest) -> Result<CRQEIterator, DiskNumericTopKError> {
-        assert_eq!(request.k, 3);
-        assert_eq!(request.filter.min, 2.0);
-        Err(DiskNumericTopKError::Ranges {
-            message: "ranges unavailable".to_owned(),
-            child: request.child,
-        })
+fn registered_disk_factory_builds_top_k_and_returns_the_child_on_error() {
+    unsafe fn factory(
+        request: DiskNumericTopKRequest,
+    ) -> Result<CRQEIterator, DiskNumericTopKError> {
+        if request.k == 3 {
+            return Err(DiskNumericTopKError::Ranges {
+                message: "ranges unavailable".to_owned(),
+                child: request.child,
+            });
+        }
+
+        let entries = [(1, 6.0), (2, 5.0), (3, 2.0), (4, 4.0), (5, 8.0)];
+        let (ranges, _) = MockDiskRanges::new(&entries, 2, request.filter);
+        // SAFETY: the request context outlives the returned iterator. The ranges own their
+        // entries, share no state outside the iterator, and need no index lock.
+        unsafe { request.build(DiskRangeIndex::new(Box::new(ranges)), |doc_id| doc_id != 1) }
+            .map_err(DiskNumericTopKError::HeapReserve)
     }
 
     let _guard = GlobalGuard::default();
-    // SAFETY: the factory returns the original child on every invocation and does no I/O.
-    unsafe { register_disk_numeric_top_k_factory(fail) };
+    // SAFETY: the factory only uses owned range data and returns the original child on failure.
+    unsafe { register_disk_numeric_top_k_factory(factory) };
     let context = TestContext::numeric(std::iter::empty(), false);
     let mut disk_spec: ffi::RedisSearchDiskIndexSpec = std::ptr::null();
     let mut view: ffi::RedisSearchDiskQueryView = std::ptr::null();
-    // SAFETY: the test context owns the spec. Both opaque handles stay live during the call,
-    // and the mock factory only reads the request's numeric inputs and returns its child.
-    let outcome = unsafe {
-        let sctx = context.sctx.as_ptr();
+    let sctx = context.sctx.as_ptr();
+    // SAFETY: the test exclusively owns its context and spec. The factory never reads these
+    // opaque handles, which stay live until both calls and the successful iterator are done.
+    unsafe {
         (*(*sctx).spec).diskSpec = &raw mut disk_spec;
         (*sctx).diskQueryView = &raw mut view;
-        let child = CRQEIterator::from_rust_leaf(IdListSorted::new(vec![1]));
-        let child_ptr = child.as_raw();
-        let filter = NumericFilter {
-            min: 2.0,
-            field_index: context.field_spec().index,
-            ..NumericFilter::default()
-        };
-        let field_filter = FieldFilterContext {
-            field: FieldMaskOrIndex::Index(filter.field_index),
-            predicate: FieldExpirationPredicate::Default,
-        };
-        let outcome = new_disk_numeric_top_k_query_iterator(
-            context.sctx,
-            filter,
-            3,
-            1,
-            NumericOptimizerMode::PartialRange,
-            Some(child),
-            field_filter,
-        );
-        (*(*sctx).spec).diskSpec = std::ptr::null_mut();
-        (*sctx).diskQueryView = std::ptr::null_mut();
-        (outcome, child_ptr)
+    }
+    let filter = NumericFilter {
+        min: 3.0,
+        max: 6.0,
+        min_inclusive: true,
+        max_inclusive: true,
+        ascending: false,
+        field_index: context.field_spec().index,
+        ..NumericFilter::default()
     };
-    let (Err(DiskNumericTopKError::Ranges { message, child }), child_ptr) = outcome else {
+    let field_filter = FieldFilterContext {
+        field: FieldMaskOrIndex::Index(filter.field_index),
+        predicate: FieldExpirationPredicate::Default,
+    };
+    let build = |k, child| {
+        // SAFETY: the context, disk spec and view stay live until the result is dropped.
+        // The context is exclusive to the test and the factory does not use the opaque handles.
+        unsafe {
+            new_disk_numeric_top_k_query_iterator(
+                context.sctx,
+                filter,
+                k,
+                5,
+                NumericOptimizerMode::PartialRange,
+                child,
+                field_filter,
+            )
+        }
+    };
+    let child = || CRQEIterator::from_rust_leaf(IdListSorted::new(vec![1, 2, 3, 4, 5]));
+    let Ok(mut top_k) = build(1, Some(child())) else {
+        panic!("the backend builds the top-k iterator");
+    };
+    // The highest value in range is deleted, so the next highest visible document wins.
+    assert_eq!(read_all(&mut top_k), [2]);
+    drop(top_k);
+
+    let child = child();
+    let child_ptr = child.as_raw();
+    let Err(DiskNumericTopKError::Ranges { message, child }) = build(3, Some(child)) else {
         panic!("the backend's range error must be returned");
     };
     assert_eq!(message, "ranges unavailable");
@@ -307,4 +333,9 @@ fn registered_disk_factory_receives_the_filter_child_and_can_return_it_on_error(
         child.expect("the original child is returned").as_raw(),
         child_ptr
     );
+    // SAFETY: the test exclusively owns the context and both iterators have been dropped.
+    unsafe {
+        (*(*sctx).spec).diskSpec = std::ptr::null_mut();
+        (*sctx).diskQueryView = std::ptr::null_mut();
+    }
 }

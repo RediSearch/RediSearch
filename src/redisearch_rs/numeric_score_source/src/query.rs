@@ -335,6 +335,8 @@ pub struct DiskNumericTopKRequest {
 impl DiskNumericTopKRequest {
     /// Build the query iterator over a backend's numeric ranges and visibility predicate.
     ///
+    /// The range provider must use [`Self::filter`], including its field, bounds and sort direction.
+    ///
     /// # Errors
     /// Returns [`HeapReserveError`], with the original filter child, if the heap allocation fails.
     ///
@@ -344,7 +346,8 @@ impl DiskNumericTopKRequest {
     /// [`CRQEIterator`] is dropped, because that handle erases their Rust lifetimes.
     /// Both inputs must be safe to use after releasing the spec read lock. The ranges must
     /// use the query's disk read view and honor [`rqe_iterators::RQEIterator::Suspended`]
-    /// when the query suspends across lock releases.
+    /// when the query suspends across lock releases. Both inputs must also be safe to
+    /// resume, use and drop if the query moves to another worker after suspension.
     pub unsafe fn build<'index>(
         self,
         ranges: impl NumericRangeIndex<'index> + 'index,
@@ -385,8 +388,10 @@ static DISK_NUMERIC_TOP_K_FACTORY: OnceLock<DiskNumericTopKFactory> = OnceLock::
 /// # Safety
 /// For every request that satisfies [`new_disk_numeric_top_k_query_iterator`]'s preconditions,
 /// `factory` must return an iterator valid through its destruction or return the original
-/// filter child in the error. The constructor must open readers without performing disk I/O
-/// under the spec read lock.
+/// filter child in the error. The returned iterator must satisfy the suspension and worker
+/// migration requirements of [`DiskNumericTopKRequest::build`]. Calls to `factory` can run
+/// concurrently on different workers. It must open readers without performing disk I/O under
+/// the spec read lock.
 pub unsafe fn register_disk_numeric_top_k_factory(factory: DiskNumericTopKFactory) {
     DISK_NUMERIC_TOP_K_FACTORY
         .set(factory)

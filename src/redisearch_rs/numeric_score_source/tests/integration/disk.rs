@@ -30,7 +30,7 @@ use rqe_iterators::{
 
 /// A disk numeric field as value-ordered, disjoint buckets of `(doc_id, value)`
 /// entries, counting how many buckets readers were opened over.
-struct MockDiskRanges {
+pub(super) struct MockDiskRanges {
     buckets: Vec<Vec<(DocId, f64)>>,
     filter: NumericFilter,
     multivalued: bool,
@@ -40,7 +40,7 @@ struct MockDiskRanges {
 impl MockDiskRanges {
     /// Split `entries` into buckets of `bucket_size` consecutive values, opened
     /// for `filter`.
-    fn new(
+    pub(super) fn new(
         entries: &[(DocId, f64)],
         bucket_size: usize,
         filter: NumericFilter,
