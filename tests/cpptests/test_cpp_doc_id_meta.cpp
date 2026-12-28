@@ -818,7 +818,7 @@ TEST_F(DocIdMetaTest, TestRdbSaveSkipsRemovedSpecEntries) {
   EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC2_ID, 2002, DOC_LEN), REDISMODULE_OK);
   EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC3_ID, 3003, DOC_LEN), REDISMODULE_OK);
 
-  // RDB round-trip — should skip SPEC2_ID (not in specIdDict_g)
+  // RDB round-trip — should skip SPEC2_ID (not registered)
   uint64_t loadedMeta = rdbSaveAndLoad(getKeyMeta(testKeyName));
   RedisModuleString *newKeyName = createKeyWithMeta("savekey", loadedMeta);
 
@@ -829,8 +829,32 @@ TEST_F(DocIdMetaTest, TestRdbSaveSkipsRemovedSpecEntries) {
   RedisModule_FreeString(ctx, newKeyName);
 }
 
+// A server I/O thread can save a key while the main thread drops an index. Whatever the save
+// decides about that index, its entry count must match the entries it writes.
+TEST_F(DocIdMetaTest, TestRdbSaveStaysLoadableWhenSpecIsDroppedMidSave) {
+  addTestSpec("spec1", SPEC1_ID);
+  addTestSpec("spec2", SPEC2_ID);
+  RefManager *spec2 = createdSpecs.back();
+
+  EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1001, DOC_LEN), REDISMODULE_OK);
+  EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC2_ID, 2002, DOC_LEN), REDISMODULE_OK);
+
+  // The first value saved is the entry count.
+  rdbIO->after_next_save_unsigned = [&] {
+    freeSpec(spec2);
+    createdSpecs.pop_back();
+  };
+  uint64_t loadedMeta = rdbSaveAndLoad(getKeyMeta(testKeyName));
+  RedisModuleString *newKeyName = createKeyWithMeta("midsavekey", loadedMeta);
+
+  verifyDocId(newKeyName, SPEC1_ID, 1001);
+  verifyDocIdMissing(newKeyName, SPEC2_ID);
+
+  RedisModule_FreeString(ctx, newKeyName);
+}
+
 TEST_F(DocIdMetaTest, TestRdbSaveAllRemoved_SavesNothing) {
-  // No specs in specIdDict_g — all entries are considered stale
+  // No specs registered — all entries are considered stale
   EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1001, DOC_LEN), REDISMODULE_OK);
 
   // Save to RDB — all entries are stale, should save nothing
@@ -1003,7 +1027,7 @@ TEST_F(DocIdMetaTest, TestRdbLoadRejectsDocLenAbove32Bits) {
 ///////////////////////////////////////////////////////////////////////////////////////////////
 // Unlink callback tests
 //
-// Note: These tests don't add specs to specIdDict_g, so findSpecBySpecId returns NULL
+// Note: These tests don't register specs, so findSpecBySpecId returns NULL
 // and IndexSpec_DeleteDocById is not called. This tests the entry invalidation logic
 // without requiring disk-based index support (which would trigger isSpecOnDisk assertions).
 // The full unlink flow with IndexSpec_DeleteDocById is tested in integration/flow tests.
@@ -1018,7 +1042,7 @@ TEST_F(DocIdMetaTest, TestUnlinkWithEmptyMeta) {
 }
 
 TEST_F(DocIdMetaTest, TestUnlinkInvalidatesEntries) {
-  // Don't add specs to specIdDict_g - this tests entry invalidation without triggering
+  // Don't register specs - this tests entry invalidation without triggering
   // IndexSpec_DeleteDocById (which requires disk-based indexes)
   EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1001, DOC_LEN), REDISMODULE_OK);
   EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC2_ID, 2002, DOC_LEN), REDISMODULE_OK);
@@ -1026,7 +1050,7 @@ TEST_F(DocIdMetaTest, TestUnlinkInvalidatesEntries) {
   verifyDocId(testKeyName, SPEC1_ID, 1001);
   verifyDocId(testKeyName, SPEC2_ID, 2002);
 
-  // Call unlink - specs don't exist in specIdDict_g, so IndexSpec_DeleteDocById is skipped
+  // Call unlink - specs are not registered, so IndexSpec_DeleteDocById is skipped
   // but entries should still be invalidated
   uint64_t meta = getKeyMeta(testKeyName);
   RMCK_KeyMetaUnlink(getDocIdMetaClassId(), &meta);
@@ -1036,7 +1060,7 @@ TEST_F(DocIdMetaTest, TestUnlinkInvalidatesEntries) {
 }
 
 TEST_F(DocIdMetaTest, TestUnlinkSkipsDeletedEntries) {
-  // Don't add specs to specIdDict_g
+  // Don't register specs
   EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 1001, DOC_LEN), REDISMODULE_OK);
   EXPECT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC2_ID, 2002, DOC_LEN), REDISMODULE_OK);
 

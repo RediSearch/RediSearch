@@ -213,10 +213,12 @@ const HEADERS: &[HeaderAllowlist] = &[
         fns: &[
             "DMD_Free",
             "DocTable_AddPendingDeletion",
+            "DocTable_Borrow",
             "DocTable_BuildKeyMapBatch",
             "DocTable_DeleteById",
             "DocTable_Exists",
             "DocTable_ForEachLiveId",
+            "DocTable_ForEachLiveIdUntil",
             "DocTable_Free",
             "DocTable_IsVisible",
             "DocTable_KeyEquals",
@@ -259,7 +261,7 @@ const HEADERS: &[HeaderAllowlist] = &[
             "Spec_AddToDict",
         ],
         types: &[],
-        vars: &["specDict_g", "specIdDict_g"],
+        vars: &["specDict_g"],
     },
     HeaderAllowlist {
         path: "src/info/index_error.h",

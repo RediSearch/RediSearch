@@ -144,7 +144,7 @@ struct IndexesScanner;
 #define MAX_DIALECT_VERSION 4 // MAX_DIALECT_VERSION may not exceed MIN_DIALECT_VERSION + 7.
 
 // Generic helpers to read a StrongRef out of a dict entry. (The global index
-// registry dictionaries specDict_g / specIdDict_g are declared in indexes.h.)
+// registry dictionary specDict_g is declared in indexes.h.)
 #define dictGetRef(he) ((StrongRef){dictGetVal(he)})
 #define dictFetchRef(dict, key) ((StrongRef){dictFetchValue((dict), (key))})
 
@@ -206,7 +206,8 @@ extern bool isFlex;
 #define INDEX_DEFAULT_FLAGS \
   Index_StoreFreqs | Index_StoreTermOffsets | Index_StoreFieldFlags | Index_StoreByteOffsets
 
-#define INDEX_CURRENT_VERSION 34
+#define INDEX_CURRENT_VERSION 35
+#define INDEX_SPEC_ID_COUNTER_VERSION 35
 // The first version with NESTED fields. Only a NESTED field writes its block, so other indexes
 // are unaffected.
 #define INDEX_NESTED_VERSION 34
@@ -841,7 +842,7 @@ StrongRef IndexSpec_GetStrongRefUnsafe(const IndexSpec *spec);
 /**
  * @brief Tears down a spec's non-registry global state (aliases, schema
  * prefixes, timeout timer, global field stats) and consumes the strong
- * reference. Does NOT touch the global registry (specDict_g/specIdDict_g).
+ * reference. Does NOT touch the global registry (specDict_g and the spec-id registry).
  * Used on the create/parse failure path, where the spec was never registered;
  * Indexes_RemoveSpecFromGlobals (indexes.h) calls it after the registry deletion.
  *
@@ -867,6 +868,14 @@ void IndexSpec_Free(IndexSpec *spec);
 // Whether RDB load/save should use the SST (disk) persistence path for the
 // given context.
 bool CheckRdbSstPersistence(RedisModuleCtx *ctx, const char *prefix);
+
+// The specId the next created index gets. Persisted in the aux RDB so a restart never
+// reissues the id of a dropped index: flash-resident keys can still hold DocIdMeta
+// entries under it.
+uint64_t IndexSpec_NextSpecId(void);
+// Moves the counter up to `savedNext` (never down). Returns false for a value no real
+// save produces.
+bool IndexSpec_AdoptSavedNextSpecId(uint64_t savedNext);
 
 // Temporary-index timeout timer management for a single spec.
 void IndexSpec_SetTimeoutTimer(IndexSpec *sp, WeakRef spec_ref);
