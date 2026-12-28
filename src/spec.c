@@ -1883,7 +1883,7 @@ int IndexSpec_CreateTextId(IndexSpec *sp, t_fieldIndex index) {
   return length;
 }
 
-static void IndexSpec_PublishDefinition(IndexSpec *sp, uint64_t schemaVersion);
+static void IndexSpec_SetDefinition(IndexSpec *sp, uint64_t schemaVersion);
 
 /**
  * Validate the JSONPath of a disk-backed JSON field: it must parse, and it must
@@ -2230,7 +2230,7 @@ static int IndexSpec_AddFieldsInternal(IndexSpec *sp, StrongRef spec_ref, RedisM
   }
 
   // If we successfully modified the schema, we need to update the spec cache
-  IndexSpec_PublishDefinition(sp, isNew ? 1 : sp->spcache->schema_version + 1);
+  IndexSpec_SetDefinition(sp, isNew ? 1 : sp->spcache->schema_version + 1);
 
   for (size_t ii = prevNumFields; ii < sp->numFields; ++ii) {
     FieldsGlobalStats_UpdateStats(sp->fields + ii, 1);
@@ -2543,7 +2543,7 @@ void IndexSpec_AddTerm(IndexSpec *sp, const char *term, size_t len) {
   }
 }
 
-static void IndexSpec_PublishDefinition(IndexSpec *sp, uint64_t schemaVersion) {
+static void IndexSpec_SetDefinition(IndexSpec *sp, uint64_t schemaVersion) {
   const SchemaRule *rule = sp->rule;
   IndexSpecCache *previous = sp->spcache;
   sp->spcache = IndexDefinition_New(&(IndexDefinitionParams){
@@ -2569,7 +2569,7 @@ IndexSpecCache *IndexSpec_GetSpecCache(const IndexSpec *spec) {
 }
 
 void IndexSpec_RefreshSpecCache(IndexSpec *sp) {
-  IndexSpec_PublishDefinition(sp, sp->spcache->schema_version);
+  IndexSpec_SetDefinition(sp, sp->spcache->schema_version);
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////
@@ -4247,7 +4247,7 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
     goto cleanup;
   }
 
-  IndexSpec_PublishDefinition(sp, 1);
+  IndexSpec_SetDefinition(sp, 1);
   return sp;
 
 cleanup:
@@ -4458,7 +4458,7 @@ void *IndexSpec_LegacyRdbLoad(RedisModuleIO *rdb, int encver) {
   if (isSpecJson(sp)) {
     compileLoadedJsonPaths(sp);
   }
-  IndexSpec_PublishDefinition(sp, 1);
+  IndexSpec_SetDefinition(sp, 1);
 
   IndexSpec_StartGC(spec_ref, sp, GCPolicy_Fork);
   // Initialize the spec's cursor-related fields.
