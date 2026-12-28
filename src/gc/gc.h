@@ -213,7 +213,7 @@ bool GCContext_IsEnabled(const GCContext* gc);
 // interval.
 void GCContext_OnIntervalChanged(GCContext* gc);
 // For tests: the plan the live timer of `gc` was armed with, and the ms left until it queues
-// the run. False when no timer is live. Main thread only.
+// the run. False, with the outputs untouched, when no timer is live. Main thread only.
 bool GCContext_GetTimerInfo(const GCContext* gc, GCTimerPlan* plan, long long* remainingMs);
 // Whether `gc` has GC_SCHED_TASK_QUEUED set. Safe from any thread.
 bool GCContext_HasQueuedTask(const GCContext* gc);
