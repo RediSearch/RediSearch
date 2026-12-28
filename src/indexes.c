@@ -1328,14 +1328,7 @@ void Indexes_ReplaceMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleStri
 
       IndexSpec_Unlock(sctx.spec);
     } else {
-      // Not indexed by the new key: delete it. After RENAME the metadata lives
-      // on to_key, so look up the docId there, delete by id, and drop the mapping.
-      uint64_t docId;
-      uint32_t docLen;
-      if (DocIdMeta_GetEntry(ctx, to_key, spec->specId, &docId, &docLen) == REDISMODULE_OK) {
-        IndexSpec_DeleteDocById(spec, to_key, (t_docId)docId, docLen);
-        DocIdMeta_Delete(ctx, to_key, spec->specId);
-      }
+      IndexSpec_DeleteDoc(spec, ctx, to_key, NULL);
     }
   }
 
