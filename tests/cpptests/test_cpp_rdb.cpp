@@ -2478,6 +2478,7 @@ TEST_F(RdbMockTest, testGCSettingsUnknownIdsAreReportedOncePerLoad) {
     RMCK_SaveUnsigned(io.get(), 1);
     saveRawGCSetting(io.get(), 99, "FORK");
   }
+  RMCK_SaveUnsigned(io.get(), IndexSpec_NextSpecId());
 
   IndexGCSettings_ReportSkipped();  // nothing left over from an earlier test
   testing::internal::CaptureStderr();
