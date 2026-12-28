@@ -207,7 +207,9 @@ extern bool isFlex;
 #define INDEX_DEFAULT_FLAGS \
   Index_StoreFreqs | Index_StoreTermOffsets | Index_StoreFieldFlags | Index_StoreByteOffsets
 
-#define INDEX_CURRENT_VERSION 36
+// DocTable placement uses existing flags. No additional fields depend on this version.
+#define INDEX_DOC_TABLE_MODE_VERSION 36
+#define INDEX_CURRENT_VERSION INDEX_DOC_TABLE_MODE_VERSION
 #define INDEX_SPEC_ID_COUNTER_VERSION 35
 // The first version with NESTED fields. Only a NESTED field writes its block, so other indexes
 // are unaffected.

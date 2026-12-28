@@ -13,3 +13,11 @@ An RDB carries the saved layout, including explicit `DISK`. A plain rebuild and 
 ## Internal write failures
 
 All placements use the existing disk indexing contract. Failure to open a batch or stage document metadata stops the process. Continuing could leave a replica without a result for an acknowledged write or associate an old vector with a new document. Ordinary field validation and batch commit errors keep their existing handling.
+
+## Representation and alternatives
+
+Search encoding 36 assigns `Index_DiskDocTableRamSlim` in the existing flags word. Clear placement bits select DISK. There is no new conditional field to read. Masking the bits by version could silently reinterpret the saved backend layout.
+
+- Defaulting to DISK would avoid the RAM cost but leave key-independent reads on the storage path. Operators can select DISK explicitly.
+- Injecting a default into the replicated command would freeze it across versions. Matched deployments can preserve the caller's arguments and apply the same parser on replay.
+- A backend capability probe would duplicate the supported mode list. The parser and backend ship together.
