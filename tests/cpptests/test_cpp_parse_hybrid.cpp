@@ -1535,6 +1535,25 @@ TEST_F(ParseHybridTest, testDefaultTextScorerForLinear) {
   ASSERT_STREQ(result.search->searchopts.scorerName, DEFAULT_SCORER_NAME);
 }
 
+// A query that names no scorer runs on a worker after the default was resolved, so the name it
+// holds must outlive a change of the configured default.
+TEST_F(ParseHybridTest, testDefaultTextScorerNameOutlivesConfigChange) {
+  RMCK::ArgvList args(ctx, "FT.HYBRID", index_name.c_str(), "SEARCH", "hello", "VSIM", "@vector", "$BLOB",
+   "PARAMS", "2", "BLOB", TEST_BLOB_DATA);
+
+  parseCommand(args);
+  ASSERT_NE(result.search->searchopts.scorerName, RSGlobalConfig.defaultScorer);
+
+  // What the configuration setter does.
+  rm_free((void *)RSGlobalConfig.defaultScorer);
+  RSGlobalConfig.defaultScorer = rm_strdup(TFIDF_SCORER_NAME);
+
+  EXPECT_STREQ(result.search->searchopts.scorerName, DEFAULT_SCORER_NAME);
+
+  rm_free((void *)RSGlobalConfig.defaultScorer);
+  RSGlobalConfig.defaultScorer = rm_strdup(DEFAULT_SCORER_NAME);
+}
+
 TEST_F(ParseHybridTest, testExplicitTextScorerForLinear) {
   RMCK::ArgvList args(ctx, "FT.HYBRID", index_name.c_str(), "SEARCH", "hello", "SCORER", "TFIDF", "VSIM", "@vector", "$BLOB", \
    "COMBINE", "LINEAR", "4", "ALPHA", "0.6", "BETA", "0.4",
