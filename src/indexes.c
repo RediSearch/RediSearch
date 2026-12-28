@@ -611,9 +611,6 @@ size_t Indexes_Count() {
 SpecOpIndexingCtx *Indexes_FindMatchingSchemaRules(RedisModuleCtx *ctx, RedisModuleString *key,
                                                    DocumentType type, bool runFilters,
                                                    RedisModuleString *keyToReadData) {
-  if (!keyToReadData) {
-    keyToReadData = key;
-  }
   SpecOpIndexingCtx *res = rm_malloc(sizeof(*res));
   res->specs = dictCreate(&dictTypeHeapHiddenStrings, NULL);
   res->specsOps = array_new(SpecOpCtx, 10);
@@ -667,10 +664,8 @@ SpecOpIndexingCtx *Indexes_FindMatchingSchemaRules(RedisModuleCtx *ctx, RedisMod
   TrieMapResultBuf_Free(prefixes);
 
   if (runFilters) {
-    // We load the data from the `keyToReadData` key, which is the key the old
-    // key was changed to, since the old key is already deleted.
-    key_p = RedisModule_StringPtrLen(keyToReadData, NULL);
-
+    // RENAME moves the fields to the destination, but @__key must still use the name being matched.
+    RedisModuleKey *openKey = NULL;
     EvalCtx *r = NULL;
     for (size_t i = 0; i < array_len(res->specsOps); ++i) {
       SpecOpCtx *specOp = res->specsOps + i;
@@ -682,11 +677,14 @@ SpecOpIndexingCtx *Indexes_FindMatchingSchemaRules(RedisModuleCtx *ctx, RedisMod
       // load document only if required
       if (!r) {
         r = EvalCtx_Create(EVAL_MODE_INDEX);
+        if (keyToReadData) {
+          openKey = RedisModule_OpenKey(ctx, keyToReadData, DOCUMENT_OPEN_KEY_QUERY_FLAGS);
+        }
       }
 
       RedisSearchCtx sctx = { .redisCtx = ctx };
       QueryError status = QueryError_Default();
-      RLookup_LoadRuleFields(&sctx, &r->lk, &r->row, spec, key_p, NULL, &status);
+      RLookup_LoadRuleFields(&sctx, &r->lk, &r->row, spec, key_p, openKey, &status);
       QueryError_ClearError(&status); // TODO: report errors
 
       if (!SchemaRule_FilterPasses(r, spec->rule->filter_exp)) {
@@ -701,6 +699,7 @@ SpecOpIndexingCtx *Indexes_FindMatchingSchemaRules(RedisModuleCtx *ctx, RedisMod
       RLookupRow_Reset(&r->row);
     }
 
+    if (openKey) RedisModule_CloseKey(openKey);
     if (r) {
       EvalCtx_Destroy(r);
     }
@@ -1327,12 +1326,10 @@ void Indexes_ReplaceMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleStri
   for (size_t i = 0; i < array_len(from_specs->specsOps); ++i) {
     SpecOpCtx *specOp = from_specs->specsOps + i;
     IndexSpec *spec = specOp->spec;
-    if (specOp->op == SpecOp_Del) {
-      // the document is not in the index from the first place
-      continue;
-    }
     dictEntry *entry = dictFind(to_specs->specs, spec->specName);
-    if (entry) {
+    if (entry && to_specs->specsOps[entry->v.u64].op == SpecOp_Add) {
+      // A failed delete can leave a stale docId. Reindex the destination on reentry.
+      if (specOp->op == SpecOp_Del) continue;
       RedisSearchCtx sctx = SEARCH_CTX_STATIC(ctx, spec);
       IndexSpec_LockWrite(sctx.spec);
 
@@ -1351,14 +1348,7 @@ void Indexes_ReplaceMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleStri
 
       IndexSpec_Unlock(sctx.spec);
     } else {
-      // Not indexed by the new key: delete it. After RENAME the metadata lives
-      // on to_key, so look up the docId there, delete by id, and drop the mapping.
-      uint64_t docId;
-      uint32_t docLen;
-      if (DocIdMeta_GetEntry(ctx, to_key, spec->specId, &docId, &docLen) == REDISMODULE_OK) {
-        IndexSpec_DeleteDocById(spec, to_key, (t_docId)docId, docLen);
-        DocIdMeta_Delete(ctx, to_key, spec->specId);
-      }
+      IndexSpec_DeleteDoc(spec, ctx, to_key, NULL);
     }
   }
 
