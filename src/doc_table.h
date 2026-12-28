@@ -77,6 +77,7 @@ typedef struct {
   size_t sortablesSize;     // total memory size occupied by the sortables
 
   DMDChain *buckets;
+  struct DenseStore *dense;  // Optional per-index storage keyed by document ID.
   // Allocated on first INKEYS use; disk indexes never activate it.
   DocKeyMap *keyMap;
   DocKeyMapState keyMapState;
@@ -93,6 +94,23 @@ typedef struct {
   // track deletions (the THREAD GC policy). See `deleted_docs_ffi.h`.
   struct DeletedDocs *deletedDocs;
 } DocTable;
+
+// Registration and writes require exclusive access. The first registration seeds
+// live IDs for documents already indexed, including those missing the new field.
+void DocTable_RegisterDense(DocTable *t, size_t field, size_t fieldCount);
+void DocTable_SetDense(DocTable *t, t_docId id, size_t field, double value);
+size_t DocTable_DenseMemoryUsage(const DocTable *t);
+
+// Borrow once under the spec lock. Discard before yielding or mutating the index.
+// Fall back to postings for field expiration and pending slot deletions.
+// Whole-document expiration remains the result processor's responsibility.
+const struct DenseStore *DocTable_DenseForRead(const DocTable *t);
+
+// A GC pass takes a snapshot of pending work, then detaches chunks under
+// the write lock. Release the detached allocations only after unlocking.
+struct DenseNumericBatch;
+size_t DocTable_DensePendingChunks(const DocTable *t);
+size_t DocTable_DetachDenseChunks(DocTable *t, struct DenseNumericBatch *batch, size_t limit);
 
 #define DOCTABLE_FOREACH(dt, code)                                           \
   for (size_t i = 0; i < dt->cap; ++i) {                                     \

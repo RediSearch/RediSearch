@@ -8,6 +8,7 @@
 import time
 
 from RLTest import Env
+from common import getConnectionByEnv, get_internal_id, index_info, skip, waitForIndexFinishScan
 
 
 def test_dense_field_schema_and_reload():
@@ -89,3 +90,103 @@ def test_dense_field_schema_and_reload():
         env.assertContains("SORTABLE", flags["price"])
         env.expect("FT.SEARCH", "items", "@added:[7 7]", "SORTBY", "price",
                    "NOCONTENT", "DIALECT", 2).equal([1, "i:1"])
+
+
+@skip(cluster=True)
+def test_dense_alter_reindexes_only_documents_with_new_values(env):
+    """The first DENSE field seeds live IDs and backfills only hashes with a value."""
+    env.expect("FT.CREATE", "idx", "ON", "HASH", "SCHEMA", "base", "NUMERIC").ok()
+    conn = getConnectionByEnv(env)
+    conn.hset("doc:1", mapping={"base": 1, "price": 11})
+    conn.hset("doc:2", mapping={"base": 2})
+    old, skipped = (get_internal_id(env, key) for key in ("doc:1", "doc:2"))
+    before = float(index_info(env)["doc_table_size_mb"])
+
+    env.expect("FT.ALTER", "idx", "SCHEMA", "ADD", "price", "NUMERIC", "DENSE").ok()
+    waitForIndexFinishScan(env)
+    env.assertGreater(get_internal_id(env, "doc:1"), old)
+    env.assertEqual(get_internal_id(env, "doc:2"), skipped)
+    # The query reads postings. Check the DENSE allocation separately.
+    env.assertGreater(float(index_info(env)["doc_table_size_mb"]) - before, 4096 / 2**20)
+    env.expect("FT.SEARCH", "idx", "@price:[11 11]", "NOCONTENT").equal([1, "doc:1"])
+    conn.hset("doc:2", "price", 12)
+    env.expect("FT.SEARCH", "idx", "@price:[12 12]", "NOCONTENT").equal([1, "doc:2"])
+
+
+@skip(cluster=True)
+def test_dense_alter_skipinitialscan_registers_column(env):
+    """SKIPINITIALSCAN registers a field without allocating its value array."""
+    env.expect("FT.CREATE", "idx", "ON", "HASH", "SCHEMA", "a", "NUMERIC", "DENSE").ok()
+    conn = getConnectionByEnv(env)
+    conn.hset("doc:1", mapping={"a": 1, "b": 7})
+    conn.hset("doc:2", mapping={"a": 2})
+    old = get_internal_id(env, "doc:1")
+    before = float(index_info(env)["doc_table_size_mb"])
+    env.expect("FT.ALTER", "idx", "SKIPINITIALSCAN", "SCHEMA", "ADD", "b", "NUMERIC", "DENSE").ok()
+    env.assertLess(float(index_info(env)["doc_table_size_mb"]) - before, 4096 / 2**20)
+    env.assertEqual(get_internal_id(env, "doc:1"), old)
+    env.expect("FT.SEARCH", "idx", "@b:[7 7]", "NOCONTENT").equal([0])
+    conn.hset("doc:1", "a", 3)
+    env.expect("FT.SEARCH", "idx", "@a:[3 3] @b:[7 7]", "NOCONTENT").equal([1, "doc:1"])
+
+
+def _check_dense_gc(policy):
+    """GC frees an entire interior chunk but retains the empty newest chunk."""
+    from common import debug_cmd, forceInvokeGC, waitForIndex
+
+    env = Env(env="oss", decodeResponses=True, moduleArgs=f"GC_POLICY {policy}")
+    width = 512  # DENSE_NUMERIC_BLOCK_SIZE
+    block_bytes = width * 8
+    # Subtract a matching plain index to isolate GC changes to the DENSE store.
+    for name, flags in (("dense", ["DENSE"]), ("plain", [])):
+        schema = [arg for field in ("price", "rating", "unused") for arg in (field, "NUMERIC", *flags)]
+        env.expect("FT.CREATE", name, "ON", "HASH", "SCHEMA", *schema).ok()
+        waitForIndex(env, name)
+
+    # Reload the schema before inserting in known ID order.
+    env.dumpAndReload()
+    conn = env.getConnection()
+    for name in ("dense", "plain"):
+        waitForIndex(env, name)
+        env.expect(debug_cmd(), "GC_STOP_SCHEDULE", name).ok()
+    env.expect(debug_cmd(), "GC_WAIT_FOR_JOBS").equal("DONE")
+
+    def extra_bytes():
+        dense, plain = (index_info(env, name) for name in ("dense", "plain"))
+        return {field: round((float(dense[field]) - float(plain[field])) * 1024 * 1024)
+                for field in ("doc_table_size_mb", "total_index_memory_sz_mb")}
+
+    with conn.pipeline(transaction=False) as pipe:
+        for i in range(1, 2 * width + 1):
+            pipe.hset(f"product:{i}", mapping={"price": 7 if i == 1 else 1, "rating": 5})
+        pipe.execute()
+    env.assertEqual(get_internal_id(env, f"product:{width}", "dense"), width)
+    env.assertEqual(get_internal_id(env, f"product:{2 * width}", "dense"), 2 * width)
+    # Three chunks, two allocated columns per chunk. The unused field stays lazy.
+    initial = extra_bytes()["doc_table_size_mb"]
+    env.assertGreater(initial, 6 * block_bytes)
+    env.assertLess(initial, 7 * block_bytes)
+
+    conn.delete(*(f"product:{i}" for i in range(width, 2 * width + 1)))
+    before = extra_bytes()
+    for name in ("dense", "plain"):
+        forceInvokeGC(env, name)
+    after = extra_bytes()
+    for field in before:
+        # Both chunks emptied. Only the middle one can be reclaimed.
+        released = before[field] - after[field]
+        env.assertGreater(released, 2 * block_bytes, message=field)
+        env.assertLess(released, 3 * block_bytes, message=field)
+    conn.hset("product:new", mapping={"price": 1, "rating": 5})
+    env.assertEqual(extra_bytes()["doc_table_size_mb"], after["doc_table_size_mb"])
+    env.expect("FT.SEARCH", "dense", "@price:[7 7] @rating:[5 5]", "NOCONTENT",
+               "DIALECT", 2).equal([1, "product:1"])
+    env.assertEqual(int(index_info(env, "dense")["num_docs"]), width)
+
+
+def test_dense_gc_fork():
+    _check_dense_gc("FORK")
+
+
+def test_dense_gc_thread():
+    _check_dense_gc("THREAD")

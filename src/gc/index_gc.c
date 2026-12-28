@@ -20,6 +20,7 @@
 #include "info/global_stats.h"
 #include "config.h"
 #include "debug_commands.h"
+#include "dense_numeric_ffi.h"
 #include "index_gc.h"
 #include "gc.h"
 #include "redismodule.h"
@@ -49,7 +50,7 @@ static size_t runIntervalSec(void) {
 }
 
 // Whether a scheduled cycle should wait for more deletions; under THREAD the wait grows with the
-// index. The absolute threshold is checked first, so an idle index never takes the lock.
+// index. Check the absolute threshold before taking a lock for the ratio test.
 static bool belowCleanThreshold(IndexSpec *sp, size_t deleted) {
   const GCSettings *settings = &RSGlobalConfig.gcConfigParams.gcSettings;
   if (!threadPolicyEnabled()) {
@@ -57,6 +58,49 @@ static bool belowCleanThreshold(IndexSpec *sp, size_t deleted) {
   }
   return !GC_MeetsCleanThreshold(sp, deleted, settings->threadGcCleanThreshold,
                                  settings->gcCleanRatioPpm);
+}
+
+// Limit each exclusive section to 64 chunks regardless of schema width.
+#define DENSE_TRIM_BATCH_SIZE 64u
+
+// Periodic GC skips the rest of the trim if it cannot acquire the spec lock
+// immediately for reading or writing. Remaining chunks stay queued for a
+// later GC pass. Forced GC waits for access at each step.
+static void trimDenseBlocks(IndexGC *gc, IndexSpec *sp, bool forced) {
+  if (forced) {
+    IndexSpec_LockRead(sp);
+  } else if (IndexSpec_TryLockRead(sp) != REDISMODULE_OK) {
+    return;
+  }
+  // Check under a shared lock so an idle pass never requests exclusive access.
+  // Only the count crosses the unlock. It bounds this pass even as writes continue.
+  size_t remaining = DocTable_DensePendingChunks(&sp->docs);
+  IndexSpec_Unlock(sp);
+
+  if (!remaining) return;
+
+  // Reserve the pointer buffer once per pass, outside either spec lock.
+  DenseNumericBatch *batch = DenseNumericBatch_New(DENSE_TRIM_BATCH_SIZE);
+  while (remaining) {
+    const size_t limit = remaining < DENSE_TRIM_BATCH_SIZE ? remaining : DENSE_TRIM_BATCH_SIZE;
+    if (forced) {
+      IndexSpec_LockWrite(sp);
+    } else if (IndexSpec_TryLockWrite(sp) != REDISMODULE_OK) {
+      break;
+    }
+    // The store only queues empty chunks behind the newest one. Increasing
+    // document IDs cannot refill them. Account for bytes at detachment.
+    const size_t count = DocTable_DetachDenseChunks(&sp->docs, batch, limit);
+    gc->stats.totalCollected += DenseNumericBatch_Bytes(batch);
+    IndexSpec_Unlock(sp);
+
+    // The worker now owns these chunks exclusively. Freeing them outside the
+    // lock lets readers and writers use the index between batches.
+    DenseNumericBatch_Clear(batch);
+    if (count < limit) break;
+    remaining -= count;
+  }
+  DenseNumericBatch_Free(batch);
 }
 
 bool IndexGC_RunCycle(IndexGC *gc, GCForcedRun *forced, const IndexGCHook *hook) {
@@ -76,7 +120,12 @@ bool IndexGC_RunCycle(IndexGC *gc, GCForcedRun *forced, const IndexGCHook *hook)
     return false;
   }
 
-  IndexGC_TakeDeferredDeletes(gc, StrongRef_Get(early_check));
+  IndexSpec *sp = StrongRef_Get(early_check);
+  IndexGC_TakeDeferredDeletes(gc, sp);
+
+  // A single deletion can empty a DENSE chunk even below the posting threshold.
+  // Both policies trim in the parent before deciding whether to clean postings.
+  trimDenseBlocks(gc, sp, forced != NULL);
 
   if (!forced && belowCleanThreshold(StrongRef_Get(early_check), gc->deletedOrUpdatedDocsFromLastRun)) {
     // A cycle sets the interval it re-arms with; a skipped one must too, or a CONFIG SET never

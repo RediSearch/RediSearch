@@ -71,6 +71,10 @@ typedef struct AddResult {
    */
   bool changed;
   /**
+   * False if the tree skipped an out-of-order or duplicate document ID.
+   */
+  bool inserted;
+  /**
    * The net change in the number of ranges (nodes with inverted indexes).
    * Splitting a leaf adds one or two new ranges. Trimming removes ranges.
    */
@@ -87,6 +91,10 @@ typedef struct AddResult {
    * rotations dropping an internal node's retained range) contribute negatively.
    */
   int32_t block_count_delta;
+  /**
+   * The value a posting reader will decode. Valid only when `inserted` is true.
+   */
+  double stored_value;
 } AddResult;
 
 /**

@@ -35,6 +35,7 @@ buffer = { workspace = true }
 byte_offsets_ffi = { path = "../byte_offsets_ffi" }
 cndict_loader_ffi = { path = "../cndict_loader_ffi" }
 deleted_docs_ffi = { path = "../deleted_docs_ffi" }
+dense_numeric_ffi = { path = "../dense_numeric_ffi" }
 fnv_ffi = { path = "../fnv_ffi" }
 index_gc_ffi = { path = "../index_gc_ffi" }
 geo_ffi = { path = "../geo_ffi" }

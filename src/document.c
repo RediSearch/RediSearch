@@ -548,6 +548,9 @@ static int numericIndexer(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx, const Fie
   if (!fdata->isMulti) {
     AddResult rv =
         NumericRangeTree_Add(rt, aCtx->doc->docId, fdata->numeric, fieldHasExpiration, false);
+    if (FieldSpec_IsDense(fs) && rv.inserted) {
+      DocTable_SetDense(&ctx->spec->docs, aCtx->doc->docId, fs->index, rv.stored_value);
+    }
     ctx->spec->stats.invertedSize += rv.size_delta;
     ctx->spec->stats.numRecords += rv.num_records_delta;
     IndexStats_BlockCountAdd(&ctx->spec->stats, rv.block_count_delta);

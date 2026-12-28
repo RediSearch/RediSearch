@@ -13,6 +13,7 @@
 #include <string>
 #include <utility>
 
+#include "dense_numeric_ffi.h"
 #include "doc_table.h"
 #include "rmalloc.h"
 #include "slots_tracker_ffi.h"
@@ -121,6 +122,26 @@ TEST_F(DocTableSlotsTest, PendingDeletionHidesOnlyOlderDocsInItsSlots) {
   EXPECT_FALSE(DocTable_HasPendingDeletions(&dt));
   EXPECT_EQ(dt.memsize, beforeRemove - pendingSize);
   EXPECT_TRUE(visible(inSlot));
+}
+
+TEST_F(DocTableSlotsTest, PendingSlotsRequirePostingsUntilCleanupFinishes) {
+  DocTable_RegisterDense(&dt, 0, 1);
+  const auto old = put("{a}1");
+  const auto other = put("{b}1");
+  auto *pending = addPending({{SLOT_A, SLOT_A}});
+  const auto fresh = put("{a}2");
+  DocTable_SetDense(&dt, fresh, 0, 19.5);
+  EXPECT_EQ(DocTable_DenseForRead(&dt), nullptr);
+
+  DMD_Return(DocTable_DeleteById(&dt, old));
+  DocTable_RemovePendingDeletion(&dt, pending);
+  const auto *store = DocTable_DenseForRead(&dt);
+  ASSERT_NE(store, nullptr);
+  double value;
+  EXPECT_FALSE(DenseNumericColumns_Read(store, 0, old, &value));
+  EXPECT_TRUE(DenseNumericColumns_Read(store, 0, other, &value));
+  ASSERT_TRUE(DenseNumericColumns_Read(store, 0, fresh, &value));
+  EXPECT_DOUBLE_EQ(value, 19.5);
 }
 
 TEST_F(DocTableSlotsTest, OverlappingDeletionsKeepTheirOwnCutoff) {
