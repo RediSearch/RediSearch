@@ -3831,6 +3831,9 @@ DEBUG_COMMAND(VecSimMockTimeout) {
  *   RESET                 - undo all of the above; the only way back to the defaults.
  *   STATUS                - [ratio, <r>, at_call, <n>, checkpoint_calls, <n>, read_interval, <n>,
  *                            raw_ratio, <the server's real ratio, or null without the memory API>]
+ *   OOM_THRESHOLD         - [threshold, <t>, ram_limit, <n>, process_mem_limit, <n>]: the cached
+ *                           ratio at which queries stop and the Redis limits it was computed from
+ *                           (0 means not set). Not affected by RATIO.
  * ON_OOM IGNORE still disables the checkpoints and the entry guard.
  */
 DEBUG_COMMAND(MemoryPressure) {
@@ -3841,9 +3844,22 @@ DEBUG_COMMAND(MemoryPressure) {
     return RedisModule_WrongArity(ctx);
   }
   const char *op = RedisModule_StringPtrLen(argv[2], NULL);
-  if (!strcasecmp("RESET", op) || !strcasecmp("STATUS", op)) {
+  if (!strcasecmp("RESET", op) || !strcasecmp("STATUS", op) ||
+      !strcasecmp("OOM_THRESHOLD", op)) {
     if (argc != 3) {
       return RedisModule_WrongArity(ctx);
+    }
+    if (!strcasecmp("OOM_THRESHOLD", op)) {
+      uint64_t ramLimit, processMemLimit;
+      QueryMemory_GetOomLimits(&ramLimit, &processMemLimit);
+      RedisModule_ReplyWithArray(ctx, 6);
+      RedisModule_ReplyWithSimpleString(ctx, "threshold");
+      RedisModule_ReplyWithDouble(ctx, QueryMemory_GetOomThreshold());
+      RedisModule_ReplyWithSimpleString(ctx, "ram_limit");
+      RedisModule_ReplyWithLongLong(ctx, (long long)ramLimit);
+      RedisModule_ReplyWithSimpleString(ctx, "process_mem_limit");
+      RedisModule_ReplyWithLongLong(ctx, (long long)processMemLimit);
+      return REDISMODULE_OK;
     }
     if (!strcasecmp("RESET", op)) {
       QueryMemory_ResetFakePressure();
