@@ -364,6 +364,8 @@ typedef struct IndexSpec {
 
   // cached fields, corresponding to number of fields
   struct IndexSpecCache *spcache;
+  // Borrowed while registered. Access and definition updates require the GIL.
+  IndexDefRegistry *definitionRegistry;
   // For index expiration
   long long timeout;
   // Monotonic ms at which the index expires. Kept apart from the timer, which may fire first: see

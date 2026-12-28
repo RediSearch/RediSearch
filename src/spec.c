@@ -2560,6 +2560,9 @@ static void IndexSpec_SetDefinition(IndexSpec *sp, uint64_t schemaVersion) {
       .score_field = rule->score_field,
       .payload_field = rule->payload_field,
   });
+  if (sp->definitionRegistry) {
+    RS_ASSERT_ALWAYS(IndexDefRegistry_Replace(sp->definitionRegistry, sp->spcache));
+  }
   IndexSpecCache_Decref(previous);
 }
 

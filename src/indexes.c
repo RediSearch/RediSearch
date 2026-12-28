@@ -80,6 +80,7 @@
 // The global index registry by name. Other translation units read it as an
 // extern (declared in indexes.h).
 dict *specDict_g = NULL;
+static IndexDefRegistry *definitionRegistry = NULL;
 
 // Legacy (pre-RDB-event) spec staging dictionaries are defined in spec.c.
 extern dict *legacySpecDict;
@@ -164,6 +165,16 @@ bool Indexes_RegisterSpec(StrongRef spec_ref) {
     dictDelete(specDict_g, sp->specName);
     return false;
   }
+  if (sp->spcache) {
+    if (!definitionRegistry) {
+      definitionRegistry = IndexDefRegistry_New();
+    }
+    // RDB loading can populate aliases before the spec joins the registries.
+    RS_ASSERT_ALWAYS(IndexDefRegistry_Load(definitionRegistry, sp->spcache,
+                                           (const HiddenString *const *)sp->aliases,
+                                           array_len(sp->aliases)));
+    sp->definitionRegistry = definitionRegistry;
+  }
   return true;
 }
 
@@ -186,6 +197,14 @@ void Indexes_RemoveSpecFromGlobals(StrongRef spec_ref, bool removeActive) {
   // Remove spec from the global index registry (by name and by specId)
   dictDelete(specDict_g, spec->specName);
   SpecIdRegistry_Remove(spec->specId);
+  if (spec->definitionRegistry) {
+    IndexDefRegistry_Remove(definitionRegistry, spec->specName);
+    spec->definitionRegistry = NULL;
+    if (IndexDefRegistry_IsEmpty(definitionRegistry)) {
+      IndexDefRegistry_Free(definitionRegistry);
+      definitionRegistry = NULL;
+    }
+  }
 
   // Unwind the spec's remaining global state and consume the reference.
   IndexSpec_Unlink(spec_ref, removeActive);
@@ -203,14 +222,7 @@ static StrongRef lookupSpecByName(const HiddenString *name, bool allowAlias) {
 }
 
 IndexSpecCache *Indexes_GetDefinition(const HiddenString *name) {
-  IndexSpec *sp = StrongRef_Get(lookupSpecByName(name, true));
-  if (!sp) {
-    return NULL;
-  }
-  IndexSpec_LockRead(sp);
-  IndexSpecCache *definition = IndexSpec_GetSpecCache(sp);
-  IndexSpec_Unlock(sp);
-  return definition;
+  return definitionRegistry ? IndexDefRegistry_Get(definitionRegistry, name) : NULL;
 }
 
 // Look up a spec by name (or alias) in the global registry - the specDict_g

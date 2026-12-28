@@ -59,18 +59,25 @@ void IndexSpecCache_Decref(IndexSpecCache *cache);
 
 typedef struct IndexDefRegistry IndexDefRegistry;
 
-// Local metadata registry for a coordinator that has no index storage. Serialize access to
-// the registry on the owning thread or under the caller's lock.
+// Metadata registry. Serialize access on the owning thread or under the caller's lock.
 IndexDefRegistry *IndexDefRegistry_New(void);
-void IndexDefRegistry_Free(IndexDefRegistry *definitions);
+void IndexDefRegistry_Free(IndexDefRegistry *registry);
+bool IndexDefRegistry_IsEmpty(const IndexDefRegistry *registry);
 
-// Register a definition and its aliases as one operation. Returns false on a name or alias
-// collision and leaves the registry unchanged. The registry retains its own references.
-bool IndexDefRegistry_Load(IndexDefRegistry *definitions, IndexSpecCache *definition,
+// Register a definition and its aliases as one operation. Returns false on a duplicate
+// canonical name or duplicate alias and leaves the registry unchanged.
+bool IndexDefRegistry_Load(IndexDefRegistry *registry, IndexSpecCache *definition,
                            const HiddenString *const *aliases, size_t num_aliases);
 
-// Returns an owning reference, or NULL when the name or alias is unknown.
-IndexSpecCache *IndexDefRegistry_Get(const IndexDefRegistry *definitions, const HiddenString *name);
+// Replace the definition of an existing index incarnation, preserving its aliases.
+bool IndexDefRegistry_Replace(IndexDefRegistry *registry, IndexSpecCache *definition);
+void IndexDefRegistry_Remove(IndexDefRegistry *registry, const HiddenString *name);
+bool IndexDefRegistry_AddAlias(IndexDefRegistry *registry, const HiddenString *name,
+                               const HiddenString *alias);
+void IndexDefRegistry_RemoveAlias(IndexDefRegistry *registry, const HiddenString *alias);
+
+// Returns an owning reference. Canonical names take precedence over aliases.
+IndexSpecCache *IndexDefRegistry_Get(const IndexDefRegistry *registry, const HiddenString *name);
 
 #ifdef __cplusplus
 }

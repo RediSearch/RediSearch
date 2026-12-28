@@ -10,10 +10,18 @@
 #include "index_definition.h"
 
 #include "rmalloc.h"
+#include "util/arr/arr.h"
 #include "util/dict.h"
+
+typedef struct {
+  IndexSpecCache *definition;
+  // Alias keys are owned by the registry's alias dictionary.
+  arrayof(const HiddenString *) aliases;
+} IndexDefEntry;
 
 struct IndexDefRegistry {
   dict *by_name;
+  dict *by_alias;
 };
 
 static void copyFieldDefinition(FieldSpec *dst, const FieldSpec *src) {
@@ -129,42 +137,110 @@ void IndexSpecCache_Decref(IndexSpecCache *cache) {
 }
 
 IndexDefRegistry *IndexDefRegistry_New(void) {
-  IndexDefRegistry *definitions = rm_malloc(sizeof(*definitions));
-  definitions->by_name = dictCreate(&dictTypeHeapHiddenStrings, NULL);
-  return definitions;
+  IndexDefRegistry *registry = rm_malloc(sizeof(*registry));
+  registry->by_name = dictCreate(&dictTypeHeapHiddenStrings, NULL);
+  registry->by_alias = dictCreate(&dictTypeHeapHiddenStrings, NULL);
+  return registry;
 }
 
-void IndexDefRegistry_Free(IndexDefRegistry *definitions) {
-  dictIterator *iter = dictGetIterator(definitions->by_name);
+static void freeEntry(IndexDefEntry *entry) {
+  IndexSpecCache_Decref(entry->definition);
+  array_free(entry->aliases);
+  rm_free(entry);
+}
+
+void IndexDefRegistry_Free(IndexDefRegistry *registry) {
+  dictIterator *iter = dictGetIterator(registry->by_name);
   dictEntry *entry;
   while ((entry = dictNext(iter))) {
-    IndexSpecCache_Decref(dictGetVal(entry));
+    freeEntry(dictGetVal(entry));
   }
   dictReleaseIterator(iter);
-  dictRelease(definitions->by_name);
-  rm_free(definitions);
+  dictRelease(registry->by_alias);
+  dictRelease(registry->by_name);
+  rm_free(registry);
 }
 
-bool IndexDefRegistry_Load(IndexDefRegistry *definitions, IndexSpecCache *definition,
-                           const HiddenString *const *aliases, size_t num_aliases) {
-  dict *by_name = definitions->by_name;
-  if (dictAdd(by_name, (void *)definition->name, definition) != DICT_OK) {
+bool IndexDefRegistry_IsEmpty(const IndexDefRegistry *registry) {
+  return dictSize(registry->by_name) == 0;
+}
+
+bool IndexDefRegistry_AddAlias(IndexDefRegistry *registry, const HiddenString *name,
+                               const HiddenString *alias) {
+  IndexDefEntry *entry = dictFetchValue(registry->by_name, name);
+  if (!entry) {
     return false;
   }
-  for (size_t i = 0; i < num_aliases; ++i) {
-    if (dictAdd(by_name, (void *)aliases[i], definition) != DICT_OK) {
-      for (size_t j = 0; j < i; ++j) {
-        dictDelete(by_name, aliases[j]);
-      }
-      dictDelete(by_name, definition->name);
-      return false;
-    }
+  dictEntry *alias_entry = dictAddRaw(registry->by_alias, (void *)alias, NULL);
+  if (!alias_entry) {
+    return false;
   }
-  __atomic_fetch_add(&definition->refcount, 1 + num_aliases, __ATOMIC_RELAXED);
+  dictSetVal(registry->by_alias, alias_entry, entry);
+  entry->aliases = array_ensure_append_1(entry->aliases, dictGetKey(alias_entry));
   return true;
 }
 
-IndexSpecCache *IndexDefRegistry_Get(const IndexDefRegistry *definitions,
-                                     const HiddenString *name) {
-  return IndexSpecCache_Incref(dictFetchValue(definitions->by_name, name));
+void IndexDefRegistry_RemoveAlias(IndexDefRegistry *registry, const HiddenString *alias) {
+  dictEntry *alias_entry = dictFind(registry->by_alias, alias);
+  if (!alias_entry) {
+    return;
+  }
+  IndexDefEntry *entry = dictGetVal(alias_entry);
+  const HiddenString *key = dictGetKey(alias_entry);
+  for (size_t i = 0; i < array_len(entry->aliases); ++i) {
+    if (entry->aliases[i] == key) {
+      entry->aliases = array_del_fast(entry->aliases, i);
+      break;
+    }
+  }
+  dictDelete(registry->by_alias, alias);
+}
+
+bool IndexDefRegistry_Load(IndexDefRegistry *registry, IndexSpecCache *definition,
+                           const HiddenString *const *aliases, size_t num_aliases) {
+  dictEntry *slot = dictAddRaw(registry->by_name, definition->name, NULL);
+  if (!slot) {
+    return false;
+  }
+  IndexDefEntry *entry = rm_calloc(1, sizeof(*entry));
+  entry->definition = IndexSpecCache_Incref(definition);
+  dictSetVal(registry->by_name, slot, entry);
+  for (size_t i = 0; i < num_aliases; ++i) {
+    if (!IndexDefRegistry_AddAlias(registry, definition->name, aliases[i])) {
+      IndexDefRegistry_Remove(registry, definition->name);
+      return false;
+    }
+  }
+  return true;
+}
+
+void IndexDefRegistry_Remove(IndexDefRegistry *registry, const HiddenString *name) {
+  IndexDefEntry *entry = dictFetchValue(registry->by_name, name);
+  if (!entry) {
+    return;
+  }
+  for (size_t i = 0; i < array_len(entry->aliases); ++i) {
+    dictDelete(registry->by_alias, entry->aliases[i]);
+  }
+  dictDelete(registry->by_name, name);
+  freeEntry(entry);
+}
+
+bool IndexDefRegistry_Replace(IndexDefRegistry *registry, IndexSpecCache *definition) {
+  IndexDefEntry *entry = dictFetchValue(registry->by_name, definition->name);
+  if (!entry || entry->definition->generation != definition->generation) {
+    return false;
+  }
+  IndexSpecCache *previous = entry->definition;
+  entry->definition = IndexSpecCache_Incref(definition);
+  IndexSpecCache_Decref(previous);
+  return true;
+}
+
+IndexSpecCache *IndexDefRegistry_Get(const IndexDefRegistry *registry, const HiddenString *name) {
+  IndexDefEntry *entry = dictFetchValue(registry->by_name, name);
+  if (!entry) {
+    entry = dictFetchValue(registry->by_alias, name);
+  }
+  return entry ? IndexSpecCache_Incref(entry->definition) : NULL;
 }

@@ -1500,6 +1500,22 @@ TEST_F(IndexTest, testCombinedIndexSharesDefinitionAndPublishesAlter) {
   EXPECT_EQ(original->generation, sp->specId);
   EXPECT_EQ(original->schema_version, 1u);
 
+  // A canonical name can shadow an alias until the canonical index is dropped.
+  {
+    const StrongRef shadowRef = IndexSpec_ParseC(
+        nullptr, HiddenString_GetUnsafe(alias.get(), nullptr), args.data(), args.size(), &error);
+    SpecCleanupGuard shadowCleanup(shadowRef);
+    auto *shadow = static_cast<IndexSpec *>(StrongRef_Get(shadowRef));
+    ASSERT_NE(shadow, nullptr);
+    Spec_AddToDict(shadowRef.rm);
+    std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> byName(
+        Indexes_GetDefinition(alias.get()), IndexSpecCache_Decref);
+    EXPECT_EQ(byName.get(), shadow->spcache);
+  }
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> byAlias(
+      Indexes_GetDefinition(alias.get()), IndexSpecCache_Decref);
+  EXPECT_EQ(byAlias.get(), original.get());
+
   std::array fields{"rating", "NUMERIC", "SORTABLE"};
   ArgsCursor cursor;
   ArgsCursor_InitCString(&cursor, fields.data(), fields.size());
@@ -1517,6 +1533,12 @@ TEST_F(IndexTest, testCombinedIndexSharesDefinitionAndPublishesAlter) {
   EXPECT_EQ(original->nfields, 1u);
   ASSERT_EQ(updated->nfields, 2u);
   EXPECT_TRUE(FieldSpec_IsSortable(&updated->fields[1]));
+
+  ASSERT_EQ(IndexAlias_Del(alias.get(), ref, 0, &error), REDISMODULE_OK);
+  EXPECT_EQ(Indexes_GetDefinition(alias.get()), nullptr);
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> canonical(
+      Indexes_GetDefinition(sp->specName), IndexSpecCache_Decref);
+  EXPECT_EQ(canonical.get(), updated.get());
 }
 
 // MOD-15148: disk HNSW validation accepts FLOAT16, FLOAT32 and FLOAT64, and keeps

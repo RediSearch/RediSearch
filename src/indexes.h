@@ -26,7 +26,7 @@ extern "C" {
 extern dict *specDict_g;
 
 // Resolve a name or alias to the same retained definition used by the local index.
-// Requires the GIL and must be called before taking an index spec lock.
+// Requires the GIL.
 IndexSpecCache *Indexes_GetDefinition(const HiddenString *name);
 
 //---------------------------------------------------------------------------------------------
