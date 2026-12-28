@@ -169,12 +169,14 @@ bool Indexes_RegisterSpec(StrongRef spec_ref) {
     if (!definitionRegistry) {
       definitionRegistry = IndexDefRegistry_New();
     }
-    // RDB loading can populate aliases before the spec joins the registries.
+    // Register aliases already attached by callers that build specs directly.
     RS_ASSERT_ALWAYS(IndexDefRegistry_Load(definitionRegistry, sp->spcache,
                                            (const HiddenString *const *)sp->aliases,
                                            array_len(sp->aliases)));
     sp->definitionRegistry = definitionRegistry;
   }
+  // Restored aliases become visible only after both registries contain the index.
+  IndexSpec_PublishRestoredAliases(spec_ref);
   return true;
 }
 
@@ -395,20 +397,15 @@ int Indexes_StoreSpecAfterRdbLoad(IndexSpec *sp) {
   sp->activeCursors = 0;
   sp->activeCoordCursors = 0;
 
-  // setting isDuplicate to true will make sure index will not be removed from aliases container.
-  // It may have already been set.
+  // The disk loader may have already detected the duplicate.
   if (!sp->isDuplicate && dictFetchValue(specDict_g, sp->specName) != NULL) {
     sp->isDuplicate = true;
   }
 
   if (sp->isDuplicate) {
-    // spec already exists, however we need to finish consuming the rdb so redis won't issue an error(expecting an eof but seeing remaining data)
-    // right now this can cause nasty side effects, to avoid them we will set isDuplicate to true
     RedisModule_Log(RSDummyContext, "notice", "Loading an already existing index, will just ignore.");
 
-    // spec already exists lets just free this one
-    // Remove the new spec from the global prefixes dictionary.
-    // This is the only global structure that we added the new spec to at this point
+    // The prefixes dictionary holds the only global reference to the discarded spec.
     SchemaPrefixes_RemoveSpec(spec_ref);
     addPendingIndexDrop();
     StrongRef_Release(spec_ref);

@@ -2641,11 +2641,31 @@ size_t CleanInProgressOrPending() {
   return getPendingIndexDrop();
 }
 
+static void freeRestoredAliases(IndexSpec *sp) {
+  for (size_t i = 0; i < array_len(sp->restoredAliases); ++i) {
+    HiddenString_Free(sp->restoredAliases[i], true);
+  }
+  array_free(sp->restoredAliases);
+  sp->restoredAliases = NULL;
+}
+
+void IndexSpec_PublishRestoredAliases(StrongRef spec_ref) {
+  IndexSpec *sp = StrongRef_Get(spec_ref);
+  for (size_t i = 0; i < array_len(sp->restoredAliases); ++i) {
+    QueryError status = QueryError_Default();
+    if (IndexAlias_Add(sp->restoredAliases[i], spec_ref, 0, &status) != REDISMODULE_OK) {
+      RedisModule_Log(RSDummyContext, "notice", "Loading existing alias failed");
+      QueryError_ClearError(&status);
+    }
+  }
+  freeRestoredAliases(sp);
+}
+
 /*
  * Free resources of unlinked index spec
  */
 static void IndexSpec_FreeUnlinkedData(IndexSpec *spec) {
-
+  freeRestoredAliases(spec);
   // Free fields data first. For disk-backed vector fields,
   // DiskSpec_BindFieldsStorage stored spec->diskSpec in each field's
   // diskCtx.storage, and FieldSpec_Cleanup routes those vector handles through
@@ -3993,13 +4013,11 @@ void IndexSpec_RdbSave(RedisModuleIO *rdb, IndexSpec *sp, int contextFlags) {
 
   RedisModule_SaveUnsigned(rdb, sp->timeout);
 
-  if (sp->aliases) {
-    RedisModule_SaveUnsigned(rdb, array_len(sp->aliases));
-    for (size_t ii = 0; ii < array_len(sp->aliases); ++ii) {
-      HiddenString_SaveToRdb(sp->aliases[ii], rdb);
-    }
-  } else {
-    RedisModule_SaveUnsigned(rdb, 0);
+  // A spec decoded by the per-key callback can still be waiting for registration.
+  HiddenString **aliases = sp->restoredAliases ? sp->restoredAliases : sp->aliases;
+  RedisModule_SaveUnsigned(rdb, array_len(aliases));
+  for (size_t ii = 0; ii < array_len(aliases); ++ii) {
+    HiddenString_SaveToRdb(aliases[ii], rdb);
   }
 
   // Disk index
@@ -4041,11 +4059,9 @@ static void IndexSpec_NormalizeStorageFlagsOnLoad(IndexFlags *flags) {
 }
 
 void IndexSpec_RdbLoadDiscard(StrongRef spec_ref) {
-  // SchemaRule_RdbLoad and the alias loop publish the spec in the global prefix
-  // trie and alias table as non-owning copies of spec_ref. Unregister before the
-  // last reference goes, or the next matching write dereferences a freed spec.
+  // SchemaRule_RdbLoad installs a non-owning reference in the global prefix trie.
+  // Remove it before releasing the last reference.
   SchemaPrefixes_RemoveSpec(spec_ref);
-  IndexSpec_ClearAliases(spec_ref);
   StrongRef_Release(spec_ref);
 }
 
@@ -4172,9 +4188,6 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
 
   narr = LoadUnsigned_IOError(rdb, goto cleanup);
   for (size_t ii = 0; ii < narr; ++ii) {
-    // Aux data replayed from several source shards loads the same index repeatedly, and each
-    // repeat finds its aliases already registered, so this error path is routine.
-    QueryError _status = QueryError_Default();
     size_t aliasLen = 0;
     char *s = LoadStringBuffer_IOError(rdb, &aliasLen, goto cleanup);
     if (!savedNameLength(s, &aliasLen)) {
@@ -4182,14 +4195,9 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
       QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Index alias is not NUL-terminated");
       goto cleanup;
     }
-    HiddenString* alias = NewHiddenString(s, aliasLen, false);
-    int rc = IndexAlias_Add(alias, spec_ref, 0, &_status);
-    HiddenString_Free(alias, false);
+    HiddenString *alias = NewHiddenString(s, aliasLen, true);
+    sp->restoredAliases = array_ensure_append_1(sp->restoredAliases, alias);
     RedisModule_Free(s);
-    if (rc != REDISMODULE_OK) {
-      RedisModule_Log(RSDummyContext, "notice", "Loading existing alias failed");
-    }
-    QueryError_ClearError(&_status);
   }
 
   // NOTE: duplicate detection (a specDict_g read) and the non-SST on-disk index
@@ -4424,15 +4432,11 @@ void *IndexSpec_LegacyRdbLoad(RedisModuleIO *rdb, int encver) {
   if (encver >= INDEX_MIN_ALIAS_VERSION) {
     size_t narr = RedisModule_LoadUnsigned(rdb);
     for (size_t ii = 0; ii < narr; ++ii) {
-      QueryError status = QueryError_Default();
       size_t dummy;
       char *s = RedisModule_LoadStringBuffer(rdb, &dummy);
-      HiddenString* alias = NewHiddenString(s, strlen(s), false);
-      int rc = IndexAlias_Add(alias, spec_ref, 0, &status);
-      HiddenString_Free(alias, false);
+      HiddenString *alias = NewHiddenString(s, strlen(s), true);
+      sp->restoredAliases = array_ensure_append_1(sp->restoredAliases, alias);
       RedisModule_Free(s);
-      RS_ASSERT(rc == REDISMODULE_OK);
-      QueryError_ClearError(&status);
     }
   }
 

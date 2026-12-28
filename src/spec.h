@@ -343,6 +343,7 @@ typedef struct IndexSpec {
 
   SynonymMap *smap;               // List of synonym
   HiddenString **aliases;         // Aliases to self-remove when the index is deleted
+  HiddenString **restoredAliases; // Owned by the spec until registration publishes them
 
   struct SchemaRule *rule;        // Contains schema rules for follow-the-hash/JSON. It must always be set
   struct IndexesScanner *scanner; // Scans new hash/JSON documents or rescan
@@ -879,6 +880,7 @@ int IndexSpec_RdbLoadOpenDisk(RedisModuleCtx *ctx, IndexSpec *sp, bool useSst, Q
 // Discard a spec returned by IndexSpec_RdbLoad that will not be registered:
 // withdraw it from the global prefix trie and alias table, then release it.
 void IndexSpec_RdbLoadDiscard(StrongRef spec_ref);
+void IndexSpec_PublishRestoredAliases(StrongRef spec_ref);
 void IndexSpec_RdbSave(RedisModuleIO *rdb, IndexSpec *sp, int contextFlags);
 
 // Per-spec callbacks for the IndexSpecType module type. IndexSpec_LegacyRdbLoad

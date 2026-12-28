@@ -791,7 +791,7 @@ static void addLegacyRule(const std::string &name, const char *scoreDefault) {
   HiddenString_Free(key, false);
 }
 
-TEST_F(RdbMockTest, testLegacyIndexSpecRdbLoadRegistersAlias) {
+TEST_F(RdbMockTest, testLegacyIndexSpecPublishesAliasOnRegistration) {
   LegacyLoadScope legacyLoad;
   HiddenString *alias = NewHiddenString("legacy_alias", strlen("legacy_alias"), false);
   std::unique_ptr<HiddenString, void (*)(HiddenString *)> aliasGuard(
@@ -806,17 +806,29 @@ TEST_F(RdbMockTest, testLegacyIndexSpecRdbLoadRegistersAlias) {
   std::unique_ptr<RefManager, void (*)(RefManager *)> loadedGuard(loaded.rm, [](RefManager *rm) {
     IndexSpec *sp = (IndexSpec *)StrongRef_Get({rm});
     dictDelete(legacySpecDict, sp->specName);
-    IndexSpec_RdbLoadDiscard(sp->own_ref);
+    if (sp->definitionRegistry) {
+      Indexes_RemoveSpecFromGlobals(sp->own_ref, false);
+    } else {
+      IndexSpec_RdbLoadDiscard(sp->own_ref);
+    }
   });
   EXPECT_EQ(io->read_pos, io->buffer.size());
   EXPECT_EQ(RMCK_IsIOError(io.get()), 0);
+  EXPECT_EQ(IndexAlias_Get(alias).rm, nullptr);
+  const std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> beforeRegistration(
+      Indexes_GetDefinition(alias), IndexSpecCache_Decref);
+  EXPECT_EQ(beforeRegistration.get(), nullptr);
+  ASSERT_TRUE(Indexes_RegisterSpec(loaded));
   EXPECT_EQ(IndexAlias_Get(alias).rm, loaded.rm);
-  EXPECT_EQ(array_len(((IndexSpec *)StrongRef_Get(loaded))->aliases), 1);
+  auto *sp = static_cast<IndexSpec *>(StrongRef_Get(loaded));
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> definition(
+      Indexes_GetDefinition(alias), IndexSpecCache_Decref);
+  EXPECT_EQ(definition.get(), sp->spcache);
+  EXPECT_EQ(array_len(sp->aliases), 1);
 }
 
-// The aliases load before the upgrade definition is looked up, so a spec that fails after them
-// must not stay reachable through them once it is freed.
-TEST_F(RdbMockTest, testLegacyIndexSpecRdbLoadFailureUnregistersAlias) {
+// A legacy spec rejected during rule creation must leave no alias behind.
+TEST_F(RdbMockTest, testLegacyIndexSpecRdbLoadFailureLeavesAliasUnpublished) {
   enum class Rule { Missing, InvalidScore };
   for (Rule rule : {Rule::Missing, Rule::InvalidScore}) {
     SCOPED_TRACE(::testing::Message()
@@ -2850,6 +2862,70 @@ TEST_F(RdbMockTest, ReqCapsRejectsNewerEncverWithoutReading) {
   EXPECT_EQ(REDISMODULE_ERR,
             Indexes_ReqCapsAuxLoad(io.get(), REQCAPS_ENCVER + 1, REDISMODULE_AUX_BEFORE_RDB));
   EXPECT_EQ(io->read_pos, 0u);
+}
+
+TEST_F(RdbMockTest, testRestoredAliasIsVisibleOnlyAfterIndexRegistration) {
+  const char *args[] = {"ON", "HASH", "SCHEMA", "title", "TEXT"};
+  const char aliasName[] = "staged_rdb_alias";
+  const char duplicateAliasName[] = "duplicate_rdb_alias";
+  auto freeAlias = [](HiddenString *alias) { HiddenString_Free(alias, false); };
+  const std::unique_ptr<HiddenString, decltype(freeAlias)> alias(
+      NewHiddenString(aliasName, sizeof(aliasName) - 1, false), freeAlias);
+  const std::unique_ptr<HiddenString, decltype(freeAlias)> duplicateAlias(
+      NewHiddenString(duplicateAliasName, sizeof(duplicateAliasName) - 1, false), freeAlias);
+  const std::unique_ptr<RedisModuleIO, decltype(&RMCK_FreeRdbIO)> io(
+      RMCK_CreateRdbIO(), RMCK_FreeRdbIO);
+  const std::unique_ptr<RedisModuleIO, decltype(&RMCK_FreeRdbIO)> duplicateIO(
+      RMCK_CreateRdbIO(), RMCK_FreeRdbIO);
+  ASSERT_NE(io.get(), nullptr);
+  ASSERT_NE(duplicateIO.get(), nullptr);
+  QueryError status = QueryError_Default();
+  const auto removeSpec = [](IndexSpec *spec) {
+    Indexes_RemoveSpecFromGlobals(spec->own_ref, false);
+  };
+
+  const StrongRef sourceRef =
+      IndexSpec_ParseC(nullptr, "staged_rdb_idx", args, std::size(args), &status);
+  std::unique_ptr<IndexSpec, decltype(removeSpec)> source(
+      static_cast<IndexSpec *>(StrongRef_Get(sourceRef)), removeSpec);
+  ASSERT_NE(source.get(), nullptr);
+  ASSERT_EQ(REDISMODULE_OK, IndexAlias_Add(alias.get(), sourceRef, 0, &status));
+  IndexSpec_RdbSave(io.get(), source.get(), 0);
+  ASSERT_EQ(0, RMCK_IsIOError(io.get()));
+  ASSERT_EQ(REDISMODULE_OK, IndexAlias_Del(alias.get(), sourceRef, 0, &status));
+  ASSERT_EQ(REDISMODULE_OK, IndexAlias_Add(duplicateAlias.get(), sourceRef, 0, &status));
+  IndexSpec_RdbSave(duplicateIO.get(), source.get(), 0);
+  ASSERT_EQ(0, RMCK_IsIOError(duplicateIO.get()));
+  source.reset();
+
+  io->read_pos = 0;
+  const auto discardLoaded = [](IndexSpec *spec) { IndexSpec_RdbLoadDiscard(spec->own_ref); };
+  std::unique_ptr<IndexSpec, decltype(discardLoaded)> staged(
+      IndexSpec_RdbLoad(io.get(), INDEX_CURRENT_VERSION, false, &status), discardLoaded);
+  ASSERT_NE(staged.get(), nullptr);
+  EXPECT_EQ(nullptr, IndexAlias_Get(alias.get()).rm);
+  const std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> beforeRegistration(
+      Indexes_GetDefinition(alias.get()), IndexSpecCache_Decref);
+  EXPECT_EQ(nullptr, beforeRegistration.get());
+
+  ASSERT_EQ(REDISMODULE_OK, Indexes_StoreSpecAfterRdbLoad(staged.get()));
+  const std::unique_ptr<IndexSpec, decltype(removeSpec)> registered(staged.release(), removeSpec);
+  EXPECT_EQ(registered->own_ref.rm, IndexAlias_Get(alias.get()).rm);
+  const std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> afterRegistration(
+      Indexes_GetDefinition(alias.get()), IndexSpecCache_Decref);
+  EXPECT_EQ(registered->spcache, afterRegistration.get());
+
+  duplicateIO->read_pos = 0;
+  staged.reset(IndexSpec_RdbLoad(duplicateIO.get(), INDEX_CURRENT_VERSION, false, &status));
+  ASSERT_NE(staged.get(), nullptr);
+  EXPECT_EQ(nullptr, IndexAlias_Get(duplicateAlias.get()).rm);
+  // The existing canonical name wins, so this load must leave both alias tables unchanged.
+  ASSERT_EQ(REDISMODULE_OK, Indexes_StoreSpecAfterRdbLoad(staged.release()));
+  EXPECT_EQ(nullptr, IndexAlias_Get(duplicateAlias.get()).rm);
+  const std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> discardedDefinition(
+      Indexes_GetDefinition(duplicateAlias.get()), IndexSpecCache_Decref);
+  EXPECT_EQ(nullptr, discardedDefinition.get());
+  EXPECT_EQ(registered->own_ref.rm, IndexAlias_Get(alias.get()).rm);
 }
 
 // A HiddenString whose buffer holds one more non-NUL byte past its length, so that saving it (which
