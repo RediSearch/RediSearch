@@ -1520,6 +1520,7 @@ TEST_F(IndexTest, testCombinedIndexSharesDefinitionAndPublishesAlter) {
   ArgsCursor cursor;
   ArgsCursor_InitCString(&cursor, fields.data(), fields.size());
   IndexSpec_LockWrite(sp);
+  IndexSpec_InitializeSynonym(sp);
   int added = IndexSpec_AddFields(ref, sp, RSDummyContext, &cursor, &error);
   IndexSpec_Unlock(sp);
   ASSERT_EQ(added, 1);
@@ -1530,6 +1531,8 @@ TEST_F(IndexTest, testCombinedIndexSharesDefinitionAndPublishesAlter) {
   EXPECT_NE(original.get(), updated.get());
   EXPECT_EQ(updated->generation, original->generation);
   EXPECT_EQ(updated->schema_version, original->schema_version + 1);
+  EXPECT_NE(sp->flags & Index_HasSmap, 0);
+  EXPECT_EQ(updated->flags, sp->flags & ~Index_HasSmap);
   EXPECT_EQ(original->nfields, 1u);
   ASSERT_EQ(updated->nfields, 2u);
   EXPECT_TRUE(FieldSpec_IsSortable(&updated->fields[1]));

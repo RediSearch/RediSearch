@@ -79,7 +79,8 @@ IndexSpecCache *IndexDefinition_New(const IndexDefinitionParams *params) {
   cache->name = HiddenString_Duplicate(params->name);
   cache->generation = params->generation;
   cache->schema_version = params->schema_version;
-  cache->flags = params->flags;
+  // The synonym map belongs to the live index and can be added without a schema change.
+  cache->flags = params->flags & ~Index_HasSmap;
   cache->document_type = params->document_type;
   cache->lang_field = params->lang_field ? rm_strdup(params->lang_field) : NULL;
   cache->score_field = params->score_field ? rm_strdup(params->score_field) : NULL;
