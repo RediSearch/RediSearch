@@ -17,8 +17,8 @@ extern "C" {
 #endif
 
 /*
- * Document length recorded for a key whose metadata predates length tracking (loaded from a
- * version-1 payload). Whoever needs the length then reads it from the doc-table row instead.
+ * The disk row supplies the length for legacy metadata and restored pending deletions.
+ * Such entries require a full update on rename because their contents may be stale.
  */
 #define DOCID_META_DOCLEN_UNKNOWN UINT32_MAX
 
@@ -56,12 +56,19 @@ int DocIdMeta_Get(RedisModuleCtx *ctx, RedisModuleString *keyName, uint64_t spec
 
 /*
  * Get the docId and document length for the given key and index spec.
- * @param docLen Output parameter for the document length, DOCID_META_DOCLEN_UNKNOWN when the
- * entry was loaded from a version-1 payload
+ * @param docLen Output parameter for the document length, DOCID_META_DOCLEN_UNKNOWN if uncached
  * @return REDISMODULE_OK if the entry was found, REDISMODULE_ERR otherwise
  */
 int DocIdMeta_GetEntry(RedisModuleCtx *ctx, RedisModuleString *keyName, uint64_t specId,
                        uint64_t *docId, uint32_t *docLen);
+
+// Preserve the old row for retry or replacement, but prevent a key-only rename.
+void DocIdMeta_MarkForReindex(RedisModuleCtx *ctx, RedisModuleString *keyName,
+                              RedisModuleKey *openKey, uint64_t specId);
+
+// Returns true only for rows whose indexed contents can be reused.
+bool DocIdMeta_GetForRename(RedisModuleCtx *ctx, RedisModuleString *keyName, uint64_t specId,
+                            uint64_t *docId);
 
 /*
  * Delete the docId entry for the given key and index spec.

@@ -89,7 +89,8 @@ class DocIdMetaTest : public ::testing::Test {
   }
 
   // Helper: creates a spec in specDict_g with the given name and specId.
-  void addTestSpec(const char *name, uint64_t specId, char *filter = nullptr) {
+  void addTestSpec(const char *name, uint64_t specId, char *filter = nullptr,
+                   const char *prefix = "") {
     RSIndexOptions opts = {0};
     opts.gcPolicy = GC_POLICY_FORK;
     auto ism = RediSearch_CreateIndex(name, &opts);
@@ -101,8 +102,7 @@ class DocIdMetaTest : public ::testing::Test {
     SchemaRuleArgs args = {0};
     args.type = "HASH";
     args.filter_exp_str = filter;
-    const char *empty_prefix = "";
-    args.prefixes = &empty_prefix;
+    args.prefixes = &prefix;
     args.nprefixes = 1;
     QueryError status = QueryError_Default();
     spec->rule = SchemaRule_Create(&args, {ism}, &status);
@@ -191,7 +191,7 @@ class DocIdMetaTest : public ::testing::Test {
   // Helper: verify a docId can be retrieved for a spec on a key.
   void verifyDocId(RedisModuleString *keyName, uint64_t specId, uint64_t expectedDocId) {
     uint64_t retrieved;
-    EXPECT_EQ(DocIdMeta_Get(ctx, keyName, specId, &retrieved), REDISMODULE_OK);
+    ASSERT_EQ(DocIdMeta_Get(ctx, keyName, specId, &retrieved), REDISMODULE_OK);
     EXPECT_EQ(retrieved, expectedDocId);
   }
 
@@ -470,6 +470,124 @@ TEST_F(DocIdMetaTest, RenameFilterRejectionKeepsMetadataUntilDiskDeleteSucceeds)
   disk = savedDisk;
   RedisModule_FreeString(ctx, fromKey);
 }
+
+TEST_F(DocIdMetaTest, FailedDeletionSurvivesMetadataReload) {
+  addTestSpec("idx", SPEC1_ID);
+  ASSERT_EQ(DocIdMeta_Set(ctx, testKeyName, SPEC1_ID, 42, DOC_LEN), REDISMODULE_OK);
+  clearKeyMetaDirty(testKeyName);
+  DocIdMeta_MarkForReindex(ctx, testKeyName, nullptr, SPEC1_ID);
+  EXPECT_TRUE(keyMetaIsDirty(testKeyName));
+  auto *restored = createKeyWithMeta("restored", rdbSaveAndLoad(getKeyMeta(testKeyName)));
+  verifyEntry(restored, SPEC1_ID, 42, DOCID_META_DOCLEN_UNKNOWN);
+  uint64_t id;
+  EXPECT_FALSE(DocIdMeta_GetForRename(ctx, restored, SPEC1_ID, &id));
+  RedisModule_FreeString(ctx, restored);
+}
+
+class RenameReentryTest : public DocIdMetaTest, public ::testing::WithParamInterface<bool> {};
+
+TEST_P(RenameReentryTest, ReplacesStalePostingsAfterFailedDelete) {
+  const bool usePrefix = GetParam();
+  char filter[] = R"(startswith(@__key, "live:"))";
+  addTestSpec("idx", SPEC1_ID, usePrefix ? nullptr : filter, usePrefix ? "live:" : "");
+  ASSERT_EQ(createdSpecs.size(), 1u);
+  IndexSpec *spec = get_spec(createdSpecs.back());
+  ASSERT_NE(spec->rule, nullptr);
+  ASSERT_NE(
+      RediSearch_CreateField(createdSpecs.back(), "field", RSFLDTYPE_FULLTEXT, RSFLDOPT_TXTNOSTEM),
+      RSFIELD_INVALID);
+
+  if (!usePrefix) SchemaRule_FilterFields(spec);
+
+  struct Row {
+    std::string term;
+    t_docId id = 0;
+    int deletes = 0;
+    int renames = 0;
+  } row;
+  RedisSearchDiskAPI api{};
+  api.index.deleteDocumentById = [](RedisSearchDiskIndexSpec *handle, t_docId, const char *,
+                                    size_t) {
+    ++reinterpret_cast<Row *>(handle)->deletes;
+    return false;
+  };
+  api.docTable.replaceKey = [](RedisSearchDiskIndexSpec *handle, t_docId, const char *, size_t) {
+    ++reinterpret_cast<Row *>(handle)->renames;
+    return true;
+  };
+  api.index.createWriteBatch = [](RedisSearchDiskIndexSpec *handle) {
+    return reinterpret_cast<SearchDiskWriteBatchHandle *>(handle);
+  };
+  api.index.freeWriteBatch = [](SearchDiskWriteBatchHandle *) {};
+  api.index.commitWriteBatch = [](SearchDiskWriteBatchHandle *) { return true; };
+  api.docTable.putDocument = [](RedisSearchDiskIndexSpec *handle, SearchDiskWriteBatchHandle *,
+                                const char *, size_t, float, uint32_t, uint32_t, uint32_t,
+                                uint32_t *oldLen, t_expirationTimePoint, t_docId *oldId, uint32_t) {
+    auto &row = *reinterpret_cast<Row *>(handle);
+    EXPECT_EQ(*oldId, row.id);
+    *oldLen = row.id ? 1 : 0;
+    return ++row.id;
+  };
+  api.index.indexTerm = [](RedisSearchDiskIndexSpec *handle, SearchDiskWriteBatchHandle *,
+                           const char *term, size_t len, t_docId, t_fieldMask, uint32_t,
+                           SearchDiskDocStats, const uint8_t *, size_t) {
+    reinterpret_cast<Row *>(handle)->term.assign(term, len);
+    return true;
+  };
+
+  auto *savedDisk = disk;
+  bool savedFlex = isFlex;
+  disk = &api;
+  isFlex = true;
+  spec->diskSpec = reinterpret_cast<RedisSearchDiskIndexSpec *>(&row);
+  auto update = [&](RedisModuleString *key, const char *value) {
+    auto *hash = RedisModule_OpenKey(ctx, key, REDISMODULE_WRITE);
+    auto *str = RedisModule_CreateString(ctx, value, strlen(value));
+    RedisModule_HashSet(hash, REDISMODULE_HASH_CFIELDS, "field", str, nullptr);
+    RedisModule_FreeString(ctx, str);
+    RedisModule_CloseKey(hash);
+    Indexes_UpdateMatchingWithSchemaRules(ctx, key, DocumentType_Hash, nullptr, 0);
+  };
+  auto rename = [&](RedisModuleString *from, RedisModuleString *to) {
+    auto *src = RedisModule_OpenKey(ctx, from, REDISMODULE_READ | REDISMODULE_WRITE);
+    auto *dst = RedisModule_OpenKey(ctx, to, REDISMODULE_WRITE);
+    auto id = getDocIdMetaClassId();
+    RedisModuleString *value = nullptr;
+    RedisModule_HashGet(src, REDISMODULE_HASH_CFIELDS, "field", &value, nullptr);
+    RedisModule_HashSet(dst, REDISMODULE_HASH_CFIELDS, "field", value, nullptr);
+    RedisModule_FreeString(ctx, value);
+    auto meta = getKeyMeta(from);
+    RedisModule_SetKeyMeta(id, src, 0);
+    RedisModule_SetKeyMeta(id, dst, meta);
+    RedisModule_CloseKey(src);
+    RedisModule_CloseKey(dst);
+    Indexes_ReplaceMatchingWithSchemaRules(ctx, from, to);
+  };
+
+  auto *live = createHashKey("live:1");
+  update(live, "amber");
+  EXPECT_EQ(row.term, "amber");
+  rename(live, testKeyName);
+  update(testKeyName, "cobalt");
+  EXPECT_EQ(row.deletes, usePrefix ? 1 : 2);
+  rename(testKeyName, live);
+  EXPECT_EQ(row.term, "cobalt");
+  EXPECT_EQ(row.renames, 0);
+  verifyDocId(live, SPEC1_ID, 2);
+  EXPECT_EQ(spec->stats.scoring.numDocuments, 1u);
+
+  auto *other = createHashKey("live:2");
+  rename(live, other);
+  EXPECT_EQ(row.renames, 1);
+  verifyDocId(other, SPEC1_ID, 2);
+  RedisModule_FreeString(ctx, other);
+  RedisModule_FreeString(ctx, live);
+  spec->diskSpec = nullptr;
+  isFlex = savedFlex;
+  disk = savedDisk;
+}
+
+INSTANTIATE_TEST_SUITE_P(FilterOrPrefix, RenameReentryTest, ::testing::Bool());
 
 TEST_F(DocIdMetaTest, TestRenameCallbackIsNotRegistered) {
   EXPECT_FALSE(RMCK_KeyMetaHasRename(getDocIdMetaClassId()));

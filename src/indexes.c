@@ -1313,10 +1313,9 @@ void Indexes_ReplaceMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleStri
       RedisSearchCtx sctx = SEARCH_CTX_STATIC(ctx, spec);
       IndexSpec_LockWrite(sctx.spec);
 
-      // RENAME carries metadata to the destination. If the scan hasn't reached
-      // the source yet, leave the destination pending for indexing below.
+      // Unscanned keys and rows retained after failed deletes need full indexing below.
       uint64_t docId;
-      if (DocIdMeta_Get(ctx, to_key, spec->specId, &docId) == REDISMODULE_OK) {
+      if (DocIdMeta_GetForRename(ctx, to_key, spec->specId, &docId)) {
         if (SearchDisk_IsEnabled()) {
           SearchDisk_ReplaceKey(spec->diskSpec, docId, to_str, to_len);
         } else {
