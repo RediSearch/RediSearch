@@ -23,7 +23,7 @@ use rqe_iterators_test_utils::{
 
 use crate::utils::{
     Mock, MockIteratorError, MockResumeResult,
-    blocked::{Block, Blocked, drain_above, is_widened_sum},
+    blocked::{Block, Blocked, drain_above},
 };
 
 fn threshold(value: f64) -> MinCompetitiveScore {
@@ -145,9 +145,9 @@ fn union_sums_the_constant_only_on_documents_it_holds() {
         TypeErasedRQEIterator::boxed(ConstantBound::new(IdListSorted::new(vec![2]), 3.0)),
     ]);
     it.read().expect("read failed").expect("a document");
-    assert!(is_widened_sum(it.current_max_score(), 1.0));
+    assert_eq!(it.current_max_score(), 1.0);
     it.read().expect("read failed").expect("a document");
-    assert!(is_widened_sum(it.current_max_score(), 4.0));
+    assert_eq!(it.current_max_score(), 4.0);
 }
 
 #[test]

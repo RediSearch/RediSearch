@@ -25,7 +25,7 @@ use rqe_iterators::{
     score_bound::{BoundComposition, MinCompetitiveScore, can_drop},
 };
 
-use crate::utils::blocked::{Tree, is_widened_sum, tree_of_depth};
+use crate::utils::blocked::{Tree, tree_of_depth};
 
 /// A heap of the best `k` `(doc, score)` pairs, ordered as the score sorter orders them: higher
 /// score first, and between equal scores the lower doc id. Documents arrive in increasing id
@@ -92,36 +92,13 @@ struct Run {
     top: Vec<(DocId, f64)>,
 }
 
-/// The exact score of `doc`, which the bound `it` reports for it reaches: the leaves bound every
-/// document by its score, and a summing composite widens the sum by a few roundings only.
-fn exact_score<'index>(
-    it: &impl RQEIterator<'index>,
-    doc: DocId,
-    scores: &BTreeMap<DocId, f64>,
-) -> f64 {
-    let score = *scores
-        .get(&doc)
-        .unwrap_or_else(|| panic!("doc {doc} is not a match"));
-    let bound = it.current_max_score();
-    assert!(
-        is_widened_sum(bound, score),
-        "doc {doc} scoring {score} is bounded by {bound}",
-    );
-    score
-}
-
 /// Runs the sorter with plain reads only.
-fn plain_run(
-    tree: &Tree,
-    composition: BoundComposition,
-    k: usize,
-    scores: &BTreeMap<DocId, f64>,
-) -> Run {
+fn plain_run(tree: &Tree, composition: BoundComposition, k: usize) -> Run {
     let mut it = tree.build_with(&mut Vec::new(), composition);
     let mut heap = TopK::new(k);
     let mut accepted = Vec::new();
     while let Some(doc) = it.read().expect("read failed").map(|r| r.doc_id) {
-        let score = exact_score(&it, doc, scores);
+        let score = it.current_max_score();
         if heap.offer(doc, score) {
             accepted.push((doc, score));
         }
@@ -163,7 +140,12 @@ fn thresholded_run(
         }
         let Some(doc) = yielded else { break };
         assert!(doc > previous, "doc {doc} after {previous}");
-        let score = exact_score(&it, doc, scores);
+        let score = it.current_max_score();
+        assert_eq!(
+            scores.get(&doc).copied(),
+            Some(score),
+            "doc {doc} is not a match with that score",
+        );
         if let Some(min) = threshold {
             assert!(
                 !can_drop(score, min),
@@ -221,7 +203,7 @@ proptest! {
         (tree, composition, scores) in scored_tree(),
         k in prop::sample::select(vec![1usize, 2, 3, 5, 10, 50, 200]),
     ) {
-        let plain = plain_run(&tree, composition, k, &scores);
+        let plain = plain_run(&tree, composition, k);
         let thresholded = thresholded_run(&tree, composition, k, &scores);
 
         // The oracle's top K, independent of either run.

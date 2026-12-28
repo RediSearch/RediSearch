@@ -68,8 +68,6 @@ pub(crate) struct BoundFold {
     composition: BoundComposition,
     fold: Fold,
     folded: f64,
-    /// The number of children added, which scales the slack of [`Self::widen`].
-    children: u32,
 }
 
 impl BoundFold {
@@ -87,7 +85,6 @@ impl BoundFold {
             composition,
             fold,
             folded: fold.identity(),
-            children: 0,
         }
     }
 
@@ -96,29 +93,6 @@ impl BoundFold {
     pub(crate) const fn add(&mut self, bound: f64) {
         let bound = if bound.is_nan() { f64::INFINITY } else { bound };
         self.folded = self.fold.apply(self.folded, bound);
-        self.children = self.children.saturating_add(1);
-    }
-
-    /// Widens a summed `bound` so that it cannot round below the score it bounds.
-    ///
-    /// The scorer sums its children's scores and then applies the document's factors to the
-    /// sum once, while each child's bound already carries them. Both are the same real number,
-    /// but each of the two sums can be off by one rounding per child and the factors by a few
-    /// more, in opposite directions. [`can_drop`](score_bound::can_drop) has no margin of its
-    /// own, so the bound is widened by that many roundings.
-    const fn widen(self, bound: f64) -> f64 {
-        // Roundings that do not grow with the number of children: the document's factors
-        // and the composite's weight, on both sides.
-        const FIXED_ROUNDINGS: f64 = 4.0;
-        if bound > 0.0 {
-            // `f64::EPSILON` is two roundings, one on each side. `next_up` covers a
-            // subnormal bound, where a relative slack rounds away.
-            let slack = 1.0 + (self.children as f64 + FIXED_ROUNDINGS) * f64::EPSILON;
-            (bound * slack).next_up()
-        } else {
-            // A `0` bound is exact: no child can score.
-            bound
-        }
     }
 
     /// The bound on a composite of weight `weight` over the children added. Scaling a `0` fold
@@ -127,9 +101,9 @@ impl BoundFold {
     /// reaches the threshold.
     pub(crate) const fn bound(self, weight: f64) -> f64 {
         let bound = match self.composition {
-            BoundComposition::WeightedSum => self.widen(self.folded * weight),
+            BoundComposition::WeightedSum => self.folded * weight,
             BoundComposition::DocumentScore => self.folded,
-            BoundComposition::Conservative => self.widen(self.folded * weight.max(1.0)),
+            BoundComposition::Conservative => self.folded * weight.max(1.0),
         };
         if bound.is_nan() { f64::INFINITY } else { bound }
     }

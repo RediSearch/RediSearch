@@ -345,10 +345,10 @@ fn summing_composites(
 }
 
 /// A summing scorer divides the children's sum by the document's norm once, while each child's
-/// bound is already a quotient. The sum of the quotients can round below the quotient of the
-/// sum, and a bound below the score would drop a document that ties the threshold.
+/// bound is already a quotient. The sum of the quotients rounds below the quotient of the sum,
+/// and the document tying the threshold must still be kept.
 #[test]
-fn a_weighted_sum_bound_reaches_a_score_divided_once() {
+fn a_weighted_sum_keeps_a_document_its_bound_rounds_below() {
     let score = (1.0 + 7.0) / 10.0;
     let (first, second) = (1.0 / 10.0, 7.0 / 10.0);
     assert!(first + second < score, "the quotients no longer round down");
@@ -366,10 +366,10 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(1024))]
 
     /// `TFIDF` scores a composite as `score * (weight * sum) / norm`, and bounds each child by
-    /// `score * term / norm`: whatever the rounding, the composite's bound reaches the score.
+    /// `score * term / norm`: whatever the rounding, a document scoring the threshold is kept.
     #[test]
     #[cfg_attr(miri, ignore = "Thousands of iterators: too slow under Miri")]
-    fn a_weighted_sum_bound_reaches_every_score_divided_once(
+    fn a_weighted_sum_keeps_every_document_scoring_the_threshold(
         terms in prop::collection::vec(1u32..10_000, 2..24),
         idf in 0.01f64..20.0,
         document_score in 0.01f64..=1.0,

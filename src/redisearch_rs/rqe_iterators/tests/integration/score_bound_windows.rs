@@ -24,9 +24,7 @@ use rqe_iterators::{
     union_opaque::build_union,
 };
 
-use crate::utils::blocked::{
-    Block, Blocked, BlockedLog, Tree, drain_above, is_widened_sum, leaf_spec, tree,
-};
+use crate::utils::blocked::{Block, Blocked, BlockedLog, Tree, drain_above, leaf_spec, tree};
 
 type Log = Rc<RefCell<BlockedLog>>;
 type DynIterator = TypeErasedRQEIterator<'static>;
@@ -469,7 +467,7 @@ struct EdgeCase {
     skipped: bool,
 }
 
-fn edge_cases() -> [EdgeCase; 2] {
+fn edge_cases() -> [EdgeCase; 3] {
     [
         EdgeCase {
             name: "equal to the threshold",
@@ -477,9 +475,13 @@ fn edge_cases() -> [EdgeCase; 2] {
             skipped: false,
         },
         EdgeCase {
-            // A summed bound is widened by a few roundings, so one ulp below is still kept.
-            name: "below the threshold by more than the rounding slack",
-            window_bound: 4.0 - 1e-9,
+            name: "one ulp below the threshold, within rounding",
+            window_bound: 4.0_f64.next_down(),
+            skipped: false,
+        },
+        EdgeCase {
+            name: "below the threshold by more than rounding",
+            window_bound: 4.0 * (1.0 - 1e-9),
             skipped: true,
         },
     ]
@@ -614,22 +616,19 @@ fn composites_report_the_earliest_block_end_and_the_summed_maximum() {
             Blocked::new(vec![Block::loose(&[(1, 2.0), (5, 2.0)], 2.5)]),
         ]
     };
-    let is_expected = |bound: Option<BlockBound>| {
-        bound.is_some_and(|b| b.last_doc_id == 1 && is_widened_sum(b.max_score, 4.0))
-    };
+    let expected = Some(BlockBound {
+        last_doc_id: 1,
+        max_score: 4.0,
+    });
 
     let mut and = Intersection::new(children(), 1.0, false);
     assert_eq!(and.current_block_bound(), None, "unread");
     and.read().expect("read failed");
-    assert!(is_expected(and.current_block_bound()));
+    assert_eq!(and.current_block_bound(), expected);
 
     let mut heavy = Intersection::new(children(), 2.0, false);
     heavy.read().expect("read failed");
-    assert!(
-        heavy
-            .current_block_bound()
-            .is_some_and(|b| is_widened_sum(b.max_score, 8.0))
-    );
+    assert_eq!(heavy.current_block_bound().map(|b| b.max_score), Some(8.0));
 
     for union in UNIONS {
         let mut it = union.build(children());
@@ -639,7 +638,7 @@ fn composites_report_the_earliest_block_end_and_the_summed_maximum() {
             // A quick-exit union leaves its second child unread.
             continue;
         }
-        assert!(is_expected(it.current_block_bound()), "{}", union.name);
+        assert_eq!(it.current_block_bound(), expected, "{}", union.name);
     }
 }
 
