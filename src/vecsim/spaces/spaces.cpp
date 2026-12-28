@@ -135,7 +135,8 @@ static dist_func_t<double> selectSQ8FP64(size_t dim, unsigned char *alignment,
     if constexpr (Kernel == K::IP || Kernel == K::L2) {
         if (dim <= UINT8_MAX_EXACT_SIMD_DIM) {
 #ifdef OPT_AVX512_F_BW_VL_VNNI
-            if (features.avx512f && features.avx512bw && features.avx512vl && features.avx512vnni) {
+            if (dim >= SQ8FP64_INT_MIN_DIM_VNNI && features.avx512f && features.avx512bw &&
+                features.avx512vl && features.avx512vnni) {
                 return Kernel == K::IP
                            ? Choose_SQ8FP64_INT_IP_implementation_AVX512F_BW_VL_VNNI(dim)
                            : Choose_SQ8FP64_INT_L2_implementation_AVX512F_BW_VL_VNNI(dim);

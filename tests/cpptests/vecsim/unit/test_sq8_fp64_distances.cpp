@@ -13,13 +13,16 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <random>
+#include <string_view>
 #include <vector>
 #include "gtest/gtest.h"
 #include "vecsim/index_factories/components/components_factory.h"
 #include "vecsim/spaces/IP_space.h"
 #include "vecsim/spaces/L2_space.h"
 #include "vecsim/spaces/sq8_fp64.h"
+#include "vecsim/spaces/sq8_fp64_integer.h"
 #include "vecsim/spaces/functions/AVX512F.h"
 #include "vecsim/spaces/functions/SSE4.h"
 #include "vecsim/spaces/functions/AVX2.h"
@@ -268,13 +271,14 @@ std::vector<KernelUnderTest> kernelsUnderTest() {
         [](const Features &f) -> bool {
             return f.avx512f && f.avx512bw && f.avx512vl && f.avx512vnni;
         },
-        [](Features &f) { f.avx512vnni = 0; }, 1);
+        [](Features &f) { f.avx512vnni = 0; }, 1, spaces::SQ8FP64_INT_MIN_DIM_VNNI);
 #endif
 #ifdef OPT_AVX2
     // Disabling avx2 here also rules out the AVX2 double tiers, as it does in the dispatcher.
     add(
         "AVX2 integer", none, SQ8FP64_INT_CHOOSERS(AVX2),
-        [](const Features &f) -> bool { return f.avx2; }, [](Features &f) { f.avx2 = 0; }, 1, 32);
+        [](const Features &f) -> bool { return f.avx2; }, [](Features &f) { f.avx2 = 0; }, 1,
+        spaces::SQ8FP64_INT_MIN_DIM_AVX2);
 #endif
 #ifdef OPT_AVX512F
     add(
@@ -538,6 +542,67 @@ TEST(SQ8FP64Dispatch, EveryTierMatchesScalarWhenTheQueryIPCombinationOverflows) 
                 if (tier.supported(features) && inRange(tier, dim)) {
                     EXPECT_EQ(tier.choose(dim)(blob.data(), query.data(), dim), expected)
                         << kernel.name << " " << tier.name;
+                }
+            }
+        }
+    }
+}
+
+TEST(SQ8FP64Dispatch, EveryTierMatchesScalarWhenTheSIMDCombinationIsNotADistance) {
+    struct Case {
+        const char *name;
+        const char *kernel;
+        size_t dim;
+        UnalignedBlob left;
+        UnalignedBlob right;
+        // Unset: any positive value.
+        std::optional<double> expected;
+    };
+    std::vector<uint8_t> huge_codes(8, 0);
+    huge_codes.back() = 255;
+    std::vector<double> huge(8, 0.0);
+    huge.back() = 0x1p600;
+    std::vector<uint8_t> alternating(16);
+    for (size_t i = 0; i < alternating.size(); ++i) {
+        alternating[i] = i % 2 ? 0 : 255;
+    }
+    std::vector<uint8_t> sparse(32, 255);
+    sparse[0] = sparse[1] = 0;
+    const double tiny = 0x1p-538;
+    std::vector<Case> cases;
+    // A fused residual keeps the rounding error of delta * 255, about 2^544, and its square
+    // overflows.
+    cases.push_back({"L2Query of a vector against itself", "L2Query", 8,
+                     storedBlob(huge_codes, 0.0, 0x1p600 / 255), queryBlob(huge), 0.0});
+    // Every lane sums products of one sign and overflows; the scalar sum cancels pairwise.
+    cases.push_back({"IP of +-1 against 2^1023", "IP", 16,
+                     storedBlob(std::vector<uint8_t>(16, 0), 0x1p1023, 1.0),
+                     storedBlob(alternating, -1.0, 2.0 / 255), 1.0});
+    // delta_b * delta_b underflows to zero and leaves the negative cross term.
+    cases.push_back({"L2 of subnormal squares", "L2", 32,
+                     storedBlob(std::vector<uint8_t>(32, 0), 0.0, 1.0),
+                     storedBlob(sparse, -255 * tiny, tiny), std::nullopt});
+    const auto features = spaces::getCpuOptimizationFeatures();
+    const auto kernels = kernelsUnderTest();
+    for (const auto &c : cases) {
+        const auto kernel = std::find_if(kernels.begin(), kernels.end(), [&](const auto &k) {
+            return std::string_view(k.name) == c.kernel;
+        });
+        ASSERT_NE(kernel, kernels.end()) << c.name;
+        const double expected = kernel->scalar(c.left.data(), c.right.data(), c.dim);
+        if (c.expected) {
+            EXPECT_EQ(expected, *c.expected) << c.name;
+        } else {
+            EXPECT_GT(expected, 0.0) << c.name;
+        }
+        for (const auto &tier : kernel->tiers) {
+            if (tier.supported(features) && inRange(tier, c.dim)) {
+                const auto distance = tier.choose(c.dim);
+                EXPECT_EQ(distance(c.left.data(), c.right.data(), c.dim), expected)
+                    << c.name << " " << tier.name;
+                if (!kernel->query) {
+                    EXPECT_EQ(distance(c.right.data(), c.left.data(), c.dim), expected)
+                        << c.name << " " << tier.name << " swapped";
                 }
             }
         }

@@ -72,22 +72,34 @@ static inline SQ8FP64Operands SQ8FP64_GetOperands(const void *left, const void *
     return operands;
 }
 
+// The SIMD kernels combine whole-vector sums, forming products the scalar kernel never does, and
+// accumulate per lane, in a different order. Either can overflow (inf * 0, inf - inf) where the
+// scalar sum stays finite, or underflow a positive L2 term away and leave a negative distance. Such
+// results are recomputed by the scalar kernel. An underflow that leaves the L2 positive is not
+// detected, so subnormal distances are approximate.
 template <SQ8FP64Kernel Kernel>
 static inline double SQ8FP64_Finish(const SQ8FP64Operands &op, size_t dim, double sum) {
-    if constexpr (Kernel == SQ8FP64Kernel::IPQuery) {
+    using K = SQ8FP64Kernel;
+    constexpr bool l2 = Kernel == K::L2 || Kernel == K::L2Query;
+    double result = sum;
+    if constexpr (Kernel == K::IPQuery) {
         const double y_sum = load_unaligned<double>(op.b + dim * sizeof(double));
-        const double result = 1.0 - (op.min_a * y_sum + op.delta_a * sum);
-        // delta_a * sum or min_a * sum(y) can overflow where the per-element products of the
-        // scalar kernel do not, so a non-finite result is recomputed by it.
-        if (__builtin_expect(!std::isfinite(result), 0)) {
-            return IP_SQ8FP64_FP64(op.a, op.b, dim);
-        }
-        return result;
-    } else if constexpr (Kernel == SQ8FP64Kernel::IP) {
-        return 1.0 - sum;
-    } else {
-        return sum;
+        result = 1.0 - (op.min_a * y_sum + op.delta_a * sum);
+    } else if constexpr (Kernel == K::IP) {
+        result = 1.0 - sum;
     }
+    if (__builtin_expect(!std::isfinite(result) || (l2 && result < 0.0), 0)) {
+        if constexpr (Kernel == K::IP) {
+            return IP_SQ8FP64(op.a, op.b, dim);
+        } else if constexpr (Kernel == K::IPQuery) {
+            return IP_SQ8FP64_FP64(op.a, op.b, dim);
+        } else if constexpr (Kernel == K::L2) {
+            return L2_SQ8FP64(op.a, op.b, dim);
+        } else {
+            return L2_SQ8FP64_FP64(op.a, op.b, dim);
+        }
+    }
+    return result;
 }
 
 } // namespace spaces
