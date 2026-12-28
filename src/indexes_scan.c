@@ -50,10 +50,9 @@
 
 extern DebugCTX globalDebugCtx;
 
-// Registry globals (data-only dependency): specDict_g/specIdDict_g are defined
-// in indexes.c, legacySpecDict in spec.c.
+// Registry globals (data-only dependency): specDict_g is defined in indexes.c,
+// legacySpecDict in spec.c.
 extern dict *specDict_g;
-extern dict *specIdDict_g;
 extern dict *legacySpecDict;
 
 typedef struct {
@@ -786,9 +785,7 @@ void Indexes_UpgradeLegacyIndexes() {
     // Init the index error
     sp->stats.indexError = IndexError_Init();
 
-    // put the new index in the global spec dictionaries (by name and by specId)
-    dictAdd(specDict_g, (void*)sp->specName, spec_ref.rm);
-    dictAdd(specIdDict_g, (void*)(uintptr_t)sp->specId, spec_ref.rm);
+    RS_ASSERT_ALWAYS(Indexes_RegisterSpec(spec_ref));
     SearchDisk_ActivateUsage(sp);
   }
   dictReleaseIterator(iter);
