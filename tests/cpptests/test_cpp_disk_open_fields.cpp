@@ -28,6 +28,7 @@ extern "C" {
 #include "info/info_command.h"
 #include "rules.h"
 #include "search_disk.h"
+#include "spec_id_registry_ffi.h"
 #include "search_disk_api.h"
 #include "tag_index.h"
 #include "triemap_ffi.h"
@@ -1494,7 +1495,7 @@ TEST_F(DiskSstFinishFallbackTest, FailedOpenRebuildsTheIndexUnderAFreshId) {
   EXPECT_EQ(events, (std::vector<std::string>{"openIndexWithRdbState", "openIndex"}));
   EXPECT_GT(rebuilt->specId, stagedId);
   EXPECT_EQ(specIdsAtOpen.back(), rebuilt->specId);
-  EXPECT_EQ(dictFetchValue(specIdDict_g, (void *)(uintptr_t)stagedId), nullptr);
+  EXPECT_EQ(SpecIdRegistry_Get(stagedId), nullptr);
   EXPECT_EQ(rebuilt->diskSpec, reinterpret_cast<RedisSearchDiskIndexSpec *>(rebuilt));
   EXPECT_EQ(rebuilt->pendingDiskRdbState, nullptr);
   EXPECT_EQ(openCalls.back(), (std::vector<Desc>{{0, INDEXFLD_T_FULLTEXT}, {1, INDEXFLD_T_TAG}}));
@@ -1558,8 +1559,8 @@ TEST_F(DiskSstFinishFallbackTest, RebuildsOnlyTheFailedIndexesAfterOpeningTheOth
   EXPECT_GT(failsA->specId, std::max(failsAId, failsBId));
   EXPECT_GT(failsB->specId, std::max(failsAId, failsBId));
   EXPECT_NE(failsA->specId, failsB->specId);
-  EXPECT_EQ(dictFetchValue(specIdDict_g, (void *)(uintptr_t)failsAId), nullptr);
-  EXPECT_EQ(dictFetchValue(specIdDict_g, (void *)(uintptr_t)failsBId), nullptr);
+  EXPECT_EQ(SpecIdRegistry_Get(failsAId), nullptr);
+  EXPECT_EQ(SpecIdRegistry_Get(failsBId), nullptr);
 }
 
 TEST_F(DiskSstFinishFallbackTest, RebuildRefusedForOpenFilesDropsTheIndex) {
@@ -1570,7 +1571,7 @@ TEST_F(DiskSstFinishFallbackTest, RebuildRefusedForOpenFilesDropsTheIndex) {
 
   EXPECT_EQ(finish("sst_rebuild_refused"), nullptr);
   EXPECT_EQ(events, (std::vector<std::string>{"openIndexWithRdbState"}));
-  EXPECT_EQ(dictFetchValue(specIdDict_g, (void *)(uintptr_t)stagedId), nullptr);
+  EXPECT_EQ(SpecIdRegistry_Get(stagedId), nullptr);
 }
 
 TEST(DiskMultiValueSupport, OnlySupportedFieldTypes) {
