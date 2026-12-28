@@ -1050,8 +1050,8 @@ static RSDocumentMetadata *missingDocumentKey(SearchResult *result) {
   if (!dmd || dmd->keyPtr) {
     return NULL;
   }
-  RS_LOG_ASSERT(__atomic_load_n(&dmd->ref_count, __ATOMIC_ACQUIRE) == 1,
-                "cannot install a key on shared metadata");
+  RS_LOG_ASSERT_ALWAYS(__atomic_load_n(&dmd->ref_count, __ATOMIC_ACQUIRE) == 1,
+                       "cannot install a key on shared metadata");
   return (RSDocumentMetadata *)dmd;
 }
 
@@ -1089,7 +1089,7 @@ static int resolveDocumentKeyNext(ResultProcessor *base, SearchResult *result) {
       self->rows = rm_calloc(DOCUMENT_KEY_BATCH_SIZE, sizeof(*self->rows));
     }
     const uint32_t savedLimit = base->parent->resultLimit;
-    const size_t limit = MAX(1, MIN(savedLimit, DOCUMENT_KEY_BATCH_SIZE));
+    const size_t limit = MIN(savedLimit, DOCUMENT_KEY_BATCH_SIZE);
     RSDocumentMetadata *missing[DOCUMENT_KEY_BATCH_SIZE];
     size_t numMissing = 0;
     do {
@@ -1100,10 +1100,11 @@ static int resolveDocumentKeyNext(ResultProcessor *base, SearchResult *result) {
         missing[numMissing++] = dmd;
       }
       *result = SearchResult_New();
-      if (self->len == limit) {
+      // The first row was already pulled even if the caller has no remaining budget.
+      if (self->len >= limit) {
         break;
       }
-      base->parent->resultLimit = savedLimit - self->len;
+      base->parent->resultLimit--;
       self->upstreamStatus = base->upstream->Next(base->upstream, result);
     } while (self->upstreamStatus == RS_RESULT_OK);
     base->parent->resultLimit = savedLimit;
