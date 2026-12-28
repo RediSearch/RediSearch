@@ -279,6 +279,14 @@ TEST_F(DiskSchemaOpenTest, FlexDefaultsToRamSlim) {
   EXPECT_EQ(IndexFlags_DocTableMode(flagsAtOpen.back()), DocTableMode_Disk);
 }
 
+TEST_F(DiskSchemaOpenTest, ExplicitFullRamDoesNotChangeDefault) {
+  QueryError err = QueryError_Default();
+  ASSERT_NE(create("full", {"title", "TEXT"}, &err, {"DOCTABLE-MODE", "ram_full"}), nullptr);
+  EXPECT_EQ(IndexFlags_DocTableMode(flagsAtOpen.back()), DocTableMode_RamFull);
+  ASSERT_NE(create("still_slim", {"title", "TEXT"}, &err), nullptr);
+  EXPECT_EQ(IndexFlags_DocTableMode(flagsAtOpen.back()), DocTableMode_RamSlim);
+}
+
 class DiskTurboQuantReplayTest : public DiskSchemaOpenTest,
                                  public ::testing::WithParamInterface<VecSimQuantType> {};
 
