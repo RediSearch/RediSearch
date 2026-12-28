@@ -185,6 +185,8 @@ target_link_libraries(VectorSimilarity
 # Needed for build as ExternalProject (like RediSearch does)
 install(TARGETS VectorSimilarity DESTINATION ${CMAKE_INSTALL_PREFIX})
 install(TARGETS VectorSimilaritySpaces DESTINATION ${CMAKE_INSTALL_PREFIX})
+# A consumer of the installed archives links one allocation backend after VectorSimilarity.
+install(TARGETS VectorSimilarityLibcAllocation VectorSimilarityRedisAllocation DESTINATION ${CMAKE_INSTALL_PREFIX})
 
 # Print compiler flags (similar to RediSearch)
 get_directory_property(COMPILE_DEFS COMPILE_DEFINITIONS)
