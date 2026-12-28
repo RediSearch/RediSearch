@@ -16,6 +16,12 @@ get_filename_component(root ${CMAKE_CURRENT_LIST_DIR} ABSOLUTE)
 message("# VectorSimilarity root: " ${root})
 get_filename_component(SEARCH_ROOT "${root}/../.." ABSOLUTE)
 
+# The Search tree defines REDIS_MODULE_TARGET everywhere. Within VecSim only the Redis allocation
+# backend may see it, so the libc backend built from the same source calls libc.
+get_directory_property(vecsim_definitions COMPILE_DEFINITIONS)
+list(REMOVE_ITEM vecsim_definitions REDIS_MODULE_TARGET)
+set_directory_properties(PROPERTIES COMPILE_DEFINITIONS "${vecsim_definitions}")
+
 get_filename_component(binroot ${CMAKE_CURRENT_BINARY_DIR} ABSOLUTE)
 message("# VectorSimilarity binroot: " ${binroot})
 # Mark standalone build output as a cache for source scanners.
@@ -151,13 +157,13 @@ target_link_libraries(VectorSimilarity VectorSimilaritySpaces fast_float_strtod)
 # Where the default is Redis, a tool that runs without Redis must select libc: unless it links the
 # Redis module API table (redisearch_c or its bundle), it fails to link, and if it does, its first
 # allocation calls an unset RedisModule_Alloc.
-add_library(VectorSimilarityRedisAllocation STATIC memory/allocation_backend_redis.cpp)
+foreach(backend VectorSimilarityRedisAllocation VectorSimilarityLibcAllocation)
+	add_library(${backend} STATIC memory/allocation_backend.cpp)
+	target_include_directories(${backend} PRIVATE ${SEARCH_ROOT}/deps/rmalloc)
+	# rmalloc.h defines static helpers the backend does not use.
+	target_compile_options(${backend} PRIVATE $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-Wno-unused-function>)
+endforeach()
 target_compile_definitions(VectorSimilarityRedisAllocation PRIVATE REDIS_MODULE_TARGET)
-target_include_directories(VectorSimilarityRedisAllocation PRIVATE ${SEARCH_ROOT}/deps/rmalloc)
-# rmalloc.h defines static helpers this backend does not use.
-target_compile_options(VectorSimilarityRedisAllocation PRIVATE
-	$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-Wno-unused-function>)
-add_library(VectorSimilarityLibcAllocation STATIC memory/allocation_backend_libc.cpp)
 if(NOT DEFINED VECSIM_DEFAULT_ALLOCATION_BACKEND)
 	set(VECSIM_DEFAULT_ALLOCATION_BACKEND VectorSimilarityLibcAllocation)
 endif()

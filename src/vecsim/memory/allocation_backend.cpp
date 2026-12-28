@@ -6,8 +6,8 @@
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
  */
-// Allocation backend for targets loaded by Redis. Redis must initialize the module API before the
-// first VecSim allocation.
+// Allocation backend: Redis when compiled with REDIS_MODULE_TARGET, which requires Redis to
+// initialize the module API before the first VecSim allocation, and libc otherwise.
 #include "rmalloc.h"
 #include "vecsim_malloc.h"
 
