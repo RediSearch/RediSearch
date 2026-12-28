@@ -57,9 +57,10 @@ IndexSpecCache *IndexDefinition_New(const IndexDefinitionParams *params);
 IndexSpecCache *IndexSpecCache_Incref(IndexSpecCache *cache);
 void IndexSpecCache_Decref(IndexSpecCache *cache);
 
+// The registry retains immutable index definitions. Serialize registry access on the owning
+// thread or under the caller's lock. A retained definition can be read outside that lock.
 typedef struct IndexDefRegistry IndexDefRegistry;
 
-// Metadata registry. Serialize access on the owning thread or under the caller's lock.
 IndexDefRegistry *IndexDefRegistry_New(void);
 void IndexDefRegistry_Free(IndexDefRegistry *registry);
 bool IndexDefRegistry_IsEmpty(const IndexDefRegistry *registry);
@@ -69,7 +70,8 @@ bool IndexDefRegistry_IsEmpty(const IndexDefRegistry *registry);
 bool IndexDefRegistry_Load(IndexDefRegistry *registry, IndexSpecCache *definition,
                            const HiddenString *const *aliases, size_t num_aliases);
 
-// Replace the definition of an existing index incarnation, preserving its aliases.
+// Install a new definition for an existing index incarnation, preserving its aliases.
+// Readers holding the previous definition can continue using it.
 bool IndexDefRegistry_Replace(IndexDefRegistry *registry, IndexSpecCache *definition);
 void IndexDefRegistry_Remove(IndexDefRegistry *registry, const HiddenString *name);
 bool IndexDefRegistry_AddAlias(IndexDefRegistry *registry, const HiddenString *name,
