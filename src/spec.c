@@ -55,6 +55,7 @@
 #include "info/info_redis/threads/current_thread.h"
 #include "util/hash/hash.h"
 #include "util/misc.h"
+#include "util/module_timer.h"
 #include "notifications.h"
 #include "info/field_spec_info.h"
 #include "rs_wall_clock.h"
@@ -304,19 +305,31 @@ void IndexSpec_LegacyFree(void *spec) {
   // index pointer in the legacySpecDict so we will free it when needed
 }
 
+static uint64_t monotonicNowMs(void) {
+  return rs_wall_clock_convert_ns_to_ms(rs_wall_clock_now_ns());
+}
+
 static void IndexSpec_TimedOutProc(RedisModuleCtx *ctx, WeakRef w_ref) {
   // we need to delete the spec from the specDict_g, as far as the user see it,
   // this spec was deleted and its memory will be freed in a background thread.
 
   // attempt to promote the weak ref to a strong ref
   StrongRef spec_ref = WeakRef_Promote(w_ref);
-  WeakRef_Release(w_ref);
-
   IndexSpec *sp = StrongRef_Get(spec_ref);
   if (!sp) {
     // the spec was already deleted, nothing to do here
+    WeakRef_Release(w_ref);
     return;
   }
+  const long long delay = RS_TimerDelayToDeadlineMs(sp->timeoutDeadlineMs, monotonicNowMs());
+  if (delay > 0) {
+    // Fired early for a timeout past RS_MAX_TIMER_DELAY_MS; the new timer takes over w_ref.
+    sp->timerId = RedisModule_CreateTimer(RSDummyContext, delay,
+                                          (RedisModuleTimerProc)IndexSpec_TimedOutProc, w_ref.rm);
+    StrongRef_Release(spec_ref);
+    return;
+  }
+  WeakRef_Release(w_ref);
   const char* name = IndexSpec_FormatName(sp, RSGlobalConfig.hideUserDataFromLog);
   RedisModule_Log(RSDummyContext, REDISMODULE_LOGLEVEL_VERBOSE, "Freeing index %s by timer", name);
 
@@ -345,9 +358,20 @@ void IndexSpec_SetTimeoutTimer(IndexSpec *sp, WeakRef spec_ref) {
       WeakRef_Release(old_timer_ref);
     }
   }
-  sp->timerId = RedisModule_CreateTimer(RSDummyContext, sp->timeout,
-                                        (RedisModuleTimerProc)IndexSpec_TimedOutProc, spec_ref.rm);
+  const uint64_t now = monotonicNowMs();
+  // A negative timeout expires at once, as it always has. The sum cannot wrap: the timeout is at
+  // most LLONG_MAX, and the monotonic clock is far below the rest of the uint64_t range.
+  const uint64_t timeout = sp->timeout > 0 ? (uint64_t)sp->timeout : 0;
+  sp->timeoutDeadlineMs = now + timeout;
+  sp->timerId =
+      RedisModule_CreateTimer(RSDummyContext, RS_TimerDelayToDeadlineMs(sp->timeoutDeadlineMs, now),
+                              (RedisModuleTimerProc)IndexSpec_TimedOutProc, spec_ref.rm);
   sp->isTimerSet = true;
+}
+
+uint64_t IndexSpec_TimeoutRemainingMs(const IndexSpec *sp) {
+  const uint64_t now = monotonicNowMs();
+  return sp->timeoutDeadlineMs > now ? sp->timeoutDeadlineMs - now : 0;
 }
 
 // Assuming the spec is properly guarded before calling this function (GIL or write lock).
@@ -664,8 +688,9 @@ static int parseVectorField_validate_hnsw(VecSimParams *params, QueryError *stat
   }
   // BLOCK_SIZE is deprecated and not respected when set by user as of INDEX_VECSIM_SVS_VAMANA_VERSION.
   size_t elementSize = VecSimIndex_EstimateElementSize(estimateParams);
-  // Calculating max block size (in # of vectors), according to memory limits
-  size_t maxBlockSize = BLOCK_MEMORY_LIMIT / elementSize;
+  // Calculating max block size (in # of vectors), according to memory limits. A huge M wraps
+  // the estimate, possibly to 0, which must fail the limit check below.
+  size_t maxBlockSize = elementSize ? BLOCK_MEMORY_LIMIT / elementSize : 0;
   hnswParams->blockSize = MIN(DEFAULT_BLOCK_SIZE, maxBlockSize);
   if (hnswParams->blockSize == 0) {
     QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_LIMIT, "Vector index element size",
@@ -722,8 +747,9 @@ static int parseVectorField_validate_svs(VecSimParams *params, QueryError *statu
     return 0;
   }
   size_t elementSize = VecSimIndex_EstimateElementSize(params);
-  // Calculating max block size (in # of vectors), according to memory limits
-  size_t maxBlockSize = BLOCK_MEMORY_LIMIT / elementSize;
+  // Calculating max block size (in # of vectors), according to memory limits. A huge
+  // GRAPH_MAX_DEGREE wraps the estimate, possibly to 0, which must fail the limit check below.
+  size_t maxBlockSize = elementSize ? BLOCK_MEMORY_LIMIT / elementSize : 0;
   // Block size should be min(maxBlockSize, DEFAULT_BLOCK_SIZE)
   params->algoParams.svsParams.blockSize = MIN(DEFAULT_BLOCK_SIZE, maxBlockSize);
 
@@ -1970,6 +1996,55 @@ static int validateDiskVectorAdmission(RedisModuleCtx *ctx, const FieldSpec *fs,
   return 0;
 }
 
+static HNSWParams *fieldHnswParams(FieldSpec *fs) {
+  VecSimParams *params = &fs->vectorOpts.vecSimParams;
+  if (!FIELD_IS(fs, INDEXFLD_T_VECTOR) || params->algo != VecSimAlgo_TIERED ||
+      params->algoParams.tieredParams.primaryIndexParams->algo != VecSimAlgo_HNSWLIB) {
+    return NULL;
+  }
+  return &params->algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams;
+}
+
+// A disk HNSW index cannot be built from M outside [HNSW_MIN_M, HNSW_MAX_M], which older
+// versions accepted and which still arrives through replay and RDB load, so clamp it there.
+static void clampDiskHnswM(const FieldSpec *fs, HNSWParams *params) {
+  if (!SearchDisk_IsEnabled() || !params->M) return;  // 0 means the default
+  const size_t m = MIN(MAX(params->M, HNSW_MIN_M), HNSW_MAX_M);
+  if (m == params->M) return;
+  RedisModule_Log(RSDummyContext, "warning", "Vector field %u: clamping HNSW M from %zu to %zu", fs->index, params->M, m);
+  params->M = m;
+}
+
+// Gates new client requests only, as validateDiskSq4Admission does.
+static int validateHnswM(RedisModuleCtx *ctx, FieldSpec *fs, QueryError *status) {
+  HNSWParams *params = fieldHnswParams(fs);
+  if (!params || (params->M >= HNSW_MIN_M && params->M <= HNSW_MAX_M)) return 1;
+  if (ctx && IsReplayedCommand(ctx)) {
+    clampDiskHnswM(fs, params);
+    return 1;
+  }
+  QERR_MKBADARGS_AC(status, VECSIM_ALGO_PARAM_MSG(VECSIM_ALGORITHM_HNSW, VECSIM_M), AC_ERR_ELIMIT);
+  return 0;
+}
+
+// Gates new client requests only, as validateDiskSq4Admission does: older versions accepted any
+// degree, and such an index still serves queries from its flat buffer.
+static int validateSvsGraphDegree(RedisModuleCtx *ctx, const FieldSpec *fs, QueryError *status) {
+  const VecSimParams *params = &fs->vectorOpts.vecSimParams;
+  if (!FIELD_IS(fs, INDEXFLD_T_VECTOR) || params->algo != VecSimAlgo_TIERED ||
+      params->algoParams.tieredParams.primaryIndexParams->algo != VecSimAlgo_SVS) {
+    return 1;
+  }
+  const size_t degree =
+      params->algoParams.tieredParams.primaryIndexParams->algoParams.svsParams.graph_max_degree;
+  if ((degree >= SVS_MIN_GRAPH_DEGREE && degree <= SVS_MAX_GRAPH_DEGREE) ||
+      (ctx && IsReplayedCommand(ctx))) {
+    return 1;
+  }
+  QERR_MKBADARGS_AC(status, VECSIM_ALGO_PARAM_MSG(VECSIM_ALGORITHM_SVS, VECSIM_GRAPH_DEGREE), AC_ERR_ELIMIT);
+  return 0;
+}
+
 // Gates new client requests only: FT.CREATE is re-run on replicas and during AOF replay, which
 // must accept an index the primary already admitted.
 static int validateDiskSq4Admission(RedisModuleCtx *ctx, const FieldSpec *fs,
@@ -2056,6 +2131,12 @@ static int IndexSpec_AddFieldsInternal(IndexSpec *sp, StrongRef spec_ref, RedisM
       goto reset;
     }
     if (!parseFieldSpec(ac, sp, spec_ref, fs, status)) {
+      goto reset;
+    }
+    if (!validateHnswM(ctx, fs, status)) {
+      goto reset;
+    }
+    if (!validateSvsGraphDegree(ctx, fs, status)) {
       goto reset;
     }
 
@@ -2315,6 +2396,11 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
   }
 
   if (options->timeout != -1) {
+    if (options->timeout > LLONG_MAX / 1000 || options->timeout < LLONG_MIN / 1000) {
+      // Its value in ms must fit a long long.
+      QueryError_SetError(status, QUERY_ERROR_CODE_INVAL, SPEC_TEMPORARY_STR " value out of range");
+      return REDISMODULE_ERR;
+    }
     options->flags |= Index_Temporary;
   }
   options->timeout *= 1000;  // convert to ms
@@ -2833,7 +2919,7 @@ void IndexSpec_Free(IndexSpec *spec) {
 // Tear down a spec's non-registry global state: aliases, schema prefixes, the
 // temporary-index timer, and global field statistics, then consume the strong
 // reference it is given. Does NOT remove the spec from the global registry
-// (specDict_g/specIdDict_g) - that is owned by indexes.c. Indexes_RemoveSpecFromGlobals
+// (specDict_g and the spec-id registry) - that is owned by indexes.c. Indexes_RemoveSpecFromGlobals
 // calls this after deleting the registry entries; the create/parse failure path
 // calls it directly (the spec was never registered there).
 // Assumes this is called from the main thread with no competing threads.
@@ -3009,6 +3095,22 @@ static bool adoptSavedSpecId(IndexSpec *sp, uint64_t savedSpecId) {
   sp->specId = savedSpecId;
   if (nextSpecId_g <= savedSpecId) {
     nextSpecId_g = savedSpecId + 1;
+  }
+  return true;
+}
+
+uint64_t IndexSpec_NextSpecId(void) {
+  return nextSpecId_g;
+}
+
+bool IndexSpec_AdoptSavedNextSpecId(uint64_t savedNext) {
+  // Same bounds as adoptSavedSpecId: the counter starts at 1 and an adopted id moves
+  // it to at most INT64_MAX + 1.
+  if (savedNext == 0 || savedNext > (uint64_t)INT64_MAX + 1) {
+    return false;
+  }
+  if (nextSpecId_g < savedNext) {
+    nextSpecId_g = savedNext;
   }
   return true;
 }
@@ -3505,6 +3607,7 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
         params->alpha = LoadDouble_IOError(rdb, goto fail);
         if (!isfinite(params->alpha) || params->alpha <= 0) goto fail;
       }
+      clampDiskHnswM(f, params);
     }
     // Disk-backed vector field's in-memory state rides inline with the
     // field's RDB encoding. We deserialize directly into a freshly-created

@@ -648,6 +648,68 @@ TEST_F(DiskSchemaOpenLoadTest, LegacyHnswSchemaUsesHistoricalPruning) {
   EXPECT_FALSE(loaded->fields[0].vectorOpts.diskCtx.rerank);
 }
 
+// {M given, M the disk index is built with}
+using HnswMCase = std::pair<size_t, size_t>;
+const auto kHnswMCases =
+    ::testing::Values(HnswMCase{1, HNSW_MIN_M}, HnswMCase{HNSW_MIN_M, HNSW_MIN_M},
+                      HnswMCase{HNSW_MAX_M, HNSW_MAX_M}, HnswMCase{HNSW_MAX_M + 1, HNSW_MAX_M});
+
+static std::vector<const char *> hnswSchemaWithM(const char *m) {
+  return {"v", "VECTOR", "HNSW", "14", "TYPE", "FLOAT32", "DIM", "4", "DISTANCE_METRIC", "L2",
+          "M", m, "EF_CONSTRUCTION", "200", "EF_RUNTIME", "10", "RERANK", "TRUE"};
+}
+
+static size_t hnswM(const IndexSpec *sp) {
+  return sp->fields[0]
+      .vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams.M;
+}
+
+class DiskHnswMReplayTest : public DiskSchemaOpenTest,
+                            public ::testing::WithParamInterface<HnswMCase> {};
+
+INSTANTIATE_TEST_SUITE_P(Bounds, DiskHnswMReplayTest, kHnswMCases);
+
+TEST_P(DiskHnswMReplayTest, OnlyReplayAcceptsOutOfRangeMAndClampsIt) {
+  const auto [given, expected] = GetParam();
+  const std::string m = std::to_string(given);
+  QueryError err = QueryError_Default();
+  EXPECT_EQ(create("hnsw_m_client", hnswSchemaWithM(m.c_str()), &err) != nullptr, given == expected)
+      << QueryError_GetUserError(&err);
+  QueryError_ClearError(&err);
+
+  Restore flags{RedisModule_GetContextFlags};
+  RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
+  IndexSpec *sp = create("hnsw_m_replayed", hnswSchemaWithM(m.c_str()), &err);
+  ASSERT_NE(sp, nullptr) << QueryError_GetUserError(&err);
+  EXPECT_EQ(hnswM(sp), expected);
+}
+
+class DiskHnswMLoadTest : public DiskSchemaOpenLoadTest,
+                          public ::testing::WithParamInterface<HnswMCase> {};
+
+INSTANTIATE_TEST_SUITE_P(Bounds, DiskHnswMLoadTest, kHnswMCases);
+
+TEST_P(DiskHnswMLoadTest, RdbLoadClampsM) {
+  // FT.CREATE rejects some M that older versions saved, so save the case's M in place of the
+  // created one.
+  static constexpr uint64_t kCreatedM = 61;
+  static uint64_t savedM;
+  static int replaced;
+  savedM = GetParam().first;
+  replaced = 0;
+  Restore saveUnsigned{RedisModule_SaveUnsigned};
+  RedisModule_SaveUnsigned = [](RedisModuleIO *io, uint64_t value) {
+    if (value == kCreatedM) {
+      ++replaced;
+      value = savedM;
+    }
+    RMCK_SaveUnsigned(io, value);
+  };
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad("hnsw_m_rdb", hnswSchemaWithM("61")));
+  EXPECT_EQ(replaced, 1);
+  EXPECT_EQ(hnswM(loaded), GetParam().second);
+}
+
 TEST_F(DiskSchemaOpenLoadTest, RdbLoadOpensAllFieldsOnce) {
   ASSERT_NO_FATAL_FAILURE(saveAndLoad(
       "open_fields_rdb", withVector({"title", "TEXT", "tags", "TAG", "INDEXMISSING"}, "v")));

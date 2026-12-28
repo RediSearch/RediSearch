@@ -651,6 +651,11 @@ void RMCK_SaveUnsigned(RedisModuleIO *io, uint64_t value) {
   for (size_t i = 0; i < sizeof(uint64_t); i++) {
     io->buffer.push_back(bytes[i]);
   }
+  if (io->after_next_save_unsigned) {
+    auto hook = std::move(io->after_next_save_unsigned);
+    io->after_next_save_unsigned = nullptr;
+    hook();
+  }
 }
 
 uint64_t RMCK_LoadUnsigned(RedisModuleIO *io) {
@@ -1531,6 +1536,14 @@ void RMCK_Yield(RedisModuleCtx *ctx, int flags, const char *busy_reply) {
   return;
 }
 
+// Tests need bytes that vary, not randomness, so a counter keeps runs reproducible.
+void RMCK_GetRandomBytes(unsigned char *dst, size_t len) {
+  static std::atomic<unsigned char> next{0};
+  for (size_t i = 0; i < len; ++i) {
+    dst[i] = next++;
+  }
+}
+
 int RMCK_GetContextFlags(RedisModuleCtx *ctx) {
   return ctx ? ctx->ctx_flags : 0;
 }
@@ -1985,6 +1998,7 @@ static void registerApis() {
   REGISTER_API(SetCommandACLCategories);
   REGISTER_API(SetCommandInfo);
   REGISTER_API(Yield);
+  REGISTER_API(GetRandomBytes);
   REGISTER_API(GetContextFlags);
   REGISTER_API(GetSelectedDb);
   REGISTER_API(SelectDb);

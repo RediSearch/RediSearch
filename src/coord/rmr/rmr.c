@@ -81,9 +81,7 @@ typedef struct MRCtx {
   MRCommand cmd;
   IORuntimeCtx *ioRuntime;
 
-  /* If true, the command should validate that all connections
-   are up before sending the command to the cluster */
-  bool validateConnections;
+  bool allowPartialFanout;
 
   MRCtxBeforeFanoutCB beforeFanout;
 
@@ -213,12 +211,8 @@ bool MRCtx_IsAborted(const struct MRCtx *ctx) {
   return ctx->abortFlag && RS_AtomicBoolLoadRelaxed(ctx->abortFlag);
 }
 
-void MRCtx_SetValidateConnections(struct MRCtx *ctx, bool validateConnections) {
-  ctx->validateConnections = validateConnections;
-}
-
-bool MRCtx_GetValidateConnections(struct MRCtx *ctx) {
-  return ctx->validateConnections;
+void MRCtx_AllowPartialFanout(struct MRCtx *ctx) {
+  ctx->allowPartialFanout = true;
 }
 
 static void freePrivDataCB(RedisModuleCtx *ctx, void *p) {
@@ -324,8 +318,8 @@ static void dispatchFanout(MRCtx *mrctx, redisCallbackFn *callback) {
 #ifdef ENABLE_ASSERT
   SyncPoint_Wait("BeforeCoordFanout");
 #endif
-  mrctx->numExpected = MRCluster_FanoutCommand(ioRuntime, &mrctx->cmd, callback, mrctx,
-                                               MRCtx_GetValidateConnections(mrctx));
+  mrctx->numExpected =
+      MRCluster_FanoutCommand(ioRuntime, &mrctx->cmd, callback, mrctx, !mrctx->allowPartialFanout);
 }
 
 /* The fanout request received in the event loop in a thread safe manner */
@@ -757,8 +751,10 @@ static inline int8_t MRIterator_IncreaseRefCount(MRIterator *it) {
   return  __atomic_add_fetch(&it->ctx.itRefCount, 1, __ATOMIC_ACQUIRE);
 }
 
+// The release half orders this thread's last accesses to the iterator before the decrement, so the
+// thread that drops the count to zero and frees the iterator sees them as done.
 static inline int8_t MRIterator_DecreaseRefCount(MRIterator *it) {
-  return  __atomic_sub_fetch(&it->ctx.itRefCount, 1, __ATOMIC_ACQUIRE);
+  return  __atomic_sub_fetch(&it->ctx.itRefCount, 1, __ATOMIC_ACQ_REL);
 }
 
 void MRIteratorCallback_Done(MRIteratorCallbackCtx *ctx, int error) {
@@ -766,7 +762,8 @@ void MRIteratorCallback_Done(MRIteratorCallbackCtx *ctx, int error) {
   RS_DEBUG_LOG_FMT(
       "depleted(should be false): %d, Pending: (%d), inProcess: %d, itRefCount: %d, channel size: "
       "%zu, target_shard_idx: %hu, target_shard: %s",
-      ctx->cmd.depleted, ctx->it->ctx.pending, ctx->it->ctx.inProcess, ctx->it->ctx.itRefCount,
+      ctx->cmd.depleted, ctx->it->ctx.pending, ctx->it->ctx.inProcess,
+      __atomic_load_n(&ctx->it->ctx.itRefCount, __ATOMIC_RELAXED),
       MRChannel_Size(ctx->it->ctx.chan), MRIteratorCallback_GetShardIdx(ctx),
       ctx->cmd.targetShard ? ctx->cmd.targetShard : "(none)");
   ctx->cmd.depleted = true;
