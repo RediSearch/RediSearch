@@ -18,6 +18,7 @@
 #include "redismodule.h"
 #include "sorting_vector_ffi.h"
 #include "rmalloc.h"
+#include "dense_numeric_ffi.h"
 #include "spec.h"
 #include "config.h"
 #include "rules.h"
@@ -91,6 +92,43 @@ static RSDocumentMetadata *DocTable_GetVisible(const DocTable *t, t_docId docId)
     return NULL;
   }
   return dmd;
+}
+
+static void seedDenseId(void *store, t_docId id) {
+  DenseNumericColumns_Insert(store, id);
+}
+
+void DocTable_RegisterDense(DocTable *t, size_t field, size_t fieldCount) {
+  if (!t->dense) {
+    t->dense = DenseNumericColumns_New();
+    // ALTER can skip existing documents, including all of them with SKIPINITIALSCAN.
+    // Seed liveness only. The regular indexing path supplies successful postings.
+    // Keep pending slot deletions until actual unlink, since cleanup can be cancelled.
+    DocTable_ForEachLiveId(t, seedDenseId, t->dense);
+  }
+  DenseNumericColumns_Register(t->dense, field, fieldCount);
+}
+
+void DocTable_SetDense(DocTable *t, t_docId id, size_t field, double value) {
+  bool written = DenseNumericColumns_Write(t->dense, field, id, value);
+  RS_ASSERT_ALWAYS(written);
+}
+
+const struct DenseStore *DocTable_DenseForRead(const DocTable *t) {
+  if (t->ttl || DocTable_HasPendingDeletions(t)) return NULL;
+  return t->dense;
+}
+
+size_t DocTable_DenseMemoryUsage(const DocTable *t) {
+  return t->dense ? DenseNumericColumns_MemoryUsage(t->dense) : 0;
+}
+
+size_t DocTable_DensePendingChunks(const DocTable *t) {
+  return t->dense ? DenseNumericColumns_PendingCount(t->dense) : 0;
+}
+
+size_t DocTable_DetachDenseChunks(DocTable *t, struct DenseNumericBatch *batch, size_t limit) {
+  return t->dense ? DenseNumericColumns_DetachEmptyBlocks(t->dense, batch, limit) : 0;
 }
 
 bool DocTable_IsVisible(const DocTable *t, t_docId docId) {
@@ -228,6 +266,9 @@ static inline void DocTable_Set(DocTable *t, t_docId docId, RSDocumentMetadata *
   // Adding the dmd to the chain
   dmd->nextInChain = chain->root;
   chain->root = dmd;
+  if (t->dense) {
+    DenseNumericColumns_Insert(t->dense, docId);
+  }
   if (t->keyMap) {
     DocKeyMap_Insert(t->keyMap, (const uint8_t *)dmd->keyPtr, sdslen(dmd->keyPtr), docId);
   }
@@ -469,6 +510,10 @@ void DocTable_StopTrackingDeleted(DocTable *t) {
 }
 
 void DocTable_Free(DocTable *t) {
+  if (t->dense) {
+    DenseNumericColumns_Free(t->dense);
+    t->dense = NULL;
+  }
   DeletedDocs_Free(t->deletedDocs);
   for (int i = 0; i < t->cap; ++i) {
     DMDChain *chain = &t->buckets[i];
@@ -500,6 +545,9 @@ RSDocumentMetadata *DocTable_DeleteById(DocTable *t, t_docId docId) {
   RSDocumentMetadata *md = DocTable_DmdUnchain(t, docId);
   if (!md) {
     return NULL;
+  }
+  if (t->dense) {
+    DenseNumericColumns_Erase(t->dense, docId);
   }
   if (t->deletedDocs) {
     DeletedDocs_Record(t->deletedDocs, docId);
