@@ -628,6 +628,26 @@ class BufferedDiskQuery {
     EXPECT_EQ(processor->Next(processor, &result), RS_RESULT_STOPPED);
   }
 
+  // Interrupt the scan after one match, while the sorter owns the only row.
+  void expectStrictStopBeforeFirstKeyBatch() {
+    auto *root = processing.rootProc;
+    static decltype(root->Next) readFirst;
+    readFirst = root->Next;
+    root->Next = [](ResultProcessor *rp, SearchResult *row) {
+      const int rc = readFirst(rp, row);
+      rp->Next = [](ResultProcessor *source, SearchResult *) -> int {
+        QueryRequestLimits_MarkTimedOut(source->parent->limits);
+        return RS_RESULT_STOPPED;
+      };
+      return rc;
+    };
+
+    ASSERT_EQ(processor->Next(processor, &result), RS_RESULT_STOPPED);
+    EXPECT_EQ(totalResults(), 1);
+    // The callback may drain completed batches only. The sorter's prefix has no names yet.
+    EXPECT_EQ(processor->Next(processor, &result), RS_RESULT_STOPPED);
+  }
+
   // Interrupt a resolver refill after one row to exercise partial-batch cleanup.
   int stopAfterFirstSortedRow() {
     auto *sorter = processor->upstream;
@@ -820,7 +840,6 @@ TEST_F(DiskSlotVisibilityTest, ResidentCountCanFallBackToDisk) {
 }
 
 TEST_F(DiskSlotVisibilityTest, ResidentCountsAndRowsCheckSlotsWhenOwnershipChangesDuringRead) {
-  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
   api.docTable.getResidentMetadata =
       [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
          const t_expirationTimePoint *, bool, RSDocumentMetadata *,
@@ -836,14 +855,18 @@ TEST_F(DiskSlotVisibilityTest, ResidentCountsAndRowsCheckSlotsWhenOwnershipChang
     EXPECT_GE(length, 3u);
     return key[1] == 'a' ? SLOT_A : 0u;
   };
-  for (bool countOnly : {true, false}) {
-    auto *slots = static_cast<RedisModuleSlotRangeArray *>(rm_malloc(SlotRangeArray_SizeOf(1)));
-    slots->num_ranges = 1;
-    slots->ranges[0] = {SLOT_A, SLOT_A};
-    BufferedDiskQuery query(ctx, spec, nullptr, true, countOnly, slots);
-    if (!countOnly) query.enableResidentRows();
-    EXPECT_EQ(query.remaining(), (std::vector<t_docId>{1, 3, 4, 5, 6}));
-    EXPECT_EQ(query.totalResults(), 5);
+  for (auto mode : {DocTableMode_RamSlim, DocTableMode_RamFull}) {
+    SCOPED_TRACE(mode);
+    IndexFlags_SetDocTableMode(&spec->flags, mode);
+    for (bool countOnly : {true, false}) {
+      auto *slots = static_cast<RedisModuleSlotRangeArray *>(rm_malloc(SlotRangeArray_SizeOf(1)));
+      slots->num_ranges = 1;
+      slots->ranges[0] = {SLOT_A, SLOT_A};
+      BufferedDiskQuery query(ctx, spec, nullptr, true, countOnly, slots);
+      if (!countOnly) query.enableResidentRows();
+      EXPECT_EQ(query.remaining(), (std::vector<t_docId>{1, 3, 4, 5, 6}));
+      EXPECT_EQ(query.totalResults(), 5);
+    }
   }
   RedisModule_ClusterKeySlotC = slotFn;
   __atomic_store_n(&key_space_version, keySpaceVersion, __ATOMIC_RELAXED);
@@ -1070,6 +1093,26 @@ TEST_F(DiskSlotAsyncVisibilityTest, FailedKeyBatchReleasesResolvedAndUnresolvedR
       EXPECT_EQ(batchesBeforeFailure, -1);
     }
   }
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, StrictScanTimeoutHasMatchesButNoResolvedNames) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  api.docTable.getResidentMetadata =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
+         const t_expirationTimePoint *, bool, RSDocumentMetadata *row, bool *visible) {
+        row->id = id;
+        *visible = true;
+        return true;
+      };
+  api.docTable.resolveDocumentKeys =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *,
+         RSDocumentMetadata *const *, size_t, AllocateKeyCallback) {
+        ADD_FAILURE() << "The timeout drain must not start the first key batch";
+        return false;
+      };
+  BufferedDiskQuery query(ctx, spec, view());
+  ASSERT_EQ(query.sortAndResolveKeys(2, TimeoutPolicy_ReturnStrict), RP_DOCUMENT_KEY_RESOLVER);
+  query.expectStrictStopBeforeFirstKeyBatch();
 }
 
 TEST_F(DiskSlotAsyncVisibilityTest, FatalStopDoesNotResolveABufferedKey) {
