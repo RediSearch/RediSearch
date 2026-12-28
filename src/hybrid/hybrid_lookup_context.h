@@ -20,6 +20,26 @@ extern "C" {
 typedef struct AREQ AREQ;
 
 /**
+ * Metadata for an unresolved field that the coordinator implicitly requested
+ * from shards via LOAD (because coordinator rows have no local sorting vector,
+ * or because a schema-special hidden field had to be transported under a
+ * temporary non-hidden wire alias). Used by mergeSearchResults to move hidden
+ * wire values back into their hidden keys and match standalone sorting-vector
+ * semantics (null filtering, non-UNF case folding, JSON array unwrapping, and
+ * JSON boolean TAG conversion).
+ */
+typedef struct {
+  const RLookupKey *key;
+  const RLookupKey *wireKey;
+  bool isSortable;
+  bool coerceNumeric;
+  bool normalizeCase;
+  bool unwrapJsonNumericArray;
+  bool unwrapJsonTextArray;
+  bool convertJsonBoolTag;
+} HybridImplicitSortableField;
+
+/**
  * HybridLookupContext structure that provides RLookup context for field merging.
  * Contains source lookups from each upstream and the unified destination lookup.
  *
@@ -31,6 +51,7 @@ typedef struct {
   arrayof(const RLookup*) sourceLookups;  // Source lookups from each request
   RLookup *tailLookup;                    // Unified destination lookup
   bool createMissingKeys;                 // If true, create keys that don't exist in destination (LOAD * behavior)
+  arrayof(HybridImplicitSortableField) implicitSortableFields;  // Coordinator-only; NULL in standalone
 } HybridLookupContext;
 
 /**
@@ -42,6 +63,9 @@ typedef struct {
  * @return HybridLookupContext* to an initialized HybridLookupContext
  */
 HybridLookupContext* HybridLookupContext_New(arrayof(AREQ*) requests, RLookup *tailLookup, bool createMissingKeys);
+
+void HybridLookupContext_AddImplicitSortableField(HybridLookupContext *lookupCtx,
+                                                  const HybridImplicitSortableField *field);
 
 void HybridLookupContext_Free(HybridLookupContext *lookupCtx);
 

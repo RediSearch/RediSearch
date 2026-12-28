@@ -12,7 +12,7 @@ extern crate redisearch_rs;
 // Mock or stub the ones that aren't provided by the line above
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
 
-use sorting_vector::{IndexOutOfBounds, RSSortingVector};
+use sorting_vector::{IndexOutOfBounds, RSSortingVector, normalize_sort_bytes};
 use value::shared::SHARED_VALUE_CONTENT_SIZE;
 use value::{SharedValue, Value};
 
@@ -115,4 +115,33 @@ fn case_folding_aka_normalization() -> Result<(), IndexOutOfBounds> {
     vec.try_insert_string_normalize(0, str)?;
     assert_eq!(vec[0].as_str_bytes(), Some("strasse".as_bytes()));
     Ok(())
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "icu_casemap causes errors under miri, see <https://github.com/unicode-org/icu4x/issues/6723>"
+)]
+fn normalize_sort_bytes_boundaries() {
+    // Empty input folds to empty string.
+    assert_eq!(normalize_sort_bytes(b""), Some(String::new()));
+    // Embedded NUL stops normalization at the first NUL, matching CStr ingestion.
+    assert_eq!(
+        normalize_sort_bytes(b"Shoes\0Gear"),
+        Some("shoes".to_owned())
+    );
+    assert_eq!(normalize_sort_bytes(b"\0Gear"), Some(String::new()));
+    // Invalid UTF-8 after the first NUL is ignored once truncated at NUL.
+    assert_eq!(
+        normalize_sort_bytes(b"Shoes\0\xff\xfe"),
+        Some("shoes".to_owned())
+    );
+    // Invalid UTF-8 before any NUL returns None.
+    assert_eq!(normalize_sort_bytes(b"\xff\xfe"), None);
+    assert_eq!(normalize_sort_bytes(b"Shoes\xff\0Gear"), None);
+    // Unicode case folding matches sorting-vector ingestion.
+    assert_eq!(
+        normalize_sort_bytes("Straße".as_bytes()),
+        Some("strasse".to_owned())
+    );
 }

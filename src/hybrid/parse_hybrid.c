@@ -638,6 +638,12 @@ static void copyHybridConfigToSubquery(AREQ *subqueryRequest,
     subqueryRequest->reqflags |= QEXEC_F_SEND_SCORES;
   }
 
+  // Preserve numeric types across shard cursor serialization when _NUM_SSTRING
+  // was requested by the coordinator.
+  if (mergeReqflags & QEXEC_F_TYPED) {
+    subqueryRequest->reqflags |= QEXEC_F_TYPED;
+  }
+
   // EXPLAINSCORE only makes sense on the text branch: the search scorer is
   // what allocates the per-result RSScoreExplain that the hybrid merger
   // wraps. The vector branch has no equivalent producer.

@@ -187,6 +187,40 @@ pub unsafe extern "C" fn RLookupRow_MoveDynamicKey(
     src.move_dynamic_key_to(key, dst);
 }
 
+/// Checks that a required FFI pointer is non-null and properly aligned.
+#[track_caller]
+fn debug_assert_non_null<T>(pointer: *const T) {
+    debug_assert!(!pointer.is_null(), "pointer must not be null");
+    debug_assert!(pointer.is_aligned(), "pointer must be aligned");
+}
+
+/// Clears any dynamic value stored for `key` in `row`.
+///
+/// # Safety
+///
+/// 1. `key` must be a [valid], non-null, properly aligned pointer to an initialized [`RLookupKey`]
+///    that is not mutated for the duration of this call.
+/// 2. `row` must be a [valid], non-null, properly aligned pointer to an initialized [`RLookupRow`]
+///    that is exclusively accessible for the duration of this call.
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn RLookupRow_ClearDynamicKey(
+    key: *const RLookupKey,
+    row: *mut OpaqueRLookupRow,
+) {
+    debug_assert_non_null(key);
+    debug_assert_non_null(row);
+    // SAFETY: caller guarantees `key` is valid, non-null, aligned, initialized, and immutable for
+    // the duration of this call (1.).
+    let key = unsafe { key.as_ref() }.expect("`key` must not be null");
+    // SAFETY: caller guarantees `row` is valid, non-null, aligned, initialized, and exclusively
+    // accessible for the duration of this call (2.).
+    let row = unsafe { RLookupRow::from_opaque_mut_ptr(row) }.expect("`row` must not be null");
+
+    row.clear_dynamic_key(key);
+}
+
 /// Write a value by-name to the lookup table. This is useful for 'dynamic' keys
 /// for which it is not necessary to use the boilerplate of getting an explicit
 /// key.

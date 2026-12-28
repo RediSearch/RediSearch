@@ -3223,6 +3223,14 @@ static int RPHybridMerger_Yield(ResultProcessor *rp, SearchResult *r) {
    return self->scoreKey;
  }
 
+ HybridLookupContext *RPHybridMerger_GetLookupCtx(ResultProcessor *rp) {
+   if (!rp || rp->type != RP_HYBRID_MERGER) {
+     return NULL;
+   }
+   RPHybridMerger *self = (RPHybridMerger *)rp;
+   return self->lookupCtx;
+ }
+
  /* Create a new Hybrid Merger processor */
 ResultProcessor *RPHybridMerger_New(RedisSearchCtx *sctx,
                                     HybridScoringContext *hybridScoringCtx,

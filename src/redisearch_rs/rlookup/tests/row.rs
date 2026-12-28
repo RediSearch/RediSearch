@@ -1101,3 +1101,80 @@ fn write_fields_key_missing_in_dst_should_create() {
     assert_eq!(src_row.get(src_key1).unwrap().as_num(), Some(100.0));
     assert_eq!(src_row.get(src_key2).unwrap().as_num(), Some(200.0));
 }
+
+#[test]
+fn clear_dynamic_key_absent_repeated_and_num_dyn_values_accounting() {
+    let mut lookup = RLookup::new();
+    let k0 = lookup
+        .get_key_write(c"k0", RLookupKeyFlags::empty())
+        .unwrap()
+        .dstidx;
+    let k1 = lookup
+        .get_key_write(c"k1", RLookupKeyFlags::empty())
+        .unwrap()
+        .dstidx;
+    let k2 = lookup
+        .get_key_write(c"k2", RLookupKeyFlags::empty())
+        .unwrap()
+        .dstidx;
+    assert_ne!(k0, k1);
+    assert_ne!(k1, k2);
+
+    let key0 = lookup
+        .find_key_by_name(c"k0")
+        .unwrap()
+        .into_current()
+        .unwrap();
+    let key1 = lookup
+        .find_key_by_name(c"k1")
+        .unwrap()
+        .into_current()
+        .unwrap();
+    let key2 = lookup
+        .find_key_by_name(c"k2")
+        .unwrap()
+        .into_current()
+        .unwrap();
+
+    let mut row = RLookupRow::new();
+
+    // Clearing an absent key when dyn_values is empty is a no-op.
+    row.clear_dynamic_key(key2);
+    assert_eq!(row.num_dyn_values(), 0);
+    assert!(row.get(key2).is_none());
+
+    // Write key0 and key1; key2 remains beyond dyn_values.len().
+    let v0 = SharedValue::new_num(10.0);
+    let v1 = SharedValue::new_num(20.0);
+    row.write_key(key0, v0.clone());
+    row.write_key(key1, v1.clone());
+    assert_eq!(row.num_dyn_values(), 2);
+
+    // Clearing an out-of-range absent key does not alter num_dyn_values.
+    row.clear_dynamic_key(key2);
+    assert_eq!(row.num_dyn_values(), 2);
+
+    // Clear key0 once: value disappears, refcount drops, num_dyn_values decrements.
+    row.clear_dynamic_key(key0);
+    assert!(row.get(key0).is_none());
+    assert_eq!(SharedValue::refcount(&v0), 1);
+    assert_eq!(row.num_dyn_values(), 1);
+    assert_eq!(row.get(key1).unwrap().as_num(), Some(20.0));
+
+    // Repeated clear on an already-cleared slot is idempotent.
+    row.clear_dynamic_key(key0);
+    assert!(row.get(key0).is_none());
+    assert_eq!(row.num_dyn_values(), 1);
+
+    // Re-writing the cleared slot increments num_dyn_values back to 2.
+    row.write_key(key0, SharedValue::new_num(30.0));
+    assert_eq!(row.num_dyn_values(), 2);
+    assert_eq!(row.get(key0).unwrap().as_num(), Some(30.0));
+
+    // Clearing both keys brings num_dyn_values to 0; repeated clears stay at 0.
+    row.clear_dynamic_key(key0);
+    row.clear_dynamic_key(key1);
+    assert_eq!(row.num_dyn_values(), 0);
+    row.clear_dynamic_key(key1);
+    assert_eq!(row.num_dyn_values(), 0);
+}

@@ -7,8 +7,11 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
+#include <math.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "search_result_ffi.h"
 #include "hybrid_search_result.h"
@@ -18,6 +21,7 @@
 #include "aggregate/aggregate.h"
 #include "vector_index.h"
 #include "config.h"
+#include "document.h"
 #include "hybrid/hybrid_lookup_context.h"
 #include "hybrid/vector_query_utils.h"
 #include "pipeline/pipeline.h"
@@ -25,6 +29,8 @@
 #include "rmalloc.h"
 #include "rmutil/rm_assert.h"
 #include "search_result.h"
+#include "sorting_vector_ffi.h"
+#include "value_ffi.h"
 
 void HybridExplainContext_Free(HybridExplainContext *ctx) {
   if (!ctx) return;
@@ -374,6 +380,626 @@ static RSScoreExplain *buildHybridScoreExplain(const HybridSearchResult *hybridR
   return outer;
 }
 
+static size_t skipJsonWs(const char *s, size_t len, size_t pos) {
+  while (pos < len && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) {
+    pos++;
+  }
+  return pos;
+}
+
+static bool parseJsonNullToken(const char *s, size_t len, size_t *pos) {
+  if (*pos + 4 <= len && memcmp(s + *pos, "null", 4) == 0) {
+    *pos += 4;
+    return true;
+  }
+  return false;
+}
+
+static bool parseJsonHex4(const char *s, uint32_t *out) {
+  uint32_t v = 0;
+  for (size_t i = 0; i < 4; i++) {
+    unsigned char c = (unsigned char)s[i];
+    uint32_t digit;
+    if (c >= '0' && c <= '9') {
+      digit = (uint32_t)(c - '0');
+    } else if (c >= 'a' && c <= 'f') {
+      digit = (uint32_t)(c - 'a' + 10);
+    } else if (c >= 'A' && c <= 'F') {
+      digit = (uint32_t)(c - 'A' + 10);
+    } else {
+      return false;
+    }
+    v = (v << 4) | digit;
+  }
+  *out = v;
+  return true;
+}
+
+static void appendBytes(char **buf, size_t *len, size_t *cap, const char *data, size_t n) {
+  if (*len + n + 1 > *cap) {
+    size_t newCap = *cap ? *cap * 2 : 64;
+    while (newCap < *len + n + 1) {
+      newCap *= 2;
+    }
+    *buf = rm_realloc(*buf, newCap);
+    *cap = newCap;
+  }
+  memcpy(*buf + *len, data, n);
+  *len += n;
+  (*buf)[*len] = '\0';
+}
+
+static void appendUtf8CodePoint(char **buf, size_t *len, size_t *cap, uint32_t cp) {
+  char enc[4];
+  size_t n = 0;
+  if (cp <= 0x7F) {
+    enc[0] = (char)cp;
+    n = 1;
+  } else if (cp <= 0x7FF) {
+    enc[0] = (char)(0xC0 | (cp >> 6));
+    enc[1] = (char)(0x80 | (cp & 0x3F));
+    n = 2;
+  } else if (cp <= 0xFFFF) {
+    enc[0] = (char)(0xE0 | (cp >> 12));
+    enc[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    enc[2] = (char)(0x80 | (cp & 0x3F));
+    n = 3;
+  } else {
+    enc[0] = (char)(0xF0 | (cp >> 18));
+    enc[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    enc[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    enc[3] = (char)(0x80 | (cp & 0x3F));
+    n = 4;
+  }
+  appendBytes(buf, len, cap, enc, n);
+}
+
+// Parse an RFC 8259 JSON string at s[*pos]. When outStr is non-NULL, decodes
+// the unescaped UTF-8 bytes into a newly rm_malloc'd buffer; when NULL,
+// validates syntax without allocating.
+static bool parseJsonStringToken(const char *s, size_t len, size_t *pos, char **outStr,
+                                 size_t *outLen) {
+  size_t i = *pos;
+  if (i >= len || s[i] != '"') {
+    return false;
+  }
+  i++;
+
+  char *buf = NULL;
+  size_t blen = 0;
+  size_t bcap = 0;
+  if (outStr) {
+    bcap = 64;
+    buf = rm_malloc(bcap);
+    buf[0] = '\0';
+  }
+
+  while (i < len) {
+    unsigned char c = (unsigned char)s[i++];
+    if (c == '"') {
+      *pos = i;
+      if (outStr) {
+        *outStr = buf;
+        *outLen = blen;
+      }
+      return true;
+    }
+    if (c < 0x20) {
+      goto fail;
+    }
+    if (c != '\\') {
+      if (outStr) {
+        char ch = (char)c;
+        appendBytes(&buf, &blen, &bcap, &ch, 1);
+      }
+      continue;
+    }
+    if (i >= len) {
+      goto fail;
+    }
+    char esc = s[i++];
+    char simple = 0;
+    switch (esc) {
+      case '"':
+      case '\\':
+      case '/':
+        simple = esc;
+        break;
+      case 'b':
+        simple = '\b';
+        break;
+      case 'f':
+        simple = '\f';
+        break;
+      case 'n':
+        simple = '\n';
+        break;
+      case 'r':
+        simple = '\r';
+        break;
+      case 't':
+        simple = '\t';
+        break;
+      case 'u': {
+        if (i + 4 > len) {
+          goto fail;
+        }
+        uint32_t cp = 0;
+        if (!parseJsonHex4(s + i, &cp)) {
+          goto fail;
+        }
+        i += 4;
+        if (cp >= 0xD800 && cp <= 0xDBFF) {
+          // UTF-16 high surrogate must be followed by a low surrogate \uDC00-\uDFFF.
+          if (i + 6 > len || s[i] != '\\' || s[i + 1] != 'u') {
+            goto fail;
+          }
+          uint32_t low = 0;
+          if (!parseJsonHex4(s + i + 2, &low) || low < 0xDC00 || low > 0xDFFF) {
+            goto fail;
+          }
+          i += 6;
+          cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
+        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+          goto fail;
+        }
+        if (outStr) {
+          appendUtf8CodePoint(&buf, &blen, &bcap, cp);
+        }
+        continue;
+      }
+      default:
+        goto fail;
+    }
+    if (outStr) {
+      appendBytes(&buf, &blen, &bcap, &simple, 1);
+    }
+  }
+
+fail:
+  rm_free(buf);
+  return false;
+}
+
+// Parse an RFC 8259 JSON number at s[*pos]. When outNum is non-NULL, converts
+// the token to a finite double.
+static bool parseJsonNumberToken(const char *s, size_t len, size_t *pos, double *outNum) {
+  size_t i = *pos;
+  size_t start = i;
+  if (i < len && s[i] == '-') {
+    i++;
+  }
+  if (i >= len) {
+    return false;
+  }
+  if (s[i] == '0') {
+    i++;
+  } else if (s[i] >= '1' && s[i] <= '9') {
+    while (i < len && s[i] >= '0' && s[i] <= '9') {
+      i++;
+    }
+  } else {
+    return false;
+  }
+  if (i < len && s[i] == '.') {
+    i++;
+    if (i >= len || s[i] < '0' || s[i] > '9') {
+      return false;
+    }
+    while (i < len && s[i] >= '0' && s[i] <= '9') {
+      i++;
+    }
+  }
+  if (i < len && (s[i] == 'e' || s[i] == 'E')) {
+    i++;
+    if (i < len && (s[i] == '+' || s[i] == '-')) {
+      i++;
+    }
+    if (i >= len || s[i] < '0' || s[i] > '9') {
+      return false;
+    }
+    while (i < len && s[i] >= '0' && s[i] <= '9') {
+      i++;
+    }
+  }
+
+  size_t tokLen = i - start;
+  if (outNum) {
+    char stackBuf[128];
+    char *buf = stackBuf;
+    if (tokLen >= sizeof(stackBuf)) {
+      buf = rm_malloc(tokLen + 1);
+    }
+    memcpy(buf, s + start, tokLen);
+    buf[tokLen] = '\0';
+
+    char *end = NULL;
+    double parsed = strtod(buf, &end);
+    bool ok = (end != buf && *end == '\0' && isfinite(parsed));
+    if (buf != stackBuf) {
+      rm_free(buf);
+    }
+    if (!ok) {
+      return false;
+    }
+    *outNum = parsed;
+  }
+  *pos = i;
+  return true;
+}
+
+typedef enum {
+  JSON_ARRAY_NOT_ARRAY = 0,
+  JSON_ARRAY_EMPTY_OR_NULL,
+  JSON_ARRAY_VALUE,
+} JsonArrayParseResult;
+
+// Validate a flat JSON array of numbers/nulls at s[*pos] and, when captureFirst
+// is true, record whether the first element is a finite number (*outNum) or
+// absent/null (*outResult).
+static bool parseFlatJsonNumericArray(const char *s, size_t len, size_t *pos, bool captureFirst,
+                                      JsonArrayParseResult *outResult, double *outNum) {
+  size_t i = skipJsonWs(s, len, *pos);
+  if (i >= len || s[i] != '[') {
+    return false;
+  }
+  i = skipJsonWs(s, len, i + 1);
+  if (i < len && s[i] == ']') {
+    *pos = i + 1;
+    if (captureFirst) {
+      *outResult = JSON_ARRAY_EMPTY_OR_NULL;
+    }
+    return true;
+  }
+
+  bool first = true;
+  for (;;) {
+    bool isNull = parseJsonNullToken(s, len, &i);
+    if (isNull) {
+      if (captureFirst && first) {
+        *outResult = JSON_ARRAY_EMPTY_OR_NULL;
+      }
+    } else {
+      double num = 0.0;
+      if (!parseJsonNumberToken(s, len, &i, (captureFirst && first) ? &num : NULL)) {
+        return false;
+      }
+      if (captureFirst && first) {
+        *outNum = num;
+        *outResult = JSON_ARRAY_VALUE;
+      }
+    }
+    first = false;
+
+    i = skipJsonWs(s, len, i);
+    if (i >= len) {
+      return false;
+    }
+    if (s[i] == ']') {
+      *pos = i + 1;
+      return true;
+    }
+    if (s[i] != ',') {
+      return false;
+    }
+    i = skipJsonWs(s, len, i + 1);
+  }
+}
+
+// Parse the first JSON number from a serialized JSON numeric array — either
+// flat ("[10,20]" in DIALECT < 3 or multi-match JSONPath in DIALECT >= 3) or
+// 1-level nested ("[[10,20]]" for a single-match JSONPath array in DIALECT >= 3),
+// matching jsonIterToValue's comparison value (Trio.Left).
+static JsonArrayParseResult parseFirstJsonNumericArrayValue(const char *s, size_t len,
+                                                            double *outNum, bool *outNested) {
+  *outNested = false;
+  size_t i = skipJsonWs(s, len, 0);
+  if (i >= len || s[i] != '[') {
+    return JSON_ARRAY_NOT_ARRAY;
+  }
+  size_t afterOpen = skipJsonWs(s, len, i + 1);
+  if (afterOpen < len && s[afterOpen] == '[') {
+    *outNested = true;
+    // 1-level nested JSONPath outer array: "[[15,30]]" or "[[15,30],[40,50]]".
+    // Elements of the outer array may be inner numeric arrays, scalar numbers, or nulls.
+    i = afterOpen;
+    JsonArrayParseResult firstResult = JSON_ARRAY_EMPTY_OR_NULL;
+    bool first = true;
+    for (;;) {
+      if (i < len && s[i] == '[') {
+        if (!parseFlatJsonNumericArray(s, len, &i, first, &firstResult, outNum)) {
+          return JSON_ARRAY_NOT_ARRAY;
+        }
+      } else if (parseJsonNullToken(s, len, &i)) {
+        if (first) {
+          firstResult = JSON_ARRAY_EMPTY_OR_NULL;
+        }
+      } else if (parseJsonNumberToken(s, len, &i, first ? outNum : NULL)) {
+        if (first) {
+          firstResult = JSON_ARRAY_VALUE;
+        }
+      } else {
+        return JSON_ARRAY_NOT_ARRAY;
+      }
+      first = false;
+      i = skipJsonWs(s, len, i);
+      if (i >= len) {
+        return JSON_ARRAY_NOT_ARRAY;
+      }
+      if (s[i] == ']') {
+        i = skipJsonWs(s, len, i + 1);
+        return (i == len) ? firstResult : JSON_ARRAY_NOT_ARRAY;
+      }
+      if (s[i] != ',') {
+        return JSON_ARRAY_NOT_ARRAY;
+      }
+      i = skipJsonWs(s, len, i + 1);
+    }
+  }
+
+  JsonArrayParseResult result = JSON_ARRAY_EMPTY_OR_NULL;
+  if (!parseFlatJsonNumericArray(s, len, &i, true, &result, outNum)) {
+    return JSON_ARRAY_NOT_ARRAY;
+  }
+  i = skipJsonWs(s, len, i);
+  return (i == len) ? result : JSON_ARRAY_NOT_ARRAY;
+}
+
+// Validate a flat JSON array of strings/nulls at s[*pos] and, when captureFirst
+// is true, decode the first element into (*outStr, *outLen) if it is a string.
+static bool parseFlatJsonStringArray(const char *s, size_t len, size_t *pos, bool captureFirst,
+                                     JsonArrayParseResult *outResult, char **outStr,
+                                     size_t *outLen) {
+  size_t i = skipJsonWs(s, len, *pos);
+  if (i >= len || s[i] != '[') {
+    return false;
+  }
+  i = skipJsonWs(s, len, i + 1);
+  if (i < len && s[i] == ']') {
+    *pos = i + 1;
+    if (captureFirst) {
+      *outResult = JSON_ARRAY_EMPTY_OR_NULL;
+    }
+    return true;
+  }
+
+  bool first = true;
+  for (;;) {
+    if (parseJsonNullToken(s, len, &i)) {
+      if (captureFirst && first) {
+        *outResult = JSON_ARRAY_EMPTY_OR_NULL;
+      }
+    } else {
+      bool wantDecode = captureFirst && first;
+      if (!parseJsonStringToken(s, len, &i, wantDecode ? outStr : NULL,
+                                wantDecode ? outLen : NULL)) {
+        return false;
+      }
+      if (wantDecode) {
+        *outResult = JSON_ARRAY_VALUE;
+      }
+    }
+    first = false;
+
+    i = skipJsonWs(s, len, i);
+    if (i >= len) {
+      return false;
+    }
+    if (s[i] == ']') {
+      *pos = i + 1;
+      return true;
+    }
+    if (s[i] != ',') {
+      return false;
+    }
+    i = skipJsonWs(s, len, i + 1);
+  }
+}
+
+// Parse the first JSON string from a serialized JSON TAG/TEXT/GEO array —
+// either flat ("[\"Shoes\",\"Gear\"]") or 1-level nested
+// ("[[\"Shoes\",\"Gear\"]]"), matching jsonIterToValue's comparison value
+// (Trio.Left). Strictly validates the entire string as a JSON array of
+// strings/nulls so literal scalar strings like "[WIP]" return
+// JSON_ARRAY_NOT_ARRAY and are left untouched.
+static JsonArrayParseResult parseFirstJsonStringArrayValue(const char *s, size_t len,
+                                                           char **outStr, size_t *outLen,
+                                                           bool *outNested) {
+  *outStr = NULL;
+  *outLen = 0;
+  *outNested = false;
+
+  size_t i = skipJsonWs(s, len, 0);
+  if (i >= len || s[i] != '[') {
+    return JSON_ARRAY_NOT_ARRAY;
+  }
+  size_t afterOpen = skipJsonWs(s, len, i + 1);
+  if (afterOpen < len && s[afterOpen] == '[') {
+    *outNested = true;
+    i = afterOpen;
+    JsonArrayParseResult firstResult = JSON_ARRAY_EMPTY_OR_NULL;
+    bool first = true;
+    for (;;) {
+      if (i < len && s[i] == '[') {
+        if (!parseFlatJsonStringArray(s, len, &i, first, &firstResult, outStr, outLen)) {
+          rm_free(*outStr);
+          *outStr = NULL;
+          return JSON_ARRAY_NOT_ARRAY;
+        }
+      } else if (parseJsonNullToken(s, len, &i)) {
+        if (first) {
+          firstResult = JSON_ARRAY_EMPTY_OR_NULL;
+        }
+      } else if (parseJsonStringToken(s, len, &i, first ? outStr : NULL, first ? outLen : NULL)) {
+        if (first) {
+          firstResult = JSON_ARRAY_VALUE;
+        }
+      } else {
+        rm_free(*outStr);
+        *outStr = NULL;
+        return JSON_ARRAY_NOT_ARRAY;
+      }
+      first = false;
+      i = skipJsonWs(s, len, i);
+      if (i >= len) {
+        rm_free(*outStr);
+        *outStr = NULL;
+        return JSON_ARRAY_NOT_ARRAY;
+      }
+      if (s[i] == ']') {
+        i = skipJsonWs(s, len, i + 1);
+        if (i != len) {
+          rm_free(*outStr);
+          *outStr = NULL;
+          return JSON_ARRAY_NOT_ARRAY;
+        }
+        return firstResult;
+      }
+      if (s[i] != ',') {
+        rm_free(*outStr);
+        *outStr = NULL;
+        return JSON_ARRAY_NOT_ARRAY;
+      }
+      i = skipJsonWs(s, len, i + 1);
+    }
+  }
+
+  JsonArrayParseResult result = JSON_ARRAY_EMPTY_OR_NULL;
+  if (!parseFlatJsonStringArray(s, len, &i, true, &result, outStr, outLen)) {
+    rm_free(*outStr);
+    *outStr = NULL;
+    return JSON_ARRAY_NOT_ARRAY;
+  }
+  i = skipJsonWs(s, len, i);
+  if (i != len) {
+    rm_free(*outStr);
+    *outStr = NULL;
+    return JSON_ARRAY_NOT_ARRAY;
+  }
+  return result;
+}
+
+// Build the Trio.Middle value matching jsonIterToValue's serialized JSONPath
+// output: if the shard sent an already-nested JSONPath array (DIALECT >= 3),
+// reuse it; if the shard sent a flat array (DIALECT < 3), wrap it in `[...]`.
+static RSValue *makeTrioMiddleValue(RSValue *origVal, const char *s, size_t len, bool wasNested) {
+  if (wasNested || len > UINT32_MAX - 2) {
+    RSValue_IncrRef(origVal);
+    return origVal;
+  }
+  char *wrapped = rm_malloc(len + 3);
+  wrapped[0] = '[';
+  memcpy(wrapped + 1, s, len);
+  wrapped[len + 1] = ']';
+  wrapped[len + 2] = '\0';
+  return RSValue_NewString(wrapped, (uint32_t)(len + 2));
+}
+
+// Align coordinator-side implicit fields (fetched from shards via LOAD) with
+// standalone sorting-vector semantics:
+//  - Move hidden control-field values transported under temporary wire aliases
+//    into their hidden tailLookup keys and clear the temporary slots.
+//  - Clear RSValue_NullStatic() so JSON null behaves as absent (exists()==0).
+//  - Convert DIALECT < 3 JSON boolean TAG numbers (1/0) to "true"/"false"
+//    (JSON TAG schemas reject numeric values, so numbers come only from bools).
+//  - Fold case on non-UNF HASH TAG/TEXT SORTABLE fields using the same ICU
+//    case-folding and NUL-stop contract as RSSortingVector.
+//  - Unwrap JSON NUMERIC/TAG/TEXT/GEO arrays (both flat DIALECT < 3 arrays and
+//    1-level nested DIALECT >= 3 JSONPath arrays) into a Trio matching
+//    jsonIterToValue (or absent for empty/leading-null arrays).
+//  - Coerce string-encoded NUMERIC fields (from older shards that do not
+//    propagate QEXEC_F_TYPED onto hybrid subqueries) to numbers.
+static void normalizeImplicitSortableFields(const HybridLookupContext *lookupCtx, RLookupRow *row) {
+  const size_t n = array_len(lookupCtx->implicitSortableFields);
+  for (size_t i = 0; i < n; i++) {
+    const HybridImplicitSortableField *entry = &lookupCtx->implicitSortableFields[i];
+    if (entry->wireKey) {
+      RSValue *wireVal = RLookupRow_Get(entry->wireKey, row);
+      if (wireVal) {
+        RLookup_WriteKey(entry->key, row, wireVal);
+        RLookupRow_ClearDynamicKey(entry->wireKey, row);
+      }
+    }
+    if (!entry->isSortable) {
+      continue;
+    }
+
+    RSValue *val = RLookupRow_Get(entry->key, row);
+    if (!val) {
+      continue;
+    }
+    if (val == RSValue_NullStatic()) {
+      RLookupRow_ClearDynamicKey(entry->key, row);
+      continue;
+    }
+    if (entry->convertJsonBoolTag && RSValue_IsNumber(val)) {
+      const bool b = RSValue_Number_Get(val) != 0.0;
+      const char *lit = b ? "true" : "false";
+      const size_t litLen = b ? sizeof("true") - 1 : sizeof("false") - 1;
+      RLookup_WriteOwnKey(entry->key, row, RSValue_NewString(rm_strndup(lit, litLen), litLen));
+      continue;
+    }
+    if (entry->normalizeCase) {
+      size_t len = 0;
+      const char *s = RSValue_StringPtrLen(val, &len);
+      if (s) {
+        RSValue *normalized = RSSortingVector_NormalizeString(s, len);
+        if (normalized) {
+          RLookup_WriteOwnKey(entry->key, row, normalized);
+        }
+      }
+      continue;
+    }
+    if (entry->unwrapJsonNumericArray) {
+      size_t len = 0;
+      const char *s = RSValue_StringPtrLen(val, &len);
+      if (s && len >= 2) {
+        double firstNum = 0;
+        bool wasNested = false;
+        JsonArrayParseResult parsed =
+            parseFirstJsonNumericArrayValue(s, len, &firstNum, &wasNested);
+        if (parsed == JSON_ARRAY_VALUE) {
+          RSValue *left = RSValue_NewNumber(firstNum);
+          RSValue *middle = makeTrioMiddleValue(val, s, len, wasNested);
+          RSValue *trio = RSValue_NewTrio(left, middle, RSValue_NullStatic());
+          RLookup_WriteOwnKey(entry->key, row, trio);
+          continue;
+        }
+        if (parsed == JSON_ARRAY_EMPTY_OR_NULL) {
+          RLookupRow_ClearDynamicKey(entry->key, row);
+          continue;
+        }
+      }
+    }
+    if (entry->coerceNumeric && !RSValue_IsNumber(val)) {
+      double d = 0.0;
+      if (RSValue_ToNumber(val, &d)) {
+        RLookup_WriteOwnKey(entry->key, row, RSValue_NewNumber(d));
+      }
+      continue;
+    }
+    if (entry->unwrapJsonTextArray) {
+      size_t len = 0;
+      const char *s = RSValue_StringPtrLen(val, &len);
+      if (s && len >= 2) {
+        char *firstStr = NULL;
+        size_t firstLen = 0;
+        bool wasNested = false;
+        JsonArrayParseResult parsed =
+            parseFirstJsonStringArrayValue(s, len, &firstStr, &firstLen, &wasNested);
+        if (parsed == JSON_ARRAY_VALUE) {
+          RSValue *left = RSValue_NewString(firstStr, (uint32_t)firstLen);
+          RSValue *middle = makeTrioMiddleValue(val, s, len, wasNested);
+          RSValue *trio = RSValue_NewTrio(left, middle, RSValue_NullStatic());
+          RLookup_WriteOwnKey(entry->key, row, trio);
+        } else if (parsed == JSON_ARRAY_EMPTY_OR_NULL) {
+          RLookupRow_ClearDynamicKey(entry->key, row);
+        }
+      }
+    }
+  }
+}
+
 SearchResult* mergeSearchResults(HybridSearchResult *hybridResult, HybridScoringContext *scoringCtx,
                                  HybridLookupContext *lookupCtx, const HybridExplainContext *explainCtx) {
   RS_ASSERT(hybridResult && scoringCtx);
@@ -435,5 +1061,16 @@ SearchResult* mergeSearchResults(HybridSearchResult *hybridResult, HybridScoring
   // Use a temporary row in the merge to avoid modifying `primary` while we
   // still read from it.
   mergeRLookupRowsFromSourcesIntoTarget(hybridResult, lookupCtx, primary);
+
+  // Reattach the primary result's sorting vector borrow that
+  // hybridMergerStoreUpstreamResult dropped when rebuilding the row against
+  // tailLookup. Doing this after merging source rows also keeps
+  // RLookupRow_MoveFieldsFrom from cloning SVSRC values into dynamic slots.
+  const RSDocumentMetadata *dmd = SearchResult_GetDocumentMetadata(primary);
+  if (dmd) {
+    RLookupRow_SetSortingVector(SearchResult_GetRowDataMut(primary), &dmd->sortVector);
+  } else if (lookupCtx->implicitSortableFields) {
+    normalizeImplicitSortableFields(lookupCtx, SearchResult_GetRowDataMut(primary));
+  }
   return primary;
 }

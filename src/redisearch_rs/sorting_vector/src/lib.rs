@@ -38,6 +38,25 @@ impl fmt::Display for IndexOutOfBounds {
 
 impl std::error::Error for IndexOutOfBounds {}
 
+/// Normalizes a string using Unicode case folding, matching the normalization
+/// applied when storing non-UNF `TAG` and `TEXT` fields in an [`RSSortingVector`].
+#[must_use]
+pub fn normalize_sort_string(str: &str) -> String {
+    CaseMapper::new().fold_string(str).into_owned()
+}
+
+/// Normalizes raw field bytes using the same contract as
+/// `RSSortingVector_PutStrNormalize`: stops at the first NUL byte (`0x00`),
+/// validates the prefix as UTF-8, and applies [`normalize_sort_string`].
+///
+/// Returns `None` if the prefix before the first NUL byte is not valid UTF-8.
+#[must_use]
+pub fn normalize_sort_bytes(bytes: &[u8]) -> Option<String> {
+    let prefix = bytes.split(|&b| b == 0).next().unwrap_or(&[]);
+    let s = std::str::from_utf8(prefix).ok()?;
+    Some(normalize_sort_string(s))
+}
+
 /// [`RSSortingVector`] acts as a cache for sortable fields in a document.
 ///
 /// It has a constant length, determined upfront on creation. It can't be resized.
@@ -139,9 +158,7 @@ impl RSSortingVector {
         idx: usize,
         str: impl AsRef<str>,
     ) -> Result<(), IndexOutOfBounds> {
-        let casemapper = CaseMapper::new();
-
-        let normalized = casemapper.fold_string(str.as_ref()).into_owned();
+        let normalized = normalize_sort_string(str.as_ref());
 
         self.try_insert_string(idx, normalized.into_bytes())
     }

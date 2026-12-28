@@ -82,3 +82,60 @@ def test_hybrid_sortby_nosort_with_combine():
                'COMBINE', 'RRF', '2', 'CONSTANT', '60',
                'PARAMS', '2', 'BLOB', query_vector,
                'NOSORT', 'SORTBY', '1', '@description').error().contains('NOSORT is not allowed with SORTBY')
+
+
+def test_hybrid_sortby_sortable_field_without_load():
+    """SORTBY must sort by NUMERIC and non-UNF TEXT SORTABLE fields without LOAD, in standalone and cluster."""
+    env = Env(protocol=3)  # protocol=3 to check full row dicts and empty warnings
+    conn = env.getClusterConnectionIfNeeded()
+    env.expect(
+        'FT.CREATE', 'idx', 'SCHEMA',
+        'description', 'TEXT', 'SORTABLE',
+        'price', 'NUMERIC', 'SORTABLE',
+        'embedding', 'VECTOR', 'FLAT', '6',
+        'TYPE', 'FLOAT32', 'DIM', '2', 'DISTANCE_METRIC', 'L2'
+    ).ok()
+
+    # Use non-lexicographic numbers (2, 10, 30, 100) so string-order regressions fail.
+    docs = {
+        'doc:1': ('Banana shoes', '10', test_data['doc:1']['embedding']),
+        'doc:2': ('apple shoes', '100', test_data['doc:2']['embedding']),
+        'doc:3': ('Cherry gear', '2', test_data['doc:3']['embedding']),
+        'doc:4': ('date shoes', '30', test_data['doc:4']['embedding']),
+    }
+    for doc_id, (desc, price, emb) in docs.items():
+        conn.execute_command('HSET', doc_id, 'description', desc, 'price', price, 'embedding', emb)
+
+    query_vector = np.array([0.0, 0.0], dtype=np.float32).tobytes()
+
+    # NUMERIC SORTABLE descending
+    response = env.cmd(
+        'FT.HYBRID', 'idx',
+        'SEARCH', 'shoes',
+        'VSIM', '@embedding', '$BLOB', 'KNN', '2', 'K', '4',
+        'SORTBY', '2', '@price', 'DESC',
+        'PARAMS', '2', 'BLOB', query_vector,
+    )
+    env.assertEqual(response['warnings'], [], message=response)
+    env.assertEqual(response['results'], [
+        {'__key': 'doc:2', '__score': ANY, 'price': '100'},
+        {'__key': 'doc:4', '__score': ANY, 'price': '30'},
+        {'__key': 'doc:1', '__score': ANY, 'price': '10'},
+        {'__key': 'doc:3', '__score': ANY, 'price': '2'},
+    ], message=response)
+
+    # Non-UNF TEXT SORTABLE ascending: case-folded ('apple' < 'banana' < 'cherry' < 'date')
+    response = env.cmd(
+        'FT.HYBRID', 'idx',
+        'SEARCH', 'shoes',
+        'VSIM', '@embedding', '$BLOB', 'KNN', '2', 'K', '4',
+        'SORTBY', '2', '@description', 'ASC',
+        'PARAMS', '2', 'BLOB', query_vector,
+    )
+    env.assertEqual(response['warnings'], [], message=response)
+    env.assertEqual(response['results'], [
+        {'__key': 'doc:2', '__score': ANY, 'description': 'apple shoes'},
+        {'__key': 'doc:1', '__score': ANY, 'description': 'banana shoes'},
+        {'__key': 'doc:3', '__score': ANY, 'description': 'cherry gear'},
+        {'__key': 'doc:4', '__score': ANY, 'description': 'date shoes'},
+    ], message=response)

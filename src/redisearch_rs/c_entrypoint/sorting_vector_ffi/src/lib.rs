@@ -153,6 +153,59 @@ pub unsafe extern "C" fn RSSortingVector_PutStrNormalize(
     true
 }
 
+/// Checks the locally verifiable preconditions of a raw byte slice.
+#[track_caller]
+fn debug_assert_slice_metadata<T>(pointer: *const T, len: usize) {
+    debug_assert!(!pointer.is_null(), "slice pointer must not be null");
+    debug_assert!(pointer.is_aligned(), "slice pointer must be aligned");
+    debug_assert!(
+        std::mem::size_of::<T>()
+            .checked_mul(len)
+            .is_some_and(|bytes| bytes <= isize::MAX as usize),
+        "slice size exceeds isize::MAX"
+    );
+}
+
+/// Normalizes a raw field byte slice using the same contract as
+/// [`RSSortingVector_PutStrNormalize`] — stopping at the first embedded NUL byte
+/// (`0x00`) and applying Unicode case folding — and returns a newly allocated
+/// [`RSValue`] string.
+///
+/// Returns null if the bytes before the first NUL byte are not valid UTF-8.
+///
+/// # Safety
+///
+/// When `len > 0`:
+/// 1. `str` must be non-null and [valid] for reads of `len` contiguous initialized bytes within a
+///    single allocated object.
+/// 2. `len` must not exceed `isize::MAX`.
+/// 3. The memory referenced by `str` must not be mutated for the duration of this call.
+///
+/// When `len == 0`, `str` is not dereferenced and may be null.
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn RSSortingVector_NormalizeString(
+    str: *const c_char,
+    len: libc::size_t,
+) -> *mut RSValue {
+    let bytes = if len == 0 {
+        &[]
+    } else {
+        debug_assert_slice_metadata(str.cast::<u8>(), len);
+        // SAFETY: `len > 0`; caller guarantees `str` is non-null, properly aligned for `u8`,
+        // points to `len` initialized bytes within one allocation (1.), `len <= isize::MAX` (2.),
+        // and the range is not mutated during this call (3.).
+        unsafe { std::slice::from_raw_parts(str.cast::<u8>(), len) }
+    };
+
+    let Some(normalized) = sorting_vector::normalize_sort_bytes(bytes) else {
+        return std::ptr::null_mut();
+    };
+
+    value_ffi::util::into_rs_value(value::SharedValue::new_string(normalized.into_bytes()))
+}
+
 /// Puts a value at the given index in the sorting vector. If a out of bounds occurs it returns silently.
 ///
 /// # Panics

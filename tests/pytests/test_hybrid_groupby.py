@@ -319,3 +319,54 @@ def test_hybrid_groupby_multiple_collect_reducers():
         if cat in vector_scored_categories:
             vec_scores = [float(e['vector_score']) for e in vec_entries]
             env.assertEqual(vec_scores, sorted(vec_scores))
+
+
+def test_hybrid_groupby_sortable_fields_without_load():
+    """GROUPBY and REDUCE must read SORTABLE fields without an explicit LOAD, in standalone and cluster."""
+    env = Env(protocol=3)  # protocol=3 for dict result and warnings inspection
+    conn = env.getClusterConnectionIfNeeded()
+    env.expect(
+        'FT.CREATE', 'idx', 'SCHEMA',
+        'description', 'TEXT',
+        'category', 'TAG', 'SORTABLE',
+        'price', 'NUMERIC', 'SORTABLE',
+        'embedding', 'VECTOR', 'FLAT', '6',
+        'TYPE', 'FLOAT32', 'DIM', '2', 'DISTANCE_METRIC', 'L2'
+    ).ok()
+
+    docs = {
+        'doc:1': ('red car', 'Automotive', '100', [1.0, 0.0]),
+        'doc:2': ('red truck', 'automotive', '200', [0.0, 1.0]),
+        'doc:3': ('red shirt', 'Clothing', '50', [-1.0, 0.0]),
+        'doc:4': ('blue jacket', 'clothing', '75', [2.0, 0.0]),
+    }
+    for doc_id, (desc, cat, price, vec) in docs.items():
+        conn.execute_command(
+            'HSET', doc_id,
+            'description', desc,
+            'category', cat,
+            'price', price,
+            'embedding', np.array(vec, dtype=np.float32).tobytes(),
+        )
+
+    query_vector = np.array([0.0, 0.0], dtype=np.float32).tobytes()
+    response = env.cmd(
+        'FT.HYBRID', 'idx',
+        'SEARCH', 'red',
+        'VSIM', '@embedding', '$BLOB', 'KNN', '2', 'K', '4',
+        'GROUPBY', '1', '@category',
+        'REDUCE', 'COUNT', '0', 'AS', 'count',
+        'REDUCE', 'SUM', '1', '@price', 'AS', 'total_price',
+        'SORTBY', '2', '@category', 'ASC',
+        'PARAMS', '2', 'BLOB', query_vector,
+    )
+    env.assertEqual(response['warnings'], [], message=response)
+    env.assertEqual(response['total_results'], 2, message=response)
+    env.assertEqual(
+        response['results'],
+        [
+            {'category': 'automotive', 'count': '2', 'total_price': '300'},
+            {'category': 'clothing', 'count': '2', 'total_price': '125'},
+        ],
+        message=response,
+    )
