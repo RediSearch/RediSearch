@@ -128,10 +128,9 @@ typedef struct {
 
   // Async disk I/O state (only used when async disk I/O is enabled)
   IndexResultAsyncReadState async;
-  bool residentCount;       // Count visible IDs in any order without building metadata rows.
+  bool residentCount;       // Count visible IDs without building metadata rows.
   bool residentRows;        // Pass RAM metadata downstream without fetching names up front.
   bool residentKeyBinding;  // Pin a key view so the resolver can recover names after deletion.
-  bool retryResidentRow;    // Last lookup needed a key. Check its slot before trying RAM again.
 #ifdef ENABLE_ASSERT
   bool firstRead;  // Debug only: tracks if this is the first read for sync point testing
 #endif
@@ -220,8 +219,10 @@ void QITR_SuspendRootIterator(QueryProcessingCtx *qctx) {
   root->iterator->Suspend(root->iterator);
 }
 
+static bool validateDmdSlot(const RPQueryIterator *self, const RSDocumentMetadata *dmd);
 static bool tryResidentCount(const RPQueryIterator *self, t_docId docId, bool *visible);
-static bool tryResidentRow(RPQueryIterator *self, t_docId docId, const RSDocumentMetadata **dmd);
+static bool tryResidentRow(const RPQueryIterator *self, t_docId docId,
+                           const RSDocumentMetadata **dmd);
 
 /****
  * getDocumentMetadata - get the document metadata for the current document from the iterator.
@@ -298,6 +299,12 @@ static inline __attribute__((always_inline)) bool getDocumentMetadata(
       return false;
     }
   }
+  // Resident reads check ownership during admission. All key-bearing reads,
+  // including a single synchronous fallback, must validate the returned name.
+  if (!validateDmdSlot(self, *dmd)) {
+    DMD_Return(*dmd);
+    return false;
+  }
   return true;
 }
 
@@ -326,23 +333,16 @@ static bool tryResidentCount(const RPQueryIterator *self, t_docId docId, bool *v
 }
 
 // False requests a key-aware read. On success, a null row means the candidate was filtered.
-static bool tryResidentRow(RPQueryIterator *self, t_docId docId, const RSDocumentMetadata **dmd) {
+static bool tryResidentRow(const RPQueryIterator *self, t_docId docId,
+                           const RSDocumentMetadata **dmd) {
   RSDocumentMetadata row = {.id = docId, .ref_count = 1, .sortVector = RSSortingVector_Empty()};
   bool visible;
-  const bool admitted =
-      !keySlotValidation(self) &&
-      SearchDisk_GetResidentMetadata(self->sctx, docId, self->residentKeyBinding, &row, &visible);
-  const bool checkSlots = keySlotValidation(self);
-  if (!admitted || checkSlots) {
-    // Try RAM again after an isolated fallback. Repeated fallbacks or an active
-    // slot check favor overlapping early reads for the rest of the query.
-    if (self->retryResidentRow || checkSlots) {
-      self->residentRows = false;
-    }
-    self->retryResidentRow = true;
+  if (keySlotValidation(self) ||
+      !SearchDisk_GetResidentMetadata(self->sctx, docId, self->residentKeyBinding, &row,
+                                      &visible) ||
+      keySlotValidation(self)) {
     return false;
   }
-  self->retryResidentRow = false;
   *dmd = NULL;
   if (visible) {
     RSDocumentMetadata *owned = rm_malloc(sizeof(*owned));
@@ -430,10 +430,6 @@ static inline __attribute__((always_inline)) int refillQueueUsingIterator(RPQuer
     node->result = copy;
     dllist_append(&self->async.iteratorResults, &node->node);
     self->async.iteratorResultCount++;
-    // An isolated fallback must finish before a later RAM row can overtake it.
-    if (resident && self->residentRows) {
-      break;
-    }
   }
 
   return RS_RESULT_OK;
@@ -674,11 +670,6 @@ static inline __attribute__((always_inline)) int rpQueryItNextImpl(ResultProcess
       return RS_RESULT_OK;
     }
 
-    if ((!self->residentRows || self->retryResidentRow) && !validateDmdSlot(self, dmd)) {
-      DMD_Return(dmd);
-      continue;
-    }
-
     setSearchResult(base, res, it->current, dmd);
     return RS_RESULT_OK;
   }
@@ -732,15 +723,10 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
     if (!self->residentCount && !self->residentRows) {
       // A constant NULL lets the inliner omit resident checks from the candidate loop.
       refillResult = refillQueueUsingIterator(self, withThreshold, isProfiled, NULL);
-    } else {
-      // Counts can overlap pending reads, but polling again would overwrite ready results.
-      // Rows preserve order. A ready fallback stays pending until it is popped.
-      const bool drain = self->residentCount ? IndexResultAsyncRead_HasReadyResults(&self->async)
-                                             : self->async.iteratorResultCount ||
-                                                   !DLLIST_IS_EMPTY(&self->async.pendingResults);
-      if (!drain) {
-        refillResult = refillQueueUsingIterator(self, withThreshold, isProfiled, &resident);
-      }
+    } else if (!IndexResultAsyncRead_HasReadyResults(&self->async)) {
+      // Pending Gets can overlap RAM reads. Consume completed results before
+      // another non-blocking poll can overwrite the ready buffer.
+      refillResult = refillQueueUsingIterator(self, withThreshold, isProfiled, &resident);
     }
     if (refillResult == RS_RESULT_STOPPED) {
       return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_STOPPED);
@@ -750,7 +736,6 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
     const uint16_t submitted = IndexResultAsyncRead_RefillPool(&self->async);
 
     if (resident.dmd || resident.id) {
-      // Ready disk reads are consumed on the next call even if resident candidates remain.
       if (!DLLIST_IS_EMPTY(&self->async.pendingResults)) {
         IndexResultAsyncRead_Poll(&self->async, 0, &sctx->currentTime);
       }

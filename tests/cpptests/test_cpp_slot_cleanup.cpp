@@ -467,6 +467,8 @@ struct BufferedAsyncPool {
   std::vector<Read> reads;
   std::vector<RSDocumentMetadata *> decoded;
   std::vector<t_docId> deletedIds;
+  // Simulate slow storage without timing the test. Teardown can still drain the pool.
+  bool holdNonblockingReads = false;
   uint64_t queryViewMarker = 0;
   size_t creates = 0, adds = 0, polls = 0, frees = 0, syncReads = 0;
 };
@@ -562,7 +564,7 @@ class BufferedDiskQuery {
     return processor->type;
   }
 
-  // A keyless pipeline leaves the iterator order observable.
+  // No sorter or key resolver obscures the order in which candidates reach the pipeline.
   void enableResidentRows() {
     RPQueryIterator_ConfigureResidentRows(&processing, &sctx, false, false);
   }
@@ -699,13 +701,16 @@ class DiskSlotAsyncVisibilityTest : public DiskSlotVisibilityTest {
       pool->reads.push_back({id, userData});
       return true;
     };
-    api.docTable.pollAsyncReads = [](RedisSearchDiskAsyncReadPool handle, uint32_t,
-                                     AsyncReadResult *results, uint16_t capacity, AsyncReadFailure *failures,
-                                     uint16_t failureCapacity, t_expirationTimePoint,
-                                     AllocateDMDCallback allocate) {
+    api.docTable.pollAsyncReads = [](RedisSearchDiskAsyncReadPool handle, uint32_t timeoutMs,
+                                     AsyncReadResult *results, uint16_t capacity,
+                                     AsyncReadFailure *failures, uint16_t failureCapacity,
+                                     t_expirationTimePoint, AllocateDMDCallback allocate) {
       auto *pool = static_cast<BufferedAsyncPool *>(handle);
       ++pool->polls;
       EXPECT_LE(pool->reads.size(), capacity);
+      if (pool->holdNonblockingReads && timeoutMs == 0) {
+        return AsyncPollResult{0, 0, static_cast<uint16_t>(pool->reads.size())};
+      }
       uint16_t ready = 0, failed = 0;
       for (const auto &read : pool->reads) {
         const auto failure = std::find_if(metadataFailures.begin(), metadataFailures.end(),
@@ -807,7 +812,7 @@ TEST_F(DiskSlotVisibilityTest, ResidentCountCanFallBackToDisk) {
   EXPECT_EQ(query.candidateCounts(), (std::pair<uint64_t, uint64_t>{1, 5}));
 }
 
-TEST_F(DiskSlotVisibilityTest, ResidentCountChecksSlotsWhenOwnershipChangesDuringRead) {
+TEST_F(DiskSlotVisibilityTest, ResidentCountsAndRowsCheckSlotsWhenOwnershipChangesDuringRead) {
   spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
   api.docTable.getResidentMetadata =
       [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
@@ -824,12 +829,15 @@ TEST_F(DiskSlotVisibilityTest, ResidentCountChecksSlotsWhenOwnershipChangesDurin
     EXPECT_GE(length, 3u);
     return key[1] == 'a' ? SLOT_A : 0u;
   };
-  auto *slots = static_cast<RedisModuleSlotRangeArray *>(rm_malloc(SlotRangeArray_SizeOf(1)));
-  slots->num_ranges = 1;
-  slots->ranges[0] = {SLOT_A, SLOT_A};
-  BufferedDiskQuery query(ctx, spec, nullptr, true, true, slots);
-  EXPECT_EQ(query.remaining(), (std::vector<t_docId>{1, 3, 4, 5, 6}));
-  EXPECT_EQ(query.totalResults(), 5);
+  for (bool countOnly : {true, false}) {
+    auto *slots = static_cast<RedisModuleSlotRangeArray *>(rm_malloc(SlotRangeArray_SizeOf(1)));
+    slots->num_ranges = 1;
+    slots->ranges[0] = {SLOT_A, SLOT_A};
+    BufferedDiskQuery query(ctx, spec, nullptr, true, countOnly, slots);
+    if (!countOnly) query.enableResidentRows();
+    EXPECT_EQ(query.remaining(), (std::vector<t_docId>{1, 3, 4, 5, 6}));
+    EXPECT_EQ(query.totalResults(), 5);
+  }
   RedisModule_ClusterKeySlotC = slotFn;
   __atomic_store_n(&key_space_version, keySpaceVersion, __ATOMIC_RELAXED);
 }
@@ -891,26 +899,25 @@ TEST_F(DiskSlotAsyncVisibilityTest, ResidentTopKResolvesOnlyReturnedKeys) {
   EXPECT_EQ(pool.adds, 0);
 }
 
-TEST_F(DiskSlotAsyncVisibilityTest, ReadyFallbackPrecedesNextResidentRow) {
+TEST_F(DiskSlotAsyncVisibilityTest, ReadyFallbackIsConsumedBeforePollingAgain) {
   conflictOnSecondRow();
-  // The mock completes ID 2 on the first poll. A sorter would hide an early refill
-  // returning resident ID 3 before the ready disk result.
   BufferedDiskQuery query(ctx, spec, view());
   query.enableResidentRows();
-  EXPECT_EQ(query.remaining(), (std::vector<t_docId>{1, 2, 3, 4, 5, 6}));
+  // ID 3 can pass pending ID 2. Once the poll completes, ID 2 must be consumed
+  // before another poll can reuse the ready buffer.
+  EXPECT_EQ(query.remaining(), (std::vector<t_docId>{1, 3, 2, 4, 5, 6}));
   EXPECT_EQ(pool.adds, 1);
 }
 
-TEST_F(DiskSlotAsyncVisibilityTest, HiddenRowSeparatesFallbacksBeforeSwitchToAsyncReads) {
+TEST_F(DiskSlotAsyncVisibilityTest, ConsecutiveFallbacksOverlapLaterResidentRows) {
   spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  pool.holdNonblockingReads = true;
   api.docTable.getResidentMetadata = [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *,
                                         t_docId id, const t_expirationTimePoint *, bool,
                                         RSDocumentMetadata *row, bool *visible) {
-    // ID 3 is expired. Rejecting it in RAM ends the fallback streak started by ID 2.
-    // The conflicts on IDs 4 and 5 then switch the rest of the scan to early reads.
-    EXPECT_LT(id, 6);
-    if (id == 2 || id == 4 || id == 5) return false;
-    *visible = id != 3;
+    // Two rows need keys, ID 4 is hidden, and IDs 5 and 6 can still use RAM.
+    if (id == 2 || id == 3) return false;
+    *visible = id != 4;
     if (*visible) row->id = id;
     return true;
   };
@@ -918,19 +925,35 @@ TEST_F(DiskSlotAsyncVisibilityTest, HiddenRowSeparatesFallbacksBeforeSwitchToAsy
   BufferedDiskQuery query(ctx, spec, view());
   query.enableResidentRows();
   EXPECT_EQ(query.first(), 1);
-  EXPECT_EQ(pool.adds, 0);
-  EXPECT_EQ(query.first(), 2);
-  EXPECT_EQ(pool.adds, 1);
-  EXPECT_EQ(query.first(), 4);
-  EXPECT_EQ(pool.adds, 2);
-  // The pool can submit IDs 5 and 6 together once resident reads are disabled.
   EXPECT_EQ(query.first(), 5);
-  EXPECT_EQ(pool.adds, 4);
-  EXPECT_EQ(query.remaining(), (std::vector<t_docId>{6}));
+  ASSERT_EQ(pool.reads.size(), 2u);
+  EXPECT_EQ(pool.reads[0].id, 2);
+  EXPECT_EQ(pool.reads[1].id, 3);
+  EXPECT_EQ(query.first(), 6);
+  auto tail = query.remaining();
+  std::sort(tail.begin(), tail.end());
+  EXPECT_EQ(tail, (std::vector<t_docId>{2, 3}));
+  EXPECT_EQ(pool.adds, 2);
   EXPECT_EQ(query.totalResults(), 5);
 }
 
-TEST_F(DiskSlotAsyncVisibilityTest, SingleConflictResumesAfterOrderedRead) {
+TEST_F(DiskSlotAsyncVisibilityTest, EarlyStopDrainsFallbackAfterResidentResult) {
+  conflictOnSecondRow();
+  pool.holdNonblockingReads = true;
+  {
+    BufferedDiskQuery query(ctx, spec, view());
+    query.enableResidentRows();
+    EXPECT_EQ(query.first(), 1);
+    EXPECT_EQ(query.first(), 3);
+    ASSERT_EQ(pool.reads.size(), 1u);
+    EXPECT_EQ(pool.reads.front().id, 2);
+  }
+  EXPECT_EQ(pool.frees, 1);
+  ASSERT_EQ(pool.decoded.size(), 1u);
+  EXPECT_EQ(pool.decoded.front()->ref_count, 1);
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, SortedResultsKeepRankAcrossFallbacks) {
   conflictOnSecondRow();
   static std::vector<t_docId> resolved;
   resolved.clear();
@@ -946,14 +969,11 @@ TEST_F(DiskSlotAsyncVisibilityTest, SingleConflictResumesAfterOrderedRead) {
 
   BufferedDiskQuery query(ctx, spec, view());
   query.sortAndResolveKeys(6);
-  auto selected = query.remaining();
+  // Scores tie. The sorter restores DocID order and ID 2 already has its key.
+  EXPECT_EQ(query.remaining(), (std::vector<t_docId>{1, 2, 3, 4, 5, 6}));
   EXPECT_EQ(pool.adds, 1);
   EXPECT_EQ(query.totalResults(), 6);
-  ASSERT_EQ(selected.size(), 6u);
-  auto eager = std::find(selected.begin(), selected.end(), 2);
-  ASSERT_NE(eager, selected.end());
-  selected.erase(eager);
-  EXPECT_EQ(resolved, selected);
+  EXPECT_EQ(resolved, (std::vector<t_docId>{1, 3, 4, 5, 6}));
 }
 
 TEST_F(DiskSlotAsyncVisibilityTest, ReplyPoliciesDoNotChangeResolverPlacement) {
