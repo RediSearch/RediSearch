@@ -1883,7 +1883,7 @@ int IndexSpec_CreateTextId(IndexSpec *sp, t_fieldIndex index) {
   return length;
 }
 
-static IndexSpecCache *IndexSpec_BuildSpecCache(const IndexSpec *spec);
+static void IndexSpec_PublishDefinition(IndexSpec *sp, uint64_t schemaVersion);
 
 /**
  * Validate the JSONPath of a disk-backed JSON field: it must parse, and it must
@@ -2230,8 +2230,7 @@ static int IndexSpec_AddFieldsInternal(IndexSpec *sp, StrongRef spec_ref, RedisM
   }
 
   // If we successfully modified the schema, we need to update the spec cache
-  IndexSpecCache_Decref(sp->spcache);
-  sp->spcache = IndexSpec_BuildSpecCache(sp);
+  IndexSpec_PublishDefinition(sp, isNew ? 1 : sp->spcache->schema_version + 1);
 
   for (size_t ii = prevNumFields; ii < sp->numFields; ++ii) {
     FieldsGlobalStats_UpdateStats(sp->fields + ii, 1);
@@ -2544,77 +2543,33 @@ void IndexSpec_AddTerm(IndexSpec *sp, const char *term, size_t len) {
   }
 }
 
-static void IndexSpecCache_Free(IndexSpecCache *c) {
-  for (size_t ii = 0; ii < c->nfields; ++ii) {
-    if (c->fields[ii].fieldName != c->fields[ii].fieldPath) {
-      HiddenString_Free(c->fields[ii].fieldName, true);
-    }
-    HiddenString_Free(c->fields[ii].fieldPath, true);
-  }
-  rm_free(c->fields);
-  rm_free(c->lang_field);
-  rm_free(c->score_field);
-  rm_free(c->payload_field);
-  rm_free(c);
-}
-
-// The value of the refcount can get to 0 only if the index spec itself does not point to it anymore,
-// and at this point the refcount only gets decremented so there is no wory of some thread increasing the
-// refcount while we are freeing the cache.
-void IndexSpecCache_Decref(IndexSpecCache *c) {
-  if (c && !__atomic_sub_fetch(&c->refcount, 1, __ATOMIC_RELAXED)) {
-    IndexSpecCache_Free(c);
-  }
-}
-
-// Copy the rule's special-field names into the cache (a fresh cache holds
-// NULLs). The RDB loaders build the cache before the rule loads and call this
-// afterwards — the cache is not yet shared at that point, so the patch does
-// not violate its published-immutable contract.
-static void IndexSpecCache_CopyRuleFields(IndexSpecCache *c, const struct SchemaRule *rule) {
-  if (!rule) {
-    return;
-  }
-  c->lang_field = rule->lang_field ? rm_strdup(rule->lang_field) : NULL;
-  c->score_field = rule->score_field ? rm_strdup(rule->score_field) : NULL;
-  c->payload_field = rule->payload_field ? rm_strdup(rule->payload_field) : NULL;
-}
-
-// Assuming the spec is properly locked before calling this function.
-static IndexSpecCache *IndexSpec_BuildSpecCache(const IndexSpec *spec) {
-  IndexSpecCache *ret = rm_calloc(1, sizeof(*ret));
-  IndexSpecCache_CopyRuleFields(ret, spec->rule);
-  ret->nfields = spec->numFields;
-  ret->fields = rm_malloc(sizeof(*ret->fields) * ret->nfields);
-  ret->refcount = 1;
-  for (size_t ii = 0; ii < spec->numFields; ++ii) {
-    const FieldSpec* fs = spec->fields + ii;
-    FieldSpec* field = ret->fields + ii;
-    *field = *fs;
-    // The live field owns its compiled path for indexing and keeps it across snapshot rebuilds.
-    // Query loaders own their compiled paths, so this snapshot needs no indexing handle.
-    field->compiledPath = NULL;
-    field->fieldName = HiddenString_Duplicate(fs->fieldName);
-    // if name & path are pointing to the same string, copy only pointer
-    if (fs->fieldName != fs->fieldPath) {
-      field->fieldPath = HiddenString_Duplicate(fs->fieldPath);
-    } else {
-      // use the same pointer for both name and path
-      field->fieldPath = field->fieldName;
-    }
-  }
-  return ret;
+static void IndexSpec_PublishDefinition(IndexSpec *sp, uint64_t schemaVersion) {
+  const SchemaRule *rule = sp->rule;
+  IndexSpecCache *previous = sp->spcache;
+  sp->spcache = IndexDefinition_New(&(IndexDefinitionParams){
+      .name = sp->specName,
+      .generation = sp->specId,
+      .schema_version = schemaVersion,
+      .flags = sp->flags,
+      .document_type = rule->type,
+      .fields = sp->fields,
+      .nfields = sp->numFields,
+      .prefixes = rule->prefixes,
+      .num_prefixes = array_len(rule->prefixes),
+      .lang_field = rule->lang_field,
+      .score_field = rule->score_field,
+      .payload_field = rule->payload_field,
+  });
+  IndexSpecCache_Decref(previous);
 }
 
 IndexSpecCache *IndexSpec_GetSpecCache(const IndexSpec *spec) {
   RS_LOG_ASSERT(spec->spcache, "Index spec cache is NULL");
-  __atomic_fetch_add(&spec->spcache->refcount, 1, __ATOMIC_RELAXED);
-  return spec->spcache;
+  return IndexSpecCache_Incref(spec->spcache);
 }
 
 void IndexSpec_RefreshSpecCache(IndexSpec *sp) {
-  IndexSpecCache_Decref(sp->spcache);
-  sp->spcache = IndexSpec_BuildSpecCache(sp);
+  IndexSpec_PublishDefinition(sp, sp->spcache->schema_version);
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////
@@ -4188,9 +4143,6 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
     IndexSpec_TrackIndexMissingField(sp, fs);
     IndexSpec_EnsureSuffixForField(sp, fs);
   }
-  // After loading all the fields, we can build the spec cache
-  sp->spcache = IndexSpec_BuildSpecCache(sp);
-
   if (SchemaRule_RdbLoad(spec_ref, rdb, encver, status) != REDISMODULE_OK) {
     QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Failed to load schema rule");
     goto cleanup;
@@ -4198,8 +4150,6 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
   if (isSpecJson(sp)) {
     compileLoadedJsonPaths(sp);
   }
-  // The cache was built before the rule loaded; fill in its rule names.
-  IndexSpecCache_CopyRuleFields(sp->spcache, sp->rule);
 
   if (sp->flags & Index_HasCustomStopwords) {
     sp->stopwords = StopWordList_RdbLoad(rdb, encver);
@@ -4297,6 +4247,7 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
     goto cleanup;
   }
 
+  IndexSpec_PublishDefinition(sp, 1);
   return sp;
 
 cleanup:
@@ -4426,9 +4377,6 @@ void *IndexSpec_LegacyRdbLoad(RedisModuleIO *rdb, int encver) {
     }
     IndexSpec_TrackIndexMissingField(sp, fs);
   }
-  // After loading all the fields, we can build the spec cache
-  sp->spcache = IndexSpec_BuildSpecCache(sp);
-
   IndexStats_RdbLoad(rdb, &sp->stats, encver);
 
   if (DocTable_LegacyRdbLoad(&sp->docs, rdb, encver) != REDISMODULE_OK) {
@@ -4510,8 +4458,7 @@ void *IndexSpec_LegacyRdbLoad(RedisModuleIO *rdb, int encver) {
   if (isSpecJson(sp)) {
     compileLoadedJsonPaths(sp);
   }
-  // The cache was built before the rule was created; fill in its rule names.
-  IndexSpecCache_CopyRuleFields(sp->spcache, sp->rule);
+  IndexSpec_PublishDefinition(sp, 1);
 
   IndexSpec_StartGC(spec_ref, sp, GCPolicy_Fork);
   // Initialize the spec's cursor-related fields.

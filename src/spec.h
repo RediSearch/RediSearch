@@ -31,6 +31,7 @@
 #include "info/index_error.h"
 #include "obfuscation/hidden.h"
 #include "index_flags.h"
+#include "index_definition.h"
 #include "search_disk_types.h"
 #include "rs_wall_clock.h"
 
@@ -473,29 +474,6 @@ static inline bool IndexSpec_HasIndexMissing(const IndexSpec *sp) {
 }
 
 /**
- * This lightweight object contains a COPY of the actual index spec.
- * This makes it safe for other modules to use for information such as
- * field names, WITHOUT worrying about the index schema changing.
- *
- * If the index schema changes, this object is simply recreated rather
- * than modified, making it immutable.
- *
- * It is freed when its reference count hits 0
- */
-typedef struct IndexSpecCache {
-  FieldSpec *fields;
-  size_t nfields;
-  size_t refcount;
-  // Owned copies of the schema rule's special document-field names (each may
-  // be NULL). Key creation marks keys with these names as hidden, so reply
-  // serialization needs no access to the schema rule (the rule may already be
-  // freed by reply time; this cache is refcounted and outlives the spec).
-  char *lang_field;
-  char *score_field;
-  char *payload_field;
-} IndexSpecCache;
-
-/**
  * Compare redis versions
  */
 int CompareVersions(Version v1, Version v2);
@@ -505,13 +483,6 @@ int CompareVersions(Version v1, Version v2);
  * reference count by 1. Use IndexSpecCache_Decref to free
  */
 IndexSpecCache *IndexSpec_GetSpecCache(const IndexSpec *spec);
-
-/**
- * Decrement the reference count of the spec cache. Should be matched
- * with a previous call of GetSpecCache()
- * Can handle NULL
- */
-void IndexSpecCache_Decref(IndexSpecCache *cache);
 
 /**
  * Replace the spec's cache with a freshly built one, releasing the spec's

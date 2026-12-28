@@ -197,6 +197,22 @@ void Indexes_RemoveSpecFromGlobals(StrongRef spec_ref, bool removeActive) {
   }
 }
 
+static StrongRef lookupSpecByName(const HiddenString *name, bool allowAlias) {
+  StrongRef ref = {dictFetchValue(specDict_g, name)};
+  return !ref.rm && allowAlias ? IndexAlias_Get(name) : ref;
+}
+
+IndexSpecCache *Indexes_GetDefinition(const HiddenString *name) {
+  IndexSpec *sp = StrongRef_Get(lookupSpecByName(name, true));
+  if (!sp) {
+    return NULL;
+  }
+  IndexSpec_LockRead(sp);
+  IndexSpecCache *definition = IndexSpec_GetSpecCache(sp);
+  IndexSpec_Unlock(sp);
+  return definition;
+}
+
 // Look up a spec by name (or alias) in the global registry - the specDict_g
 // access - then run the per-spec post-load bookkeeping via IndexSpec_OnAcquire.
 // The call does not increase the spec's strong reference counter (the returned
@@ -215,14 +231,9 @@ StrongRef Indexes_LoadIndexSpecUnsafeEx(IndexLoadOptions *options) {
   }
 
   HiddenString *specNameOrAlias = NewHiddenString(ixname, ixlen, false);
-  StrongRef spec_ref = {dictFetchValue(specDict_g, specNameOrAlias)};
-  IndexSpec *sp = StrongRef_Get(spec_ref);
-  if (!sp && !(options->flags & INDEXSPEC_LOAD_NOALIAS)) {
-    spec_ref = IndexAlias_Get(specNameOrAlias);
-    sp = StrongRef_Get(spec_ref);
-  }
+  StrongRef spec_ref = lookupSpecByName(specNameOrAlias, !(options->flags & INDEXSPEC_LOAD_NOALIAS));
   HiddenString_Free(specNameOrAlias, false);
-  if (!sp) {
+  if (!StrongRef_Get(spec_ref)) {
     return spec_ref;
   }
 
