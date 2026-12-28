@@ -736,6 +736,16 @@ static bool exprReadsIndexResult(const RSExpr *expr) {
   return false;
 }
 
+// A direct counter or global COUNT only needs to know which DocIDs are visible.
+// Any intervening processor may still need fields or scoring metadata.
+static bool canCountWithVisibilityOnly(const Pipeline *pipeline) {
+  const ResultProcessor *root = pipeline->qctx.rootProc;
+  const ResultProcessor *terminal = pipeline->qctx.endProc;
+  return root && terminal && terminal->upstream == root &&
+         (terminal->type == RP_COUNTER ||
+          (terminal->type == RP_GROUP && AGPLN_IsGlobalCount(&pipeline->ap)));
+}
+
 int Pipeline_BuildAggregationPart(Pipeline *pipeline, const AggregationPipelineParams *params, uint32_t *outStateFlags, QueryError *status) {
   AGGPlan *pln = &pipeline->ap;
   ResultProcessor *rp = NULL, *rpUpstream = pipeline->qctx.endProc;
@@ -895,17 +905,13 @@ int Pipeline_BuildAggregationPart(Pipeline *pipeline, const AggregationPipelineP
   }
 
   // Classify the finished chain before profile wrappers hide its consumers.
-  // Only a direct counter or global COUNT can discard all fields at admission.
   if (sctx) {
-    ResultProcessor *root = pipeline->qctx.rootProc;
-    ResultProcessor *terminal = pipeline->qctx.endProc;
-    const bool countOnly = root && terminal && terminal->upstream == root &&
-        (terminal->type == RP_COUNTER || (terminal->type == RP_GROUP && AGPLN_IsGlobalCount(pln)));
     const bool hybridSubquery = IsHybridSearchSubquery(&params->common) ||
                                 IsHybridVectorSubquery(&params->common);
     const bool sendsKeyNames = (IsSearch(&params->common) && !IsCount(&params->common)) || hybridSubquery;
     // AGGREGATE requests names through LOAD @__key, detected by the processor walk.
-    RPQueryIterator_ConfigureResidentRows(&pipeline->qctx, sctx, sendsKeyNames, countOnly);
+    RPQueryIterator_ConfigureResidentRows(&pipeline->qctx, sctx, sendsKeyNames,
+                                           canCountWithVisibilityOnly(pipeline));
   }
 
   // In profile mode, we need to add RP_Profile before each RP
