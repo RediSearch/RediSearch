@@ -9,7 +9,7 @@
 
 // indexes.c -- the global index registry and keyspace dispatch.
 //
-// Owns the global spec dictionaries (specDict_g / specIdDict_g) and everything
+// Owns the global index registry (specDict_g and the spec-id registry) and everything
 // that operates over them: RDB load/save, propagation, the
 // Indexes_*MatchingWithSchemaRules keyspace-notification dispatch, the RDB-load
 // lifecycle events, and replica-side SST replication completion/abort.
@@ -49,6 +49,7 @@
 #include "rules.h"
 #include "doc_types.h"
 #include "doc_id_meta.h"
+#include "spec_id_registry_ffi.h"
 #include "rdb.h"
 #include "info/global_stats.h"
 #include "info/info_redis/threads/current_thread.h"
@@ -76,10 +77,9 @@
 #include "util/arr/arr.h"
 #include "rs_wall_clock.h"
 
-// The global index registry, keyed by name and by spec id. Other translation
-// units read these as externs (declared in indexes.h).
+// The global index registry by name. Other translation units read it as an
+// extern (declared in indexes.h).
 dict *specDict_g = NULL;
-dict *specIdDict_g = NULL;
 
 // Legacy (pre-RDB-event) spec staging dictionaries are defined in spec.c.
 extern dict *legacySpecDict;
@@ -140,18 +140,10 @@ IndexSpec *Indexes_CreateNewSpec(RedisModuleCtx *ctx, RedisModuleString **argv, 
   // mid-window. No-op when no window is open, or for a memory-only spec.
   quiesceSpecIfWindowOpen(sp);
 
-  // Add the spec to the global spec dictionaries (by name and by specId)
-  if (dictAdd(specDict_g, (void *)sp->specName, spec_ref.rm) != DICT_OK) {
-    RedisModule_Log(ctx, "warning", "Failed adding index to global dictionary");
+  if (!Indexes_RegisterSpec(spec_ref)) {
+    RedisModule_Log(ctx, "warning", "Failed adding index to the global registry");
     StrongRef_Release(spec_ref);
-    RS_ABORT("dictAdd shouldn't fail here - index shouldn't exists in the dictionary");
-    return NULL;
-  }
-  if (dictAdd(specIdDict_g, (void *)(uintptr_t)sp->specId, spec_ref.rm) != DICT_OK) {
-    dictDelete(specDict_g, sp->specName);
-    RedisModule_Log(ctx, "warning", "Failed adding index to global spec ID dictionary");
-    StrongRef_Release(spec_ref);
-    RS_ABORT("dictAdd shouldn't fail here - index shouldn't exists in the dictionary");
+    RS_ABORT("registration shouldn't fail here - the index name and spec id are new");
     return NULL;
   }
 
@@ -163,11 +155,21 @@ IndexSpec *Indexes_CreateNewSpec(RedisModuleCtx *ctx, RedisModuleString **argv, 
   return sp;
 }
 
+bool Indexes_RegisterSpec(StrongRef spec_ref) {
+  IndexSpec *sp = StrongRef_Get(spec_ref);
+  if (dictAdd(specDict_g, (void *)sp->specName, spec_ref.rm) != DICT_OK) {
+    return false;
+  }
+  if (!SpecIdRegistry_Insert(sp->specId, spec_ref.rm)) {
+    dictDelete(specDict_g, sp->specName);
+    return false;
+  }
+  return true;
+}
+
 // For testing purposes only
 void Spec_AddToDict(RefManager *rm) {
-  IndexSpec *spec = ((IndexSpec *)__RefManager_Get_Object(rm));
-  dictAdd(specDict_g, (void *)spec->specName, (void *)rm);
-  dictAdd(specIdDict_g, (void *)(uintptr_t)spec->specId, (void *)rm);
+  RS_ASSERT_ALWAYS(Indexes_RegisterSpec((StrongRef){rm}));
 }
 
 // Assumes this is called from the main thread with no competing threads.
@@ -183,7 +185,7 @@ void Indexes_RemoveSpecFromGlobals(StrongRef spec_ref, bool removeActive) {
   SearchDisk_CloseSpec(RSDummyContext, spec, false);
   // Remove spec from the global index registry (by name and by specId)
   dictDelete(specDict_g, spec->specName);
-  dictDelete(specIdDict_g, (void *)(uintptr_t)spec->specId);
+  SpecIdRegistry_Remove(spec->specId);
 
   // Unwind the spec's remaining global state and consume the reference.
   IndexSpec_Unlink(spec_ref, removeActive);
@@ -295,7 +297,7 @@ static IndexSpec *Indexes_LoadSpecFromRdb(RedisModuleIO *rdb, int encver, bool u
   // An SST load adopts the saved specId. The load drops every spec first and one
   // process never saves two specs under the same id, so a clash means a corrupt
   // RDB. Loading anyway would point the keys' DocIdMeta at the wrong index.
-  if (!sp->isDuplicate && dictFetchValue(specIdDict_g, (void *)(uintptr_t)sp->specId) != NULL) {
+  if (!sp->isDuplicate && SpecIdRegistry_Contains(sp->specId)) {
     QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Saved index id is already in use");
     IndexSpec_RdbLoadDiscard(sp->own_ref);
     return NULL;
@@ -340,6 +342,12 @@ int Indexes_RdbLoad(RedisModuleIO *rdb, int encver, int when) {
     }
   }
 
+  if (encver >= INDEX_SPEC_ID_COUNTER_VERSION &&
+      !IndexSpec_AdoptSavedNextSpecId(LoadUnsigned_IOError(rdb, return REDISMODULE_ERR))) {
+    RedisModule_LogIOError(rdb, "warning", "RDB Load: Invalid saved index id counter");
+    return REDISMODULE_ERR;
+  }
+
   // If we have indexes in the auxiliary data, we need to subscribe to the
   // keyspace notifications
   Initialize_KeyspaceNotifications();
@@ -348,8 +356,8 @@ int Indexes_RdbLoad(RedisModuleIO *rdb, int encver, int when) {
 }
 
 // Finalize a spec loaded from RDB: detect a name collision against the registry,
-// then either discard the duplicate or publish the spec into specDict_g/
-// specIdDict_g and start its GC. Owns the registry writes for the load path.
+// then either discard the duplicate or publish the spec into specDict_g and
+// the spec-id registry and start its GC. Owns the registry writes for the load path.
 int Indexes_StoreSpecAfterRdbLoad(IndexSpec *sp) {
   if (!sp) {
     addPendingIndexDrop();
@@ -394,8 +402,8 @@ int Indexes_StoreSpecAfterRdbLoad(IndexSpec *sp) {
     }
     // See the call in the create path above.
     quiesceSpecIfWindowOpen(sp);
-    dictAdd(specDict_g, (void *)sp->specName, spec_ref.rm);
-    dictAdd(specIdDict_g, (void *)(uintptr_t)sp->specId, spec_ref.rm);
+    // Indexes_LoadSpecFromRdb rejected a spec id in use, and a name in use made this a duplicate.
+    RS_ASSERT_ALWAYS(Indexes_RegisterSpec(spec_ref));
     SearchDisk_ActivateUsage(sp);
 
     for (int i = 0; i < sp->numFields; i++) {
@@ -420,10 +428,15 @@ static void Indexes_RdbSave(RedisModuleIO *rdb, int when) {
   }
 
   dictReleaseIterator(iter);
+
+  RedisModule_SaveUnsigned(rdb, IndexSpec_NextSpecId());
 }
 
 static void Indexes_RdbSave2(RedisModuleIO *rdb, int when) {
-  if (dictSize(specDict_g)) {
+  // Without indexes the RDB stays loadable without the module. Disk mode still saves
+  // the specId counter once an index was ever created, because keys on flash keep
+  // DocIdMeta entries of dropped indexes (see IndexSpec_NextSpecId).
+  if (dictSize(specDict_g) || (SearchDisk_IsEnabled() && IndexSpec_NextSpecId() > 1)) {
     Indexes_RdbSave(rdb, when);
   }
 }
@@ -587,9 +600,6 @@ void Indexes_Init(RedisModuleCtx *ctx) {
   if (!specDict_g) {
     specDict_g = dictCreate(&dictTypeHeapHiddenStrings, NULL);
   }
-  if (!specIdDict_g) {
-    specIdDict_g = dictCreate(&dictTypeUint64, NULL);
-  }
   RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_FlushDB, onFlush);
   SchemaPrefixes_Create();
 }
@@ -601,9 +611,6 @@ size_t Indexes_Count() {
 SpecOpIndexingCtx *Indexes_FindMatchingSchemaRules(RedisModuleCtx *ctx, RedisModuleString *key,
                                                    DocumentType type, bool runFilters,
                                                    RedisModuleString *keyToReadData) {
-  if (!keyToReadData) {
-    keyToReadData = key;
-  }
   SpecOpIndexingCtx *res = rm_malloc(sizeof(*res));
   res->specs = dictCreate(&dictTypeHeapHiddenStrings, NULL);
   res->specsOps = array_new(SpecOpCtx, 10);
@@ -657,10 +664,8 @@ SpecOpIndexingCtx *Indexes_FindMatchingSchemaRules(RedisModuleCtx *ctx, RedisMod
   TrieMapResultBuf_Free(prefixes);
 
   if (runFilters) {
-    // We load the data from the `keyToReadData` key, which is the key the old
-    // key was changed to, since the old key is already deleted.
-    key_p = RedisModule_StringPtrLen(keyToReadData, NULL);
-
+    // RENAME moves the fields to the destination, but @__key must still use the name being matched.
+    RedisModuleKey *openKey = NULL;
     EvalCtx *r = NULL;
     for (size_t i = 0; i < array_len(res->specsOps); ++i) {
       SpecOpCtx *specOp = res->specsOps + i;
@@ -672,11 +677,14 @@ SpecOpIndexingCtx *Indexes_FindMatchingSchemaRules(RedisModuleCtx *ctx, RedisMod
       // load document only if required
       if (!r) {
         r = EvalCtx_Create(EVAL_MODE_INDEX);
+        if (keyToReadData) {
+          openKey = RedisModule_OpenKey(ctx, keyToReadData, DOCUMENT_OPEN_KEY_QUERY_FLAGS);
+        }
       }
 
       RedisSearchCtx sctx = { .redisCtx = ctx };
       QueryError status = QueryError_Default();
-      RLookup_LoadRuleFields(&sctx, &r->lk, &r->row, spec, key_p, NULL, &status);
+      RLookup_LoadRuleFields(&sctx, &r->lk, &r->row, spec, key_p, openKey, &status);
       QueryError_ClearError(&status); // TODO: report errors
 
       if (!SchemaRule_FilterPasses(r, spec->rule->filter_exp)) {
@@ -691,6 +699,7 @@ SpecOpIndexingCtx *Indexes_FindMatchingSchemaRules(RedisModuleCtx *ctx, RedisMod
       RLookupRow_Reset(&r->row);
     }
 
+    if (openKey) RedisModule_CloseKey(openKey);
     if (r) {
       EvalCtx_Destroy(r);
     }
@@ -1317,12 +1326,10 @@ void Indexes_ReplaceMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleStri
   for (size_t i = 0; i < array_len(from_specs->specsOps); ++i) {
     SpecOpCtx *specOp = from_specs->specsOps + i;
     IndexSpec *spec = specOp->spec;
-    if (specOp->op == SpecOp_Del) {
-      // the document is not in the index from the first place
-      continue;
-    }
     dictEntry *entry = dictFind(to_specs->specs, spec->specName);
-    if (entry) {
+    if (entry && to_specs->specsOps[entry->v.u64].op == SpecOp_Add) {
+      // A failed delete can leave a stale docId. Reindex the destination on reentry.
+      if (specOp->op == SpecOp_Del) continue;
       RedisSearchCtx sctx = SEARCH_CTX_STATIC(ctx, spec);
       IndexSpec_LockWrite(sctx.spec);
 
@@ -1341,14 +1348,7 @@ void Indexes_ReplaceMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleStri
 
       IndexSpec_Unlock(sctx.spec);
     } else {
-      // Not indexed by the new key: delete it. After RENAME the metadata lives
-      // on to_key, so look up the docId there, delete by id, and drop the mapping.
-      uint64_t docId;
-      uint32_t docLen;
-      if (DocIdMeta_GetEntry(ctx, to_key, spec->specId, &docId, &docLen) == REDISMODULE_OK) {
-        IndexSpec_DeleteDocById(spec, to_key, (t_docId)docId, docLen);
-        DocIdMeta_Delete(ctx, to_key, spec->specId);
-      }
+      IndexSpec_DeleteDoc(spec, ctx, to_key, NULL);
     }
   }
 

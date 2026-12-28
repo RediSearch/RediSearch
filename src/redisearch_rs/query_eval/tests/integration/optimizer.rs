@@ -128,19 +128,47 @@ fn undecided_settles_as_hybrid_and_wraps_the_root_in_a_numeric_top_k() {
 }
 
 #[test]
-fn a_sort_field_without_numeric_index_empties_the_tree() {
+fn a_sort_field_without_numeric_index_keeps_unbounded_root_and_empties_bounded() {
     const OTHER_FIELD: &[u8] = b"other_num_field";
+
+    // Unbounded walk over a field with no values: matches all tie on the missing
+    // field, so the query root stays in place instead of turning empty.
     let mut fixture = OptimizerFixture::new(3, QueryNodeType::Wildcard);
     let field = fixture.context.add_field(OTHER_FIELD);
     // SAFETY: the field was just added, and nothing else accesses it yet.
     let field = unsafe { field.as_ptr().as_mut() }.expect("non-null");
     field.set_types(ffi::FieldType_INDEXFLD_T_NUMERIC);
+    let field_index = field.index;
 
     let sort_by = NumericSortBy {
         field_name: OTHER_FIELD,
         ..ascending(None)
     };
     let (settled, tree) = fixture.optimize(Strategy::PartialRange(sort_by));
+    assert!(matches!(settled, Strategy::PartialRange(_)));
+    assert_eq!(tree.doc_id_coverage(), DocIdCoverage::Dense);
+    assert_eq!(tree.into_root().type_(), IteratorType::Wildcard);
+
+    // Bounded walk (lifted range or implied union bounds) requires a numeric
+    // value, so a field with no numeric index matches nothing.
+    let range = NumericFilter {
+        field_index,
+        min: 0.0,
+        max: 10.0,
+        min_inclusive: true,
+        max_inclusive: true,
+        ..NumericFilter::default()
+    };
+    let mut bounded_fixture = OptimizerFixture::new(3, QueryNodeType::Wildcard);
+    let bounded_field = bounded_fixture.context.add_field(OTHER_FIELD);
+    // SAFETY: the field was just added, and nothing else accesses it yet.
+    let bounded_field = unsafe { bounded_field.as_ptr().as_mut() }.expect("non-null");
+    bounded_field.set_types(ffi::FieldType_INDEXFLD_T_NUMERIC);
+    let bounded_sort = NumericSortBy {
+        field_name: OTHER_FIELD,
+        ..ascending(Some(&range))
+    };
+    let (settled, tree) = bounded_fixture.optimize(Strategy::PartialRange(bounded_sort));
     assert!(matches!(settled, Strategy::PartialRange(_)));
     assert_eq!(tree.doc_id_coverage(), DocIdCoverage::Selective);
     assert_eq!(tree.into_root().type_(), IteratorType::Empty);
