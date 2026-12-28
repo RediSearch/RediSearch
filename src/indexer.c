@@ -378,12 +378,10 @@ static void assignDocId(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx) {
       aCtx->sv = RSSortingVector_Empty();
     }
 
-    if (aCtx->fspecs) {
-      const Document *doc = aCtx->doc;
-      for (size_t ii = 0; ii < doc->numFields; ++ii) {
-        if (aCtx->fspecs[ii].fieldName && doc->fields[ii].unionType == FLD_VAR_T_ARRAY) {
-          spec->fields[aCtx->fspecs[ii].index].hasNonScalarValues = true;
-        }
+    Document *doc = aCtx->doc;
+    for (size_t ii = 0; ii < doc->numFields; ++ii) {
+      if (doc->fields[ii].unionType == FLD_VAR_T_ARRAY) {
+        spec->fields[doc->fields[ii].schemaIndex].hasNonScalarValues = true;
       }
     }
 
@@ -391,7 +389,6 @@ static void assignDocId(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx) {
       DocTable_SetByteOffsets(md, ByteOffsetWriter_Move(&aCtx->offsetsWriter, aCtx->byteOffsets));
       aCtx->byteOffsets = NULL;
     }
-    Document* doc = aCtx->doc;
     const bool hasExpiration = doc->docExpirationTime.tv_sec || doc->docExpirationTime.tv_nsec || FieldExpirations_Len(&doc->fieldExpirations) > 0;
     if (hasExpiration) {
       DocTable_UpdateExpiration(&ctx->spec->docs, md, doc->docExpirationTime,
