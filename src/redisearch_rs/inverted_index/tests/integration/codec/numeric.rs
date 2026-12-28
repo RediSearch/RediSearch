@@ -16,20 +16,35 @@ use pretty_assertions::assert_eq;
 use std::io::Cursor;
 
 /// Encode `value` with `E` and decode it again, returning what a reader sees.
+///
+/// The record is decoded twice: once as the whole buffer, and once followed by 16 more
+/// bytes. The decoder picks its path by the bytes left after the record, so the two
+/// decodes cover both paths, and they must agree bit for bit.
 fn round_trip<E: Encoder<Delta = NumericDelta> + Decoder>(value: f64) -> f64 {
     let mut buf = Cursor::new(Vec::new());
     let record = RSIndexResult::build_numeric(value).doc_id(1).build();
     E::encode(&mut buf, NumericDelta::from_u64(0).unwrap(), &record).expect("to encode");
 
-    let buf = buf.into_inner();
-    let mut buf = Cursor::new(buf.as_ref());
-    let decoded = E::decode_new(&mut buf, 1).expect("to decode");
+    let exact = buf.into_inner();
+    let mut padded = exact.clone();
+    padded.resize(exact.len() + 16, 0xff);
 
-    decoded.as_numeric().expect("a numeric record")
+    let [from_exact, from_padded] = [&exact, &padded].map(|bytes| {
+        let mut cursor = Cursor::new(bytes.as_slice());
+        let decoded = E::decode_new(&mut cursor, 1).expect("to decode");
+        decoded.as_numeric().expect("a numeric record")
+    });
+    assert_eq!(
+        from_exact.to_bits(),
+        from_padded.to_bits(),
+        "{value} decodes to {from_exact} as the whole buffer but {from_padded} with bytes after it"
+    );
+
+    from_exact
 }
 
-/// `stored_value` must predict exactly what an encode/decode round trip produces, and
-/// the two are separate code paths — see `Value::to_f64`.
+/// `stored_value` must predict exactly what an encode/decode round trip produces, on
+/// either decode path, and the two are separate code paths — see `Value::to_f64`.
 fn assert_stored_value_matches_round_trip(value: f64) {
     for (name, predicted, actual) in [
         (
@@ -777,6 +792,36 @@ fn decimal_decodes_the_same_with_and_without_trailing_bytes() {
     }
 }
 
+/// NaN, which encodes as a `Float64`, decodes to the same bits whether it ends the buffer or
+/// more bytes follow it. It is compared by bits because `NaN != NaN`.
+#[test]
+fn nan_decodes_the_same_with_and_without_trailing_bytes() {
+    let base = 1;
+    for nan in [f64::NAN, -f64::NAN] {
+        let mut buf = Cursor::new(Vec::new());
+        let record = RSIndexResult::build_numeric(nan).doc_id(base + 5).build();
+        let written = Numeric::encode(&mut buf, NumericDelta::from_u64(5).unwrap(), &record)
+            .expect("to encode numeric record");
+        let exact = buf.into_inner();
+
+        for trailing in [0, 1, 16] {
+            let mut bytes = exact.clone();
+            bytes.resize(exact.len() + trailing, 0xff);
+            let mut cursor = Cursor::new(bytes.as_slice());
+
+            let decoded = Numeric::decode_new(&mut cursor, base).expect("to decode numeric record");
+
+            assert_eq!(decoded.doc_id, base + 5);
+            assert_eq!(
+                decoded.as_numeric().unwrap().to_bits(),
+                nan.to_bits(),
+                "trailing bytes: {trailing}"
+            );
+            assert_eq!(cursor.position(), written as u64);
+        }
+    }
+}
+
 /// A decimal record of either sign cut short anywhere after its header, inside the delta,
 /// before the info byte or inside the mantissa, is an error rather than a value read from
 /// missing bytes.
@@ -809,6 +854,52 @@ fn truncated_decimal_is_unexpected_eof() {
             }
         }
     }
+}
+
+/// A record of any non-decimal type cut short anywhere is an error rather than a value read
+/// from the zeroes that pad a record near the end of the buffer.
+#[test]
+fn truncated_non_decimal_is_unexpected_eof() {
+    fn check<E: Encoder<Delta = NumericDelta> + Decoder>() {
+        let third = 1.0 / 3.0;
+        let values = [
+            3.0,
+            1000.0,
+            -1000.0,
+            third,
+            -third,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for value in values {
+            for delta in [0, 0x1_0203, 0x01_0203_0405_0607] {
+                let mut buf = Cursor::new(Vec::new());
+                let record = RSIndexResult::build_numeric(value).build();
+                E::encode(&mut buf, NumericDelta::from_u64(delta).unwrap(), &record)
+                    .expect("to encode");
+                let record = buf.into_inner();
+                assert!(!is_decimal_header(record[0]));
+
+                for len in 0..record.len() {
+                    let mut cursor = Cursor::new(&record[..len]);
+
+                    let kind = E::decode_new(&mut cursor, 1)
+                        .expect_err("a truncated record must not decode")
+                        .kind();
+
+                    assert_eq!(
+                        kind,
+                        std::io::ErrorKind::UnexpectedEof,
+                        "value: {value}, delta: {delta}, length: {len}"
+                    );
+                }
+            }
+        }
+    }
+
+    // The compressing encoder stores a third as an `f32`, the other one as an `f64`.
+    check::<Numeric>();
+    check::<NumericFloatCompression>();
 }
 
 /// A fraction too large to scale by any power of ten without leaving the exact integer range
@@ -1153,6 +1244,42 @@ mod property_based {
             assert_eq!(record_decoded, record, "failed for value: {}", value);
         }
 
+        /// A record decodes the same, and ends in the same place, whether it ends the buffer
+        /// or more bytes follow it, which decides whether the decoder can use fixed-width loads.
+        #[test]
+        fn numeric_decode_is_unaffected_by_trailing_bytes(
+            delta in of_any_width(0..=7, 1 << 56),
+            value in proptest::prop_oneof![
+                f64::MIN..f64::MAX,
+                (-1.0e18f64..1.0e18f64).prop_map(f64::trunc),
+                (of_any_width(1..=7, 1 << 56), proptest::bool::ANY)
+                    .prop_map(|(i, neg)| if neg { -(i as f64) } else { i as f64 }),
+                (0u8..8).prop_map(f64::from),
+                (-3.0e38f32..3.0e38f32).prop_map(f64::from),
+                proptest::strategy::Just(f64::INFINITY),
+                proptest::strategy::Just(f64::NEG_INFINITY),
+            ],
+            trailing in proptest::collection::vec(proptest::num::u8::ANY, 0..24),
+        ) {
+            let mut buf = Cursor::new(Vec::new());
+            let record = RSIndexResult::build_numeric(value).doc_id(u64::MAX).build();
+            let written = Numeric::encode(&mut buf, NumericDelta::from_u64(delta).unwrap(), &record)
+                .expect("to encode numeric record");
+            let prev_doc_id = u64::MAX - delta;
+            let exact = buf.into_inner();
+            let mut padded = exact.clone();
+            padded.extend_from_slice(&trailing);
+
+            for bytes in [&exact, &padded] {
+                let mut cursor = Cursor::new(bytes.as_slice());
+                let decoded = Numeric::decode_new(&mut cursor, prev_doc_id)
+                    .expect("to decode numeric record");
+
+                assert_eq!(decoded, record, "failed for value: {}", value);
+                assert_eq!(cursor.position(), written as u64);
+            }
+        }
+
         /// Every value with a short decimal form survives the round trip bit for bit,
         /// with or without bytes after it, and never takes more room than the float it
         /// replaces.
@@ -1210,8 +1337,8 @@ mod property_based {
             assert_stored_value_matches_round_trip(value);
         }
 
-        /// Keeps `Value::to_f64` (which backs `stored_value`) in agreement with
-        /// `decode`, which reconstructs values from the bytes independently.
+        /// Keeps `Value::to_f64` (which backs `stored_value`) in agreement with both
+        /// paths of `decode`, which reconstruct values from the bytes independently.
         #[test]
         fn numeric_stored_value_matches_encode_decode(value in f64::MIN..f64::MAX) {
             assert_stored_value_matches_round_trip(value);
