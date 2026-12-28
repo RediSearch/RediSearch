@@ -7,9 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-// How broken internal contracts are handled where assertions are compiled out.
-// With assertions enabled the same conditions abort, so there is nothing to observe.
-#ifndef ENABLE_ASSERT
+// How broken internal contracts are handled in release builds.
 
 #include "gtest/gtest.h"
 #include "redismock/redismock.h"
@@ -50,6 +48,8 @@ class ReleaseChecksTest : public ::testing::Test {
   }
 };
 
+// With assertions enabled an unmatched decrement aborts instead.
+#ifndef ENABLE_ASSERT
 TEST_F(ReleaseChecksTest, UnmatchedStatDecrementClampsToZero) {
   spec->stats.scoring.numDocuments = 1;
   spec->stats.scoring.totalDocsLen = 3;
@@ -64,12 +64,10 @@ TEST_F(ReleaseChecksTest, UnmatchedStatDecrementClampsToZero) {
   IndexSpec_DecrementNumTerms(spec, 3);
   EXPECT_EQ(spec->stats.scoring.numTerms, 0);
 }
+#endif  // ENABLE_ASSERT
 
-TEST_F(ReleaseChecksTest, RefusedNotificationJobIsHandledInline) {
+TEST_F(ReleaseChecksTest, RefusedNotificationJobAborts) {
   RMCK::hset(ctx, "doc1", "title", "hello");
   RMCK_RefusePostNotificationJobsForKey(true);
-  RMCK_Notify("hset", REDISMODULE_NOTIFY_HASH, "doc1");
-  EXPECT_EQ(spec->stats.scoring.numDocuments, 1);
+  EXPECT_THROW(RMCK_Notify("hset", REDISMODULE_NOTIFY_HASH, "doc1"), std::exception);
 }
-
-#endif  // ENABLE_ASSERT

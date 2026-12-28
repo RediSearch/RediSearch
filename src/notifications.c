@@ -217,13 +217,10 @@ int KeySpaceNotificationCallback(RedisModuleCtx *ctx, int type, const char *even
   if (ShouldDeferKeyspaceNotification(redisCommand)) {
     int rc = RedisModule_AddPostNotificationJobForKey(ctx, HandlePerKeyJobFunc, key,
                                                      (void *)(uintptr_t)redisCommand, NULL);
-    if (rc == REDISMODULE_OK) {
-      return REDISMODULE_OK;
-    }
-    // Handle it now rather than lose the event and leave the index stale.
-    RS_LOG_ASSERT(false, "Failed to add post-notification job for key");
-    RedisModule_Log(ctx, "warning", "Could not defer the '%s' notification, handling it inline",
-                    event);
+    // Redis refuses only on API misuse. Handling the event inline instead would run
+    // while the command still holds its key handles open.
+    RS_LOG_ASSERT_ALWAYS(rc == REDISMODULE_OK, "Failed to add post-notification job for key");
+    return REDISMODULE_OK;
   }
   return HandleKeyspaceNotification(ctx, redisCommand, key, NULL, 0);
 }
@@ -269,14 +266,8 @@ void KeySpaceNotificationWithSubkeysCallback(RedisModuleCtx *ctx, int type, cons
 
   int rc = RedisModule_AddPostNotificationJobForKey(ctx, HandleSubkeyPerKeyJobFunc, key, jobCtx,
                                                    freeSubkeyJobCtx);
-  if (rc != REDISMODULE_OK) {
-    // The job never runs: handle the event now rather than lose it, and release the payload.
-    RS_LOG_ASSERT(false, "Failed to add post-notification job for key");
-    RedisModule_Log(ctx, "warning", "Could not defer the '%s' notification, handling it inline",
-                    event);
-    HandleKeyspaceNotification(ctx, redisCommand, key, jobCtx->fields, jobCtx->numFields);
-    freeSubkeyJobCtx(jobCtx);
-  }
+  // See KeySpaceNotificationCallback.
+  RS_LOG_ASSERT_ALWAYS(rc == REDISMODULE_OK, "Failed to add post-notification job for key");
 }
 
 int HandleKeyspaceNotification(RedisModuleCtx *ctx, enum RedisCmd redisCommand,
