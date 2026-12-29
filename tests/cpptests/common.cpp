@@ -29,10 +29,10 @@ static int my_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   RSGlobalConfig.defaultScorer = rm_strdup(DEFAULT_SCORER_NAME);
   // Unit tests assume an empty workers pool, so vector writes run in place.
   RSGlobalConfig.minMaintenanceWorkers = 0;
-  if (!DocIdMeta_Init(ctx)) {
+  if (!DocIdMeta_Init(ctx, false)) {
     return REDISMODULE_ERR;
   }
-  return RediSearch_InitModuleInternal(ctx);
+  return RediSearch_InitModuleInternal(ctx, SearchCombinedRoles);
 }
 
 }

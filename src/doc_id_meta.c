@@ -19,7 +19,6 @@
 #include "rdb.h"
 #include "rmutil/rm_assert.h"
 #include "rmalloc.h"
-#include "search_disk.h"
 #include "util/dict/dict.h"
 #include "util/references.h"
 
@@ -355,7 +354,7 @@ static void docIdMetaRDBSave(RedisModuleIO *rdb, void *value, uint64_t *meta) {
   }
 }
 
-bool DocIdMeta_Init(RedisModuleCtx *ctx) {
+bool DocIdMeta_Init(RedisModuleCtx *ctx, bool persistDocIds) {
   if (!RedisModule_CreateKeyMetaClass || !RedisModule_SetKeyMeta || !RedisModule_GetKeyMeta) {
     RedisModule_Log(ctx, "warning",
                     "DocIdMeta requires the Redis key metadata API (Redis 8.6.0 or newer)");
@@ -372,8 +371,7 @@ bool DocIdMeta_Init(RedisModuleCtx *ctx) {
   // re-indexing on load, so persisting it would risk staleness. NULL is valid -
   // rdb_save=NULL persists nothing, and REDISMODULE_META_ALLOW_IGNORE (flags
   // below) makes a NULL rdb_load ignore DocIdMeta from a disk-mode RDB rather
-  // than fail the load. IsEnabledForValidation == IsEnabled() outside tests.
-  const bool onDisk = SearchDisk_IsEnabledForValidation();
+  // than fail the load.
   RedisModuleKeyMetaClassConfig docIdKeyMetaClassIdConfig = {
       .version = REDISMODULE_KEY_META_VERSION,
       .reset_value = 0,
@@ -383,8 +381,8 @@ bool DocIdMeta_Init(RedisModuleCtx *ctx) {
       .move = (RedisModuleKeyMetaMoveFunc)docIdMetaMove,
       .unlink = (RedisModuleKeyMetaUnlinkFunc)docIdMetaUnlink,
       .free = (RedisModuleKeyMetaFreeFunc)docIdMetaFree,
-      .rdb_load = onDisk ? (RedisModuleKeyMetaLoadFunc)docIdMetaRDBLoad : NULL,
-      .rdb_save = onDisk ? (RedisModuleKeyMetaSaveFunc)docIdMetaRDBSave : NULL,
+      .rdb_load = persistDocIds ? (RedisModuleKeyMetaLoadFunc)docIdMetaRDBLoad : NULL,
+      .rdb_save = persistDocIds ? (RedisModuleKeyMetaSaveFunc)docIdMetaRDBSave : NULL,
       .aof_rewrite = NULL,
       .defrag = NULL,
       .mem_usage = NULL,

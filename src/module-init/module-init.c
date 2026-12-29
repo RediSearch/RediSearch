@@ -123,7 +123,7 @@ static int initLocalWorkers(RedisModuleCtx *ctx) {
   return REDISMODULE_OK;
 }
 
-int RediSearch_Init(RedisModuleCtx *ctx) {
+int RediSearch_Init(RedisModuleCtx *ctx, SearchRoles roles) {
 #define DO_LOG(...)                        \
   do {                                     \
     if (ctx) {                             \
@@ -160,19 +160,20 @@ int RediSearch_Init(RedisModuleCtx *ctx) {
 
   Indexes_Init(ctx);
 
-  GC_ThreadPoolStart();
+  if (roles & SearchIndexerRole) {
+    GC_ThreadPoolStart();
+    CleanPool_ThreadPoolStart();
+    DO_LOG("notice", "Initialized thread pools!");
+  }
 
-  CleanPool_ThreadPoolStart();
-  DO_LOG("notice", "Initialized thread pools!");
-
-  // Init cursors mechanism
+  // Shared INFO and index cleanup access both cursor registries.
   CursorList_Init(&g_CursorsList, false);
   CursorList_Init(&g_CursorsListCoord, true);
 
   // Handle deprecated MT configurations
   UpgradeDeprecatedMTConfigs();
 
-  if (initLocalWorkers(ctx) != REDISMODULE_OK) {
+  if ((roles & SearchIndexerRole) && initLocalWorkers(ctx) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
 

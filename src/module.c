@@ -1817,7 +1817,7 @@ int RSProfileCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
   return REDISMODULE_OK;
 }
 
-int RediSearch_InitModuleInternal(RedisModuleCtx *ctx) {
+int RediSearch_InitModuleInternal(RedisModuleCtx *ctx, SearchRoles roles) {
   GetRedisVersion(ctx);
 
   // Prepare thread local storage for storing active queries/cursors
@@ -1848,7 +1848,7 @@ int RediSearch_InitModuleInternal(RedisModuleCtx *ctx) {
     }
   }
 
-  if (RediSearch_Init(ctx) != REDISMODULE_OK) {
+  if (RediSearch_Init(ctx, roles) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
 
@@ -3845,6 +3845,7 @@ RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     return REDISMODULE_ERR;
   }
 
+  const SearchRoles roles = SearchCombinedRoles;
   // Check if we are actually in cluster mode
   const bool isClusterEnabled = checkClusterEnabled(ctx);
 
@@ -3855,13 +3856,12 @@ RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     return REDISMODULE_ERR;
   }
 
-  // key->docId is stored as Redis key-metadata in both modes; RDB callbacks are
-  // gated to disk mode inside DocIdMeta_Init. Must run during OnLoad.
-  if (!DocIdMeta_Init(ctx)) {
+  // RAM indexes rebuild document IDs during load, including under Flex simulation.
+  if ((roles & SearchIndexerRole) && !DocIdMeta_Init(ctx, SearchDisk_IsEnabled())) {
     return REDISMODULE_ERR;
   }
 
-  if (RediSearch_InitModuleInternal(ctx) == REDISMODULE_ERR) {
+  if (RediSearch_InitModuleInternal(ctx, roles) == REDISMODULE_ERR) {
     RedisModule_Log(ctx, "warning", "Could not init search library...");
     return REDISMODULE_ERR;
   }
@@ -3872,8 +3872,9 @@ RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     return REDISMODULE_ERR;
   }
 
-  // Init the aggregation thread pool
-  ConcurrentSearch_CreatePool(clusterConfig.coordinatorPoolSize);
+  if (roles & SearchCoordinatorRole) {
+    ConcurrentSearch_CreatePool(clusterConfig.coordinatorPoolSize);
+  }
 
   Initialize_CoordKeyspaceNotifications(ctx);
 

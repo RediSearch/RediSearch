@@ -42,9 +42,16 @@ extern "C" {
 // docs and code.
 #define CMD_INTERNAL "internal"
 
-int RediSearch_Init(RedisModuleCtx *ctx);
+// Search roles are independent capabilities. Startup currently enables both.
+typedef enum {
+  SearchIndexerRole = 1 << 0,
+  SearchCoordinatorRole = 1 << 1,
+  SearchCombinedRoles = SearchIndexerRole | SearchCoordinatorRole,
+} SearchRoles;
 
-int RediSearch_InitModuleInternal(RedisModuleCtx *ctx);
+int RediSearch_Init(RedisModuleCtx *ctx, SearchRoles roles);
+
+int RediSearch_InitModuleInternal(RedisModuleCtx *ctx, SearchRoles roles);
 
 extern redisearch_thpool_t *depleterPool;
 

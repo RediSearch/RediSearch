@@ -25,10 +25,11 @@ extern "C" {
 /*
  * Initialize the DocIdMeta module by registering its key metadata class.
  * @param ctx The Redis module context
+ * @param persistDocIds Whether to register RDB callbacks for disk-backed document IDs
  * @return true if DocIdMeta is usable, false if the Redis key metadata API is
  * missing (Redis older than 8.6.0) or the class could not be created
  */
-bool DocIdMeta_Init(RedisModuleCtx *ctx);
+bool DocIdMeta_Init(RedisModuleCtx *ctx, bool persistDocIds);
 
 /*
  * Set the docId and document length for the given key and index spec.
