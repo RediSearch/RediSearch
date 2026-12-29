@@ -1198,7 +1198,7 @@ static sds QueryNode_DumpSds(sds s, const IndexSpec *spec, const QueryNode *qs, 
       s = appendFieldName(s, nfFs, qs->nn.subField);
       s = sdscatprintf(s, " %s %f}", f->maxInclusive ? "<=" : "<", f->max);
       if (IndexLoading_NodeLoads(qs)) {
-        s = sdscatprintf(s, " => {$as: %s}", qs->opts.distField);
+        s = sdscatprintf(s, " => {$yield_value_as: %s}", qs->opts.distField);
       }
     } break;
     case QN_UNION:
@@ -1225,7 +1225,7 @@ static sds QueryNode_DumpSds(sds s, const IndexSpec *spec, const QueryNode *qs, 
       s = doPad(s, depth);
       s = sdscat(s, "}");
       if (IndexLoading_NodeLoads(qs)) {
-        s = sdscatprintf(s, " => {$as: %s}", qs->opts.distField);
+        s = sdscatprintf(s, " => {$yield_value_as: %s}", qs->opts.distField);
       }
       break;
     }
@@ -1332,7 +1332,7 @@ static sds QueryNode_DumpSds(sds s, const IndexSpec *spec, const QueryNode *qs, 
       s = doPad(s, depth);
       s = sdscat(s, "}");
       if (IndexLoading_NodeLoads(qs)) {
-        s = sdscatprintf(s, " => {$as: %s}", qs->opts.distField);
+        s = sdscatprintf(s, " => {$yield_value_as: %s}", qs->opts.distField);
       }
     } break;
     case QN_SPARSE_VECTOR: {
@@ -1524,7 +1524,7 @@ static int QueryNode_ApplyAttribute(QueryNode *qn, QueryAttribute *attr, QueryEr
     attr->value = NULL;
     res = 1;
 
-  } else if (STR_EQCASE(attr->name, attr->namelen, AS_ATTR)) {
+  } else if (STR_EQCASE(attr->name, attr->namelen, YIELD_VALUE_ATTR)) {
     // Reports its own error, more specific than an unknown attribute.
     return IndexLoading_ApplyAlias(qn, attr, status);
 

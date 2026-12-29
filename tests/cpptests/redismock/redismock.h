@@ -12,6 +12,7 @@
 
 // Forward declarations for C++
 #ifdef __cplusplus
+#include <functional>
 #include <vector>
 #include <map>
 #include <string>
@@ -21,6 +22,8 @@ struct RedisModuleIO {
   std::vector<uint8_t> buffer;
   size_t read_pos = 0;
   bool error_flag = false;
+  // Runs once, after the next RMCK_SaveUnsigned, so a test can change state partway through a save.
+  std::function<void()> after_next_save_unsigned;
 };
 
 // Minimal INFO-context recorder: RMCK_InfoAddFieldCString appends the
@@ -71,6 +74,9 @@ typedef int (*RMCKModuleLoadFunction)(RedisModuleCtx *, RedisModuleString **, in
 void RMCK_Bootstrap(RMCKModuleLoadFunction fn, const char **s, size_t n);
 
 void RMCK_Notify(const char *action, int events, const char *key);
+
+// Calls every callback subscribed to `event`.
+void RMCK_FireServerEvent(RedisModuleCtx *ctx, RedisModuleEvent event, uint64_t subevent, void *data);
 
 // Destroy all globals
 void RMCK_Shutdown(void);

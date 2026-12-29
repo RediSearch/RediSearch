@@ -69,25 +69,31 @@ class TurboQuant {
         rotation_.generate(dim_, rotation_rng);
     }
 
-    void initializeCentroids() {
+    static void initializeCentroids(size_t dim, std::span<float> centroids,
+                                    const std::shared_ptr<VecSimAllocator> &allocator) {
         // The exact finite-d sphere marginal is (1-z*z)^((d-3)/2). With z=sin(theta),
         // integration weight becomes cos(theta)^(d-2), including the singular d=2 case.
         // Midpoint quadrature approximates its Lloyd-Max solution; it is not a Gaussian codebook.
+        // A fixed angular grid can skip entire cells as the mass narrows with dimension.
+        // cos(theta)^(d-2) <= exp(-(d-2)*theta^2/2), so beyond 40/sqrt(d-2) even the
+        // upper bound is below the smallest positive double.
+        const double exponent = static_cast<double>(dim - 2);
+        const double width = std::min(std::numbers::pi, 80.0 / std::sqrt(exponent));
         constexpr size_t samples = 32768;
-        vecsim_stl::vector<double> coordinates(samples, allocator_);
-        vecsim_stl::vector<double> weights(samples, allocator_);
-        const size_t levels = centroids_.size();
-        vecsim_stl::vector<double> centers(levels, allocator_);
-        vecsim_stl::vector<double> masses(levels, allocator_);
-        vecsim_stl::vector<double> sums(levels, allocator_);
+        vecsim_stl::vector<double> coordinates(samples, allocator);
+        vecsim_stl::vector<double> weights(samples, allocator);
+        const size_t levels = centroids.size();
+        vecsim_stl::vector<double> centers(levels, allocator);
+        vecsim_stl::vector<double> masses(levels, allocator);
+        vecsim_stl::vector<double> sums(levels, allocator);
         for (size_t sample = 0; sample < samples; ++sample) {
-            const double theta = std::numbers::pi * ((sample + 0.5) / samples - 0.5);
+            const double theta = width * ((sample + 0.5) / samples - 0.5);
             coordinates[sample] = std::sin(theta);
-            weights[sample] = std::pow(std::cos(theta), static_cast<double>(dim_ - 2));
+            weights[sample] = std::pow(std::cos(theta), exponent);
         }
         for (size_t level = 0; level < levels; ++level) {
             centers[level] = (2.0 * level + 1.0 - levels) / levels *
-                             std::min(1.0, 2.5 / std::sqrt(static_cast<double>(dim_)));
+                             std::min(1.0, 2.5 / std::sqrt(static_cast<double>(dim)));
         }
         bool converged = false;
         for (unsigned iteration = 0; iteration < 1024; ++iteration) {
@@ -121,8 +127,8 @@ class TurboQuant {
         }
         // Mirroring makes the central midpoint exactly zero, which encode relies on.
         for (size_t level = 0; level < levels / 2; ++level) {
-            centroids_[levels / 2 + level] = static_cast<float>(centers[levels / 2 + level]);
-            centroids_[levels / 2 - 1 - level] = -centroids_[levels / 2 + level];
+            centroids[levels / 2 + level] = static_cast<float>(centers[levels / 2 + level]);
+            centroids[levels / 2 - 1 - level] = -centroids[levels / 2 + level];
         }
     }
 
@@ -153,7 +159,7 @@ public:
           code_bytes_(codeBytes(dim_, bits_)), rotation_(allocator_),
           centroids_(size_t{1} << bits_, allocator_), bias_mean_(dim_, allocator_) {
         initializeRotation(seed);
-        initializeCentroids();
+        initializeCentroids(dim_, centroids_, allocator_);
         setMean(mean);
     }
 

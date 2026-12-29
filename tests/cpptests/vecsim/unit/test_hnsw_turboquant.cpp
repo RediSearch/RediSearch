@@ -43,6 +43,12 @@ using namespace vecsim::quantization;
 // Friend of HNSWIndex and TieredHNSWIndex, for typed inspection in the tests below.
 class TurboQuantTest : public ::testing::TestWithParam<unsigned> {
 protected:
+    static std::vector<float> codebook(size_t dim, unsigned bits) {
+        std::vector<float> centers(size_t{1} << bits);
+        TurboQuant::initializeCentroids(dim, centers, VecSimAllocator::newVecsimAllocator());
+        return centers;
+    }
+
     static void expectSelectedKernels(const TurboQuant &codec, unsigned bits) {
         const auto expected = spaces::GetTurboQuantKernels(bits);
         EXPECT_EQ(codec.kernels_.query, expected.query);
@@ -471,6 +477,21 @@ TEST_P(TurboQuantTest, CosineRequiresNormalizedInputOptIn) {
     ASSERT_EQ(VecSimIndex_AddVector(index.get(), row.data(), 0), 1);
     EXPECT_NEAR(VecSimIndex_GetDistanceFrom_Unsafe(index.get(), 0, query.data()),
                 queryReference(codecOf(backend), backend->getDataByInternalId(0), query), 3e-6);
+}
+
+TEST_P(TurboQuantTest, LargeDimensionsHaveDistinctSymmetricCentroids) {
+    for (size_t dim : {size_t{1} << 26, size_t{UINT32_MAX} - 63}) {
+        SCOPED_TRACE(dim);
+        ASSERT_TRUE(TurboQuant::dimSupported(dim));
+        const auto centers = codebook(dim, GetParam());
+        for (size_t i = 0; i < centers.size(); ++i) {
+            EXPECT_TRUE(std::isfinite(centers[i]));
+            EXPECT_EQ(centers[i], -centers[centers.size() - 1 - i]);
+            if (i > 0) {
+                EXPECT_LT(centers[i - 1], centers[i]);
+            }
+        }
+    }
 }
 
 TEST_P(TurboQuantTest, RestoredCentroidsMustBeSymmetric) {

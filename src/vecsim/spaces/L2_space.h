@@ -14,6 +14,13 @@ dist_func_t<float> L2_FP32_GetDistFunc(size_t dim, unsigned char *alignment = nu
                                        const void *arch_opt = nullptr);
 dist_func_t<double> L2_FP64_GetDistFunc(size_t dim, unsigned char *alignment = nullptr,
                                         const void *arch_opt = nullptr);
+// FP64 SQ8 storage against FP64 SQ8 storage. Cosine uses the IP functions. The blobs carry
+// unaligned FP64 metadata, so the alignment hint is always 0.
+dist_func_t<double> L2_SQ8FP64_GetDistFunc(size_t dim, unsigned char *alignment = nullptr,
+                                           const void *arch_opt = nullptr);
+// FP64 SQ8 storage against an FP64 query, with the same contract.
+dist_func_t<double> L2_SQ8FP64_FP64_GetDistFunc(size_t dim, unsigned char *alignment = nullptr,
+                                                const void *arch_opt = nullptr);
 dist_func_t<float> L2_BF16_GetDistFunc(size_t dim, unsigned char *alignment = nullptr,
                                        const void *arch_opt = nullptr);
 dist_func_t<float> L2_FP16_GetDistFunc(size_t dim, unsigned char *alignment = nullptr,

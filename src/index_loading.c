@@ -33,29 +33,31 @@ static bool isValidPropertyName(const char *name, size_t len) {
 int IndexLoading_ApplyAlias(QueryNode *qn, QueryAttribute *attr, QueryError *status) {
   if (!RSGlobalConfig.enableUnstableFeatures) {
     QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
-                        "`$as` is unavailable when `ENABLE_UNSTABLE_FEATURES` is off. "
+                        "`$yield_value_as` is unavailable when `ENABLE_UNSTABLE_FEATURES` is off. "
                         "Enable it with `CONFIG SET search-enable-unstable-features yes`");
     return 0;
   }
   if ((qn->type == QN_NUMERIC && qn->nn.subField != NESTED_NO_SUB_FIELD) ||
       (qn->type == QN_TAG && qn->tag.subField != NESTED_NO_SUB_FIELD)) {
-    QueryError_SetError(status, QUERY_ERROR_CODE_BAD_ATTR,
-                        "`$as` applies to a whole NESTED group, not to a clause inside it");
+    QueryError_SetError(
+        status, QUERY_ERROR_CODE_BAD_ATTR,
+        "`$yield_value_as` applies to a whole NESTED group, not to a clause inside it");
     return 0;
   }
   if (qn->type == QN_NESTED && !qn->nested.numericTerminal) {
     QueryError_SetError(status, QUERY_ERROR_CODE_BAD_ATTR,
-                        "`$as` on a NESTED group requires a NUMERIC last sub-field");
+                        "`$yield_value_as` on a NESTED group requires a NUMERIC last sub-field");
     return 0;
   }
   if (qn->type != QN_NUMERIC && qn->type != QN_TAG && qn->type != QN_NESTED) {
-    QueryError_SetError(status, QUERY_ERROR_CODE_BAD_ATTR,
-                        "`$as` is supported only on NUMERIC and TAG clauses and NESTED groups");
+    QueryError_SetError(
+        status, QUERY_ERROR_CODE_BAD_ATTR,
+        "`$yield_value_as` is supported only on NUMERIC and TAG clauses and NESTED groups");
     return 0;
   }
   if (!isValidPropertyName(attr->value, attr->vallen)) {
     QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_ATTR,
-                                  "`$as` requires a valid property name", ": %.*s",
+                                  "`$yield_value_as` requires a valid property name", ": %.*s",
                                   (int)attr->vallen, attr->value);
     return 0;
   }
@@ -63,8 +65,8 @@ int IndexLoading_ApplyAlias(QueryNode *qn, QueryAttribute *attr, QueryError *sta
   // corrupt the rows that rely on it, such as the FT.HYBRID merge by `__key`.
   if (attr->vallen >= 2 && attr->value[0] == '_' && attr->value[1] == '_') {
     QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_ATTR,
-                                  "`$as` aliases starting with `__` are reserved", ": %.*s",
-                                  (int)attr->vallen, attr->value);
+                                  "`$yield_value_as` aliases starting with `__` are reserved",
+                                  ": %.*s", (int)attr->vallen, attr->value);
     return 0;
   }
   // Move ownership of the value string, so it won't get freed with the QueryAttribute.

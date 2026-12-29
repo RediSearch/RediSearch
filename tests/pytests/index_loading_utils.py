@@ -5,7 +5,7 @@
 # (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
 # GNU Affero General Public License v3 (AGPLv3).
 
-"""Helpers shared by the index-loading (`$as`) flow tests."""
+"""Helpers shared by the index-loading (`$yield_value_as`) flow tests."""
 
 from functools import wraps
 
