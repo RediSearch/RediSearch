@@ -18,6 +18,20 @@ extern "C" {
 #endif // __cplusplus
 
 /**
+ * Takes a reference to the unowned metadata of the [`SearchResult`] pointed to by `res`, so the
+ * row owns it and may outlive the spec lock. Does nothing if the row owns its metadata or has
+ * none.
+ *
+ * # Safety
+ *
+ * 1. `res` must be a [valid], non-null pointer to a [`SearchResult`].
+ * 2. If the metadata of `res` is unowned, the spec read lock that produced it must still be held.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+void SearchResult_AdmitUnownedDocumentMetadata(SearchResult *res);
+
+/**
  * Moves the contents the [`SearchResult`] pointed to by `res` into a new heap allocation.
  * This method takes ownership of the search result, therefore the pointer must **must not** be used again after this function is called.
  *

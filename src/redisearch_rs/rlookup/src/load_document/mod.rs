@@ -176,7 +176,7 @@ pub trait FieldLoader {
 }
 
 impl<'env, 'a, F: DocumentFormat> DocumentLoader<'env, 'a, F> {
-    pub fn new(
+    pub const fn new(
         dst_row: &'env mut RLookupRow<'a>,
         ctx: NonNull<redis_module::RedisModuleCtx>,
         dmd: &'a DocumentMetadata,
@@ -184,7 +184,7 @@ impl<'env, 'a, F: DocumentFormat> DocumentLoader<'env, 'a, F> {
     ) -> Self {
         // SAFETY: `ffi::RSSortingVector` and `RSSortingVector` share a layout.
         let sorting_vector = unsafe {
-            ptr::from_ref(&dmd.sortVector)
+            ptr::from_ref(&dmd.sort_vector)
                 .cast::<RSSortingVector>()
                 .as_ref()
                 .unwrap()

@@ -14,11 +14,11 @@
 static const uint8_t Result_ExpiredDoc = 1 << 0;
 static const uint8_t Result_OwnsIndexResult = 1 << 1;
 
-/* Forward decl + reference-counted pointer to a const RSDocumentMetadata.
- * Declared directly here (rather than auto-generated from the document_metadata
- * crate) to preserve the `const` qualifier that C callers rely on. */
+/* The metadata word of a row: none (0), ID-only (1), unowned (pointer | 2) or owned (pointer).
+ * Declared directly here, because the document_metadata crate's types are skipped. The inline
+ * accessors in search_result.h decode it. */
 typedef struct RSDocumentMetadata_s RSDocumentMetadata;
-typedef const RSDocumentMetadata *OwnedDocumentMetadata;
+typedef uintptr_t RowDocumentMetadata;
 
 
 #ifndef BITFLAGS_SEARCHRESULTFLAG__U8_DEFINED
@@ -168,7 +168,11 @@ typedef struct SearchResult {
    * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
    */
   RSScoreExplain *_score_explain;
-  OwnedDocumentMetadata _document_metadata;
+  /**
+   * The metadata of the row as one tagged word: none, ID-only, unowned or owned.
+   * Only an owned pointer holds a reference; see [`RowDocumentMetadata`].
+   */
+  RowDocumentMetadata _document_metadata;
   const RSIndexResult *_index_result;
   struct RLookupRow _row_data;
   SearchResultFlags _flags;

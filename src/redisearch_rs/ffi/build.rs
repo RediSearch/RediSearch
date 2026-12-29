@@ -212,6 +212,7 @@ const HEADERS: &[HeaderAllowlist] = &[
         path: "src/doc_table.h",
         fns: &[
             "DMD_Free",
+            "DMD_GetType",
             "DocTable_AddPendingDeletion",
             "DocTable_Borrow",
             "DocTable_BuildKeyMapBatch",

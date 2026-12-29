@@ -113,8 +113,75 @@ static inline void SearchResult_SetScoreExplain(SearchResult *res, RSScoreExplai
   res->_score_explain = score_explain;
 }
 
+/*
+ * Document metadata ownership of a row.
+ *
+ * A row's metadata is one tagged word (`RowDocumentMetadata`) shared with Rust:
+ *
+ *   0             none: no metadata (coordinator rows, tombstones, cleared rows).
+ *   1             ID-only: the doc id is known and the metadata has not been fetched. Its
+ *                 metadata must not be read. No processor produces it yet.
+ *   pointer | 2   unowned: the query root borrowed it from the RAM document table under the spec
+ *                 read lock. The row holds no reference and never releases it.
+ *   pointer       owned: the row holds one reference, released when the row is cleared or
+ *                 destroyed. Disk metadata is always owned.
+ *
+ * Metadata is 8-byte aligned, so the two low bits of a pointer are free. The word is not a Rust
+ * enum because C reads it inline on every row through the accessors below, and the field sits in
+ * the `#[repr(C)]` SearchResult; an enum with a payload has no layout C can use.
+ *
+ * Invariant: an unowned (or ID-only) row never crosses a release of the spec lock it was produced
+ * under. Whatever keeps a row past the read that produced it (a processor that buffers it across
+ * a call to its upstream, a collector that keeps it after the pipeline returns, a buffer that
+ * survives a cursor pause) admits it first with SearchResult_AdmitDocumentMetadata, under the
+ * lock. Buffering processors do it in SearchResult_BufferIndexResult. A row consumed within the
+ * read that produced it needs no reference: the root keeps the lock until it reports EOF, an
+ * error or a stop, and every row it yielded before that has been consumed or admitted.
+ *
+ * The lock is released at the end of a cursor chunk or a query, by the safe loader before it
+ * takes the GIL, by the safe depleter after it fills its buffer, and by the root when it stops.
+ * Assert builds check the rows at hand at those points (SearchResult_AssertMayOutliveLock), and
+ * check that every read of unowned metadata happens with a spec lock held.
+ */
+#define SEARCH_RESULT_DMD_TAG_MASK ((uintptr_t)3)
+#define SEARCH_RESULT_DMD_ID_ONLY ((uintptr_t)1)
+#define SEARCH_RESULT_DMD_UNOWNED ((uintptr_t)2)
+
+// Defined in spec.c: whether this thread holds a spec lock.
+bool IndexSpec_ThreadHoldsLock(void);
+
+static inline bool SearchResult_DocumentMetadataIsIdOnly(const SearchResult *res) {
+  return res->_document_metadata == SEARCH_RESULT_DMD_ID_ONLY;
+}
+
+static inline bool SearchResult_DocumentMetadataIsUnowned(const SearchResult *res) {
+  return (res->_document_metadata & SEARCH_RESULT_DMD_TAG_MASK) == SEARCH_RESULT_DMD_UNOWNED;
+}
+
 /**
- * Returns an immutable reference to the [`ffi::RSDocumentMetadata`] associated with `res`.
+ * Whether `res` holds a reference to its metadata. False for a row with no metadata, an ID-only
+ * row and an unowned one.
+ */
+static inline bool SearchResult_DocumentMetadataIsOwned(const SearchResult *res) {
+  return res->_document_metadata != 0 && !(res->_document_metadata & SEARCH_RESULT_DMD_TAG_MASK);
+}
+
+/**
+ * Assert builds: `res` is about to outlive the spec lock, so its metadata must be owned or absent
+ * (see the ownership invariant above). An ID-only row would need the lock to fetch it.
+ */
+static inline void SearchResult_AssertMayOutliveLock(const SearchResult *res) {
+  RS_LOG_ASSERT(
+      !SearchResult_DocumentMetadataIsUnowned(res) && !SearchResult_DocumentMetadataIsIdOnly(res),
+      "a row whose document metadata needs the spec lock outlives it");
+  (void)res;
+}
+
+/**
+ * Returns the [`ffi::RSDocumentMetadata`] associated with `res`: NULL for a row with none, the
+ * pointer for an owned or unowned one. An unowned pointer is only valid while the spec read lock
+ * that produced the row is held, which assert builds check. Must not be called on an ID-only
+ * row, whose metadata has not been fetched.
  *
  * # Safety
  *
@@ -123,24 +190,49 @@ static inline void SearchResult_SetScoreExplain(SearchResult *res, RSScoreExplai
  * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
  */
 static inline const RSDocumentMetadata *SearchResult_GetDocumentMetadata(const SearchResult *res) {
-  return res->_document_metadata;
+  const uintptr_t word = res->_document_metadata;
+  RS_LOG_ASSERT(word != SEARCH_RESULT_DMD_ID_ONLY, "ID-only row has no document metadata yet");
+  RS_LOG_ASSERT((word & SEARCH_RESULT_DMD_TAG_MASK) != SEARCH_RESULT_DMD_UNOWNED ||
+                    IndexSpec_ThreadHoldsLock(),
+                "unowned document metadata read without the spec lock");
+  return (const RSDocumentMetadata *)(word & ~SEARCH_RESULT_DMD_TAG_MASK);
 }
 
 /**
- * Sets the [`ffi::RSDocumentMetadata`] associated with `res`.
+ * Sets the [`ffi::RSDocumentMetadata`] associated with `res`, transferring one reference to it:
+ * `res` releases it when cleared or destroyed.
  *
  * # Safety
  *
  * 1. `res` must be a [valid], non-null pointer to a [`SearchResult`].
- * 2. `document_metadata` must be a [valid] pointer to a [`ffi::RSDocumentMetadata`].
- * 3. `document_metadata` must be not be mutated for the entire lifetime of `res`.
+ * 2. `document_metadata` must be a [valid] pointer to a [`ffi::RSDocumentMetadata`] the caller
+ *    holds a reference to.
+ * 3. `res` must not hold metadata already.
  *
  * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
  */
 static inline void SearchResult_SetDocumentMetadata(SearchResult *res,
-                                      const RSDocumentMetadata *document_metadata) {
-                                        res->_document_metadata = document_metadata;
-                                      }
+                                                    const RSDocumentMetadata *document_metadata) {
+  res->_document_metadata = (uintptr_t)document_metadata;
+}
+
+/**
+ * Sets metadata `res` does not own: the row never releases it and it is only valid while the spec
+ * read lock the caller holds is held. A processor that keeps the row past that point admits it
+ * first (`SearchResult_AdmitDocumentMetadata`).
+ *
+ * # Safety
+ *
+ * 1. `res` must be a [valid], non-null pointer to a [`SearchResult`] holding no metadata.
+ * 2. `document_metadata` must be a [valid], non-null pointer to a [`ffi::RSDocumentMetadata`] that
+ *    stays valid while the caller's spec lock is held.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+static inline void SearchResult_SetUnownedDocumentMetadata(
+    SearchResult *res, const RSDocumentMetadata *document_metadata) {
+  res->_document_metadata = (uintptr_t)document_metadata | SEARCH_RESULT_DMD_UNOWNED;
+}
 
 /**
  * Returns an immutable pointer to the [`RSIndexResult`] associated with `res`.

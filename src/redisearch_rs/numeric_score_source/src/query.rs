@@ -68,15 +68,15 @@ unsafe impl Send for DocTableTieBreaker {}
 impl DocTableTieBreaker {
     fn sort_key_value(dmd: &OwnedDocumentMetadata, sort_idx: i16) -> Option<&Value> {
         let idx = usize::try_from(sort_idx).ok()?;
-        // SAFETY: `dmd.sortVector` is initialized within `dmd`, and `ffi::RSSortingVector`
+        // SAFETY: `dmd.sort_vector` is initialized within `dmd`, and `ffi::RSSortingVector`
         // and `sorting_vector::RSSortingVector` have identical layout (the C type is generated
         // from the Rust type).
         let sv = unsafe {
-            (&raw const dmd.sortVector)
+            (&raw const dmd.sort_vector)
                 .cast::<RSSortingVector>()
                 .as_ref()
         }
-        .expect("dmd.sortVector is non-null");
+        .expect("dmd.sort_vector is non-null");
         let val = sv.get(idx)?;
         if matches!(&**val, Value::Null) {
             None

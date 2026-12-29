@@ -715,6 +715,7 @@ dependencies = [
 name = "document_metadata"
 version = "0.0.1"
 dependencies = [
+ "document",
  "ffi",
  "redis-module",
  "workspace_hack",

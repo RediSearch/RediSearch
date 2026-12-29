@@ -220,7 +220,8 @@ void QITR_SuspendRootIterator(QueryProcessingCtx *qctx) {
  * If the document is deleted or expired, return false.
  * If the document is not deleted or expired, return true.
  * If the document is not deleted or expired, and dmd is not NULL, set *dmd to the document
- * metadata.
+ * metadata. A disk document is a new allocation the caller owns one reference to; a RAM
+ * document is borrowed under the spec read lock and carries no reference.
  * @param spec The index spec
  * @param docs The document table
  * @param sctx The search context
@@ -251,34 +252,27 @@ static inline __attribute__((always_inline)) bool getDocumentMetadata(
     }
     *dmd = diskDmd;
   } else {
-    if (it->current->dmd) {
-      *dmd = it->current->dmd;
-      // Borrowed before a slot deletion may have been registered (e.g. held in the optimizer heap
-      // across cursor reads), so DocTable_Borrow's check did not cover it.
-      if (DocTable_HasPendingDeletions(docs) && DocTable_IsDocPendingDeletion(docs, *dmd)) {
-        recordCandidate(self, true, isProfiled);
-        DMD_Return(*dmd);
-        return false;
-      }
-    } else {
-      if (!SearchCtx_IsDocVisible(sctx, it->lastDocId)) {
-        return false;
-      }
-      // In a wildcard scan the ids just ahead are the next rows. Prefetching their metadata
-      // overlaps the cache misses of consecutive rows, which otherwise stall the scan one after
-      // another.
-      if (prefetchDmd) {
-        DocTable_Prefetch(docs, it->lastDocId + WILDCARD_DMD_PREFETCH_DISTANCE);
-      }
-      *dmd = DocTable_Borrow(docs, it->lastDocId);
+    // Only the disk path attaches metadata to an index result, and it has its own branch above.
+    RS_LOG_ASSERT(!it->current->dmd, "a RAM index result carries no document metadata");
+    if (!SearchCtx_IsDocVisible(sctx, it->lastDocId)) {
+      return false;
     }
-    // RAM lookups also reject missing metadata and pending slot deletions.
+    // In a wildcard scan the ids just ahead are the next rows. Prefetching their metadata
+    // overlaps the cache misses of consecutive rows, which otherwise stall the scan one after
+    // another.
+    if (prefetchDmd) {
+      DocTable_Prefetch(docs, it->lastDocId + WILDCARD_DMD_PREFETCH_DISTANCE);
+    }
+    // The metadata is borrowed, not referenced: it stays valid while this thread holds the spec
+    // read lock, and a row that outlives the lock takes its own reference when a processor
+    // buffers it (see `SearchResult_BufferIndexResult`). Rejected candidates cost no refcount.
+    // A missing or pending-deletion document reads as NULL here.
+    *dmd = DocTable_GetVisible(docs, it->lastDocId);
     // Expiration and visibility are checked afterward and do not affect the candidate counts.
-    const bool deleted = !*dmd || ((*dmd)->flags & Document_Deleted);
+    const bool deleted = !*dmd;
     recordCandidate(self, deleted, isProfiled);
     if (deleted || DocTable_IsDocExpired(docs, *dmd, &sctx->currentTime) ||
         !SearchCtx_IsDocVisible(sctx, (*dmd)->id)) {
-      DMD_Return(*dmd);
       return false;
     }
   }
@@ -337,6 +331,16 @@ static inline __attribute__((always_inline)) int refillQueueUsingIterator(RPQuer
 }
 
 /**
+ * Release a candidate the root fetched but does not hand on. Disk metadata is a fresh allocation
+ * the root owns; RAM metadata is borrowed and needs no release.
+ */
+static inline void rootReleaseCandidate(const IndexSpec *spec, const RSDocumentMetadata *dmd) {
+  if (spec->diskSpec) {
+    DMD_Return(dmd);
+  }
+}
+
+/**
  * Validate DMD against sharding/slot filters.
  * Returns true if DMD is valid, false if it should be skipped.
  */
@@ -371,20 +375,38 @@ static bool validateDmdSlot(const RPQueryIterator *self, const RSDocumentMetadat
 }
 
 /**
- * Set the search result data from a DMD and IndexResult.
+ * Set the search result data from a DMD and IndexResult. `owned` says the caller hands over one
+ * reference to `dmd` (disk metadata); otherwise `dmd` is borrowed under the spec read lock.
  */
 static void setSearchResult(ResultProcessor *base, SearchResult *res, RSIndexResult *indexResult,
-                            const RSDocumentMetadata *dmd) {
+                            const RSDocumentMetadata *dmd, bool owned) {
   RS_LOG_ASSERT(SearchResult_GetDocumentMetadata(res) == NULL, "SearchResult already has associated document metadata");
   base->parent->totalResults++;
   SearchResult_SetDocId(res, dmd->id);
   SearchResult_SetBorrowedIndexResult(res, indexResult);
   SearchResult_SetScore(res, 0);
-  SearchResult_SetDocumentMetadata(res, dmd);
+  if (owned) {
+    SearchResult_SetDocumentMetadata(res, dmd);
+  } else {
+    SearchResult_SetUnownedDocumentMetadata(res, dmd);
+  }
   RLookupRow_SetSortingVector(SearchResult_GetRowDataMut(res), &dmd->sortVector);
 }
 
+void SearchResult_AdmitDocumentMetadata(SearchResult *res) {
+  if (!SearchResult_DocumentMetadataIsUnowned(res)) {
+    // No processor produces ID-only rows yet, and admission does not fetch metadata.
+    RS_LOG_ASSERT(!SearchResult_DocumentMetadataIsIdOnly(res), "ID-only row reached admission");
+    return;
+  }
+  // The pointer is valid only while the spec read lock that produced the row is held.
+  RS_LOG_ASSERT(IndexSpec_ThreadHoldsLock(), "document metadata admitted without the spec lock");
+  SearchResult_AdmitUnownedDocumentMetadata(res);
+}
+
 /**
+ * Every processor retaining a row across Next or unlock must call this first: it admits the row's
+ * document metadata (see the ownership invariant in search_result.h).
  * Prepare a result's borrowed RSIndexResult before a buffering RP stores the
  * result across an iterator advance.
  *
@@ -397,6 +419,9 @@ static void setSearchResult(ResultProcessor *base, SearchResult *res, RSIndexRes
  * the copy.
  */
 static inline void SearchResult_BufferIndexResult(ResultProcessor *rp, SearchResult *res) {
+  // The row outlives the spec read lock, and its metadata was only borrowed under it: take the
+  // reference the row keeps from here on.
+  SearchResult_AdmitDocumentMetadata(res);
   if (rp->parent->skipIndexResultDeepCopy) {
     SearchResult_SetBorrowedIndexResult(res, NULL);
   } else {
@@ -569,11 +594,11 @@ static inline __attribute__((always_inline)) int rpQueryItNextImpl(ResultProcess
     }
 
     if (!validateDmdSlot(self, dmd)) {
-      DMD_Return(dmd);
+      rootReleaseCandidate(spec, dmd);
       continue;
     }
 
-    setSearchResult(base, res, it->current, dmd);
+    setSearchResult(base, res, it->current, dmd, /*owned=*/spec->diskSpec != NULL);
     return RS_RESULT_OK;
   }
 }
@@ -640,7 +665,7 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
         IndexResult_Free(indexResult);
         continue;
       }
-      setSearchResult(base, res, indexResult, indexResult->dmd);
+      setSearchResult(base, res, indexResult, indexResult->dmd, /*owned=*/true);
       // Track this IndexResult so we can free it on the next call
       self->async.lastReturnedIndexResult = indexResult;
       return RS_RESULT_OK;
@@ -1916,6 +1941,12 @@ static int rpSafeLoaderNext_Accumulate(ResultProcessor *rp, SearchResult *res) {
   // Now we have the data of all documents that pass the query filters,
   // let's lock Redis to provide safe access to Redis keyspace
 
+#ifdef ENABLE_ASSERT
+  for (size_t i = 0; i < self->buffer_results_count; i++) {
+    SearchResult_AssertMayOutliveLock(
+        &self->BufferBlocks[i / DEFAULT_BUFFER_BLOCK_SIZE][i % DEFAULT_BUFFER_BLOCK_SIZE]);
+  }
+#endif
   QITR_SuspendRootIterator(rp->parent);
   // First, we verify that we unlocked the spec before we lock Redis.
   IndexSpec_Unlock(sctx->spec);
@@ -2627,6 +2658,9 @@ static void RPSafeDepleter_DepleteFromUpstream(RPSafeDepleter *self) {
     RPSafeDepleter_ClearResults(self);
   }
 
+#ifdef ENABLE_ASSERT
+  array_foreach(self->results, row, SearchResult_AssertMayOutliveLock(row));
+#endif
   // A sub-pipeline that stops before its query iterator reaches EOF leaves the
   // iterator's read lock held on this pool thread.
   QITR_SuspendRootIterator(self->base.parent);

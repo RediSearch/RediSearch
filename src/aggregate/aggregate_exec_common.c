@@ -171,6 +171,8 @@ static inline void debugCheckAndPauseAfterAggregateResult(AREQ *areq) {}
      // Decrement the result limit, now that we got a valid result.
      rp->parent->resultLimit--;
 
+     // The collected rows outlive the spec lock, so they own their metadata.
+     SearchResult_AdmitDocumentMetadata(&r);
      array_append(results, SearchResult_AllocateMove(&r));
 
      debugCheckAndPauseAfterAggregateResult(areq);
@@ -316,6 +318,9 @@ static inline void debugCheckAndPauseAfterAggregateResult(AREQ *areq) {}
    SearchResult r = SearchResult_New();
    while (qctx->resultLimit && endProc->Next(endProc, &r) == RS_RESULT_OK) {
      qctx->resultLimit--;
+     // The timeout callback runs without the index lock. Only rows the sorter admitted when it
+     // buffered them, and network rows, can be drained here.
+     SearchResult_AssertMayOutliveLock(&r);
      array_append(stored->results, SearchResult_AllocateMove(&r));
      r = SearchResult_New();
    }

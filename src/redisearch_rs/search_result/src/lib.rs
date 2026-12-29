@@ -13,7 +13,8 @@ use rlookup::RLookupRow;
 use rqe_core::DocId;
 use std::ptr::NonNull;
 
-use document_metadata::{DocumentMetadata, OwnedDocumentMetadata};
+pub use document_metadata::RowDmdState;
+use document_metadata::{DocumentMetadata, OwnedDocumentMetadata, RowDocumentMetadata};
 
 #[bitflags]
 #[repr(u8)]
@@ -50,7 +51,9 @@ pub struct SearchResult<'index> {
     // TODO resolve ownership (this is heap-allocated but owned by this search result??)
     _score_explain: Option<NonNull<ffi::RSScoreExplain>>,
 
-    _document_metadata: Option<OwnedDocumentMetadata>,
+    /// The metadata of the row as one tagged word: none, ID-only, unowned or owned.
+    /// Only an owned pointer holds a reference; see [`RowDocumentMetadata`].
+    _document_metadata: RowDocumentMetadata,
 
     // index result should cover what you need for highlighting,
     // but we will add a method to duplicate index results to make
@@ -70,7 +73,7 @@ impl Drop for SearchResult<'_> {
         self._row_data.set_sorting_vector(None);
 
         // Keep the row-before-DMD destruction order of the old C implementation.
-        let _ = self._document_metadata.take();
+        self._document_metadata.clear();
     }
 }
 
@@ -86,7 +89,7 @@ impl<'index> SearchResult<'index> {
             _doc_id: 0,
             _score: 0.0,
             _score_explain: None,
-            _document_metadata: None,
+            _document_metadata: RowDocumentMetadata::none(),
             _index_result: None,
             _row_data: RLookupRow::new(),
             _flags: SearchResultFlags::from_bits_truncate_c(0, BitFlags::CONST_TOKEN),
@@ -130,7 +133,7 @@ impl<'index> SearchResult<'index> {
 
         // explicitly drop the DMD here to make clear we maintain the
         // same "drop order" as the old C implementation had.
-        let _ = self._document_metadata.take();
+        self._document_metadata.clear();
     }
 
     /// Sets the document ID of this search result.
@@ -184,14 +187,32 @@ impl<'index> SearchResult<'index> {
         self._score_explain = score_explain;
     }
 
-    /// Returns an immutable reference to the [`DocumentMetadata`] associated with this search result.
-    pub fn document_metadata(&self) -> Option<&DocumentMetadata> {
-        self._document_metadata.as_deref()
+    /// Returns the state of the metadata of this search result.
+    pub fn document_metadata_state(&self) -> RowDmdState<'_> {
+        self._document_metadata.state()
     }
 
-    /// Sets the [`DocumentMetadata`] associated with this search result.
+    /// Returns an immutable reference to the [`DocumentMetadata`] associated with this search
+    /// result, whether the row owns it or borrows it. `None` for a row with no metadata and for an
+    /// ID-only row.
+    pub fn document_metadata(&self) -> Option<&DocumentMetadata> {
+        match self._document_metadata.state() {
+            RowDmdState::Owned(dmd) | RowDmdState::Unowned(dmd) => Some(dmd),
+            RowDmdState::None | RowDmdState::IdOnly => None,
+        }
+    }
+
+    /// Sets the [`DocumentMetadata`] associated with this search result, which the row owns one
+    /// reference to.
     pub fn set_document_metadata(&mut self, document_metadata: Option<OwnedDocumentMetadata>) {
-        self._document_metadata = document_metadata;
+        self._document_metadata.set_owned(document_metadata);
+    }
+
+    /// Takes a reference to unowned metadata so the row owns it and may outlive the spec lock; a
+    /// no-op for a row that owns its metadata or has none. Must run under the lock that produced
+    /// the row.
+    pub fn admit_document_metadata(&mut self) {
+        self._document_metadata.admit();
     }
 
     /// Returns an immutable reference to the [`ffi::RSIndexResult`] associated with this search result.

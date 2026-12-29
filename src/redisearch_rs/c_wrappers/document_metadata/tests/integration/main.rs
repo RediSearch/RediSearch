@@ -7,7 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-use document_metadata::OwnedDocumentMetadata;
+use document_metadata::{OwnedDocumentMetadata, RowDmdState, RowDocumentMetadata};
 use std::{cell::Cell, ptr::NonNull, rc::Rc};
 
 // The mock destructor recovers this allocation through its first member.
@@ -62,4 +62,121 @@ fn dropping_metadata_frees_only_after_the_last_owner() {
     drop(last);
     assert_eq!(free_calls.get(), 1);
     assert_eq!(Rc::strong_count(&free_calls), 1);
+}
+
+/// A heap metadata block with `ref_count` 1, plus the counter its `DMD_Free` bumps.
+fn new_metadata() -> (NonNull<ffi::RSDocumentMetadata>, Rc<Cell<usize>>) {
+    let free_calls = Rc::new(Cell::new(0));
+    // SAFETY: the fixture only contains scalar values and nullable raw pointers.
+    let mut metadata: ffi::RSDocumentMetadata = unsafe { std::mem::zeroed() };
+    metadata.ref_count = 1;
+    let allocation = Box::new(TestMetadata {
+        metadata,
+        free_calls: Rc::clone(&free_calls),
+    });
+    let ptr = NonNull::new(Box::into_raw(allocation).cast::<ffi::RSDocumentMetadata>()).unwrap();
+    (ptr, free_calls)
+}
+
+fn ref_count(ptr: NonNull<ffi::RSDocumentMetadata>) -> u16 {
+    // SAFETY: each call retains an owner in this single-threaded fixture.
+    unsafe { (*ptr.as_ptr()).ref_count }
+}
+
+#[test]
+fn row_word_has_the_size_of_a_pointer() {
+    assert_eq!(size_of::<RowDocumentMetadata>(), size_of::<usize>());
+    assert_eq!(align_of::<RowDocumentMetadata>(), align_of::<usize>());
+}
+
+#[test]
+fn empty_row_reads_as_none() {
+    let row = RowDocumentMetadata::none();
+    assert!(matches!(row.state(), RowDmdState::None));
+}
+
+#[test]
+fn unowned_metadata_is_never_released() {
+    let (ptr, free_calls) = new_metadata();
+    {
+        let mut row = RowDocumentMetadata::none();
+        // SAFETY: the fixture retains its reference until transfer to the owner.
+        unsafe { row.set_unowned(ptr) };
+        assert!(matches!(row.state(), RowDmdState::Unowned(_)));
+        assert_eq!(ref_count(ptr), 1);
+        row.clear();
+        assert!(matches!(row.state(), RowDmdState::None));
+        // SAFETY: the fixture retains its reference until transfer to the owner.
+        unsafe { row.set_unowned(ptr) };
+    }
+    assert_eq!(ref_count(ptr), 1);
+    assert_eq!(free_calls.get(), 0);
+    // SAFETY: the fixture retains its reference until transfer to the owner.
+    drop(unsafe { OwnedDocumentMetadata::from_raw(ptr) });
+    assert_eq!(free_calls.get(), 1);
+}
+
+#[test]
+fn admission_takes_one_reference_and_is_idempotent() {
+    let (ptr, free_calls) = new_metadata();
+    let mut row = RowDocumentMetadata::none();
+    // SAFETY: the fixture retains its reference until transfer to the owner.
+    unsafe { row.set_unowned(ptr) };
+
+    row.admit();
+    assert!(matches!(row.state(), RowDmdState::Owned(_)));
+    assert_eq!(ref_count(ptr), 2);
+    row.admit();
+    assert_eq!(ref_count(ptr), 2);
+
+    row.set_owned(None);
+    assert_eq!(ref_count(ptr), 1);
+    assert_eq!(free_calls.get(), 0);
+    // SAFETY: the fixture retains its reference until transfer to the owner.
+    drop(unsafe { OwnedDocumentMetadata::from_raw(ptr) });
+    assert_eq!(free_calls.get(), 1);
+}
+
+#[test]
+fn owned_metadata_is_released_on_drop() {
+    let (ptr, free_calls) = new_metadata();
+    {
+        let mut row = RowDocumentMetadata::none();
+        // SAFETY: the fixture retains its reference until transfer to the owner.
+        row.set_owned(Some(unsafe { OwnedDocumentMetadata::from_raw(ptr) }));
+        assert!(matches!(row.state(), RowDmdState::Owned(_)));
+        assert_eq!(ref_count(ptr), 1);
+    }
+    assert_eq!(free_calls.get(), 1);
+}
+
+#[test]
+fn id_only_and_none_admit_to_nothing() {
+    let mut row = RowDocumentMetadata::none();
+    row.admit();
+    assert!(matches!(row.state(), RowDmdState::None));
+    row.set_id_only();
+    assert!(matches!(row.state(), RowDmdState::IdOnly));
+    row.admit();
+    assert!(matches!(row.state(), RowDmdState::IdOnly));
+    row.clear();
+    assert!(matches!(row.state(), RowDmdState::None));
+}
+
+#[test]
+fn replacing_owned_metadata_releases_the_old_reference() {
+    let (first, first_frees) = new_metadata();
+    let (second, second_frees) = new_metadata();
+    let mut row = RowDocumentMetadata::none();
+    // SAFETY: the fixture retains its reference until transfer to the owner.
+    row.set_owned(Some(unsafe { OwnedDocumentMetadata::from_raw(first) }));
+    // SAFETY: the fixture retains its reference until transfer to the owner.
+    unsafe { row.set_unowned(second) };
+    assert_eq!(first_frees.get(), 1);
+    assert_eq!(second_frees.get(), 0);
+    row.set_id_only();
+    assert_eq!(second_frees.get(), 0);
+    // SAFETY: the fixture retains its reference until transfer to the owner.
+    drop(unsafe { OwnedDocumentMetadata::from_raw(second) });
+    assert_eq!(second_frees.get(), 1);
 }

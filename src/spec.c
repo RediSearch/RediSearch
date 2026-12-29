@@ -5056,6 +5056,10 @@ bool IndexSpec_IsLocked(const IndexSpec *sp) {
   return lock_state.spec == sp && lock_state.state != SPEC_LOCK_UNSET;
 }
 
+bool IndexSpec_ThreadHoldsLock(void) {
+  return lock_state.state != SPEC_LOCK_UNSET;
+}
+
 bool IndexSpec_IsReadLocked(const IndexSpec *sp) {
   return lock_state.spec == sp && lock_state.state == SPEC_LOCK_READ;
 }
