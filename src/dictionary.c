@@ -207,7 +207,14 @@ static int SpellCheckDictAuxLoad(RedisModuleIO *rdb, int encver, int when) {
   }
   size_t len = LoadUnsigned_IOError(rdb, goto cleanup);
   for (size_t i = 0; i < len; i++) {
-    char *key = LoadStringBuffer_IOError(rdb, NULL, goto cleanup);
+    size_t keyLen = 0;
+    char *key = LoadStringBuffer_IOError(rdb, &keyLen, goto cleanup);
+    // The key is hashed and compared as a C string (see SpellCheckDictAuxSave).
+    if (!savedCStringLength(key, &keyLen)) {
+      RedisModule_LogIOError(rdb, "warning", "Spellcheck dictionary name is not NUL-terminated");
+      RedisModule_Free(key);
+      goto cleanup;
+    }
     Trie *val = TrieType_GenericLoad(rdb, false, false, Trie_Sort_Lex);
     if (val == NULL) {
       RedisModule_Free(key);

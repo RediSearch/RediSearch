@@ -4287,7 +4287,7 @@ int IndexSpec_RdbLoadOpenDisk(RedisModuleCtx *ctx, IndexSpec *sp, bool useSst, Q
 // The legacy upgrade deletes each spec's key by the name it was saved under, INDEX_SPEC_KEY_FMT in
 // db 0. A spec loaded from any other key would stay in the keyspace after the upgrade, holding a
 // value that the type's save callback cannot write.
-static bool legacySpecKeyIsExpected(RedisModuleIO *rdb, const char *specName) {
+static bool legacySpecKeyIsExpected(RedisModuleIO *rdb, const char *specName, size_t nameLen) {
   const RedisModuleString *key = RedisModule_GetKeyNameFromIO(rdb);
   if (!key) {
     // Not loaded into the keyspace, so nothing is left behind.
@@ -4296,7 +4296,6 @@ static bool legacySpecKeyIsExpected(RedisModuleIO *rdb, const char *specName) {
   size_t keyLen;
   const char *keyStr = RedisModule_StringPtrLen(key, &keyLen);
   const size_t prefixLen = strlen(INDEX_SPEC_KEY_PREFIX);
-  const size_t nameLen = strlen(specName);
   return RedisModule_GetDbIdFromIO(rdb) == 0 && keyLen == prefixLen + nameLen &&
          !memcmp(keyStr, INDEX_SPEC_KEY_PREFIX, prefixLen) &&
          !memcmp(keyStr + prefixLen, specName, nameLen);
@@ -4316,8 +4315,15 @@ void *IndexSpec_LegacyRdbLoad(RedisModuleIO *rdb, int encver) {
     return NULL;
   }
   RS_LOG_ASSERT(!SearchDisk_IsEnabled(), "Legacy indexes are not supported on disk");
-  char *legacyName = RedisModule_LoadStringBuffer(rdb, NULL);
-  if (!legacySpecKeyIsExpected(rdb, legacyName)) {
+  size_t legacyNameLen = 0;
+  char *legacyName = RedisModule_LoadStringBuffer(rdb, &legacyNameLen);
+  // A truncated name leaves legacyName NULL.
+  if (RedisModule_IsIOError(rdb) || !savedCStringLength(legacyName, &legacyNameLen)) {
+    RedisModule_LogIOError(rdb, "warning", "Legacy index name is not NUL-terminated");
+    RedisModule_Free(legacyName);
+    return NULL;
+  }
+  if (!legacySpecKeyIsExpected(rdb, legacyName, legacyNameLen)) {
     RedisModule_LogIOError(rdb, "warning",
                            "Refusing a legacy index that is not stored under its index key in db 0");
     RedisModule_Free(legacyName);
@@ -4339,7 +4345,7 @@ void *IndexSpec_LegacyRdbLoad(RedisModuleIO *rdb, int encver) {
   sp->stats.indexError = IndexError_Init();
   IndexGCSettings_Init(&sp->gcSettings);
 
-  sp->specName = NewHiddenString(legacyName, strlen(legacyName), true);
+  sp->specName = NewHiddenString(legacyName, legacyNameLen, true);
   sp->obfuscatedName = IndexSpec_FormatObfuscatedName(sp->specName);
   RedisModule_Free(legacyName);
   sp->flags = (IndexFlags)RedisModule_LoadUnsigned(rdb);
