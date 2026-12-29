@@ -1417,8 +1417,8 @@ ResultProcessor *RPSorter_NewByScore(size_t maxresults, const RLookupKey *scoreT
 
 typedef struct {
   ResultProcessor base;
-  uint32_t offset;
-  uint32_t remaining;
+  size_t offset;
+  size_t remaining;
 } RPPager;
 
 static int rppagerNext_Limit(ResultProcessor *base, SearchResult *r) {
@@ -1435,24 +1435,30 @@ static int rppagerNext_Limit(ResultProcessor *base, SearchResult *r) {
   return ret;
 }
 
+static inline uint32_t saturatingPagerLimit(size_t offset, uint32_t limit) {
+  return offset >= (size_t)(UINT32_MAX - limit) ? UINT32_MAX : (uint32_t)(offset + limit);
+}
+
 static int rppagerNext_Skip(ResultProcessor *base, SearchResult *r) {
   RPPager *self = (RPPager *)base;
 
   // Currently a pager is never called more than offset+limit times.
-  // We limit the entire pipeline to offset+limit (upstream and downstream).
-  uint32_t limit = MIN(self->remaining, base->parent->resultLimit);
+  // We limit the entire pipeline to offset+limit (upstream and downstream),
+  // saturating at UINT32_MAX so large offset + limit never wraps resultLimit.
+  uint32_t limit = (uint32_t)MIN(self->remaining, (size_t)base->parent->resultLimit);
   // Save the previous limit, so that it will seem untouched to the downstream
   uint32_t downstreamLimit = base->parent->resultLimit;
-  base->parent->resultLimit = self->offset + limit;
+  base->parent->resultLimit = saturatingPagerLimit(self->offset, limit);
 
   // If we've not reached the offset
   while (self->offset) {
     int rc = base->upstream->Next(base->upstream, r);
     if (rc != RS_RESULT_OK) {
+      base->parent->resultLimit = downstreamLimit;
       return rc;
     }
-    base->parent->resultLimit--;
     self->offset--;
+    base->parent->resultLimit = saturatingPagerLimit(self->offset, limit);
     SearchResult_Clear(r);
   }
 

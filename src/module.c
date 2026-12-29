@@ -2266,6 +2266,9 @@ void searchRequestCtx_Free(searchRequestCtx *r) {
   if(r->requiredFields) {
     array_free(r->requiredFields);
   }
+  if (r->limitArgIndices) {
+    array_free(r->limitArgIndices);
+  }
   if (r->spec_ref.rm) {
     WeakRef_Release(r->spec_ref);
   }
@@ -2399,6 +2402,7 @@ int rscParseRequest(searchRequestCtx *req, RedisModuleString **argv, int argc, Q
   req->offset = 0;
   req->specialCases = NULL;
   req->requiredFields = NULL;
+  req->limitArgIndices = NULL;
   req->withSortby = false;
   req->format = QEXEC_FORMAT_DEFAULT;
 
@@ -2418,14 +2422,14 @@ int rscParseRequest(searchRequestCtx *req, RedisModuleString **argv, int argc, Q
 
   // Note: SORTBY captures only the field name. ASC/DESC is checked separately
   // because it's optional and we don't want to fail if it's missing.
+  // LIMIT and RETURN are handled in the loop below so every parsed LIMIT position is recorded
+  // and RETURN field payloads are skipped.
   ACArgSpec specs[] = {
     {.name = "WITHSCORES",    .type = AC_ARGTYPE_BOOLFLAG, .target = &withScores},
     {.name = "EXPLAINSCORE",  .type = AC_ARGTYPE_BOOLFLAG, .target = &withExplainScores},
     {.name = "WITHSORTKEYS",  .type = AC_ARGTYPE_BOOLFLAG, .target = &withSortingKeys},
     {.name = "NOCONTENT",     .type = AC_ARGTYPE_BOOLFLAG, .target = &noContent},
     {.name = "WITHPAYLOADS",  .type = AC_ARGTYPE_BOOLFLAG, .target = &withPayload},
-    {.name = "RETURN",        .type = AC_ARGTYPE_LLONG,    .target = &numReturns},
-    {.name = "LIMIT",         .type = AC_ARGTYPE_SUBARGS_N, .target = &limitArgs, .slicelen = 2},
     {.name = "SORTBY",        .type = AC_ARGTYPE_SUBARGS_N, .target = &sortbyArgs, .slicelen = 1},
     {.name = "DIALECT",       .type = AC_ARGTYPE_SUBARGS_N, .target = &dialectArgs, .slicelen = 1},
     {.name = "FORMAT",        .type = AC_ARGTYPE_SUBARGS_N, .target = &formatArgs, .slicelen = 1},
@@ -2434,14 +2438,76 @@ int rscParseRequest(searchRequestCtx *req, RedisModuleString **argv, int argc, Q
 
   ArgsCursor ac;
   ArgsCursor_InitRString(&ac, argv + argvOffset, argc - argvOffset);
-  // Parse all known arguments in a single pass. Unknown arguments are skipped.
-  // AC_ParseArgSpec returns AC_ERR_ENOENT for unknown args, which we handle by advancing.
+  // Parse all known arguments in a single pass. Unknown arguments are skipped, including the
+  // payloads of counted/fixed-arity FT.SEARCH clauses so data tokens (e.g. a document key or
+  // parameter named "LIMIT") are never mistaken for top-level clauses.
   while (!AC_IsAtEnd(&ac)) {
+    const size_t tokenIdx = argvOffset + ac.offset;
+    const char *token = AC_StringArg(&ac, ac.offset, NULL);
+    if (!strcasecmp(token, "LIMIT")) {
+      AC_Advance(&ac);
+      if (AC_GetSlice(&ac, &limitArgs, 2) != AC_OK) {
+        QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                                         "Need an argument for %s", "LIMIT");
+        return REDISMODULE_ERR;
+      }
+      if (!req->limitArgIndices) {
+        req->limitArgIndices = array_new(int, 1);
+      }
+      array_append(req->limitArgIndices, (int)tokenIdx);
+      continue;
+    }
+    if (!strcasecmp(token, "RETURN")) {
+      AC_Advance(&ac);
+      if (AC_GetLongLong(&ac, &numReturns, 0) != AC_OK) {
+        QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                                         "Need an argument for %s", "RETURN");
+        return REDISMODULE_ERR;
+      }
+      if (numReturns > 0) {
+        AC_AdvanceBy(&ac, MIN((size_t)numReturns, AC_NumRemaining(&ac)));
+      }
+      continue;
+    }
+
     ACArgSpec *errSpec = NULL;
     int rv = AC_ParseArgSpec(&ac, specs, &errSpec);
     if (rv == AC_ERR_ENOENT) {
-      // Unknown argument - skip it and continue
+      // AC_ParseArgSpec consumes consecutive known specs before returning ENOENT; re-read the
+      // token it stopped on so LIMIT / RETURN loop back to their handlers above.
+      const char *unk = AC_StringArg(&ac, ac.offset, NULL);
+      if (!strcasecmp(unk, "LIMIT") || !strcasecmp(unk, "RETURN")) {
+        continue;
+      }
       AC_Advance(&ac);
+      if (!strcasecmp(unk, "INKEYS") || !strcasecmp(unk, "INFIELDS") ||
+          !strcasecmp(unk, "PARAMS") || !strcasecmp(unk, "FIELDS")) {
+        unsigned count = 0;
+        if (!AC_IsAtEnd(&ac) && AC_GetUnsigned(&ac, &count, AC_F_NOADVANCE) == AC_OK &&
+            (size_t)count < AC_NumRemaining(&ac)) {
+          AC_AdvanceBy(&ac, 1 + (size_t)count);
+        }
+      } else if (!strcasecmp(unk, "PAYLOAD") || !strcasecmp(unk, "SCORER") ||
+                 !strcasecmp(unk, "LANGUAGE") || !strcasecmp(unk, "EXPANDER") ||
+                 !strcasecmp(unk, "SEPARATOR") || !strcasecmp(unk, "SLOP") ||
+                 !strcasecmp(unk, "TIMEOUT") || !strcasecmp(unk, "FRAGS") ||
+                 !strcasecmp(unk, "LEN")) {
+        if (!AC_IsAtEnd(&ac)) {
+          AC_Advance(&ac);
+        }
+      } else if (!strcasecmp(unk, "TAGS")) {
+        if (AC_NumRemaining(&ac) >= 2) {
+          AC_AdvanceBy(&ac, 2);
+        }
+      } else if (!strcasecmp(unk, "FILTER")) {
+        if (AC_NumRemaining(&ac) >= 3) {
+          AC_AdvanceBy(&ac, 3);
+        }
+      } else if (!strcasecmp(unk, "GEOFILTER")) {
+        if (AC_NumRemaining(&ac) >= 5) {
+          AC_AdvanceBy(&ac, 5);
+        }
+      }
     } else if (rv != AC_OK) {
       // Parse error (e.g., missing value for an argument)
       if (errSpec && errSpec->name) {
@@ -2465,29 +2531,46 @@ int rscParseRequest(searchRequestCtx *req, RedisModuleString **argv, int argc, Q
     req->noContent = 1;
   }
 
-  // Parse LIMIT offset and count from captured sub-arguments
+  // Parse LIMIT offset and count from captured sub-arguments (-1 means unlimited, capped by MAXSEARCHRESULTS)
   if (AC_IsInitialized(&limitArgs) && limitArgs.argc >= 2) {
     AC_GetLongLong(&limitArgs, &req->offset, 0);
     AC_GetLongLong(&limitArgs, &req->limit, 0);
   }
-  if (req->limit < 0 || req->offset < 0) {
+  if (req->limit < -1 || req->offset < 0) {
     // Report the same error the shard's parser (`handleCommonArgs`) produces for a negative
-    // LIMIT: it reads the values with AC_GetU64, which rejects negatives as non-numeric. Without
+    // LIMIT: it reads the values rejecting offset < 0 and num < -1 as non-numeric. Without
     // setting the error here, `rscParseRequest` returns an error with an empty status and the caller
     // replies success for a malformed command.
     QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "LIMIT needs two numeric arguments");
     return REDISMODULE_ERR;
   }
-  if (req->limit == 0 && req->offset != 0) {
+  if (req->limit == -1) {
+    req->limitUnlimited = true;
+    req->limit = (long long)RSGlobalConfig.maxSearchResults;
+    if (req->offset > (long long)RSGlobalConfig.maxSearchResults) {
+      QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_LIMIT,
+                                       "OFFSET exceeds maximum of %llu",
+                                       (unsigned long long)RSGlobalConfig.maxSearchResults);
+      return REDISMODULE_ERR;
+    }
+  } else if (req->limit == 0 && req->offset != 0) {
     // `LIMIT <non-zero offset> 0` is rejected here rather than by the shards: the fan-out below
-    // only rewrites the shard LIMIT when `limit > 0`, so this combination would otherwise be sent
-    // verbatim and each shard would reject it with the same error. Failing on the coordinator keeps
-    // the reply identical to standalone (`handleCommonArgs`) without a round trip to the shards.
+    // only rewrites the shard LIMIT when `limit > 0 || limitUnlimited`, so this combination would
+    // otherwise be sent verbatim and each shard would reject it with the same error. Failing on
+    // the coordinator keeps the reply identical to standalone (`handleCommonArgs`) without a round
+    // trip to the shards.
     QueryError_SetError(status, QUERY_ERROR_CODE_LIMIT,
                         "The `offset` of the LIMIT must be 0 when `num` is 0");
     return REDISMODULE_ERR;
   }
-  req->requestedResultsCount = req->limit + req->offset;
+  req->requestedResultsCount =
+      req->offset > LLONG_MAX - req->limit ? LLONG_MAX : req->limit + req->offset;
+  // For LIMIT <offset> -1, cap the shard request count at MAXSEARCHRESULTS so shards do not
+  // reject `LIMIT 0 (offset + cap)` and cluster matches standalone's `MIN(offset + cap, cap)`.
+  if (req->limitUnlimited) {
+    req->requestedResultsCount =
+        MIN(req->requestedResultsCount, (long long)RSGlobalConfig.maxSearchResults);
+  }
 
   // Handle SORTBY special case
   if (AC_IsInitialized(&sortbyArgs) && sortbyArgs.argc >= 1) {
@@ -2558,6 +2641,13 @@ int rscParseRequest(searchRequestCtx *req, RedisModuleString **argv, int argc, Q
       }
       if (knnCtx != NULL) {
         setKNNSpecialCase(req, knnCtx);
+        // Keep LIMIT <offset> -1 bounded by MAXSEARCHRESULTS even when KNN K exceeds the cap.
+        if (req->limitUnlimited) {
+          req->requestedResultsCount =
+              req->limit == 0
+                  ? 0
+                  : MIN(req->requestedResultsCount, (long long)RSGlobalConfig.maxSearchResults);
+        }
       }
     }
   }
@@ -3330,15 +3420,21 @@ static int prepareCommand(MRCommand *cmd, const searchRequestCtx *req, RedisModu
     }
   }
 
-  // replace the LIMIT {offset} {limit} with LIMIT 0 {limit}, because we need all top N to merge
-  int limitIndex = RMUtil_ArgExists("LIMIT", argv, argc, 3);
-  if (limitIndex && req->limit > 0 && limitIndex < argc - 2) {
-    size_t k =0;
-    MRCommand_ReplaceArg(cmd, limitIndex + 1, "0", 1);
+  // Replace every parsed LIMIT {offset} {limit} with LIMIT 0 {limit}, because we need all top N to
+  // merge. Rewriting all occurrences (including LIMIT 0 -1 under MAXSEARCHRESULTS 0) guarantees
+  // older shards never see -1 on the wire and repeated LIMIT clauses never apply a double offset.
+  if (req->limitArgIndices &&
+      (req->limit > 0 || req->limitUnlimited || array_len(req->limitArgIndices) > 1)) {
     char buf[32];
     int bufLen = snprintf(buf, sizeof(buf), "%lld", req->requestedResultsCount);
-    MRCommand_ReplaceArg(cmd, limitIndex + 2, buf, bufLen);
-  } else if (!limitIndex && req->requestedResultsCount > req->limit) {
+    for (size_t i = 0; i < array_len(req->limitArgIndices); ++i) {
+      int limitIndex = req->limitArgIndices[i];
+      if (limitIndex > 0 && limitIndex < argc - 2) {
+        MRCommand_ReplaceArg(cmd, limitIndex + 1, "0", 1);
+        MRCommand_ReplaceArg(cmd, limitIndex + 2, buf, bufLen);
+      }
+    }
+  } else if (!req->limitArgIndices && req->requestedResultsCount > req->limit) {
     // No LIMIT: shards would stop at the default page size, below K (see setKNNSpecialCase).
     // Capped at MAXSEARCHRESULTS, above which the shards reject the LIMIT.
     long long num = MIN(req->requestedResultsCount, (long long)RSGlobalConfig.maxSearchResults);

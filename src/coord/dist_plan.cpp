@@ -705,6 +705,10 @@ reducerDistributionFunc getDistributionFunc(const char *key) {
 static void finalize_distribution(AGGPlan *src, AGGPlan *remote, PLN_DistributeStep *dstp);
 
 int AGGPLN_Distribute(AGGPlan *src, QueryError *status) {
+  return AGGPLN_DistributeWithMaxResults(src, RSGlobalConfig.maxAggregateResults, status);
+}
+
+int AGGPLN_DistributeWithMaxResults(AGGPlan *src, size_t maxResults, QueryError *status) {
   AGGPlan *remote = (AGGPlan *)rm_malloc(sizeof(*remote));
   AGPLN_Init(remote);
 
@@ -779,6 +783,18 @@ int AGGPLN_Distribute(AGGPlan *src, QueryError *status) {
           PLN_ArrangeStep *newStp = (PLN_ArrangeStep *)rm_calloc(1, sizeof(*newStp));
 
           *newStp = *astp;
+          // For LIMIT <offset> -1, clamp the distributed LIMIT 0 (offset + limit) at maxResults
+          // so shards never reject offset + cap and older shards never see -1 on the wire.
+          if (newStp->limitUnlimited && (newStp->limit || newStp->offset)) {
+            uint64_t remoteLimit = newStp->offset > UINT64_MAX - newStp->limit
+                                       ? UINT64_MAX
+                                       : newStp->offset + newStp->limit;
+            if (remoteLimit > maxResults) {
+              remoteLimit = maxResults;
+            }
+            newStp->offset = 0;
+            newStp->limit = remoteLimit;
+          }
           AGPLN_AddStep(remote, &newStp->base);
           if (astp->sortKeys) {
             newStp->sortKeys = array_new(const char *, array_len(astp->sortKeys));

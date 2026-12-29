@@ -817,17 +817,18 @@ OOM_WARNING_COORD_METRIC = f"{SEARCH_COORD_PREFIX}total_query_warnings_oom"
 MAXPREFIXEXPANSIONS_WARNING_COORD_METRIC = f"{SEARCH_COORD_PREFIX}total_query_warnings_max_prefix_expansions"
 
 # LIMIT arguments that must be rejected with the exact same message by the standalone parser
-# (`handleCommonArgs`, which reads them with AC_GetU64) and by the coordinator's FT.SEARCH parser
-# (`rscParseRequest`, which rejects negatives explicitly), so each case below must produce exactly
-# INVALID_LIMIT_ERROR in both modes.
+# (`handleCommonArgs`, which rejects offset < 0 and num < -1) and by the coordinator's FT.SEARCH
+# parser (`rscParseRequest`), so each case below must produce exactly INVALID_LIMIT_ERROR in both
+# modes.
 # `LIMIT 5` (a single argument) is deliberately absent: the coordinator captures LIMIT as a
 # fixed 2-argument slice, so AC_ParseArgSpec rejects it with a different message
 # ("Need an argument for LIMIT") - that case has no parity.
 INVALID_LIMIT_ERROR = 'SEARCH_PARSE_ARGS LIMIT needs two numeric arguments'
 INVALID_LIMIT_CASES = [
   (['-1', '10'], 'negative offset'),
-  (['0', '-1'], 'negative num'),
-  (['-1', '-1'], 'negative offset and num'),
+  (['0', '-2'], 'negative num below -1'),
+  (['-1', '-2'], 'negative offset and num'),
+  (['-1', '-1'], 'negative offset with unlimited num'),
 ]
 
 # Non-numeric LIMIT values have no standalone/coordinator parity, so they are kept out of

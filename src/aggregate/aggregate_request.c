@@ -301,40 +301,44 @@ static int handleCommonArgs(ParseAggPlanContext *papCtx, ArgsCursor *ac, QueryEr
   if (AC_AdvanceIfMatch(ac, "LIMIT")) {
     PLN_ArrangeStep *arng = AGPLN_GetOrCreateArrangeStep(papCtx->plan);
     arng->isLimited = 1;
-    // Parse offset, length
+    // Parse offset, length (-1 means unlimited, capped by maxSearchResults / maxAggregateResults)
     if (AC_NumRemaining(ac) < 2) {
       QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "LIMIT requires two arguments");
       return ARG_ERROR;
     }
+    long long limitVal = 0;
     if ((rv = AC_GetU64(ac, &arng->offset, 0)) != AC_OK ||
-        (rv = AC_GetU64(ac, &arng->limit, 0)) != AC_OK) {
+        (rv = AC_GetLongLong(ac, &limitVal, 0)) != AC_OK || limitVal < -1) {
       QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "LIMIT needs two numeric arguments");
       return ARG_ERROR;
     }
 
-    if (arng->limit == 0 && arng->offset != 0) {
+    const bool limitUnlimited = (limitVal == -1);
+    const size_t maxResults = (*papCtx->reqflags & QEXEC_F_IS_SEARCH)
+                                  ? *papCtx->maxSearchResults
+                                  : *papCtx->maxAggregateResults;
+    arng->limitUnlimited = limitUnlimited;
+    arng->limit = limitUnlimited ? maxResults : (uint64_t)limitVal;
+
+    if (!limitUnlimited && arng->limit == 0 && arng->offset != 0) {
       QueryError_SetError(status, QUERY_ERROR_CODE_LIMIT, "The `offset` of the LIMIT must be 0 when `num` is 0");
       return ARG_ERROR;
     }
 
+    if (arng->limit > maxResults) {
+      QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_LIMIT, "LIMIT exceeds maximum of %llu",
+                                       (unsigned long long)maxResults);
+      return ARG_ERROR;
+    }
+    if (arng->offset > *papCtx->maxSearchResults) {
+      QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_LIMIT, "OFFSET exceeds maximum of %llu",
+                                       (unsigned long long)*papCtx->maxSearchResults);
+      return ARG_ERROR;
+    }
     if (arng->isLimited && arng->limit == 0) {
-      // LIMIT 0 0 - only count
+      // LIMIT 0 0 (or LIMIT offset -1 when maxResults is 0) - only count
       REQFLAGS_AddFlags(papCtx->reqflags, QEXEC_F_NOROWS);
       REQFLAGS_AddFlags(papCtx->reqflags, QEXEC_F_SEND_NOFIELDS);
-      // TODO: unify if when req holds only maxResults according to the query type.
-      //(SEARCH / AGGREGATE)
-    } else if ((arng->limit > *papCtx->maxSearchResults) && (*papCtx->reqflags & (QEXEC_F_IS_SEARCH))) {
-      QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_LIMIT, "LIMIT exceeds maximum of %llu",
-                             *papCtx->maxSearchResults);
-      return ARG_ERROR;
-    } else if ((arng->limit > *papCtx->maxAggregateResults) && !(*papCtx->reqflags & (QEXEC_F_IS_SEARCH))) {
-      QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_LIMIT, "LIMIT exceeds maximum of %llu",
-                             *papCtx->maxAggregateResults);
-      return ARG_ERROR;
-    } else if (arng->offset > *papCtx->maxSearchResults) {
-      QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_LIMIT, "OFFSET exceeds maximum of %llu",
-                             *papCtx->maxSearchResults);
-      return ARG_ERROR;
     }
   } else if (AC_AdvanceIfMatch(ac, "SORTBY")) {
     const char *firstArg;

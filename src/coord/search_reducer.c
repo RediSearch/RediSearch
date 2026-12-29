@@ -753,8 +753,10 @@ static inline void recordSearchTimeoutStage(searchRequestCtx *req, bool isError)
 static void sendSearchResults(RedisModule_Reply *reply, searchReducerCtx *rCtx) {
   searchRequestCtx *req = rCtx->searchCtx;
 
-  // Number of results to actually return
-  size_t num = req->offset + req->limit;
+  // Number of results to actually return (saturate on size_t to avoid overflow)
+  size_t num = (size_t)req->offset > SIZE_MAX - (size_t)req->limit
+                   ? SIZE_MAX
+                   : (size_t)req->offset + (size_t)req->limit;
 
   // A stop requested while reducing is replied as the OOM warning. Under ON_OOM FAIL the stop is
   // an error: serializeSearchReply fails it before the first byte, and a timeout callback that owns

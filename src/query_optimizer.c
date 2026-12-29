@@ -177,9 +177,15 @@ void QOptimizer_Parse(AREQ *req) {
   // get FieldSpec of sortby field and results limit
   PLN_ArrangeStep *arng = AGPLN_GetArrangeStep(AREQ_AGGPlan(req));
   if (arng) {
-    opt->limit = arng->limit + arng->offset;
+    opt->limit = arng->offset > SIZE_MAX - arng->limit ? SIZE_MAX : arng->limit + arng->offset;
     if (!opt->limit) {
       opt->limit = DEFAULT_LIMIT;
+    }
+    if (arng->limitUnlimited) {
+      size_t maxResults = IsSearch(req) ? req->maxSearchResults : req->maxAggregateResults;
+      if (maxResults > 0) {
+        opt->limit = MIN(opt->limit, maxResults);
+      }
     }
     if (array_len(arng->sortKeys)) {
       const char *name = arng->sortKeys[0];

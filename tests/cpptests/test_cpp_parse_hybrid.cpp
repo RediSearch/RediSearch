@@ -1685,9 +1685,53 @@ TEST_F(ParseHybridTest, testLimitInvalidOffset) {
 }
 
 TEST_F(ParseHybridTest, testLimitInvalidCount) {
-  // Test LIMIT with invalid count (negative)
+  // Test LIMIT with invalid count (negative below -1)
   RMCK::ArgvList args(ctx, "FT.HYBRID", index_name.c_str(), "SEARCH", "hello", "VSIM", "@vector", "$BLOB", "LIMIT", "0", "-5", "PARAMS", "2", "BLOB", TEST_BLOB_DATA);
   testErrorCode(args, QUERY_ERROR_CODE_PARSE_ARGS, "LIMIT count must be a non-negative integer");
+}
+
+TEST_F(ParseHybridTest, testLimitNegativeTwoRejected) {
+  RMCK::ArgvList args(ctx, "FT.HYBRID", index_name.c_str(), "SEARCH", "hello", "VSIM", "@vector", "$BLOB", "LIMIT", "0", "-2", "PARAMS", "2", "BLOB", TEST_BLOB_DATA);
+  testErrorCode(args, QUERY_ERROR_CODE_PARSE_ARGS, "LIMIT count must be a non-negative integer");
+}
+
+TEST_F(ParseHybridTest, testLimitUnlimitedZeroOffset) {
+  RMCK::ArgvList args(ctx, "FT.HYBRID", index_name.c_str(), "SEARCH", "hello", "VSIM", "@vector", "$BLOB", "LIMIT", "0", "-1", "PARAMS", "2", "BLOB", TEST_BLOB_DATA);
+  parseCommand(args);
+
+  PLN_ArrangeStep *arng = AGPLN_GetArrangeStep(result.tailPlan);
+  ASSERT_NE(arng, nullptr);
+  EXPECT_TRUE(arng->isLimited);
+  EXPECT_EQ(arng->offset, 0U);
+  EXPECT_EQ(arng->limit, RSGlobalConfig.maxSearchResults);
+  EXPECT_EQ(hybridParams.aggregationParams.common.reqflags & QEXEC_F_NOROWS, 0U);
+}
+
+TEST_F(ParseHybridTest, testLimitUnlimitedNonZeroOffsetRespectsMaxSearchResults) {
+  ScopedMaxSearchResults guard(50);
+  RMCK::ArgvList args(ctx, "FT.HYBRID", index_name.c_str(), "SEARCH", "hello", "VSIM", "@vector", "$BLOB", "LIMIT", "5", "-1", "PARAMS", "2", "BLOB", TEST_BLOB_DATA);
+  parseCommand(args);
+
+  PLN_ArrangeStep *arng = AGPLN_GetArrangeStep(result.tailPlan);
+  ASSERT_NE(arng, nullptr);
+  EXPECT_TRUE(arng->isLimited);
+  EXPECT_EQ(arng->offset, 5U);
+  EXPECT_EQ(arng->limit, 50U);
+  EXPECT_EQ(hybridParams.aggregationParams.common.reqflags & QEXEC_F_NOROWS, 0U);
+}
+
+TEST_F(ParseHybridTest, testLimitUnlimitedWhenMaxSearchResultsZero) {
+  ScopedMaxSearchResults guard(0);
+  RMCK::ArgvList args(ctx, "FT.HYBRID", index_name.c_str(), "SEARCH", "hello", "VSIM", "@vector", "$BLOB", "LIMIT", "5", "-1", "PARAMS", "2", "BLOB", TEST_BLOB_DATA);
+  parseCommand(args);
+
+  PLN_ArrangeStep *arng = AGPLN_GetArrangeStep(result.tailPlan);
+  ASSERT_NE(arng, nullptr);
+  EXPECT_TRUE(arng->isLimited);
+  EXPECT_EQ(arng->offset, 5U);
+  EXPECT_EQ(arng->limit, 0U);
+  EXPECT_NE(hybridParams.aggregationParams.common.reqflags & QEXEC_F_NOROWS, 0U);
+  EXPECT_NE(hybridParams.aggregationParams.common.reqflags & QEXEC_F_SEND_NOFIELDS, 0U);
 }
 
 TEST_F(ParseHybridTest, testLimitExceedsMaxResults) {

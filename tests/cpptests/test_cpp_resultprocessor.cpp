@@ -174,3 +174,62 @@ TEST_F(ResultProcessorTest, testmergeFlags_OwnsIndexResultNotPropagated) {
   // `b`'s flags must be left untouched by the merge.
   EXPECT_TRUE(SearchResult_GetFlags(&b) & Result_OwnsIndexResult);
 }
+
+namespace {
+struct PagerSpyRP : public ResultProcessor {
+  int stopRc;
+  int yieldsBeforeStop;
+  int seenCalls;
+  uint32_t firstObservedResultLimit;
+  uint32_t lastObservedResultLimit;
+};
+
+static int pagerSpyNext(ResultProcessor *rp, SearchResult *res) {
+  PagerSpyRP *self = static_cast<PagerSpyRP *>(rp);
+  self->seenCalls++;
+  if (self->seenCalls == 1) {
+    self->firstObservedResultLimit = rp->parent->resultLimit;
+  }
+  self->lastObservedResultLimit = rp->parent->resultLimit;
+  if (self->seenCalls > self->yieldsBeforeStop) {
+    return self->stopRc;
+  }
+  SearchResult_SetDocId(res, (t_docId)self->seenCalls);
+  return RS_RESULT_OK;
+}
+
+static void pagerSpyFree(ResultProcessor *rp) {
+  delete static_cast<PagerSpyRP *>(rp);
+}
+}  // namespace
+
+TEST_F(ResultProcessorTest, testPagerSaturatesLargeOffsetAndRestoresResultLimitOnEarlyExit) {
+  const uint32_t downstreamLimit = 1ULL << 31;
+  for (int stopRc : {RS_RESULT_EOF, RS_RESULT_STOPPED}) {
+    QueryProcessingCtx qctx = {0};
+    qctx.resultLimit = downstreamLimit;
+
+    PagerSpyRP *spy = new PagerSpyRP();
+    memset(static_cast<ResultProcessor *>(spy), 0, sizeof(ResultProcessor));
+    spy->Next = pagerSpyNext;
+    spy->Free = pagerSpyFree;
+    spy->stopRc = stopRc;
+    spy->yieldsBeforeStop = 2;
+    QITR_PushRP(&qctx, spy);
+
+    // offset = 2^31 and limit = 2^31 would wrap uint32_t (offset + limit == 0) without saturation.
+    ResultProcessor *pager = RPPager_New((size_t)1ULL << 31, (size_t)1ULL << 31);
+    QITR_PushRP(&qctx, pager);
+
+    SearchResult r = SearchResult_New();
+    int rc = qctx.endProc->Next(qctx.endProc, &r);
+    EXPECT_EQ(rc, stopRc);
+    EXPECT_EQ(spy->seenCalls, 3);
+    EXPECT_EQ(spy->firstObservedResultLimit, UINT32_MAX);
+    EXPECT_EQ(spy->lastObservedResultLimit, UINT32_MAX - 1);
+    EXPECT_EQ(qctx.resultLimit, downstreamLimit);
+
+    SearchResult_Destroy(&r);
+    QITR_FreeChain(&qctx);
+  }
+}
