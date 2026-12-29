@@ -213,6 +213,10 @@ typedef struct AREQ {
 
   ProfilePrinterCtx profileCtx;
 
+  // Owned copy of the default scorer name, set when the query names no scorer.
+  // The configuration frees its own string on change, possibly mid-query.
+  char *defaultScorerName;
+
 } AREQ;
 
 /* Forward declaration; full type lives in hybrid_request.h. */

@@ -506,13 +506,11 @@ TEST_F(FieldDiskMetricsTest, InfoReducerAggregatesTopLevelDocStatsAndColumnFamil
       .str("column_families")
       .arr(2)
       .str("doc_table")
-      .arr(6)
+      .arr(4)
       .str("memtable_bytes")
       .integer(20)
       .str("storage_bytes")
-      .integer(1000)
-      .str("resident_doc_metadata_bytes")
-      .integer(4096);
+      .integer(1000);
   Resp resp3;
   resp3.map(9)
       .str("num_docs")
@@ -534,13 +532,11 @@ TEST_F(FieldDiskMetricsTest, InfoReducerAggregatesTopLevelDocStatsAndColumnFamil
       .str("column_families")
       .map(1)
       .str("doc_table")
-      .map(3)
+      .map(2)
       .str("memtable_bytes")
       .integer(50)
       .str("storage_bytes")
-      .integer(4000)
-      .str("resident_doc_metadata_bytes")
-      .integer(8192);
+      .integer(4000);
   const auto output = reduceInfoReplies({parseReply(resp2.s), parseReply(resp3.s)});
 
   const std::vector<std::string> topLevel = {"string:num_docs",
@@ -572,12 +568,31 @@ TEST_F(FieldDiskMetricsTest, InfoReducerAggregatesTopLevelDocStatsAndColumnFamil
                                               "integer:70",
                                               "string:storage_bytes",
                                               "integer:5000",
-                                              "string:resident_doc_metadata_bytes",
-                                              "integer:12288",
-                                              "setmap:3",
+                                              "setmap:2",
                                               "setmap:1"};
   EXPECT_NE(std::search(output.begin(), output.end(), resources.begin(), resources.end()),
             output.end());
+}
+
+TEST_F(FieldDiskMetricsTest, InfoReducerSumsWholeIndexResources) {
+  auto shardReply = [](bool resp3, long long ram, long long storage) {
+    Resp r;
+    r.map(2, resp3).str("ram_usage_bytes").integer(ram).str("storage_bytes").integer(storage);
+    return parseReply(r.s);
+  };
+  for (bool resp3 : {false, true}) {
+    const auto output = reduceInfoReplies(
+        {shardReply(resp3, 100, 2000), shardReply(resp3, 300, 4000), shardReply(resp3, 0, 0)});
+    for (const auto &expected :
+         {std::vector<std::string>{"string:ram_usage_bytes", "integer:400"},
+          std::vector<std::string>{"string:storage_bytes", "integer:6000"}}) {
+      EXPECT_NE(std::search(output.begin(), output.end(), expected.begin(), expected.end()),
+                output.end());
+    }
+    const auto ramOnly = reduceInfoReplies({parseReply(Resp{}.map(0, resp3).s)});
+    EXPECT_EQ(std::find(ramOnly.begin(), ramOnly.end(), "string:ram_usage_bytes"), ramOnly.end());
+    EXPECT_EQ(std::find(ramOnly.begin(), ramOnly.end(), "string:storage_bytes"), ramOnly.end());
+  }
 }
 
 namespace {

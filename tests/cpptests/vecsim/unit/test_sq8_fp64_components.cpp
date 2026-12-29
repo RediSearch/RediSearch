@@ -73,11 +73,18 @@ void checkLayout(size_t dim, double constant) {
     EXPECT_DOUBLE_EQ(readMetadata(storage, dim, sq8_fp64::MIN_VAL), constant);
     EXPECT_DOUBLE_EQ(readMetadata(storage, dim, sq8_fp64::DELTA), 1.0);
     EXPECT_EQ(storage_size, dim + 2 * sizeof(double));
-    EXPECT_EQ(query_size, dim * sizeof(double));
+    constexpr size_t query_metadata = Metric == VecSimMetric_L2 ? 0 : 1;
+    EXPECT_EQ(query_size, (dim + query_metadata) * sizeof(double));
+    if constexpr (query_metadata) {
+        double y_sum;
+        std::memcpy(&y_sum, static_cast<const uint8_t *>(query) + dim * sizeof(double),
+                    sizeof(y_sum));
+        EXPECT_NEAR(y_sum, dim * constant, 1e-12 * dim * std::abs(constant));
+    }
     EXPECT_NE(query, input.data());
     EXPECT_NE(query, storage);
     EXPECT_EQ(sq8_fp64::storage_metadata_count<Metric>(), 2);
-    EXPECT_EQ(sq8_fp64::query_metadata_count<Metric>(), 0);
+    EXPECT_EQ(sq8_fp64::query_metadata_count<Metric>(), query_metadata);
     for (size_t i = 0; i < dim; ++i) {
         EXPECT_EQ(static_cast<const uint8_t *>(storage)[i], 0);
     }
