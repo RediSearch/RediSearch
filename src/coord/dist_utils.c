@@ -15,7 +15,6 @@
 #include "config.h"
 #include "indexes.h"
 #include "obfuscation/hidden.h"
-#include "rmutil/util.h"
 #include "util/misc.h"
 #include "util/strconv.h"
 #include "hiredis/read.h"
@@ -343,14 +342,6 @@ StrongRef Coord_LookupMatchingLocalIndex(const char *indexName, const IndexSpecC
     IndexSpec_OnAcquire(spec_ref, &options);
   }
   return spec_ref;
-}
-
-bool Coord_CannotBlock(RedisModuleCtx *ctx) {
-  return RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_DENY_BLOCKING;
-}
-
-int Coord_ReplyBlockDeny(RedisModuleCtx *ctx, const RedisModuleString *cmd) {
-  return RMUtil_ReplyWithErrorFmt(ctx, "Cannot perform `%s`: Cannot block", RedisModule_StringPtrLen(cmd, NULL));
 }
 
 const char *Coord_DebugPolicyError(bool isDebug) {

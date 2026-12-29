@@ -187,9 +187,6 @@ void SpecialCaseCtx_Free(specialCaseCtx* ctx);
 
 void processResultFormat(uint32_t *flags, MRReply *map);
 
-bool ACLUserMayAccessDefinition(RedisModuleCtx *ctx, const IndexSpecCache *definition);
-int RSAggregateCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
-
 int Coord_InitQueryTimeout(size_t *timeout, bool *wasCapped, RedisModuleString **argv, int argc,
                            QueryError *status);
 
