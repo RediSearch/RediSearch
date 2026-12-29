@@ -235,6 +235,9 @@ IndexSpecCache *Indexes_GetDefinition(const HiddenString *name) {
 // The call does not increase the spec's strong reference counter (the returned
 // StrongRef is a borrow; NULL payload if the index does not exist).
 StrongRef Indexes_LoadIndexSpecUnsafeEx(IndexLoadOptions *options) {
+  if (!specDict_g) {
+    return INVALID_STRONG_REF;
+  }
   const char *ixname = NULL;
   size_t ixlen = 0;
   if (options->flags & INDEXSPEC_LOAD_KEY_RSTRING) {
@@ -265,6 +268,9 @@ StrongRef Indexes_LoadIndexSpecUnsafe(const char *name) {
 
 // Assuming the GIL is locked before calling this function.
 void Indexes_SetTempSpecsTimers(TimerOp op) {
+  if (!specDict_g) {
+    return;
+  }
   dictIterator *iter = dictGetIterator(specDict_g);
   dictEntry *entry = NULL;
   while ((entry = dictNext(iter))) {
@@ -622,16 +628,20 @@ static void onFlush(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subevent
   RSGlobalStats.totalStats.used_dialects = 0;
 }
 
+void Indexes_SubscribeToFlush(RedisModuleCtx *ctx) {
+  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_FlushDB, onFlush);
+}
+
 void Indexes_Init(RedisModuleCtx *ctx) {
   if (!specDict_g) {
     specDict_g = dictCreate(&dictTypeHeapHiddenStrings, NULL);
   }
-  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_FlushDB, onFlush);
+  Indexes_SubscribeToFlush(ctx);
   SchemaPrefixes_Create();
 }
 
 size_t Indexes_Count() {
-  return dictSize(specDict_g);
+  return specDict_g ? dictSize(specDict_g) : 0;
 }
 
 SpecOpIndexingCtx *Indexes_FindMatchingSchemaRules(RedisModuleCtx *ctx, RedisModuleString *key,
@@ -1389,6 +1399,9 @@ void Indexes_ReplaceMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleStri
 }
 
 void Indexes_ForEachSpec(IndexesSpecVisitor visit, void *ud) {
+  if (!specDict_g) {
+    return;
+  }
   dictIterator *iter = dictGetIterator(specDict_g);
   dictEntry *entry = NULL;
   while ((entry = dictNext(iter))) {

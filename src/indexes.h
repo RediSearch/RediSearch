@@ -78,6 +78,8 @@ StrongRef Indexes_LoadIndexSpecUnsafeEx(IndexLoadOptions *options);
 // callbacks together with the per-spec callbacks defined in spec.c).
 int Indexes_RegisterType(RedisModuleCtx *ctx);
 
+// Subscribe to FLUSHDB for shared dictionaries and any initialized index storage.
+void Indexes_SubscribeToFlush(RedisModuleCtx *ctx);
 void Indexes_Init(RedisModuleCtx *ctx);
 /*
  * Free all indexes.

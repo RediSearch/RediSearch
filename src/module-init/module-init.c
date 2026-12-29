@@ -158,12 +158,13 @@ int RediSearch_Init(RedisModuleCtx *ctx, SearchRoles roles) {
   // Init extension mechanism
   Extensions_Init();
 
-  Indexes_Init(ctx);
-
   if (roles & SearchIndexerRole) {
+    Indexes_Init(ctx);
     GC_ThreadPoolStart();
     CleanPool_ThreadPoolStart();
     DO_LOG("notice", "Initialized thread pools!");
+  } else {
+    Indexes_SubscribeToFlush(ctx);
   }
 
   // Shared INFO and index cleanup access both cursor registries.
@@ -177,7 +178,9 @@ int RediSearch_Init(RedisModuleCtx *ctx, SearchRoles roles) {
     return REDISMODULE_ERR;
   }
 
-  IndexAlias_InitGlobal();
+  if (roles & SearchIndexerRole) {
+    IndexAlias_InitGlobal();
+  }
 
   // Register aggregation functions
   RegisterAllFunctions();
@@ -214,8 +217,8 @@ int RediSearch_Init(RedisModuleCtx *ctx, SearchRoles roles) {
   }
 
   ASM_StateMachine_Init();
-  Initialize_ServerEventNotifications(ctx);
-  Initialize_RdbNotifications(ctx);
+  Initialize_ServerEventNotifications(ctx, roles & SearchIndexerRole);
+  Initialize_RdbNotifications(ctx, roles & SearchIndexerRole);
   Initialize_RoleChangeNotifications(ctx);
 
   return REDISMODULE_OK;
