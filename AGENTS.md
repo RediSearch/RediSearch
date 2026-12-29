@@ -78,6 +78,7 @@ Follow `docs-guidelines` for all languages and tests. Never reference line numbe
 - Edition 2024; use `tracing` logging macros and `#[expect(...)]` rather than `#[allow(...)]` for lint suppressions.
 - Every unsafe block needs `// SAFETY:`; contracts and justification requirements are in `rust-review` §§ 3a–3c and `rust-docs-guidelines`.
 - Encode state in types: a two-way enum rather than a bool; one `Option<Struct>` rather than two options that must be present together.
+- Make the compiler check what the code assumes about other code (lifetimes, who mutates what, which variants exist): if the assumption changed, the build should fail. Prefer a borrow to a raw pointer kept as a key or handle; `rust-review` § 3l.
 
 ### Python
 
