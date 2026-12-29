@@ -26,6 +26,7 @@ pub use cndict_loader_ffi as cndict_loader;
 pub use compound_field_index_ffi as compound_field_index;
 pub use deleted_docs_ffi as deleted_docs;
 pub use doc_key_map_ffi as doc_key_map;
+pub use doc_pages_ffi as doc_pages;
 pub use fnv_ffi as fnv;
 pub use geo_ffi as geo;
 pub use index_gc_ffi as index_gc;

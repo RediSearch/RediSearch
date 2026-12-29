@@ -711,6 +711,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "doc_pages_ffi"
+version = "0.0.1"
+dependencies = [
+ "cheadergen",
+ "doc_pages",
+ "rqe_core",
+ "workspace_hack",
+]
+
+[[package]]
 name = "document"
 version = "0.0.1"
 dependencies = [
@@ -2559,6 +2569,7 @@ dependencies = [
  "compound_field_index_ffi",
  "deleted_docs_ffi",
  "doc_key_map_ffi",
+ "doc_pages_ffi",
  "fnv_ffi",
  "geo_ffi",
  "index_gc_ffi",
