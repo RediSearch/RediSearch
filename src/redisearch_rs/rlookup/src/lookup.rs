@@ -619,8 +619,8 @@ impl<'a> RLookup<'a> {
             .filter(move |k| !cached_only || force_load || k.flags.contains(RLookupKeyFlag::SvSrc))
     }
 
-    /// `open_key`, when `Some`, is an already-open handle for `key_name` that the loader
-    /// reuses instead of opening the document by name; it is borrowed, not closed here.
+    /// `key_name` supplies `@__key`. During rename, `open_key` lets the loader borrow the
+    /// moved document while evaluating the rule with its previous name.
     ///
     /// Sealing: **forbidden** after [`Self::seal`] — every call blindly appends
     /// one key per rule field, so repeated calls on the same lookup only make

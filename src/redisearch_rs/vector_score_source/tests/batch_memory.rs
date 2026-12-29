@@ -67,7 +67,7 @@ fn memory_stopped(index: &TestIndex) -> bool {
 #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
 fn batches_under_memory_pressure_stop_for_oom_before_the_second_batch() {
     for index in [TestIndex::flat(N, DIM), TestIndex::hnsw(N, DIM)] {
-        let _pressure = FakeMemoryPressure::forced_ratio(1.0);
+        let _pressure = FakeMemoryPressure::forced_ratio(2.0);
         let mut it = far_filter_top_k(&index);
 
         assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
@@ -96,7 +96,7 @@ fn batches_below_the_memory_limit_run_to_the_end() {
 #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
 fn a_top_k_filled_by_its_first_batch_stops_for_oom_before_yielding() {
     let index = TestIndex::flat(N, DIM);
-    let _pressure = FakeMemoryPressure::forced_ratio(1.0);
+    let _pressure = FakeMemoryPressure::forced_ratio(2.0);
     // The even docs are spread evenly, so the first batch fills the top k.
     let source = index.source(uniform_blob(N as f32, DIM), N, K, N / 2);
     let mut it = TopKIterator::new_with_mode(
@@ -138,7 +138,7 @@ fn a_top_k_filled_by_its_first_batch_takes_no_further_batch() {
 #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
 fn a_filter_exhausted_by_its_first_batch_stops_for_oom_before_yielding() {
     let index = TestIndex::flat(N, DIM);
-    let _pressure = FakeMemoryPressure::forced_ratio(1.0);
+    let _pressure = FakeMemoryPressure::forced_ratio(2.0);
     // Fewer docs pass than K, and the first batch, sized for that selectivity, covers the index.
     let few: DocId = 5;
     let source = index.source(uniform_blob(N as f32, DIM), N, K, few as usize);
@@ -197,7 +197,7 @@ fn adhoc_top_k(index: &TestIndex) -> FarFilterTopK<'_> {
 #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
 fn an_adhoc_scan_shorter_than_the_read_interval_stops_for_oom_at_its_end() {
     for index in [TestIndex::flat(N, DIM), TestIndex::hnsw(N, DIM)] {
-        let _pressure = FakeMemoryPressure::forced_ratio(1.0);
+        let _pressure = FakeMemoryPressure::forced_ratio(2.0);
         let mut it = adhoc_top_k(&index);
 
         assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
@@ -221,7 +221,7 @@ fn an_adhoc_scan_below_the_memory_limit_runs_to_the_end() {
 #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
 fn the_adhoc_checkpoint_reads_memory_once_per_interval() {
     let index = TestIndex::flat(N, DIM);
-    let _pressure = FakeMemoryPressure::forced_ratio(1.0);
+    let _pressure = FakeMemoryPressure::forced_ratio(2.0);
     let mut source = index.source(uniform_blob(N as f32, DIM), N, K, N);
 
     // The stop comes with the amortized read, not with the first call. A scan that replaced

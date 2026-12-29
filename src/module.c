@@ -238,10 +238,10 @@ static inline bool checkEnterpriseACL(RedisModuleCtx *ctx, IndexSpec *sp) {
 static inline bool estimateOOM(void) {
   const float forcedRatio = QueryMemory_GetForcedRatio();
   if (forcedRatio >= 0) {
-    return forcedRatio >= REDIS_MEMORY_OOM_RATIO;
+    return QueryMemory_RatioIsOom(forcedRatio);
   }
   // Queries build their results in RAM, and this is the ratio the in-query checkpoints read.
-  return RedisMemory_GetUsedMemoryRatioEstimate() >= REDIS_MEMORY_OOM_RATIO;
+  return QueryMemory_RatioIsOom(RedisMemory_GetUsedMemoryRatioEstimate());
 }
 
 // OOM guardrail for queries function
@@ -2928,10 +2928,23 @@ int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int a
     }
   }
 
+  // Request construction holds and trims argv strings, which can move their storage.
+  idx = RedisModule_StringPtrLen(argv[1], NULL);
+  HiddenString *name = NewHiddenString(idx, strlen(idx), false);
+  IndexSpecCache *definition = Indexes_GetDefinition(name);
+  HiddenString_Free(name, false);
+  if (!definition) {
+    int rc = RedisModule_ReplyWithErrorFormat(
+        ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
+    AREQ_Free(r);
+    return rc;
+  }
+
   DistQueryDispatchCtx *dispatch = rm_new(DistQueryDispatchCtx);
   *dispatch = (DistQueryDispatchCtx){
       .request = &r->base,
       .spec_ref = StrongRef_Demote(spec_ref),
+      .definition = definition,
       .numShards = NumShards,
       .bc = BlockQueryClientWithTimeout(ctx, &r->base, reply_cb, timeout_cb, timeout_ms),
   };
@@ -3791,6 +3804,7 @@ static int RediSearch_InitModuleConfig(RedisModuleCtx *ctx, RedisModuleString **
     RedisModule_Log(ctx, "warning", "Could not run RedisModule_LoadConfigs(ctx)");
     return REDISMODULE_ERR;
   }
+  QueryMemory_UpdateOomThreshold();
   return REDISMODULE_OK;
 }
 
