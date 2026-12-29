@@ -19,6 +19,7 @@
 #include "rdb.h"
 #include "rmutil/rm_assert.h"
 #include "rmalloc.h"
+#include "search_disk.h"
 #include "util/dict/dict.h"
 #include "util/references.h"
 
@@ -354,7 +355,7 @@ static void docIdMetaRDBSave(RedisModuleIO *rdb, void *value, uint64_t *meta) {
   }
 }
 
-bool DocIdMeta_Init(RedisModuleCtx *ctx, bool persistDocIdsOnDisk) {
+bool DocIdMeta_Init(RedisModuleCtx *ctx) {
   if (!RedisModule_CreateKeyMetaClass || !RedisModule_SetKeyMeta || !RedisModule_GetKeyMeta) {
     RedisModule_Log(ctx, "warning",
                     "DocIdMeta requires the Redis key metadata API (Redis 8.6.0 or newer)");
@@ -372,6 +373,7 @@ bool DocIdMeta_Init(RedisModuleCtx *ctx, bool persistDocIdsOnDisk) {
   // rdb_save=NULL persists nothing, and REDISMODULE_META_ALLOW_IGNORE (flags
   // below) makes a NULL rdb_load ignore DocIdMeta from a disk-mode RDB rather
   // than fail the load.
+  const bool persistDocIdsOnDisk = SearchDisk_IsEnabled();
   RedisModuleKeyMetaClassConfig docIdKeyMetaClassIdConfig = {
       .version = REDISMODULE_KEY_META_VERSION,
       .reset_value = 0,

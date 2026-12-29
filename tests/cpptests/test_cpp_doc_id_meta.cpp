@@ -38,7 +38,12 @@ class DocIdMetaTest : public ::testing::Test {
     // Initialize spec dictionary (creates specDict_g)
     Indexes_Init(ctx);
 
-    ASSERT_TRUE(DocIdMeta_Init(ctx, true));
+    // Register the disk callbacks without enabling disk behavior for the rest of the test.
+    const bool savedFlex = isFlex;
+    isFlex = true;
+    const bool initialized = DocIdMeta_Init(ctx);
+    isFlex = savedFlex;
+    ASSERT_TRUE(initialized);
 
     // Create a mock key name for testing
     testKeyName = RedisModule_CreateString(ctx, "testkey", 7);
@@ -244,7 +249,7 @@ TEST(DocIdMetaInitTest, MissingKeyMetaApiReturnsFalse) {
   auto savedCreateKeyMetaClass = RedisModule_CreateKeyMetaClass;
 
   RedisModule_CreateKeyMetaClass = nullptr;
-  EXPECT_FALSE(DocIdMeta_Init(ctx, false));
+  EXPECT_FALSE(DocIdMeta_Init(ctx));
 
   RedisModule_CreateKeyMetaClass = savedCreateKeyMetaClass;
   RedisModule_FreeThreadSafeContext(ctx);

@@ -3856,8 +3856,7 @@ RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     return REDISMODULE_ERR;
   }
 
-  // RAM indexes rebuild document IDs during load, including under Flex simulation.
-  if ((roles & SearchIndexerRole) && !DocIdMeta_Init(ctx, SearchDisk_IsEnabled())) {
+  if ((roles & SearchIndexerRole) && !DocIdMeta_Init(ctx)) {
     return REDISMODULE_ERR;
   }
 
