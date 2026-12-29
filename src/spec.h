@@ -19,6 +19,7 @@
 #include "sorting_vector.h"
 #include "stopwords.h"
 #include "gc/gc.h"
+#include "gc/index_gc_settings.h"
 #include "synonym_map.h"
 #include "field_spec.h"
 #include "util/dict.h"
@@ -30,6 +31,7 @@
 #include "info/index_error.h"
 #include "obfuscation/hidden.h"
 #include "index_flags.h"
+#include "index_definition.h"
 #include "search_disk_types.h"
 #include "rs_wall_clock.h"
 
@@ -144,7 +146,7 @@ struct IndexesScanner;
 #define MAX_DIALECT_VERSION 4 // MAX_DIALECT_VERSION may not exceed MIN_DIALECT_VERSION + 7.
 
 // Generic helpers to read a StrongRef out of a dict entry. (The global index
-// registry dictionaries specDict_g / specIdDict_g are declared in indexes.h.)
+// registry dictionary specDict_g is declared in indexes.h.)
 #define dictGetRef(he) ((StrongRef){dictGetVal(he)})
 #define dictFetchRef(dict, key) ((StrongRef){dictFetchValue((dict), (key))})
 
@@ -206,7 +208,8 @@ extern bool isFlex;
 #define INDEX_DEFAULT_FLAGS \
   Index_StoreFreqs | Index_StoreTermOffsets | Index_StoreFieldFlags | Index_StoreByteOffsets
 
-#define INDEX_CURRENT_VERSION 34
+#define INDEX_CURRENT_VERSION 35
+#define INDEX_SPEC_ID_COUNTER_VERSION 35
 // The first version with NESTED fields. Only a NESTED field writes its block, so other indexes
 // are unaffected.
 #define INDEX_NESTED_VERSION 34
@@ -215,8 +218,7 @@ extern bool isFlex;
 #define INDEX_VECTOR_ALPHA_VERSION 33
 #define INDEX_SPARSE_VECTOR_VERSION 32
 #define INDEX_SST_TAG_VALUES_VERSION 31
-// 30 is reserved for per-index GC settings. Keeping it directly above 29 lets a release branch at
-// 29 adopt it without also taking on the formats above it.
+#define INDEX_GC_SETTINGS_VERSION 30
 #define INDEX_SST_SPEC_ID_VERSION 29
 #define INDEX_HNSW_QUANT_VERSION 28
 #define INDEX_VECTOR_RERANK_VERSION 27
@@ -335,9 +337,13 @@ typedef struct IndexSpec {
   StopWordList *stopwords;        // List of stopwords for TEXT fields
 
   GCContext *gc;                  // Garbage collection
+  // Stored whether or not this node runs GC for the index, so a node without GC keeps and
+  // saves what it was told. Operational tuning, not schema: not part of schemaFingerprint.
+  IndexGCSettings gcSettings;
 
   SynonymMap *smap;               // List of synonym
   HiddenString **aliases;         // Aliases to self-remove when the index is deleted
+  HiddenString **restoredAliases; // Owned by the spec until registration publishes them
 
   struct SchemaRule *rule;        // Contains schema rules for follow-the-hash/JSON. It must always be set
   struct IndexesScanner *scanner; // Scans new hash/JSON documents or rescan
@@ -359,8 +365,13 @@ typedef struct IndexSpec {
 
   // cached fields, corresponding to number of fields
   struct IndexSpecCache *spcache;
+  // Borrowed while registered. Access and definition updates require the GIL.
+  IndexDefRegistry *definitionRegistry;
   // For index expiration
   long long timeout;
+  // Monotonic ms at which the index expires. Kept apart from the timer, which may fire first: see
+  // RS_TimerDelayToDeadlineMs.
+  uint64_t timeoutDeadlineMs;
   RedisModuleTimerID timerId;
   bool isTimerSet;
 
@@ -414,7 +425,7 @@ typedef struct IndexSpec {
   IndexDropMode dropMode;
 } IndexSpec;
 
-typedef enum SpecOp { SpecOp_Add, SpecOp_Del } SpecOp;
+typedef enum SpecOp { SpecOp_Add, SpecOp_Del, SpecOp_Renamed } SpecOp;
 typedef enum TimerOp { TimerOp_Add, TimerOp_Del } TimerOp;
 
 typedef struct SpecOpCtx {
@@ -466,29 +477,6 @@ static inline bool IndexSpec_HasIndexMissing(const IndexSpec *sp) {
 }
 
 /**
- * This lightweight object contains a COPY of the actual index spec.
- * This makes it safe for other modules to use for information such as
- * field names, WITHOUT worrying about the index schema changing.
- *
- * If the index schema changes, this object is simply recreated rather
- * than modified, making it immutable.
- *
- * It is freed when its reference count hits 0
- */
-typedef struct IndexSpecCache {
-  FieldSpec *fields;
-  size_t nfields;
-  size_t refcount;
-  // Owned copies of the schema rule's special document-field names (each may
-  // be NULL). Key creation marks keys with these names as hidden, so reply
-  // serialization needs no access to the schema rule (the rule may already be
-  // freed by reply time; this cache is refcounted and outlives the spec).
-  char *lang_field;
-  char *score_field;
-  char *payload_field;
-} IndexSpecCache;
-
-/**
  * Compare redis versions
  */
 int CompareVersions(Version v1, Version v2);
@@ -498,13 +486,6 @@ int CompareVersions(Version v1, Version v2);
  * reference count by 1. Use IndexSpecCache_Decref to free
  */
 IndexSpecCache *IndexSpec_GetSpecCache(const IndexSpec *spec);
-
-/**
- * Decrement the reference count of the spec cache. Should be matched
- * with a previous call of GetSpecCache()
- * Can handle NULL
- */
-void IndexSpecCache_Decref(IndexSpecCache *cache);
 
 /**
  * Replace the spec's cache with a freshly built one, releasing the spec's
@@ -838,7 +819,7 @@ StrongRef IndexSpec_GetStrongRefUnsafe(const IndexSpec *spec);
 /**
  * @brief Tears down a spec's non-registry global state (aliases, schema
  * prefixes, timeout timer, global field stats) and consumes the strong
- * reference. Does NOT touch the global registry (specDict_g/specIdDict_g).
+ * reference. Does NOT touch the global registry (specDict_g and the spec-id registry).
  * Used on the create/parse failure path, where the spec was never registered;
  * Indexes_RemoveSpecFromGlobals (indexes.h) calls it after the registry deletion.
  *
@@ -865,8 +846,18 @@ void IndexSpec_Free(IndexSpec *spec);
 // given context.
 bool CheckRdbSstPersistence(RedisModuleCtx *ctx, const char *prefix);
 
+// The specId the next created index gets. Persisted in the aux RDB so a restart never
+// reissues the id of a dropped index: flash-resident keys can still hold DocIdMeta
+// entries under it.
+uint64_t IndexSpec_NextSpecId(void);
+// Moves the counter up to `savedNext` (never down). Returns false for a value no real
+// save produces.
+bool IndexSpec_AdoptSavedNextSpecId(uint64_t savedNext);
+
 // Temporary-index timeout timer management for a single spec.
 void IndexSpec_SetTimeoutTimer(IndexSpec *sp, WeakRef spec_ref);
+// The ms left until a TEMPORARY index expires, which its timer may not cover in one step.
+uint64_t IndexSpec_TimeoutRemainingMs(const IndexSpec *sp);
 void IndexSpec_ResetTimeoutTimer(IndexSpec *sp);
 
 // Open a disk index from its pending SST/RDB state and materialize its
@@ -889,6 +880,7 @@ int IndexSpec_RdbLoadOpenDisk(RedisModuleCtx *ctx, IndexSpec *sp, bool useSst, Q
 // Discard a spec returned by IndexSpec_RdbLoad that will not be registered:
 // withdraw it from the global prefix trie and alias table, then release it.
 void IndexSpec_RdbLoadDiscard(StrongRef spec_ref);
+void IndexSpec_PublishRestoredAliases(StrongRef spec_ref);
 void IndexSpec_RdbSave(RedisModuleIO *rdb, IndexSpec *sp, int contextFlags);
 
 // Per-spec callbacks for the IndexSpecType module type. IndexSpec_LegacyRdbLoad

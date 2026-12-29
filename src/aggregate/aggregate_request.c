@@ -1712,7 +1712,9 @@ int AREQ_ApplyContext(AREQ *req, RedisSearchCtx *sctx, QueryError *status) {
       return REDISMODULE_ERR;
     }
   } else {
-    opts->scorerName = RSGlobalConfig.defaultScorer;
+    rm_free(req->defaultScorerName);
+    req->defaultScorerName = rm_strdup(RSGlobalConfig.defaultScorer);
+    opts->scorerName = req->defaultScorerName;
   }
 
   bool resp3 = req->protocol == 3;
@@ -1800,13 +1802,6 @@ int AREQ_ApplyContext(AREQ *req, RedisSearchCtx *sctx, QueryError *status) {
   // set queryAST configuration parameters
   iteratorsConfig_init(&ast->config);
 
-  if (IsOptimized(req)) {
-    // parse inputs for optimizations
-    QOptimizer_Parse(req);
-    // check possible optimization after creation of QueryNode tree
-    QOptimizer_QueryNodes(req->ast.root, req->optimizer);
-  }
-
   if (QueryError_HasError(status)) {
     return REDISMODULE_ERR;
   }
@@ -1861,6 +1856,7 @@ void AREQ_Free(AREQ *req) {
     ASM_KeySpaceVersionTracker_DecreaseQueryCount(req->keySpaceVersion);
   }
   rm_free((void *)req->querySlots);
+  rm_free(req->defaultScorerName);
 
   // Finally, free the context. Its redisCtx is a cycle-scoped borrow, never
   // owned, so there is nothing to release here.

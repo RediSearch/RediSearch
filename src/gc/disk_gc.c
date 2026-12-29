@@ -261,13 +261,15 @@ static void prepareRunCb(void *gcCtx) {
   gc->cleanRatioPpm = settings->gcCleanRatioPpm;
 }
 
-static long long getIntervalMsCb(void *gcCtx) {
+static GCTimerPlan nextTimerCb(void *gcCtx) {
   const DiskGC *gc = gcCtx;
   const long long intervalMs =
       GC_IntervalSecToMs(RSGlobalConfig.gcConfigParams.gcSettings.threadGcRunIntervalSec);
   // Spread checks when many indexes on a shard start together.
   const uint64_t jitterLimitMs = (uint64_t)intervalMs / 2;
-  return intervalMs + (long long)(gc->intervalJitterSeed % (jitterLimitMs + 1));
+  return (GCTimerPlan){
+      .kind = GC_TIMER_RUN_INTERVAL,
+      .intervalMs = intervalMs + (long long)(gc->intervalJitterSeed % (jitterLimitMs + 1))};
 }
 
 DiskGC *DiskGC_Create(StrongRef spec_ref, GCCallbacks *callbacks) {
@@ -295,7 +297,7 @@ DiskGC *DiskGC_Create(StrongRef spec_ref, GCCallbacks *callbacks) {
   callbacks->periodicCallback = periodicCb;
   callbacks->renderStats = statsCb;
   callbacks->renderStatsForInfo = statsForInfoCb;
-  callbacks->getIntervalMs = getIntervalMsCb;
+  callbacks->nextTimer = nextTimerCb;
   callbacks->onDelete = deleteCb;
   callbacks->onWrite = writeCb;
   callbacks->onUpdate = deleteCb;

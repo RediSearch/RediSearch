@@ -126,9 +126,8 @@ void MRCluster_Free(MRCluster *cl) {
 }
 
 size_t MRCluster_AssignRoundRobinIORuntimeIdx(MRCluster *cl) {
-  size_t idx = cl->current_round_robin;
-  cl->current_round_robin = (cl->current_round_robin + 1) % cl->num_io_threads;
-  return idx;
+  // Called from several threads. Relaxed is enough: only the spread across IO threads matters.
+  return __atomic_fetch_add(&cl->current_round_robin, 1, __ATOMIC_RELAXED) % cl->num_io_threads;
 }
 
 IORuntimeCtx *MRCluster_GetIORuntimeCtx(const MRCluster *cl, size_t idx) {
