@@ -15,7 +15,9 @@
 
 #include "aggregate/aggregate_debug.h"
 #include "config.h"
+#include "concurrent_ctx.h"
 #include "coord/search_reducer.h"
+#include "info/info_redis/block_client.h"
 #include "module.h"
 #include "obfuscation/hidden_unicode.h"
 #include "query_error_ffi.h"
@@ -204,7 +206,7 @@ static int FlatSearchCommandHandler(searchRequestCtx *req) {
   return REDISMODULE_OK;
 }
 
-void DistSearchCommandHandler(void *pd) {
+static void DistSearchCommandHandler(void *pd) {
   searchRequestCtx *req = pd;
   struct MRCtx *mrctx = req->mrctx;
   if (req->profileArgs) {
@@ -278,7 +280,7 @@ static int DEBUG_FlatSearchCommandHandler(searchRequestCtx *req) {
   return REDISMODULE_OK;
 }
 
-void DEBUG_DistSearchCommandHandler(void *pd) {
+static void DEBUG_DistSearchCommandHandler(void *pd) {
   searchRequestCtx *req = pd;
   struct MRCtx *mrctx = req->mrctx;
   if (req->profileArgs) {
@@ -292,4 +294,57 @@ void DEBUG_DistSearchCommandHandler(void *pd) {
   SyncPoint_Wait("CoordSearchWorkerDone");
 #endif
   MRCtx_DecrRef(mrctx);
+}
+
+typedef RedisModuleCmdFunc BlockedClientTimeoutCB;
+
+// Block client with timeout callback.
+// Returns a blocked client with the appropriate timeout from query args or global config.
+// The timeout callback is selected based on the timeout policy.
+static RedisModuleBlockedClient *DistSearchBlockClientWithTimeout(RedisModuleCtx *ctx,
+                                                                  QueryRequest *request,
+                                                                  size_t queryTimeout) {
+  // Block client with timeout callback - timeout is in milliseconds from query arg or global config
+  BlockedClientTimeoutCB timeoutCallback = NULL;
+
+  if (request->limits.timeout.config.timeoutPolicy == TimeoutPolicy_Fail) {
+    timeoutCallback = CoordSearchReducer_TimeoutFail;
+  } else if (request->limits.timeout.config.timeoutPolicy == TimeoutPolicy_ReturnStrict) {
+    timeoutCallback = CoordSearchReducer_TimeoutPartial;
+  } else {
+    queryTimeout = 0;
+  }
+
+  return BlockQueryClientWithTimeout(ctx, request, CoordSearchReducer_Reply, timeoutCallback,
+                                     queryTimeout);
+}
+
+int Coord_DispatchSearch(RedisModuleCtx *ctx, searchRequestCtx *req, bool isDebug,
+                         size_t queryTimeoutMS) {
+  void (*dist_callback)(void *) = isDebug ? DEBUG_DistSearchCommandHandler : DistSearchCommandHandler;
+
+  const bool useBlockedClientTimeout = req->base.limits.timeout.config.timeoutPolicy != TimeoutPolicy_Return;
+  QueryRequestLimits_BeginCycle(&req->base.limits, useBlockedClientTimeout
+                                                         ? QUERY_REQUEST_TIMEOUT_BLOCKED_CLIENT
+                                                         : QUERY_REQUEST_TIMEOUT_CLOCK_DEADLINE);
+  req->base.async.requiresAggregateResultsSync = true;
+
+  // MRCtx borrows req, which is owned by the blocked-client cycle.
+  // NumShards is used as a hint for reply capacity - unsafe read is fine.
+  struct MRCtx *mrctx = MR_CreateCtx(ctx, NULL, req, GetNumShards_UnSafe());
+  if (useBlockedClientTimeout) {
+    MRCtx_SetAbortFlag(mrctx, QueryRequestLimits_GetBlockedClientFlag(&req->base.limits));
+  }
+
+  req->mrctx = mrctx;
+  // Block client with the base request available to every search callback.
+  RedisModuleBlockedClient *bc = DistSearchBlockClientWithTimeout(ctx, &req->base, queryTimeoutMS);
+
+  // Set the blocked client in MRCtx
+  MRCtx_SetBlockedClient(mrctx, bc);
+
+  MRCtx_IncrRef(mrctx);
+  ConcurrentSearch_ThreadPoolRun(dist_callback, req);
+
+  return REDISMODULE_OK;
 }

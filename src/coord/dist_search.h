@@ -10,8 +10,10 @@
 #ifndef COORD_DIST_SEARCH_H__
 #define COORD_DIST_SEARCH_H__
 
-// Coordinator workers for normal and debug FT.SEARCH requests.
-void DistSearchCommandHandler(void *pd);
-void DEBUG_DistSearchCommandHandler(void *pd);
+#include "module.h"
+
+// Transfers the prepared request to the blocked-client cycle.
+int Coord_DispatchSearch(RedisModuleCtx *ctx, searchRequestCtx *req, bool isDebug,
+                         size_t queryTimeoutMS);
 
 #endif

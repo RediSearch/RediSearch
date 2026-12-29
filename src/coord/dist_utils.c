@@ -9,15 +9,12 @@
 
 #include "dist_utils.h"
 
-#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
-#include "aggregate/aggregate.h"
 #include "config.h"
 #include "indexes.h"
 #include "obfuscation/hidden.h"
-#include "rmutil/args.h"
 #include "rmutil/util.h"
 #include "util/misc.h"
 #include "util/strconv.h"
@@ -361,37 +358,4 @@ const char *Coord_DebugPolicyError(bool isDebug) {
     return "_FT.DEBUG for Coordinator is only supported with ON_TIMEOUT RETURN";
   }
   return NULL;
-}
-
-// Initialize query timeout from command args or global config.
-// Always assigns a non-negative timeout value to *timeout.
-// The value is also silently capped to search-_max-foreground-timeout-limit when the limit is
-// active. If wasCapped is provided, it records that decision so callers which seed request parsing
-// with the effective value can still surface the MAX_TIMEOUT_CAPPED warning.
-int Coord_InitQueryTimeout(size_t *timeout, bool *wasCapped, RedisModuleString **argv, int argc,
-                           QueryError *status) {
-  RS_ASSERT(timeout != NULL);
-
-  *timeout = RSGlobalConfig.timeoutConfigParams.queryTimeoutMS;
-  if (wasCapped) {
-    *wasCapped = false;
-  }
-
-  int timeoutArgIdx = RMUtil_ArgIndex("TIMEOUT", argv, argc);
-  if (timeoutArgIdx >= 0) {
-    timeoutArgIdx++;
-    ArgsCursor ac;
-    ArgsCursor_InitRString(&ac, argv + timeoutArgIdx, argc - timeoutArgIdx);
-    // parseTimeout validates non-negative timeout and returns error if no argument is provided
-    if (parseTimeout(timeout, &ac, status) != REDISMODULE_OK) {
-      return REDISMODULE_ERR;
-    }
-  }
-  long long capped = (*timeout > (size_t)LLONG_MAX) ? LLONG_MAX : (long long)*timeout;
-  bool didCap = RSConfig_CapQueryTimeoutToForegroundLimit(&capped);
-  *timeout = (size_t)capped;
-  if (didCap && wasCapped) {
-    *wasCapped = true;
-  }
-  return REDISMODULE_OK;
 }

@@ -124,7 +124,6 @@
 #include "vector_index.h"
 #include "version.h"
 
-#include "coord/query_dispatch.h"
 #include "coord/search_reducer.h"
 struct MRCtx;
 #ifdef ENABLE_ASSERT
@@ -2831,12 +2830,6 @@ int DistHybridCommandInternal(RedisModuleCtx *ctx, RedisModuleString **argv, int
     return RedisModule_ReplyWithError(ctx, debugPolicyError);
   }
 
-  // Coord callback
-  void (*dist_callback)(void *) = RSExecDistHybrid;
-  if (isDebug) {
-    dist_callback = DEBUG_RSExecDistHybrid;
-  }
-
   // Prepare the spec ref for the background thread
   const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
   IndexLoadOptions lopts = {.nameC = idx, .flags = INDEXSPEC_LOAD_NOCOUNTERINC};
@@ -2879,51 +2872,8 @@ int DistHybridCommandInternal(RedisModuleCtx *ctx, RedisModuleString **argv, int
   RS_ASSERT(sctx != NULL);  // the index was validated above in the same GIL window
   // Construction holds the arguments on the main thread for BG parsing.
   HybridRequest *hreq = MakeDefaultHybridRequest(sctx, argv, argc);
-  // Arm RETURN before dispatch so time spent in the coordinator queue is part of the deadline.
-  // Coord_InitQueryTimeout already resolved the command override and foreground cap.
-  hreq->base.limits.timeout.config.queryTimeoutMS = (long long)queryTimeoutMS;
-  if (timeoutWasCapped) {
-    hreq->requests[SEARCH_INDEX]->stateflags |= QEXEC_S_MAX_TIMEOUT_CAPPED;
-  }
-  for (size_t i = 0; i < hreq->nrequests; i++) {
-    AREQ *subquery = hreq->requests[i];
-    subquery->base.limits.timeout.config.queryTimeoutMS = hreq->base.limits.timeout.config.queryTimeoutMS;
-  }
-  if (hreq->base.limits.timeout.config.timeoutPolicy == TimeoutPolicy_Return) {
-    HybridRequest_BeginTimeoutCycle(hreq, QUERY_REQUEST_TIMEOUT_CLOCK_DEADLINE);
-  }
-  // The tail and sub sctxs aliased this handler's ctx, which dies when the
-  // handler returns. The BG executor re-points the tail at its own thread-safe
-  // ctx; the coordinator pipelines (RPNet chains) never read a sub's ctx.
-  sctx->redisCtx = NULL;
-  for (size_t i = 0; i < hreq->nrequests; i++) {
-    AREQ_SearchCtx(hreq->requests[i])->redisCtx = NULL;
-  }
-
-  RSTimeoutPolicy policy = hreq->base.limits.timeout.config.timeoutPolicy;
-  hreq->base.async.requiresAggregateResultsSync = (policy == TimeoutPolicy_ReturnStrict);
-
-  RedisModuleCmdFunc reply_cb = NULL, timeout_cb = NULL;
-  rs_wall_clock_ms_t timeout_ms = 0;
-
   hreq->profileClocks.coordStartTime = coordInitialTime;
-
-  if (policy != TimeoutPolicy_Return) {
-    reply_cb = policy == TimeoutPolicy_ReturnStrict ? DistHybridReplyCallback : NULL;
-    timeout_cb = (policy == TimeoutPolicy_Fail) ? DistHybridTimeoutFailCallback
-                                                : DistHybridTimeoutReturnStrictCallback;
-    timeout_ms = queryTimeoutMS;
-  }
-
-  DistQueryDispatchCtx *dispatch = rm_new(DistQueryDispatchCtx);
-  *dispatch = (DistQueryDispatchCtx){
-      .request = &hreq->base,
-      .spec_ref = StrongRef_Demote(spec_ref),
-      .numShards = NumShards,
-      .bc = BlockQueryClientWithTimeout(ctx, &hreq->base, reply_cb, timeout_cb, timeout_ms),
-  };
-  ConcurrentSearch_ThreadPoolRun(dist_callback, dispatch);
-  return REDISMODULE_OK;
+  return Coord_DispatchHybrid(ctx, hreq, spec_ref, isDebug, queryTimeoutMS, timeoutWasCapped);
 }
 
 int DistHybridCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
@@ -3082,27 +3032,37 @@ int InfoCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) 
   return REDISMODULE_OK;
 }
 
-typedef RedisModuleCmdFunc BlockedClientTimeoutCB;
+// Initialize query timeout from command args or global config.
+// Always assigns a non-negative timeout value to *timeout.
+// The value is also silently capped to search-_max-foreground-timeout-limit when the limit is
+// active. If wasCapped is provided, it records that decision so callers which seed request parsing
+// with the effective value can still surface the MAX_TIMEOUT_CAPPED warning.
+int Coord_InitQueryTimeout(size_t *timeout, bool *wasCapped, RedisModuleString **argv, int argc,
+                           QueryError *status) {
+  RS_ASSERT(timeout != NULL);
 
-// Block client with timeout callback.
-// Returns a blocked client with the appropriate timeout from query args or global config.
-// The timeout callback is selected based on the timeout policy.
-static RedisModuleBlockedClient *DistSearchBlockClientWithTimeout(RedisModuleCtx *ctx,
-                                                                  QueryRequest *request,
-                                                                  size_t queryTimeout) {
-  // Block client with timeout callback - timeout is in milliseconds from query arg or global config
-  BlockedClientTimeoutCB timeoutCallback = NULL;
-
-  if (request->limits.timeout.config.timeoutPolicy == TimeoutPolicy_Fail) {
-    timeoutCallback = CoordSearchReducer_TimeoutFail;
-  } else if (request->limits.timeout.config.timeoutPolicy == TimeoutPolicy_ReturnStrict) {
-    timeoutCallback = CoordSearchReducer_TimeoutPartial;
-  } else {
-    queryTimeout = 0;
+  *timeout = RSGlobalConfig.timeoutConfigParams.queryTimeoutMS;
+  if (wasCapped) {
+    *wasCapped = false;
   }
 
-  return BlockQueryClientWithTimeout(ctx, request, CoordSearchReducer_Reply, timeoutCallback,
-                                     queryTimeout);
+  int timeoutArgIdx = RMUtil_ArgIndex("TIMEOUT", argv, argc);
+  if (timeoutArgIdx >= 0) {
+    timeoutArgIdx++;
+    ArgsCursor ac;
+    ArgsCursor_InitRString(&ac, argv + timeoutArgIdx, argc - timeoutArgIdx);
+    // parseTimeout validates non-negative timeout and returns error if no argument is provided
+    if (parseTimeout(timeout, &ac, status) != REDISMODULE_OK) {
+      return REDISMODULE_ERR;
+    }
+  }
+  long long capped = (*timeout > (size_t)LLONG_MAX) ? LLONG_MAX : (long long)*timeout;
+  bool didCap = RSConfig_CapQueryTimeoutToForegroundLimit(&capped);
+  *timeout = (size_t)capped;
+  if (didCap && wasCapped) {
+    *wasCapped = true;
+  }
+  return REDISMODULE_OK;
 }
 
 int RSSearchCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
@@ -3111,17 +3071,11 @@ int DistSearchCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   return DistSearchCommandImp(ctx, argv, argc, false);
 }
 
-static int dispatchDistSearch(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
-                              bool isDebug, rs_wall_clock_ns_t coordInitialTime,
-                              IndexSpecCache **definition, StrongRef localSpec) {
-  void (*dist_callback)(void *) = isDebug ? DEBUG_DistSearchCommandHandler : DistSearchCommandHandler;
-
-  // Early TIMEOUT argument parsing, required for DistSearchBlockClientWithTimeout.
-  size_t queryTimeoutMS;
-  QueryError status = QueryError_Default();
-  if (Coord_InitQueryTimeout(&queryTimeoutMS, NULL, argv, argc, &status) != REDISMODULE_OK) {
-    QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(&status), 1, COORD_ERR_WARN);
-    return QueryError_ReplyAndClear(ctx, &status);
+static searchRequestCtx *prepareDistSearch(RedisModuleString **argv, int argc, bool isDebug,
+                                           size_t *queryTimeoutMS, QueryError *status) {
+  // Resolve TIMEOUT before the coordinator blocks the client.
+  if (Coord_InitQueryTimeout(queryTimeoutMS, NULL, argv, argc, status) != REDISMODULE_OK) {
+    return NULL;
   }
 
   // For debug commands, parse debug params first to get the correct argc for rscParseRequest.
@@ -3129,10 +3083,9 @@ static int dispatchDistSearch(RedisModuleCtx *ctx, RedisModuleString **argv, int
   // and must be excluded from the search query parsing to avoid false keyword matches.
   int parse_argc = argc;
   if (isDebug) {
-    AREQ_Debug_params debug_params = parseAggregateDebugParamsCount(argv, argc, &status);
-    if (QueryError_HasError(&status)) {
-      QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(&status), 1, COORD_ERR_WARN);
-      return QueryError_ReplyAndClear(ctx, &status);
+    AREQ_Debug_params debug_params = parseAggregateDebugParamsCount(argv, argc, status);
+    if (QueryError_HasError(status)) {
+      return NULL;
     }
     // Calculate base_argc excluding debug params: argc - (debug_params_count + 2)
     // The +2 accounts for "DEBUG_PARAMS_COUNT" and "<count>" arguments
@@ -3140,42 +3093,7 @@ static int dispatchDistSearch(RedisModuleCtx *ctx, RedisModuleString **argv, int
   }
 
   // Parse before blocking so partial timeout callbacks can always access the request.
-  searchRequestCtx *req = initSearchRequestCtx(argv, argc, parse_argc, queryTimeoutMS, &status);
-  if (!req) {
-    QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(&status), 1, COORD_ERR_WARN);
-    return QueryError_ReplyAndClear(ctx, &status);
-  }
-
-  req->definition = *definition;
-  *definition = NULL;
-  if (localSpec.rm) {
-    req->spec_ref = StrongRef_Demote(localSpec);
-  }
-  req->coordStartTime = coordInitialTime;
-  const bool useBlockedClientTimeout = req->base.limits.timeout.config.timeoutPolicy != TimeoutPolicy_Return;
-  QueryRequestLimits_BeginCycle(&req->base.limits, useBlockedClientTimeout
-                                                         ? QUERY_REQUEST_TIMEOUT_BLOCKED_CLIENT
-                                                         : QUERY_REQUEST_TIMEOUT_CLOCK_DEADLINE);
-  req->base.async.requiresAggregateResultsSync = true;
-
-  // MRCtx borrows req, which is owned by the blocked-client cycle.
-  // NumShards is used as a hint for reply capacity - unsafe read is fine.
-  struct MRCtx *mrctx = MR_CreateCtx(ctx, NULL, req, NumShards);
-  if (useBlockedClientTimeout) {
-    MRCtx_SetAbortFlag(mrctx, QueryRequestLimits_GetBlockedClientFlag(&req->base.limits));
-  }
-
-  req->mrctx = mrctx;
-  // Block client with the base request available to every search callback.
-  RedisModuleBlockedClient *bc = DistSearchBlockClientWithTimeout(ctx, &req->base, queryTimeoutMS);
-
-  // Set the blocked client in MRCtx
-  MRCtx_SetBlockedClient(mrctx, bc);
-
-  MRCtx_IncrRef(mrctx);
-  ConcurrentSearch_ThreadPoolRun(dist_callback, req);
-
-  return REDISMODULE_OK;
+  return initSearchRequestCtx(argv, argc, parse_argc, *queryTimeoutMS, status);
 }
 
 int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug) {
@@ -3237,9 +3155,21 @@ int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
     return Coord_ReplyBlockDeny(ctx, argv[0]);
   }
 
-  int rc = dispatchDistSearch(ctx, argv, argc, isDebug, coordInitialTime, &definition, localSpec);
-  IndexSpecCache_Decref(definition);
-  return rc;
+  size_t queryTimeoutMS;
+  QueryError status = QueryError_Default();
+  searchRequestCtx *req = prepareDistSearch(argv, argc, isDebug, &queryTimeoutMS, &status);
+  if (!req) {
+    IndexSpecCache_Decref(definition);
+    QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(&status), 1, COORD_ERR_WARN);
+    return QueryError_ReplyAndClear(ctx, &status);
+  }
+
+  req->definition = definition;
+  if (localSpec.rm) {
+    req->spec_ref = StrongRef_Demote(localSpec);
+  }
+  req->coordStartTime = coordInitialTime;
+  return Coord_DispatchSearch(ctx, req, isDebug, queryTimeoutMS);
 }
 
 int ProfileCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
