@@ -25,6 +25,10 @@ extern "C" {
 // (spec_id_registry_ffi.h) maps each specId to the same RefManager*.
 extern dict *specDict_g;
 
+// Resolve a name or alias to the same retained definition used by the local index.
+// Requires the GIL.
+IndexSpecCache *Indexes_GetDefinition(const HiddenString *name);
+
 //---------------------------------------------------------------------------------------------
 
 // Create a new index from FT.CREATE arguments, register it in the global

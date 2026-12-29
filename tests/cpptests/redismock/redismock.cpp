@@ -1505,10 +1505,15 @@ static int RMCK_AddPostNotificationJob(RedisModuleCtx *ctx, RedisModulePostNotif
   return REDISMODULE_OK;
 }
 
+static bool refusePostNotificationJobsForKey = false;
+
 static int RMCK_AddPostNotificationJobForKey(RedisModuleCtx *ctx,
                                              RedisModulePostNotifyJobPerKeyFunc callback,
                                              RedisModuleString *key, void *pd,
                                              void (*free_pd)(void *)) {
+  if (refusePostNotificationJobsForKey) {
+    return REDISMODULE_ERR;
+  }
   callback(ctx, key, pd);
   if (free_pd) {
     free_pd(pd);
@@ -2061,6 +2066,10 @@ extern "C" {
 
 void RMCK_Notify(const char *action, int events, const char *key) {
   KeyspaceEventFunction::notify("hset", REDISMODULE_NOTIFY_HASH, key);
+}
+
+void RMCK_RefusePostNotificationJobsForKey(bool refuse) {
+  refusePostNotificationJobsForKey = refuse;
 }
 
 void RMCK_FireServerEvent(RedisModuleCtx *ctx, RedisModuleEvent event, uint64_t subevent,

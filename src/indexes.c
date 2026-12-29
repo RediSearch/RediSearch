@@ -80,6 +80,7 @@
 // The global index registry by name. Other translation units read it as an
 // extern (declared in indexes.h).
 dict *specDict_g = NULL;
+static IndexDefRegistry *definitionRegistry = NULL;
 
 // Legacy (pre-RDB-event) spec staging dictionaries are defined in spec.c.
 extern dict *legacySpecDict;
@@ -164,6 +165,21 @@ bool Indexes_RegisterSpec(StrongRef spec_ref) {
     dictDelete(specDict_g, sp->specName);
     return false;
   }
+  if (sp->spcache) {
+    if (!definitionRegistry) {
+      definitionRegistry = IndexDefRegistry_New();
+    }
+    // Register aliases already attached by callers that build specs directly.
+    RS_ASSERT_ALWAYS(IndexDefRegistry_Load(definitionRegistry, sp->spcache,
+                                           (const HiddenString *const *)sp->aliases,
+                                           array_len(sp->aliases)));
+    sp->definitionRegistry = definitionRegistry;
+  }
+  // A per-key RDB load can return before the index is registered. Publishing aliases during
+  // decode let IndexAlias_Get resolve an alias while Indexes_GetDefinition returned NULL,
+  // even under the GIL. Publish here under the same GIL as registration so both lookups agree
+  // and a discarded load leaves no alias behind.
+  IndexSpec_PublishRestoredAliases(spec_ref);
   return true;
 }
 
@@ -186,6 +202,14 @@ void Indexes_RemoveSpecFromGlobals(StrongRef spec_ref, bool removeActive) {
   // Remove spec from the global index registry (by name and by specId)
   dictDelete(specDict_g, spec->specName);
   SpecIdRegistry_Remove(spec->specId);
+  if (spec->definitionRegistry) {
+    IndexDefRegistry_Remove(definitionRegistry, spec->specName);
+    spec->definitionRegistry = NULL;
+    if (IndexDefRegistry_IsEmpty(definitionRegistry)) {
+      IndexDefRegistry_Free(definitionRegistry);
+      definitionRegistry = NULL;
+    }
+  }
 
   // Unwind the spec's remaining global state and consume the reference.
   IndexSpec_Unlink(spec_ref, removeActive);
@@ -195,6 +219,15 @@ void Indexes_RemoveSpecFromGlobals(StrongRef spec_ref, bool removeActive) {
   if (ownGCAfterUnlink) {
     GCContext_FinishDrop(gc);
   }
+}
+
+static StrongRef lookupSpecByName(const HiddenString *name, bool allowAlias) {
+  StrongRef ref = {dictFetchValue(specDict_g, name)};
+  return !ref.rm && allowAlias ? IndexAlias_Get(name) : ref;
+}
+
+IndexSpecCache *Indexes_GetDefinition(const HiddenString *name) {
+  return definitionRegistry ? IndexDefRegistry_Get(definitionRegistry, name) : NULL;
 }
 
 // Look up a spec by name (or alias) in the global registry - the specDict_g
@@ -215,14 +248,9 @@ StrongRef Indexes_LoadIndexSpecUnsafeEx(IndexLoadOptions *options) {
   }
 
   HiddenString *specNameOrAlias = NewHiddenString(ixname, ixlen, false);
-  StrongRef spec_ref = {dictFetchValue(specDict_g, specNameOrAlias)};
-  IndexSpec *sp = StrongRef_Get(spec_ref);
-  if (!sp && !(options->flags & INDEXSPEC_LOAD_NOALIAS)) {
-    spec_ref = IndexAlias_Get(specNameOrAlias);
-    sp = StrongRef_Get(spec_ref);
-  }
+  StrongRef spec_ref = lookupSpecByName(specNameOrAlias, !(options->flags & INDEXSPEC_LOAD_NOALIAS));
   HiddenString_Free(specNameOrAlias, false);
-  if (!sp) {
+  if (!StrongRef_Get(spec_ref)) {
     return spec_ref;
   }
 
@@ -372,20 +400,15 @@ int Indexes_StoreSpecAfterRdbLoad(IndexSpec *sp) {
   sp->activeCursors = 0;
   sp->activeCoordCursors = 0;
 
-  // setting isDuplicate to true will make sure index will not be removed from aliases container.
-  // It may have already been set.
+  // The disk loader may have already detected the duplicate.
   if (!sp->isDuplicate && dictFetchValue(specDict_g, sp->specName) != NULL) {
     sp->isDuplicate = true;
   }
 
   if (sp->isDuplicate) {
-    // spec already exists, however we need to finish consuming the rdb so redis won't issue an error(expecting an eof but seeing remaining data)
-    // right now this can cause nasty side effects, to avoid them we will set isDuplicate to true
     RedisModule_Log(RSDummyContext, "notice", "Loading an already existing index, will just ignore.");
 
-    // spec already exists lets just free this one
-    // Remove the new spec from the global prefixes dictionary.
-    // This is the only global structure that we added the new spec to at this point
+    // The prefixes dictionary holds the only global reference to the discarded spec.
     SchemaPrefixes_RemoveSpec(spec_ref);
     addPendingIndexDrop();
     StrongRef_Release(spec_ref);
