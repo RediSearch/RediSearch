@@ -370,6 +370,61 @@ pub unsafe extern "C" fn DocPages_GetOnPage(
     debug_assert!(!out.is_null(), "DocPages_GetOnPage needs an output");
     // SAFETY: 1. `store` is null or a live store. 2. Nothing changes it during
     // the call.
+    let Some(store_ref) = (unsafe { store.as_ref() }) else {
+        return false;
+    };
+    // SAFETY: 3. `current` is valid for reads, and nothing writes it during
+    // this shared borrow.
+    let current_ref = unsafe { &*current };
+    // The hit that nearly every call takes, kept small so C callers inline it:
+    // the remembered page covers `id`, and it is full.
+    if let Some(row) = remembered_full(store_ref, current_ref, id) {
+        // SAFETY: 4. `out` is valid for writes.
+        unsafe { out.write(row.load()) };
+        return true;
+    }
+    // SAFETY: 1-4 are this function's own contract, passed through.
+    unsafe { get_on_page_slow(store, current, id, out) }
+}
+
+/// The row of `id` when `current` remembers its page, `store` has not changed
+/// since, and that page is full.
+#[inline]
+fn remembered_full<'store>(
+    store: &'store DocPageStore,
+    current: &DocPagesCurrentPage,
+    id: DocId,
+) -> Option<&'store Row> {
+    if current.generation != store.0.generation()
+        || doc_pages::page_number(id) != Some(current.page_number)
+    {
+        return None;
+    }
+    // SAFETY: `DocPages_GetOnPage` (3): a non-null `current.page` was set by
+    // `walk` from a page of this `store`, at the generation the store still
+    // has. No exclusive borrow of the store was taken since, so the page is
+    // still in place, unchanged, and the shared access the caller holds keeps
+    // it so for `'store`.
+    let page = unsafe { current.page.cast::<Page<Row>>().as_ref() }?;
+    page.full_row(id)
+}
+
+/// [DocPages_GetOnPage] for everything its inline hit does not take: a packed
+/// or not full remembered page, another page, a changed store, or no
+/// remembered page. Out of line so the hit stays small enough to inline.
+///
+/// # Safety
+///
+/// The same as [DocPages_GetOnPage], with `current` non-null.
+#[inline(never)]
+unsafe fn get_on_page_slow(
+    store: *const DocPageStore,
+    current: *mut DocPagesCurrentPage,
+    id: DocId,
+    out: *mut DocScalars,
+) -> bool {
+    // SAFETY: 1. `store` is null or a live store. 2. Nothing changes it during
+    // the call.
     let Some(store) = (unsafe { store.as_ref() }) else {
         return false;
     };

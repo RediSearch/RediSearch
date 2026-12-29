@@ -170,6 +170,21 @@ impl<T: Default> Page<T> {
         self.get(id.wrapping_sub(1) as u8)
     }
 
+    /// The row of `id` when this page is full, where every offset has its row
+    /// at its own index. `None` means only that the page is not full, so the
+    /// caller falls back to [Self::row], not that `id` has no row.
+    ///
+    /// This is the smallest inlinable read, for callers whose inlining budget
+    /// is tight: no liveness test and no out-of-line call.
+    #[inline]
+    pub fn full_row(&self, id: u64) -> Option<&T> {
+        if self.len() == PAGE_IDS {
+            self.rows.get(usize::from(id.wrapping_sub(1) as u8))
+        } else {
+            None
+        }
+    }
+
     /// [Self::get] of a live offset on a packed page that is not full.
     ///
     /// Out of line to keep the inlined direct read small, but not cold:
