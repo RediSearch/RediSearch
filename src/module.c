@@ -3324,12 +3324,6 @@ static void bailOut(RedisModuleBlockedClient *bc, QueryError *status) {
 
 static int prepareCommand(MRCommand *cmd, const searchRequestCtx *req, RedisModuleString **argv,
                           int argc, QueryError *status) {
-  if (!IndexDefinitionRef_IsRegistered(&req->index)) {
-    MRCommand_Free(cmd);
-    QueryError_SetCode(status, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
-    return REDISMODULE_ERR;
-  }
-  const IndexSpecCache *definition = req->index.definition;
   cmd->protocol = MRCtx_GetCommandProtocol(req->mrctx);
 
   // Handle KNN with shard ratio optimization for both multi-shard and standalone
@@ -3390,6 +3384,13 @@ static int prepareCommand(MRCommand *cmd, const searchRequestCtx *req, RedisModu
 
   // Append required fields if any
   sendRequiredFields(req, cmd);
+
+  if (!IndexDefinitionRef_IsRegistered(&req->index)) {
+    MRCommand_Free(cmd);
+    QueryError_SetCode(status, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
+    return REDISMODULE_ERR;
+  }
+  const IndexSpecCache *definition = req->index.definition;
 
   uint16_t arg_pos = 3 + req->profileArgs;
   MRCommand_Insert(cmd, arg_pos++, "_INDEX_PREFIXES", sizeof("_INDEX_PREFIXES") - 1);
