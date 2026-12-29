@@ -3693,7 +3693,7 @@ int SetClusterCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
 }
 
 /* Perform basic configurations and init all threads and global structures */
-static int initSearchCluster(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isClusterEnabled) {
+static int initSearchCluster(RedisModuleCtx *ctx, bool isClusterEnabled) {
   RedisModule_Log(ctx, "notice",
                   "Cluster configuration: AUTO partitions, type: %d, coordinator timeout: %dms",
                   clusterConfig.type, clusterConfig.timeoutMS);
@@ -3808,6 +3808,8 @@ static int RediSearch_InitModuleConfig(RedisModuleCtx *ctx, RedisModuleString **
   return REDISMODULE_OK;
 }
 
+static int registerPublicCommands(RedisModuleCtx *ctx, bool isClusterEnabled);
+
 int __attribute__((visibility("default")))
 RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
 
@@ -3843,29 +3845,29 @@ RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     return REDISMODULE_ERR;
   }
 
-  // key->docId is stored as Redis key-metadata in both modes; RDB callbacks are
-  // gated to disk mode inside DocIdMeta_Init. Must run during OnLoad.
-  if (!DocIdMeta_Init(ctx)) {
-    return REDISMODULE_ERR;
-  }
-
   // Check if we are actually in cluster mode
   const bool isClusterEnabled = checkClusterEnabled(ctx);
 
+  // The legacy UPGRADE_INDEX module argument stores its rules during config parsing.
   legacySpecRules = dictCreate(&dictTypeHeapHiddenStrings, NULL);
 
   if (RediSearch_InitModuleConfig(ctx, argv, argc, isClusterEnabled) == REDISMODULE_ERR) {
     return REDISMODULE_ERR;
   }
 
-  // Init RediSearch internal search
+  // key->docId is stored as Redis key-metadata in both modes; RDB callbacks are
+  // gated to disk mode inside DocIdMeta_Init. Must run during OnLoad.
+  if (!DocIdMeta_Init(ctx)) {
+    return REDISMODULE_ERR;
+  }
+
   if (RediSearch_InitModuleInternal(ctx) == REDISMODULE_ERR) {
     RedisModule_Log(ctx, "warning", "Could not init search library...");
     return REDISMODULE_ERR;
   }
 
   // Init the global cluster structs
-  if (initSearchCluster(ctx, argv, argc, isClusterEnabled) == REDISMODULE_ERR) {
+  if (initSearchCluster(ctx, isClusterEnabled) == REDISMODULE_ERR) {
     RedisModule_Log(ctx, "warning", "Could not init MR search cluster");
     return REDISMODULE_ERR;
   }
@@ -3880,6 +3882,10 @@ RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     RedisModule_Log(ctx, "warning", "Redis version does not support ACL API necessary for index protection");
   }
 
+  return registerPublicCommands(ctx, isClusterEnabled);
+}
+
+static int registerPublicCommands(RedisModuleCtx *ctx, bool isClusterEnabled) {
   // read commands
   // Commands that don't operate on Redis keys use (0, 0, 0).
   // The proxy gets key-spec from the RAMP file (pack/ramp-enterprise.yml).
