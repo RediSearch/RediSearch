@@ -172,7 +172,7 @@ static inline void debugCheckAndPauseAfterAggregateResult(AREQ *areq) {}
      rp->parent->resultLimit--;
 
      // The collected rows outlive the spec lock, so they own their metadata.
-     SearchResult_AdmitDocumentMetadata(&r);
+     SearchResult_AdmitDocumentMetadata(&r, rp->parent);
      array_append(results, SearchResult_AllocateMove(&r));
 
      debugCheckAndPauseAfterAggregateResult(areq);

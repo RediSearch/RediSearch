@@ -66,6 +66,11 @@ void Extensions_Free() {
  * struct. ff is a free function releasing any resources allocated at the end of query execution */
 int Ext_RegisterScoringFunction(const char *alias, RSScoringFunction func, RSFreeFunction ff,
                                 void *privdata) {
+  return Ext_RegisterBuiltinScoringFunction(alias, func, ff, privdata, false);
+}
+
+int Ext_RegisterBuiltinScoringFunction(const char *alias, RSScoringFunction func, RSFreeFunction ff,
+                                       void *privdata, bool hotOnly) {
   if (func == NULL || scorers_g == NULL) {
     return REDISEARCH_ERR;
   }
@@ -73,6 +78,7 @@ int Ext_RegisterScoringFunction(const char *alias, RSScoringFunction func, RSFre
   ctx->privdata = privdata;
   ctx->ff = ff;
   ctx->sf = func;
+  ctx->hotOnly = hotOnly;
 
   /* Make sure that two scorers are never registered under the same name */
   size_t len = strlen(alias);

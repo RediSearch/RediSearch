@@ -28,6 +28,9 @@ typedef struct {
   RSScoringFunction sf;
   RSFreeFunction ff;
   void *privdata;
+  // The scorer reads only the id, score, docLen and maxTermFreq of the metadata it is handed, so
+  // the query root may hand it a view with only those fields set. Set only for built-in scorers.
+  bool hotOnly;
 } ExtScoringFunctionCtx;
 
 /* Context for saving the a token expander and its free / privdata */
@@ -63,6 +66,12 @@ int Extension_LoadDynamic(const char *path, char **errMsg);
  * struct. ff is a free function releasing any resources allocated at the end of query execution */
 int Ext_RegisterScoringFunction(const char *alias, RSScoringFunction func, RSFreeFunction ff,
                                 void *privdata);
+
+/* Register a built-in scoring function. `hotOnly` declares that it reads only the id, score,
+ * docLen and maxTermFreq of the metadata it is handed (see `ExtScoringFunctionCtx`). Extensions
+ * register through Ext_RegisterScoringFunction, which is never hot-only. */
+int Ext_RegisterBuiltinScoringFunction(const char *alias, RSScoringFunction func, RSFreeFunction ff,
+                                       void *privdata, bool hotOnly);
 
 #ifdef __cplusplus
 }

@@ -188,10 +188,10 @@ TEST_F(BorrowAdmissionTest, AdmissionIsIdempotent) {
   SearchResult res = SearchResult_New();
   ASSERT_EQ(root->Next(root, &res), RS_RESULT_OK);
   ASSERT_TRUE(SearchResult_DocumentMetadataIsUnowned(&res));
-  SearchResult_AdmitDocumentMetadata(&res);
+  SearchResult_AdmitDocumentMetadata(&res, NULL);
   EXPECT_TRUE(SearchResult_DocumentMetadataIsOwned(&res));
   EXPECT_EQ(refCount(1), 2);
-  SearchResult_AdmitDocumentMetadata(&res);
+  SearchResult_AdmitDocumentMetadata(&res, NULL);
   EXPECT_EQ(refCount(1), 2);
   SearchResult_Clear(&res);
   EXPECT_EQ(refCount(1), 1);

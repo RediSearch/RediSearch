@@ -101,14 +101,36 @@ void QITR_SuspendRootIterator(QueryProcessingCtx *qctx);
 /**
  * Make `res` own its document metadata so it can outlive the spec read lock.
  *
- * The root hands RAM rows out with borrowed metadata, valid only while the lock is held. A
- * processor that keeps a row across a call to its upstream (a buffer) or a collector that keeps it
- * after the pipeline returns calls this first: it takes one reference, released when the row is
- * cleared or destroyed. A row that already owns its metadata, or has none, is left as it is, so the
- * call is idempotent. Must run on the thread that holds the lock the row was produced under. See
- * the ownership invariant in search_result.h.
+ * The root hands RAM rows out with borrowed metadata, valid only while the lock is held, or
+ * ID-only, with none read yet. A processor that keeps a row across a call to its upstream (a
+ * buffer) or a collector that keeps it after the pipeline returns calls this first: it fetches the
+ * metadata of an ID-only row from the index of `qctx`'s root, with its sorting vector, and takes
+ * one reference, released when the row is cleared or destroyed. A row that already owns its
+ * metadata, or has none, is left as it is, so the call is idempotent. Must run on the thread that
+ * holds the lock the row was produced under. See the ownership invariant in search_result.h.
+ * `qctx` is the pipeline the row came through; it may be NULL for a row that is not ID-only.
  */
-void SearchResult_AdmitDocumentMetadata(SearchResult *res);
+void SearchResult_AdmitDocumentMetadata(SearchResult *res, const QueryProcessingCtx *qctx);
+
+/**
+ * Record, for a RAM root, what `rp` needs of the rows it gets. Pipeline construction calls this
+ * for each stage, in upstream-to-downstream order, before the root reads. The first stage after
+ * the root that is not transparent decides whether the root may hand on ID-only rows, rows with
+ * no metadata yet; until then and by default every candidate reads its metadata:
+ *
+ *   transparent     the yielded values loader, the pager, profile stages, and a hot-only built-in
+ *                   scorer, which reads the root's scalars through its view
+ *   ID-only rows    a score sorter whose ties do not read sortables, the max score normalizer and
+ *                   the depleters, which complete each row they keep; the counter, which discards
+ *                   every row
+ *   metadata path   any other scorer (extensions, HAMMING, SPARSE, DOCSCORE), a field sorter,
+ *                   the loaders (they read every key anyway), the key name loader, the
+ *                   highlighter, GROUPBY, APPLY, FILTER and any processor added later
+ *
+ * A pipeline with no deciding stage keeps the metadata path, since the reply serializer reads the
+ * key of every row.
+ */
+void QITR_NoteProcessor(QueryProcessingCtx *it, struct ResultProcessor *rp);
 void QITR_PushRP(QueryProcessingCtx *it, struct ResultProcessor *rp);
 void QITR_FreeChain(QueryProcessingCtx *qitr);
 
@@ -220,6 +242,13 @@ void RPQueryIterator_GetCandidateCounts(ResultProcessor *rp, uint64_t *discarded
  * Call once after attaching the processor to its query context, before execution.
  */
 void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp);
+
+/**
+ * Let the RAM root `rp` hand on ID-only rows where its pipeline allows (`QITR_NoteProcessor`):
+ * `enabled` is the request's `search-_doc-table-hot-bypass`, taken on the main thread. Call it
+ * before pushing the stages after the root. Disk roots never do.
+ */
+void RPQueryIterator_SetHotBypass(ResultProcessor *rp, bool enabled);
 
 /**
  * For profiled queries only: write accumulated metadata completion-wait time to out_ns in
