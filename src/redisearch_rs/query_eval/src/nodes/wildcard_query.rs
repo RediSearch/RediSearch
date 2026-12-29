@@ -210,6 +210,7 @@ pub(crate) fn eval<'index>(
             QueryNodeType::WildcardQuery,
             q_str,
             weight,
+            crate::bound_composition(ctx, config),
         )
     };
     Some(Evaluated::RustCompound(iter))

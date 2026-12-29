@@ -344,8 +344,14 @@ fn trimmed(num_children: u64) -> CRQEIterator {
             unsafe { CRQEIterator::new(child) }
         })
         .collect();
-    let union: NonNull<QueryIterator> =
-        build_union(children, false, 20, QueryNodeType::Union, UNION_WEIGHT);
+    let union: NonNull<QueryIterator> = build_union(
+        children,
+        false,
+        20,
+        QueryNodeType::Union,
+        UNION_WEIGHT,
+        rqe_iterators::score_bound::BoundComposition::Conservative,
+    );
     // SAFETY: 1. `build_union` boxes a live `UnionOpaque` over `CRQEIterator`
     // children through `RQEIteratorWrapper::boxed_new`. 2. Nothing else holds
     // `union` yet. 3. It was never suspended, and its children own their data.

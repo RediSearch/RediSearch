@@ -940,9 +940,11 @@ static void _replyWarnings(AREQ *req, RedisModule_Reply *reply, int rc) {
   // The shard-timed-out flag is set by the coord-side RPNet when a shard reply
   // carries a TIMEDOUT warning; the coord pipeline keeps draining other shards
   // and rc stays !=TIMEDOUT, so the flag is the only path through which the
-  // user-visible TIMEOUT warning is surfaced in that case.
-  if (rc == RS_RESULT_STOPPED
-      || (req->stateflags & QEXEC_S_SHARD_TIMED_OUT_WARNING)) {
+  // user-visible TIMEOUT warning is surfaced in that case. A timeout raised while the iterators
+  // were built is carried by the status instead (AREQ_EmptyTreeOnBuildTimeout), as the RESP2
+  // reply already reads it.
+  if (rc == RS_RESULT_STOPPED || hasTimeoutError(qctx->err) ||
+      (req->stateflags & QEXEC_S_SHARD_TIMED_OUT_WARNING)) {
     // Track warnings in global statistics
     QueryWarningsGlobalStats_UpdateWarning(QUERY_WARNING_CODE_TIMED_OUT, 1, !IsInternal(req));
     RedisModule_Reply_SimpleString(reply, QueryWarning_Strwarning(QUERY_WARNING_CODE_TIMED_OUT));
@@ -1533,7 +1535,16 @@ static int prepareExecutionPlan(AREQ *req, QueryError *status) {
   // Setting the timeout context should be done in the same thread that executes the query.
   SearchCtx_UpdateCurrentTime(sctx);
 
+  // Run optimizer analysis under the spec read lock so data-dependent guards (such as JSON
+  // non-scalar / multivalue checks) match the exact index state that `QAST_Iterate` and
+  // `QueryIteratorTree_Optimize` execute against.
+  if (IsOptimized(req)) {
+    QOptimizer_Parse(req);
+    QOptimizer_QueryNodes(ast->root, req->optimizer);
+  }
+
   req->iteratorTree = QAST_Iterate(ast, opts, sctx, AREQ_RequestFlags(req), status);
+  const bool timedOutWhileBuilding = AREQ_EmptyTreeOnBuildTimeout(req, status);
 
   // check possible optimization after creation of QueryIterator tree
   if (IsOptimized(req)) {
@@ -1591,6 +1602,9 @@ static int prepareExecutionPlan(AREQ *req, QueryError *status) {
     }
   }
 
+  if (rc == REDISMODULE_OK && timedOutWhileBuilding) {
+    QueryError_SetCode(status, QUERY_ERROR_CODE_TIMED_OUT);
+  }
   return rc;
 }
 

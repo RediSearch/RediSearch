@@ -239,10 +239,10 @@ static inline bool checkEnterpriseACL(RedisModuleCtx *ctx, IndexSpec *sp) {
 static inline bool estimateOOM(void) {
   const float forcedRatio = QueryMemory_GetForcedRatio();
   if (forcedRatio >= 0) {
-    return forcedRatio >= REDIS_MEMORY_OOM_RATIO;
+    return QueryMemory_RatioIsOom(forcedRatio);
   }
   // Queries build their results in RAM, and this is the ratio the in-query checkpoints read.
-  return RedisMemory_GetUsedMemoryRatioEstimate() >= REDIS_MEMORY_OOM_RATIO;
+  return QueryMemory_RatioIsOom(RedisMemory_GetUsedMemoryRatioEstimate());
 }
 
 // OOM guardrail for queries function
@@ -785,10 +785,7 @@ int DropIndexCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   // Save the index name for logging (before the index is freed)
   char *indexName = rm_strdup(IndexSpec_FormatName(sp, RSGlobalConfig.hideUserDataFromLog));
 
-  if (sp->diskSpec) {
-    SearchDisk_CloseIndexOnMainThread(ctx, sp);
-    SearchDisk_MarkIndexForDeletion(sp->diskSpec);
-  }
+  SearchDisk_CloseSpec(ctx, sp, true);
 
   // A temporary index takes its documents with it regardless of the argument.
   if (sp->flags & Index_Temporary) {
@@ -994,24 +991,12 @@ int SynDumpCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   return REDISMODULE_OK;
 }
 
-// AC_AdvanceIfMatch with the argument's length checked: strcasecmp stops at a NUL byte, which
-// would let "CONFIG\0junk" through as CONFIG.
-static bool advanceIfKeyword(ArgsCursor *ac, const char *keyword) {
-  const char *arg;
-  size_t len;
-  if (AC_GetString(ac, &arg, &len, AC_F_NOADVANCE) != AC_OK || !STR_EQCASE(arg, len, keyword)) {
-    return false;
-  }
-  AC_Advance(ac);
-  return true;
-}
-
 // FT.ALTER <index> CONFIG SET <name> <value|DEFAULT> ..., with `ac` past CONFIG. Replicated as
 // _FT._ALTERIFNX like SCHEMA ADD; applying it again, or DEFAULT again, leaves the same values,
 // so it needs no IFNX probe.
 static int alterIndexConfig(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, ArgsCursor *ac,
                             IndexSpec *sp) {
-  if (!advanceIfKeyword(ac, "SET")) {
+  if (!AC_AdvanceIfMatch(ac, "SET")) {
     return RedisModule_ReplyWithError(ctx, "CONFIG must be followed by SET");
   }
   if (sp->flags & Index_Temporary) {
@@ -1066,7 +1051,7 @@ static int AlterIndexInternalCommand(RedisModuleCtx *ctx, RedisModuleString **ar
   }
 
   // Before the IFNX probe below, which reads the next word as a field name.
-  if (advanceIfKeyword(&ac, "CONFIG")) {
+  if (AC_AdvanceIfMatch(&ac, "CONFIG")) {
     if (!initialScan) {
       return RedisModule_ReplyWithError(ctx, SPEC_SKIPINITIALSCAN_STR " does not apply to CONFIG");
     }
@@ -1681,9 +1666,9 @@ int DisabledCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int ar
   return RedisModule_ReplyWithError(ctx, "Module Disabled in Open Source Redis");
 }
 
-// Enterprise coordinator builds retain their existing runtime guard.
+// Proxy coordinator builds retain their existing runtime guard.
 static RedisModuleCmdFunc SafeCmd(RedisModuleCmdFunc f) {
-#ifdef RS_CLUSTER_ENTERPRISE
+#ifdef RS_PROXY_COORDINATOR
   if (RS_IsEnterpriseServer() && !RS_UsesProxyCoordination()) {
     return DisabledCommandHandler;
   }
@@ -2686,6 +2671,7 @@ int IndexListCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int a
   MRCommand_SetProtocol(&cmd, ctx);
   MRCommand_SetPrefix(&cmd, "_FT");
   struct MRCtx *mrctx = IndexList_CreateRequest(ctx, GetNumShards_UnSafe());
+  MRCtx_AllowPartialFanout(mrctx);
   MR_Fanout(mrctx, IndexListClusterStateReducer, cmd);
   return REDISMODULE_OK;
 }
@@ -3339,6 +3325,17 @@ static int prepareCommand(MRCommand *cmd, const searchRequestCtx *req, RedisModu
     char buf[32];
     int bufLen = snprintf(buf, sizeof(buf), "%lld", req->requestedResultsCount);
     MRCommand_ReplaceArg(cmd, limitIndex + 2, buf, bufLen);
+  } else if (!limitIndex && req->requestedResultsCount > req->limit) {
+    // No LIMIT: shards would stop at the default page size, below K (see setKNNSpecialCase).
+    // Capped at MAXSEARCHRESULTS, above which the shards reject the LIMIT.
+    long long num = MIN(req->requestedResultsCount, (long long)RSGlobalConfig.maxSearchResults);
+    if (num > req->limit) {
+      MRCommand_AppendLiteral(cmd, "LIMIT");
+      MRCommand_AppendLiteral(cmd, "0");
+      char buf[32];
+      int bufLen = snprintf(buf, sizeof(buf), "%lld", num);
+      MRCommand_Append(cmd, buf, bufLen);
+    }
   }
 
   /* Replace our own FT command with _FT. command */
@@ -3621,8 +3618,6 @@ int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
   if (useBlockedClientTimeout) {
     MRCtx_SetAbortFlag(mrctx, QueryRequestLimits_GetBlockedClientFlag(&req->base.limits));
   }
-  // FT.SEARCH coordinator should validate connections before sending the command to the cluster
-  MRCtx_SetValidateConnections(mrctx, true);
 
   req->mrctx = mrctx;
   // Block client with the base request available to every search callback.
@@ -3834,6 +3829,7 @@ static int RediSearch_InitModuleConfig(RedisModuleCtx *ctx, RedisModuleString **
     RedisModule_Log(ctx, "warning", "Could not run RedisModule_LoadConfigs(ctx)");
     return REDISMODULE_ERR;
   }
+  QueryMemory_UpdateOomThreshold();
   return REDISMODULE_OK;
 }
 
@@ -3858,18 +3854,17 @@ RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     RSDummyContext = RedisModule_GetDetachedThreadSafeContext(ctx);
   }
 
+  GetRedisVersion(ctx);
+
   // Chain the config into RediSearch's global config and set the default values
   clusterConfig = DEFAULT_CLUSTER_CONFIG;
   RSConfigOptions_AddConfigs(&RSGlobalConfigOptions, GetClusterConfigOptions());
   ClusterConfig_RegisterTriggers();
 
-  // Register the module configuration parameters
-  GetRedisVersion(ctx);
-
   // Disk-based indexes cannot be enabled after server startup
   if (SearchDisk_IsEnabled() &&
       !(RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_SERVER_STARTUP)) {
-    RedisModule_Log(ctx, "error", "Cannot load module with disk indexes after server startup");
+    RedisModule_Log(ctx, "warning", "Cannot load module with disk indexes after server startup");
     return REDISMODULE_ERR;
   }
 

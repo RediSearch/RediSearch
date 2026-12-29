@@ -56,7 +56,7 @@ void RedisTopologyUpdater_OnTopologyChanged(RedisModuleCtx *ctx) {
 }
 
 int InitRedisTopologyUpdater(RedisModuleCtx *ctx) {
-  if (topologyUpdaterRunning || clusterConfig.type != ClusterType_RedisOSS) return REDISMODULE_ERR;
+  if (topologyUpdaterRunning || clusterConfig.type != ClusterType_Direct) return REDISMODULE_ERR;
   topologyUpdaterRunning = true;
   // The topology change event only fires on changes, so fetch the current topology ourselves.
   // This may fail if the cluster is not ready yet (e.g. at server startup); the events fired

@@ -15,6 +15,7 @@
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
 extern crate byte_offsets_ffi as _;
 extern crate cndict_loader_ffi as _;
+extern crate compound_field_index_ffi as _;
 extern crate deleted_docs_ffi as _;
 extern crate doc_key_map_ffi as _;
 extern crate fnv_ffi as _;
@@ -39,6 +40,7 @@ extern crate search_result_ffi as _;
 extern crate slots_tracker_ffi as _;
 extern crate sorting_vector_ffi as _;
 extern crate sparse_vector_index_ffi as _;
+extern crate spec_id_registry_ffi as _;
 extern crate stemmer_ffi as _;
 extern crate stopwords_ffi as _;
 extern crate tokenize_ffi as _;

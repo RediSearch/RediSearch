@@ -43,9 +43,12 @@ static std::string createLogString(const char *level, const char *message) {
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
 
     // Format timestamp
-    std::tm *tm_info = std::localtime(&time_t);
+    // localtime_r, not std::localtime: indexes log from several threads at once, and
+    // std::localtime returns a pointer into a buffer shared by all threads.
+    std::tm tm_info;
+    localtime_r(&time_t, &tm_info);
     char timestamp[100];
-    std::strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", tm_info);
+    std::strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", &tm_info);
 
     // Format log entry
     std::ostringstream oss;
