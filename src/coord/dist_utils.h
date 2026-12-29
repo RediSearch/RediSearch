@@ -13,6 +13,8 @@
 #include "../coord/rmr/rmr.h"
 #include "rpnet.h"
 #include "aggregate/internal_resp_schema.h"
+#include "index_definition.h"
+#include "query_error.h"
 
 #define CURSOR_EOF 0
 
@@ -32,6 +34,14 @@ static inline bool isRespSchemaReply(const MRReply *rows) {
   return len == sizeof(INTERNAL_RESP_SCHEMA_TAG) - 1 &&
          !memcmp(value, INTERNAL_RESP_SCHEMA_TAG, len);
 }
+
+// Returns a retained definition. The caller holds the Redis GIL.
+IndexSpecCache *Coord_LookupIndexDefinition(const char *indexName);
+bool Coord_CannotBlock(RedisModuleCtx *ctx);
+int Coord_ReplyBlockDeny(RedisModuleCtx *ctx, const RedisModuleString *cmd);
+const char *Coord_DebugPolicyError(bool isDebug);
+int Coord_InitQueryTimeout(size_t *timeout, bool *wasCapped, RedisModuleString **argv, int argc,
+                           QueryError *status);
 
 // Cursor callback for network responses: re-dispatches cursor reads, handles
 // errors, and pushes replies onto the iterator channel.
