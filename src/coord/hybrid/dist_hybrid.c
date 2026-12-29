@@ -1465,7 +1465,7 @@ int Coord_DispatchHybrid(RedisModuleCtx *ctx, HybridRequest *hreq, StrongRef spe
   }
 
   // Arm RETURN before dispatch so time spent in the coordinator queue is part of the deadline.
-  // Coord_InitQueryTimeout already resolved the command override and foreground cap.
+  // initQueryTimeout already resolved the command override and foreground cap.
   hreq->base.limits.timeout.config.queryTimeoutMS = (long long)queryTimeoutMS;
   if (timeoutWasCapped) {
     hreq->requests[SEARCH_INDEX]->stateflags |= QEXEC_S_MAX_TIMEOUT_CAPPED;

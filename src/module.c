@@ -2825,6 +2825,10 @@ static int FanoutCommandHandlerIndexless(RedisModuleCtx *ctx,
   return MastersFanoutCommandHandler(ctx, argv, argc, -1, 0);
 }
 
+// Forward declaration for initQueryTimeout (defined later in file)
+static int initQueryTimeout(size_t *timeout, bool *wasCapped, RedisModuleString **argv, int argc,
+                            QueryError *status);
+
 int DistAggregateCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   return DistAggregateCommandImp(ctx, argv, argc, false);
 }
@@ -2902,7 +2906,7 @@ int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int a
   size_t queryTimeoutMS;
   bool timeoutWasCapped;
   QueryError status = QueryError_Default();
-  if (Coord_InitQueryTimeout(&queryTimeoutMS, &timeoutWasCapped, argv, argc, &status) !=
+  if (initQueryTimeout(&queryTimeoutMS, &timeoutWasCapped, argv, argc, &status) !=
       REDISMODULE_OK) {
     QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(&status), 1, COORD_ERR_WARN);
     IndexSpecCache_Decref(definition);
@@ -2988,7 +2992,7 @@ int DistHybridCommandInternal(RedisModuleCtx *ctx, RedisModuleString **argv, int
   size_t queryTimeoutMS;
   bool timeoutWasCapped;
   QueryError status = QueryError_Default();
-  if (Coord_InitQueryTimeout(&queryTimeoutMS, &timeoutWasCapped, argv, argc, &status) !=
+  if (initQueryTimeout(&queryTimeoutMS, &timeoutWasCapped, argv, argc, &status) !=
       REDISMODULE_OK) {
     QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(&status), 1, COORD_ERR_WARN);
     return QueryError_ReplyAndClear(ctx, &status);
@@ -3167,8 +3171,8 @@ int InfoCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) 
 // The value is also silently capped to search-_max-foreground-timeout-limit when the limit is
 // active. If wasCapped is provided, it records that decision so callers which seed request parsing
 // with the effective value can still surface the MAX_TIMEOUT_CAPPED warning.
-int Coord_InitQueryTimeout(size_t *timeout, bool *wasCapped, RedisModuleString **argv, int argc,
-                           QueryError *status) {
+static int initQueryTimeout(size_t *timeout, bool *wasCapped, RedisModuleString **argv, int argc,
+                            QueryError *status) {
   RS_ASSERT(timeout != NULL);
 
   *timeout = RSGlobalConfig.timeoutConfigParams.queryTimeoutMS;
@@ -3204,7 +3208,7 @@ int DistSearchCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
 static searchRequestCtx *prepareDistSearch(RedisModuleString **argv, int argc, bool isDebug,
                                            size_t *queryTimeoutMS, QueryError *status) {
   // Resolve TIMEOUT before the coordinator blocks the client.
-  if (Coord_InitQueryTimeout(queryTimeoutMS, NULL, argv, argc, status) != REDISMODULE_OK) {
+  if (initQueryTimeout(queryTimeoutMS, NULL, argv, argc, status) != REDISMODULE_OK) {
     return NULL;
   }
 

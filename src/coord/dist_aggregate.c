@@ -1355,7 +1355,7 @@ int Coord_DispatchAggregate(RedisModuleCtx *ctx, AREQ *r, StrongRef spec_ref,
   }
 
   // Arm RETURN before dispatch so time spent in the coordinator queue is part of the deadline.
-  // Coord_InitQueryTimeout already resolved the command override and foreground cap.
+  // initQueryTimeout already resolved the command override and foreground cap.
   r->base.limits.timeout.config.queryTimeoutMS = (long long)queryTimeoutMS;
   if (timeoutWasCapped) {
     r->stateflags |= QEXEC_S_MAX_TIMEOUT_CAPPED;
