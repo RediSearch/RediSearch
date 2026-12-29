@@ -1,24 +1,21 @@
 name: temporary testing
 
-# This file is useful for triggering actions when you implement them.
-# When the `branches-ignore` line is commented out, this workflow will run on every push.
-# It is better to use this file for testing your new flows than creating a new one, to avoid cluttering the repo
-# action tab with unused workflows.
-# Don't worry about conflicts with other PRs - there is no "right" content of this file.
-# Make sure the `branches-ignore` line is not commented out when you merge your PR.
+# Minimal pilot workflow for checking that Actions run.
+# Manual dispatch only, GitHub-hosted runner, read-only token, no secrets.
 
 on:
-  push:
-    branches-ignore: ['**'] # ignore all branches. Comment this line to run your workflow below on every push.
+  workflow_dispatch:
+
+permissions: {}
 
 jobs:
-
-  alpine-test:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions:
       contents: read
-      packages: write
-    uses: ./.github/workflows/flow-test.yml
-    secrets: inherit
-    with:
-      platform: alpine:3.23
-      redis-ref: unstable
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: echo ok
