@@ -47,16 +47,22 @@ static uint64_t curTimeNs() {
   return tv.tv_nsec + (tv.tv_sec * 1000000000);
 }
 
+// The shard list is absent on a dedicated coordinator. Shared statistics can
+// lock and read both lists, treating an absent list as empty.
 static void CursorList_Lock(CursorList *cl) {
-  pthread_mutex_lock(&cl->lock);
+  if (cl->lookup) {
+    pthread_mutex_lock(&cl->lock);
+  }
 }
 
 static int CursorList_TryLock(CursorList *cl) {
-  return pthread_mutex_trylock(&cl->lock);
+  return cl->lookup ? pthread_mutex_trylock(&cl->lock) : 0;
 }
 
 static void CursorList_Unlock(CursorList *cl) {
-  pthread_mutex_unlock(&cl->lock);
+  if (cl->lookup) {
+    pthread_mutex_unlock(&cl->lock);
+  }
 }
 
 void CursorList_Init(CursorList *cl, bool is_coord) {
@@ -184,6 +190,9 @@ static int Cursors_GCInternal(CursorList *cl, int force) {
 
 // Runs on the main Redis thread with the GIL held.
 int Cursors_CollectIdle(CursorList *cl) {
+  if (!cl->lookup) {
+    return -1;
+  }
   CursorList_Lock(cl);
   int rc = Cursors_GCInternal(cl, 1);
   Cursors_RescheduleSweepLocked(cl);
@@ -305,12 +314,16 @@ static void Cursors_RequestRescheduleSweep(CursorList *cl) {
   RedisModule_EventLoopAddOneShot(cursorRescheduleSweepOneShotCb, cl);
 }
 
+static size_t CursorList_Size(const CursorList *cl) {
+  return cl->lookup ? kh_size(cl->lookup) : 0;
+}
+
 CursorsInfoStats Cursors_GetInfoStats(void) {
   CursorsInfoStats stats = {0};
   CursorList_Lock(&g_CursorsList);
   CursorList_Lock(&g_CursorsListCoord);
-  stats.total_user = kh_size(g_CursorsList.lookup);
-  stats.total_internal = kh_size(g_CursorsListCoord.lookup);
+  stats.total_user = CursorList_Size(&g_CursorsList);
+  stats.total_internal = CursorList_Size(&g_CursorsListCoord);
   stats.total_idle_user = ARRAY_GETSIZE_AS(&g_CursorsList.idle, Cursor **);
   stats.total_idle_internal = ARRAY_GETSIZE_AS(&g_CursorsListCoord.idle, Cursor **);
   CursorList_Unlock(&g_CursorsListCoord);
@@ -354,14 +367,15 @@ static void cursorMarkASMInaccuracyCb(CursorList *cl, Cursor *cur, void *arg) {
 }
 
 void CursorList_MarkASMInaccuracy() {
-  CursorList *cl = getCursorList(true);
-  CursorList_Lock(cl);
-  Cursors_ForEach(cl, cursorMarkASMInaccuracyCb, NULL);
-  CursorList_Unlock(cl);
-  cl = getCursorList(false);
-  CursorList_Lock(cl);
-  Cursors_ForEach(cl, cursorMarkASMInaccuracyCb, NULL);
-  CursorList_Unlock(cl);
+  CursorList *lists[] = {&g_CursorsListCoord, &g_CursorsList};
+  for (size_t i = 0; i < sizeof(lists) / sizeof(lists[0]); ++i) {
+    CursorList *cl = lists[i];
+    if (cl->lookup) {
+      CursorList_Lock(cl);
+      Cursors_ForEach(cl, cursorMarkASMInaccuracyCb, NULL);
+      CursorList_Unlock(cl);
+    }
+  }
 }
 
 Cursor *Cursors_Reserve(CursorList *cl, StrongRef global_spec_ref, unsigned interval,
@@ -446,6 +460,9 @@ int Cursor_Pause(Cursor *cur) {
 }
 
 Cursor *Cursors_TakeForExecution(CursorList *cl, uint64_t cid) {
+  if (!cl->lookup) {
+    return NULL;
+  }
   CursorList_Lock(cl);
   CursorList_IncrCounter(cl);
 
@@ -467,6 +484,9 @@ Cursor *Cursors_TakeForExecution(CursorList *cl, uint64_t cid) {
 }
 
 int Cursors_Purge(CursorList *cl, uint64_t cid) {
+  if (!cl->lookup) {
+    return REDISMODULE_ERR;
+  }
   CursorList_Lock(cl);
   CursorList_IncrCounter(cl);
 
@@ -509,7 +529,7 @@ void Cursors_RenderStats(CursorList *cl, CursorList *cl_coord, const IndexSpec *
 
     RedisModule_ReplyKV_LongLong(reply, "global_idle", ARRAY_GETSIZE_AS(&cl->idle, Cursor **) +
                                                         ARRAY_GETSIZE_AS(&cl_coord->idle, Cursor **));
-    RedisModule_ReplyKV_LongLong(reply, "global_total", kh_size(cl->lookup) + kh_size(cl_coord->lookup));
+    RedisModule_ReplyKV_LongLong(reply, "global_total", CursorList_Size(cl) + CursorList_Size(cl_coord));
     RedisModule_ReplyKV_LongLong(reply, "index_capacity", RSGlobalConfig.indexCursorLimit);
     RedisModule_ReplyKV_LongLong(reply, "index_total", spec->activeCursors);
     RedisModule_ReplyKV_LongLong(reply, "index_total_internal", spec->activeCoordCursors);
@@ -544,7 +564,7 @@ void Cursors_RenderStatsForInfo(CursorList *cl, CursorList *cl_coord, const Inde
   RedisModule_InfoBeginDictField(ctx, "cursor_stats");
   RedisModule_InfoAddFieldLongLong(ctx, "global_idle", ARRAY_GETSIZE_AS(&cl->idle, Cursor **) +
                                                         ARRAY_GETSIZE_AS(&cl_coord->idle, Cursor **));
-  RedisModule_InfoAddFieldLongLong(ctx, "global_total", kh_size(cl->lookup) + kh_size(cl_coord->lookup));
+  RedisModule_InfoAddFieldLongLong(ctx, "global_total", CursorList_Size(cl) + CursorList_Size(cl_coord));
   RedisModule_InfoAddFieldLongLong(ctx, "index_capacity", RSGlobalConfig.indexCursorLimit);
   RedisModule_InfoAddFieldLongLong(ctx, "index_total", spec->activeCursors);
   RedisModule_InfoAddFieldLongLong(ctx, "index_total_internal", spec->activeCoordCursors);
@@ -556,6 +576,9 @@ void Cursors_RenderStatsForInfo(CursorList *cl, CursorList *cl_coord, const Inde
 }
 
 void CursorList_Empty(CursorList *cl) {
+  if (!cl->lookup) {
+    return;
+  }
   CursorList_Lock(cl);
   if (cl->idleSweepTimerId != IDLE_SWEEP_TIMER_NONE) {
     RedisModule_StopTimer(RSDummyContext, cl->idleSweepTimerId, NULL);

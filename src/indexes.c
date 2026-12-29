@@ -623,6 +623,8 @@ static void onFlush(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subevent
   if (specDict_g) {
     Indexes_Free(ctx, specDict_g, true);
     // specDict_g itself is not actually freed
+  } else {
+    CursorList_Empty(&g_CursorsListCoord);
   }
   Dictionary_Clear();
   RSGlobalStats.totalStats.used_dialects = 0;

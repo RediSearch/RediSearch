@@ -167,18 +167,16 @@ int RediSearch_Init(RedisModuleCtx *ctx, SearchRoles roles) {
     Indexes_SubscribeToFlush(ctx);
   }
 
-  // Shared INFO and index cleanup access both cursor registries.
-  CursorList_Init(&g_CursorsList, false);
+  if (roles & SearchIndexerRole) {
+    CursorList_Init(&g_CursorsList, false);
+  }
   CursorList_Init(&g_CursorsListCoord, true);
 
-  // Handle deprecated MT configurations
-  UpgradeDeprecatedMTConfigs();
-
-  if ((roles & SearchIndexerRole) && initLocalWorkers(ctx) != REDISMODULE_OK) {
-    return REDISMODULE_ERR;
-  }
-
   if (roles & SearchIndexerRole) {
+    UpgradeDeprecatedMTConfigs();
+    if (initLocalWorkers(ctx) != REDISMODULE_OK) {
+      return REDISMODULE_ERR;
+    }
     IndexAlias_InitGlobal();
   }
 

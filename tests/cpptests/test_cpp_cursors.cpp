@@ -28,6 +28,14 @@ bool IdInArray(uint64_t id, const uint64_t *arr, int size) {
 
 
 
+TEST_F(CursorsTest, SkipsUninitializedShardList) {
+  CursorList shardList{};
+  EXPECT_EQ(Cursors_TakeForExecution(&shardList, 2), nullptr);
+  EXPECT_EQ(Cursors_Purge(&shardList, 2), REDISMODULE_ERR);
+  EXPECT_EQ(Cursors_CollectIdle(&shardList), -1);
+  CursorList_Empty(&shardList);
+}
+
 TEST_F(CursorsTest, BasicAPI) {
   StrongRef dummy = {0};
   Cursor *cur = Cursors_Reserve(&g_CursorsList, dummy, 1000, NULL);

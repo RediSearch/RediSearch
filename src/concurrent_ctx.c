@@ -41,13 +41,11 @@ redisearch_thpool_t *ConcurrentSearch_GetPool(void) {
 
 /* return number of currently working threads */
 size_t ConcurrentSearchPool_WorkingThreadCount() {
-  RS_ASSERT(coordinatorPool);
-  return redisearch_thpool_num_jobs_in_progress(coordinatorPool);
+  return coordinatorPool ? redisearch_thpool_num_jobs_in_progress(coordinatorPool) : 0;
 }
 
 size_t ConcurrentSearchPool_HighPriorityPendingJobsCount() {
-  RS_ASSERT(coordinatorPool);
-  return redisearch_thpool_high_priority_pending_jobs(coordinatorPool);
+  return coordinatorPool ? redisearch_thpool_high_priority_pending_jobs(coordinatorPool) : 0;
 }
 
 /********************************************* for debugging **********************************/

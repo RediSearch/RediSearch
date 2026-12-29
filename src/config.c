@@ -1376,6 +1376,10 @@ CONFIG_BOOLEAN_GETTER(getFilterCommand, filterCommands, 0)
 
 // UPGRADE_INDEX
 CONFIG_SETTER(setUpgradeIndex) {
+  if (!legacySpecRules) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "UPGRADE_INDEX requires the indexer role");
+    return REDISMODULE_ERR;
+  }
   size_t dummy2;
   const char *rawIndexName;
   SchemaRuleArgs *rule = NULL;
