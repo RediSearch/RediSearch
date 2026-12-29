@@ -15,7 +15,9 @@
 
 #include "vecsim/spaces/IP/IP_AVX2_SQ4_SQ4.h"
 #include "vecsim/spaces/L2/L2_AVX2_SQ4_SQ4.h"
+#include "vecsim/spaces/sq8_fp64_avx2.h"
 
+#include "vecsim/spaces/IP/IP_AVX2_SQ8FP64_INT.h"
 namespace spaces {
 
 #include "implementation_chooser.h"
@@ -59,6 +61,34 @@ dist_func_t<float> Choose_SQ4_SQ4_IP_implementation_AVX2(size_t dim) {
 dist_func_t<float> Choose_SQ4_SQ4_L2_implementation_AVX2(size_t dim) {
     dist_func_t<float> ret_dist_func;
     CHOOSE_IMPLEMENTATION(ret_dist_func, dim, 64, SQ4_SQ4_L2SqrSIMD64_AVX2);
+    return ret_dist_func;
+}
+
+dist_func_t<double> Choose_SQ8FP64_IP_implementation_AVX2(size_t dim) {
+    return ChooseSQ8FP64<SQ8FP64Ops_AVX2<false>, SQ8FP64Kernel::IP>(dim);
+}
+
+dist_func_t<double> Choose_SQ8FP64_L2_implementation_AVX2(size_t dim) {
+    return ChooseSQ8FP64<SQ8FP64Ops_AVX2<false>, SQ8FP64Kernel::L2>(dim);
+}
+
+dist_func_t<double> Choose_SQ8FP64_FP64_IP_implementation_AVX2(size_t dim) {
+    return ChooseSQ8FP64<SQ8FP64Ops_AVX2<false>, SQ8FP64Kernel::IPQuery>(dim);
+}
+
+dist_func_t<double> Choose_SQ8FP64_FP64_L2_implementation_AVX2(size_t dim) {
+    return ChooseSQ8FP64<SQ8FP64Ops_AVX2<false>, SQ8FP64Kernel::L2Query>(dim);
+}
+
+dist_func_t<double> Choose_SQ8FP64_INT_IP_implementation_AVX2(size_t dim) {
+    dist_func_t<double> ret_dist_func;
+    CHOOSE_IMPLEMENTATION(ret_dist_func, dim, 32, SQ8FP64_INT_InnerProductSIMD32_AVX2);
+    return ret_dist_func;
+}
+
+dist_func_t<double> Choose_SQ8FP64_INT_L2_implementation_AVX2(size_t dim) {
+    dist_func_t<double> ret_dist_func;
+    CHOOSE_IMPLEMENTATION(ret_dist_func, dim, 32, SQ8FP64_INT_L2SqrSIMD32_AVX2);
     return ret_dist_func;
 }
 

@@ -8,32 +8,17 @@
  */
 #include "vecsim/spaces/sq8_fp64.h"
 #include "vecsim/spaces/quantized_kernels.h"
+#include "vecsim/spaces/sq8_fp64_operands.h"
 #include "vecsim/types/sq8_fp64.h"
-#include "vecsim/utils/alignment.h"
 
 namespace spaces {
 namespace {
-double metadata(const void *blob, size_t dim, size_t index) {
-    return load_unaligned<double>(static_cast<const uint8_t *>(blob) +
-                                  vecsim_types::sq8_fp64::data_bytes_count(dim) +
-                                  index * sizeof(double));
-}
-
 double storedL2(const void *left, const void *right, size_t dim) {
-    const double left_delta = metadata(left, dim, vecsim_types::sq8_fp64::DELTA);
-    const double right_delta = metadata(right, dim, vecsim_types::sq8_fp64::DELTA);
-    // Put the larger delta first so a constant vector's delta cannot erase a smaller step.
-    const bool reverse = left_delta < right_delta;
-    const auto *a = static_cast<const uint8_t *>(reverse ? right : left);
-    const auto *b = static_cast<const uint8_t *>(reverse ? left : right);
-    const double min_a = metadata(a, dim, vecsim_types::sq8_fp64::MIN_VAL);
-    const double delta_a = reverse ? right_delta : left_delta;
-    const double min_b = metadata(b, dim, vecsim_types::sq8_fp64::MIN_VAL);
-    const double delta_b = reverse ? left_delta : right_delta;
+    const auto op = SQ8FP64_GetOperands<SQ8FP64Kernel::L2>(left, right, dim);
     double result = 0.0;
     for (size_t i = 0; i < dim; ++i) {
-        const double residual =
-            (min_a - min_b) + (delta_a - delta_b) * a[i] + delta_b * (int(a[i]) - int(b[i]));
+        const double residual = (op.min_a - op.min_b) + (op.delta_a - op.delta_b) * op.a[i] +
+                                op.delta_b * (int(op.a[i]) - int(op.b[i]));
         result += residual * residual;
     }
     return result;
@@ -41,17 +26,13 @@ double storedL2(const void *left, const void *right, size_t dim) {
 
 template <bool Asymmetric>
 double innerProduct(const void *left, const void *right, size_t dim) {
-    const auto *a = static_cast<const uint8_t *>(left);
-    const auto *b = static_cast<const uint8_t *>(right);
-    const double min_a = metadata(left, dim, vecsim_types::sq8_fp64::MIN_VAL);
-    const double delta_a = metadata(left, dim, vecsim_types::sq8_fp64::DELTA);
-    const double min_b = Asymmetric ? 0.0 : metadata(right, dim, vecsim_types::sq8_fp64::MIN_VAL);
-    const double delta_b = Asymmetric ? 0.0 : metadata(right, dim, vecsim_types::sq8_fp64::DELTA);
+    const auto op = SQ8FP64_GetOperands < Asymmetric ? SQ8FP64Kernel::IPQuery
+                                                     : SQ8FP64Kernel::IP > (left, right, dim);
     double result = 0.0;
     for (size_t i = 0; i < dim; ++i) {
-        const double y =
-            Asymmetric ? load_unaligned<double>(b + i * sizeof(double)) : min_b + delta_b * b[i];
-        result += (min_a + delta_a * a[i]) * y;
+        const double y = Asymmetric ? load_unaligned<double>(op.b + i * sizeof(double))
+                                    : op.min_b + op.delta_b * op.b[i];
+        result += (op.min_a + op.delta_a * op.a[i]) * y;
     }
     return 1.0 - result;
 }

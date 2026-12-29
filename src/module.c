@@ -2928,10 +2928,23 @@ int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int a
     }
   }
 
+  // Request construction holds and trims argv strings, which can move their storage.
+  idx = RedisModule_StringPtrLen(argv[1], NULL);
+  HiddenString *name = NewHiddenString(idx, strlen(idx), false);
+  IndexSpecCache *definition = Indexes_GetDefinition(name);
+  HiddenString_Free(name, false);
+  if (!definition) {
+    int rc = RedisModule_ReplyWithErrorFormat(
+        ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
+    AREQ_Free(r);
+    return rc;
+  }
+
   DistQueryDispatchCtx *dispatch = rm_new(DistQueryDispatchCtx);
   *dispatch = (DistQueryDispatchCtx){
       .request = &r->base,
       .spec_ref = StrongRef_Demote(spec_ref),
+      .definition = definition,
       .numShards = NumShards,
       .bc = BlockQueryClientWithTimeout(ctx, &r->base, reply_cb, timeout_cb, timeout_ms),
   };

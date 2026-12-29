@@ -213,6 +213,10 @@ static void GCContext_QueueRun(GCContext* gc) {
   if (!GCContext_PrepareRun(gc)) {
     return;  // that run's tail re-arms
   }
+  // Only after the claim: a run that already holds the context may be reading what this writes.
+  if (gc->callbacks.onQueueRun) {
+    gc->callbacks.onQueueRun(gc->gcCtx);
+  }
   if (!GCContext_Submit(gc, taskCallback, gc)) {
     // No run is coming to re-arm, so without this the index loses collection for the life of the
     // process.
