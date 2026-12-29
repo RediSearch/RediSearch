@@ -26,9 +26,9 @@ New Flex indexes SHALL default to `RAM_SLIM`. A caller MAY select either layout 
 
 #### Scenario: Inspect placement
 
-- **WHEN** an operator runs `_FT.DEBUG DISK_STATS` for a Flex index on a shard
-- **THEN** the diagnostic includes the effective placement and resident bytes for that shard
-- **AND** `FT.INFO` includes the allocation in the existing RAM total without adding placement fields
+- **WHEN** a caller runs `FT.INFO` on a Flex index
+- **THEN** the final field of `index_definition` is `doc_table_storage_mode` with the effective mode
+- **AND** `column_families.doc_table.resident_doc_metadata_bytes` reports resident heap usage, summed across shards and zero for DISK
 
 #### Scenario: Simulated Flex
 

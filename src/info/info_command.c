@@ -129,6 +129,11 @@ static void renderIndexDefinitions(RedisModule_Reply *reply, const IndexSpec *sp
     REPLY_KVSTR_SAFE("indexes_all", "false");
   }
 
+  if (sp->diskSpec) {
+    const DocTableMode placement = IndexFlags_DocTableMode(sp->flags);
+    const char *mode = placement == DocTableMode_RamSlim ? "RAM_SLIM" : "DISK";
+    REPLY_KVSTR("doc_table_storage_mode", mode);
+  }
   RedisModule_Reply_MapEnd(reply); // index_definition
 }
 
@@ -487,6 +492,7 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     REPLY_KVINT("memtable_bytes", resources.doc_table.memtable_bytes);
     REPLY_KVINT("storage_bytes", resources.doc_table.storage_bytes);
     REPLY_KVINT("deleted_ids_count", resources.doc_table.deleted_ids_count);
+    REPLY_KVINT("resident_doc_metadata_bytes", resources.doc_table.resident_doc_metadata_bytes);
     REPLY_MAP_END;
     REPLY_KVMAP("missing");
     REPLY_KVINT("memtable_bytes", resources.missing.memtable_bytes);
