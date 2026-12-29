@@ -19,9 +19,7 @@
 #include "coord/search_reducer.h"
 #include "info/info_redis/block_client.h"
 #include "module.h"
-#include "obfuscation/hidden_unicode.h"
 #include "query_error_ffi.h"
-#include "rmalloc.h"
 #include "rmr/command.h"
 #include "rmr/rmr.h"
 #include "rmutil/util.h"
@@ -138,20 +136,9 @@ static int prepareCommand(MRCommand *cmd, const searchRequestCtx *req, RedisModu
       return REDISMODULE_ERR;
     }
   }
-  const IndexSpecCache *definition = req->definition;
-
-  uint16_t arg_pos = 3 + req->profileArgs;
-  MRCommand_Insert(cmd, arg_pos++, "_INDEX_PREFIXES", sizeof("_INDEX_PREFIXES") - 1);
-  char *n_prefixes;
-  int string_len = rm_asprintf(&n_prefixes, "%zu", definition->num_prefixes);
-  MRCommand_Insert(cmd, arg_pos++, n_prefixes, string_len);
-  rm_free(n_prefixes);
-
-  for (size_t i = 0; i < definition->num_prefixes; i++) {
-    size_t len;
-    const char *prefix = HiddenUnicodeString_GetUnsafe(definition->prefixes[i], &len);
-    MRCommand_Insert(cmd, arg_pos++, prefix, len);
-  }
+  size_t count;
+  HiddenUnicodeString *const *prefixes = IndexDefinition_GetPrefixes(req->definition, &count);
+  uint32_t arg_pos = MRCommand_InsertIndexPrefixes(cmd, 3 + req->profileArgs, prefixes, count);
 
   // Prepare command for slot info (Cluster mode)
   MRCommand_PrepareForSlotInfo(cmd, arg_pos);

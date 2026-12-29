@@ -231,7 +231,9 @@ bool ACLUserMayAccessIndex(RedisModuleCtx *ctx, IndexSpec *sp) {
 }
 
 static bool ACLUserMayAccessDefinition(RedisModuleCtx *ctx, const IndexSpecCache *definition) {
-  return ACLUserMayAccessPrefixes(ctx, definition->prefixes, definition->num_prefixes);
+  size_t count;
+  HiddenUnicodeString *const *prefixes = IndexDefinition_GetPrefixes(definition, &count);
+  return ACLUserMayAccessPrefixes(ctx, prefixes, count);
 }
 
 // Validates ACL key-space permissions w.r.t the given index spec for Redis

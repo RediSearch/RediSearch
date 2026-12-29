@@ -100,6 +100,12 @@ IndexSpecCache *IndexDefinition_New(const IndexDefinitionParams *params) {
   return cache;
 }
 
+HiddenUnicodeString *const *IndexDefinition_GetPrefixes(const IndexSpecCache *definition,
+                                                        size_t *count) {
+  *count = definition->num_prefixes;
+  return definition->prefixes;
+}
+
 IndexSpecCache *IndexSpecCache_Incref(IndexSpecCache *cache) {
   if (cache) {
     __atomic_fetch_add(&cache->refcount, 1, __ATOMIC_RELAXED);
