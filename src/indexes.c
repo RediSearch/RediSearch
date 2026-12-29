@@ -338,9 +338,11 @@ int Indexes_RdbLoad(RedisModuleIO *rdb, int encver, int when) {
     if (Indexes_StoreSpecAfterRdbLoad(sp) != REDISMODULE_OK) {
       RedisModule_LogIOError(rdb, "warning", "RDB Load: %s", QueryError_GetDisplayableError(&status, RSGlobalConfig.hideUserDataFromLog));
       QueryError_ClearError(&status);
+      IndexGCSettings_ReportSkipped();
       return REDISMODULE_ERR;
     }
   }
+  IndexGCSettings_ReportSkipped();
 
   if (encver >= INDEX_SPEC_ID_COUNTER_VERSION &&
       !IndexSpec_AdoptSavedNextSpecId(LoadUnsigned_IOError(rdb, return REDISMODULE_ERR))) {
@@ -522,6 +524,7 @@ static void *IndexSpecType_RdbLoad(RedisModuleIO *rdb, int encver) {
   }
   QueryError status = QueryError_Default();
   IndexSpec *sp = Indexes_LoadSpecFromRdb(rdb, encver, useSst, &status);
+  IndexGCSettings_ReportSkipped();
   if (!sp) {
     RedisModule_LogIOError(rdb, "warning", "RDB Load: %s", QueryError_GetDisplayableError(&status, RSGlobalConfig.hideUserDataFromLog));
     QueryError_ClearError(&status);
