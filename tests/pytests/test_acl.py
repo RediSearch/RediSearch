@@ -221,12 +221,22 @@ def test_acl_key_permissions_validation(env):
         ).ok()
     create_index(env, no_perm_index)
     create_index(env, perm_index, ['h:'])
+    env.expect('FT.ALIASADD', 'allowed_alias', perm_index).ok()
+    env.expect('FT.ALIASADD', 'denied_alias', no_perm_index).ok()
 
     # Create another index an alias for it, that will soon be dropped.
     create_index(env, no_perm_index_to_drop)
 
     # Authenticate as the user
     env.expect('AUTH', 'test', '123').true()
+
+    for suffix in ([], ['WITHCURSOR']):
+        env.expect('FT.AGGREGATE', 'allowed_alias', '*', *suffix).noError()
+        env.expect('FT.AGGREGATE', 'denied_alias', '*', *suffix).error().contains(
+            "User does not have the required permissions")
+    env.expect('FT.PROFILE', 'allowed_alias', 'AGGREGATE', 'QUERY', '*').noError()
+    env.expect('FT.PROFILE', 'denied_alias', 'AGGREGATE', 'QUERY', '*').error().contains(
+        "User does not have the required permissions")
 
     # The `test` user should not be able to access the index, with any of the
     # following commands:

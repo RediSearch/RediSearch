@@ -226,6 +226,13 @@ static bool ACLUserMayAccessPrefixes(RedisModuleCtx *ctx,
   return ret;
 }
 
+static IndexSpecCache *lookupIndexDefinition(const char *indexName) {
+  HiddenString *name = NewHiddenString(indexName, strlen(indexName), false);
+  IndexSpecCache *definition = Indexes_GetDefinition(name);
+  HiddenString_Free(name, false);
+  return definition;
+}
+
 bool ACLUserMayAccessIndex(RedisModuleCtx *ctx, IndexSpec *sp) {
   return ACLUserMayAccessPrefixes(ctx, sp->rule->prefixes, array_len(sp->rule->prefixes));
 }
@@ -2881,25 +2888,30 @@ int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int a
     dist_callback = DEBUG_RSExecDistAggregate;
   }
 
-  // Prepare the spec ref for the background thread
   const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
-  IndexLoadOptions lopts = {.nameC = idx, .flags = INDEXSPEC_LOAD_NOCOUNTERINC};
-  StrongRef spec_ref = Indexes_LoadIndexSpecUnsafeEx(&lopts);
-  IndexSpec *sp = StrongRef_Get(spec_ref);
-  if (!sp) {
-    // Reply with error
+  IndexSpecCache *definition = lookupIndexDefinition(idx);
+  if (!definition) {
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
   }
 
-
-  bool isProfile = (RMUtil_ArgIndex("FT.PROFILE", argv, 1) != -1);
-  // Check the ACL key permissions of the user w.r.t the queried index (only if
-  // not profiling, as it was already checked earlier).
-  if (!isProfile && !ACLUserMayAccessIndex(ctx, sp)) {
+  // FT.PROFILE has already authorized this definition under the same GIL.
+  bool isProfile = RMUtil_ArgIndex("FT.PROFILE", argv, 1) != -1;
+  if (!isProfile && !ACLUserMayAccessPrefixes(ctx, definition->prefixes, definition->num_prefixes)) {
+    IndexSpecCache_Decref(definition);
     return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
   }
 
+  // Execution still uses the local spec for drop detection and cursor accounting.
+  IndexLoadOptions lopts = {.nameC = idx, .flags = INDEXSPEC_LOAD_NOCOUNTERINC};
+  StrongRef spec_ref = Indexes_LoadIndexSpecUnsafeEx(&lopts);
+  IndexSpec *sp = StrongRef_Get(spec_ref);
+  if (!sp || sp->spcache != definition) {
+    IndexSpecCache_Decref(definition);
+    return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
+  }
+
   if (NumShards == 1) {
+    IndexSpecCache_Decref(definition);
     // There is only one shard in the cluster. We can handle the command locally.
     if (isDebug) {
       // argv still contains debug params; the non-debug handler would reject them as unknown args.
@@ -2907,6 +2919,7 @@ int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int a
     }
     return RSAggregateCommand(ctx, argv, argc);
   } else if (cannotBlockCtx(ctx)) {
+    IndexSpecCache_Decref(definition);
     return ReplyBlockDeny(ctx, argv[0]);
   }
 
@@ -2917,6 +2930,7 @@ int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int a
   if (initQueryTimeout(&queryTimeoutMS, &timeoutWasCapped, argv, argc, &status) !=
       REDISMODULE_OK) {
     QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(&status), 1, COORD_ERR_WARN);
+    IndexSpecCache_Decref(definition);
     return QueryError_ReplyAndClear(ctx, &status);
   }
 
@@ -2929,6 +2943,7 @@ int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int a
     if (!debug_req) {
       // Malformed debug params: reply inline, nothing was dispatched.
       QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(&status), 1, COORD_ERR_WARN);
+      IndexSpecCache_Decref(definition);
       return QueryError_ReplyAndClear(ctx, &status);
     }
     r = &debug_req->r;
@@ -2963,18 +2978,6 @@ int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int a
     if (policy == TimeoutPolicy_ReturnStrict) {
       r->base.async.requiresAggregateResultsSync = true;
     }
-  }
-
-  // Request construction holds and trims argv strings, which can move their storage.
-  idx = RedisModule_StringPtrLen(argv[1], NULL);
-  HiddenString *name = NewHiddenString(idx, strlen(idx), false);
-  IndexSpecCache *definition = Indexes_GetDefinition(name);
-  HiddenString_Free(name, false);
-  if (!definition) {
-    int rc = RedisModule_ReplyWithErrorFormat(
-        ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
-    AREQ_Free(r);
-    return rc;
   }
 
   DistQueryDispatchCtx *dispatch = rm_new(DistQueryDispatchCtx);
@@ -3666,11 +3669,10 @@ int ProfileCommandHandlerImp(RedisModuleCtx *ctx, RedisModuleString **argv, int 
   }
 
   const bool searchProfile = RMUtil_ArgExists("SEARCH", argv, 3, 2);
-  if (searchProfile) {
+  const bool aggregateProfile = RMUtil_ArgExists("AGGREGATE", argv, 3, 2);
+  if (searchProfile || aggregateProfile) {
     const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
-    HiddenString *name = NewHiddenString(idx, strlen(idx), false);
-    IndexSpecCache *definition = Indexes_GetDefinition(name);
-    HiddenString_Free(name, false);
+    IndexSpecCache *definition = lookupIndexDefinition(idx);
     if (!definition) {
       return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
     }
@@ -3686,7 +3688,10 @@ int ProfileCommandHandlerImp(RedisModuleCtx *ctx, RedisModuleString **argv, int 
       return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
     }
     if (!useLocal) {
-      return DistSearchCommandImp(ctx, argv, argc, isDebug);
+      if (searchProfile) {
+        return DistSearchCommandImp(ctx, argv, argc, isDebug);
+      }
+      return DistAggregateCommandImp(ctx, argv, argc, isDebug);
     }
   } else {
     VERIFY_ACL(ctx, argv[1])
@@ -3699,15 +3704,11 @@ int ProfileCommandHandlerImp(RedisModuleCtx *ctx, RedisModuleString **argv, int 
     return RSProfileCommandImp(ctx, argv, argc, isDebug);
   }
 
-  // For SEARCH and AGGREGATE, pass isDebug through: their debug param format
-  // (TIMEOUT_AFTER_N, INTERNAL_ONLY) matches the profile debug params.
   // For HYBRID, always pass false: hybrid uses command-specific debug params
   // (TIMEOUT_AFTER_N_SEARCH, TIMEOUT_AFTER_N_VSIM, TIMEOUT_AFTER_N_TAIL) that
   // differ from profile debug params. Passing isDebug=true would select
   // DEBUG_RSExecDistHybrid, which would fail to parse the profile debug params.
-  if (RMUtil_ArgExists("AGGREGATE", argv, 3, 2)) {
-    return DistAggregateCommandImp(ctx, argv, argc, isDebug);
-  } else if (RMUtil_ArgExists("HYBRID", argv, 3, 2)) {
+  if (RMUtil_ArgExists("HYBRID", argv, 3, 2)) {
     return DistHybridCommandInternal(ctx, argv, argc, false, true /* isProfile */);
   }
   return RedisModule_ReplyWithError(ctx, "No `SEARCH`, `AGGREGATE`, or `HYBRID` provided");
