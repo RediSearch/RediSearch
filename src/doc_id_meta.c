@@ -354,7 +354,7 @@ static void docIdMetaRDBSave(RedisModuleIO *rdb, void *value, uint64_t *meta) {
   }
 }
 
-bool DocIdMeta_Init(RedisModuleCtx *ctx, bool persistDocIds) {
+bool DocIdMeta_Init(RedisModuleCtx *ctx, bool persistDocIdsOnDisk) {
   if (!RedisModule_CreateKeyMetaClass || !RedisModule_SetKeyMeta || !RedisModule_GetKeyMeta) {
     RedisModule_Log(ctx, "warning",
                     "DocIdMeta requires the Redis key metadata API (Redis 8.6.0 or newer)");
@@ -381,8 +381,8 @@ bool DocIdMeta_Init(RedisModuleCtx *ctx, bool persistDocIds) {
       .move = (RedisModuleKeyMetaMoveFunc)docIdMetaMove,
       .unlink = (RedisModuleKeyMetaUnlinkFunc)docIdMetaUnlink,
       .free = (RedisModuleKeyMetaFreeFunc)docIdMetaFree,
-      .rdb_load = persistDocIds ? (RedisModuleKeyMetaLoadFunc)docIdMetaRDBLoad : NULL,
-      .rdb_save = persistDocIds ? (RedisModuleKeyMetaSaveFunc)docIdMetaRDBSave : NULL,
+      .rdb_load = persistDocIdsOnDisk ? (RedisModuleKeyMetaLoadFunc)docIdMetaRDBLoad : NULL,
+      .rdb_save = persistDocIdsOnDisk ? (RedisModuleKeyMetaSaveFunc)docIdMetaRDBSave : NULL,
       .aof_rewrite = NULL,
       .defrag = NULL,
       .mem_usage = NULL,
