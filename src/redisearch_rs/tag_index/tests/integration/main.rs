@@ -19,6 +19,7 @@ mod create;
 mod disk;
 mod expansion_timeout;
 mod filtered_iteration;
+mod gc;
 mod indexing;
 mod preprocess;
 mod reader;

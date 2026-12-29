@@ -126,10 +126,6 @@ typedef struct {
   unsigned int BM25STD_TanhFactor;
   // OOM policy
   RSOomPolicy oomPolicy;
-  // Query-side kill switch for score-bound candidate filtering on disk indexes. Ignoring the
-  // bounds is always correct, so it can be flipped at any time; a query keeps the value it was
-  // created with, and it affects reads only.
-  bool diskScoreSkippingQuery;
 } RequestConfig;
 
 typedef struct {
@@ -238,14 +234,18 @@ typedef struct {
   uint8_t indexingMemoryLimit;
   // Enable to execute unstable features
   bool enableUnstableFeatures;
-  // When enabled (default), using new relabel API instead of deleting and
-  // re-adding to index.
+  // Allow HASH update shortcuts and reuse unchanged index entries during reindexing.
   bool optimizePartialUpdate;
   // Control user data obfuscation in logs
   bool hideUserDataFromLog;
   // Set how much time after OOM is detected we should wait to enable the resource manager to
   // allocate more memory. In Flex, how much time after OOM is detected to enable some RAM to be recovered
   uint32_t bgIndexingOomPauseTimeBeforeRetry;
+  // Percent above a full memory limit at which queries are stopped for OOM.
+  uint32_t queryOomHeadroomPct;
+  // Percent of the Redis Enterprise per-node process memory cap (`max-process-mem`) at which
+  // queries are stopped for OOM.
+  uint32_t queryOomProcessMemPct;
   // Minimum delay before checking trimming state after slot migration (in milliseconds)
   uint32_t minTrimDelayMS;
   // Maximum delay before enabling trimming after slot migration (in milliseconds)
@@ -270,10 +270,11 @@ typedef struct {
   // Collect storage-engine statistics for disk indexes, reported by FT.DEBUG DISK_STATS.
   // Load-time only: statistics must be attached before each index database opens.
   bool diskStatistics;
-  // Admit new disk SQ8 fields only after every node has upgraded; existing indexes still load.
+  // Admit new SQ8, SQ4, TurboQuant and FLOAT64 disk fields only after every node has upgraded;
+  // existing indexes still load.
   bool diskSq8Enabled;
-  // Admit new disk SQ4 fields only after every node has upgraded; existing indexes still load.
   bool diskSq4Enabled;
+  bool diskTurboQuantEnabled;
   bool diskFloat64Enabled;
   // Open SST readers that all disk indexes of the shard share. Load-time only: the pool is created
   // before the first index database opens.
@@ -435,6 +436,7 @@ static_assert(MAX_GC_THREADS <= UINT8_MAX, "search-gc-threads is kept in a byte"
 #define DEFAULT_MAX_CURSOR_IDLE 300000
 #define DEFAULT_MAX_PREFIX_EXPANSIONS 200
 #define DEFAULT_MAX_SEARCH_REQUEST_RESULTS 1000000
+#define MAX_HYBRID_WINDOW 10000000
 #define MAX_SEARCH_REQUEST_RESULTS (1ULL << 31)
 #define MAX_KNN_K (1ULL << 58)
 #define DEFAULT_MIN_TERM_PREFIX 2
@@ -466,6 +468,14 @@ static_assert(MAX_GC_THREADS <= UINT8_MAX, "search-gc-threads is kept in a byte"
 #define BM25STD_TANH_FACTOR_MAX 10000
 #define BM25STD_TANH_FACTOR_MIN 1
 #define DEFAULT_BG_OOM_PAUSE_TIME_BEFOR_RETRY 5
+// A shard that evicts (RoF: whose RAM tier is full) sits at or slightly above a ratio of 1.0 while
+// healthy, so a query guard at exactly 1.0 fails queries on healthy shards.
+#define DEFAULT_QUERY_OOM_HEADROOM_PCT 50
+// 11x the limit: far past it the process is gone before the guard matters, so this is "off".
+#define MAX_QUERY_OOM_HEADROOM_PCT 1000
+// Redis Enterprise sets max-process-mem to what the node can give the shard while keeping its own
+// reserve back, so queries stop at the cap itself. Lower it to stop earlier.
+#define DEFAULT_QUERY_OOM_PROCESS_MEM_PCT 100
 #define DEFAULT_INDEXER_YIELD_EVERY_OPS 1000
 #define DEFAULT_BG_INDEX_SLEEP_DURATION_US 1
 #define DEFAULT_SHARD_WINDOW_RATIO 1.0
@@ -474,8 +484,9 @@ static_assert(MAX_GC_THREADS <= UINT8_MAX, "search-gc-threads is kept in a byte"
 #define DEFAULT_MIN_TRIM_DELAY 2000  // 2 seconds in milliseconds
 #define DEFAULT_MAX_TRIM_DELAY 5000  // 5 seconds in milliseconds
 #define DEFAULT_TRIMMING_STATE_CHECK_DELAY 100 // 0.1 seconds in milliseconds (We check the trimming state every 0.1 seconds, between MIN_TRIM_DELAY and MAX_TRIM_DELAY)
-#define DEFAULT_DISK_MAX_MEMORY_PERCENTAGE 30
-#define DISK_MAX_MEMORY_PERCENTAGE_MIN 1
+#define DEFAULT_DISK_MAX_MEMORY_PERCENTAGE 20
+// Memtables are charged against this capacity too; below this they have too little room.
+#define DISK_MAX_MEMORY_PERCENTAGE_MIN 5
 #define DISK_MAX_MEMORY_PERCENTAGE_MAX 100
 // Part of the shared WBM capacity that each disk index must have. An index that does not fit
 // is not created.
@@ -547,6 +558,8 @@ static_assert(DISK_ASYNC_READ_POOL_SIZE_MAX * DISK_ASYNC_READ_QUEUE_FACTOR_MAX <
     .indexingMemoryLimit = DEFAULT_INDEXING_MEMORY_LIMIT,                      \
     .requestConfigParams.BM25STD_TanhFactor = DEFAULT_BM25STD_TANH_FACTOR,     \
     .bgIndexingOomPauseTimeBeforeRetry = DEFAULT_BG_OOM_PAUSE_TIME_BEFOR_RETRY,\
+    .queryOomHeadroomPct = DEFAULT_QUERY_OOM_HEADROOM_PCT,                     \
+    .queryOomProcessMemPct = DEFAULT_QUERY_OOM_PROCESS_MEM_PCT,                \
     .indexerYieldEveryOpsWhileLoading = DEFAULT_INDEXER_YIELD_EVERY_OPS,       \
     .bgIndexingSleepDurationMicroseconds = DEFAULT_BG_INDEX_SLEEP_DURATION_US, \
     .requestConfigParams.oomPolicy = DEFAULT_OOM_POLICY,                       \
@@ -560,9 +573,9 @@ static_assert(DISK_ASYNC_READ_POOL_SIZE_MAX * DISK_ASYNC_READ_QUEUE_FACTOR_MAX <
     .diskDropReadCache = false,                                                \
     .diskUseDirectReads = false,                                               \
     .diskStatistics = false,                                                   \
-    .requestConfigParams.diskScoreSkippingQuery = true,                        \
     .diskSq8Enabled = false,                                                   \
     .diskSq4Enabled = false,                                                   \
+    .diskTurboQuantEnabled = false,                                            \
     .diskFloat64Enabled = false,                                               \
     .diskSstReaderPoolSize = DEFAULT_DISK_SST_READER_POOL_SIZE,                \
     .diskAsyncReadPoolSize = DEFAULT_DISK_ASYNC_READ_POOL_SIZE,                \

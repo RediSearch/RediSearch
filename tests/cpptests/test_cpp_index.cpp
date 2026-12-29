@@ -16,6 +16,7 @@ extern "C" {
 #include "forward_index.h"
 #include "index_result.h"
 #include "indexes_scan.h"
+#include "alias.h"
 #include "query_parser/tokenizer.h"
 #include "spec.h"
 #include "tokenize.h"
@@ -34,6 +35,7 @@ extern RedisSearchDiskAPI *disk;
 #include "util/arr.h"
 #include "util/references.h"
 #include "types_ffi.h"
+#include "extension.h"
 
 #include "rmutil/alloc.h"
 
@@ -50,6 +52,7 @@ extern RedisSearchDiskAPI *disk;
 #include <algorithm>
 #include <array>
 #include <iterator>  // std::size
+#include <memory>
 #include <functional>
 #include <vector>
 #include <cstdint>
@@ -57,6 +60,7 @@ extern RedisSearchDiskAPI *disk;
 #include <chrono>
 #include <iostream>
 #include <string>
+#include <cstdarg>
 
 class IndexTest : public ::testing::Test {};
 
@@ -1359,6 +1363,39 @@ struct SimulateInFlexGuard {
   }
 };
 
+// Keeps the last RedisModule_Log message and restores the logger on scope exit.
+struct CaptureLogGuard {
+  using LogFn = void (*)(RedisModuleCtx *, const char *, const char *, ...);
+  static std::string last;
+  LogFn prev = RedisModule_Log;
+  CaptureLogGuard();
+  CaptureLogGuard(const CaptureLogGuard &) = delete;
+  CaptureLogGuard &operator=(const CaptureLogGuard &) = delete;
+  ~CaptureLogGuard();
+  static void capture(RedisModuleCtx *, const char *, const char *fmt, ...)
+      __attribute__((format(printf, 3, 4)));
+};
+
+std::string CaptureLogGuard::last;
+
+CaptureLogGuard::CaptureLogGuard() {
+  last.clear();
+  RedisModule_Log = capture;
+}
+
+CaptureLogGuard::~CaptureLogGuard() {
+  RedisModule_Log = prev;
+}
+
+void CaptureLogGuard::capture(RedisModuleCtx *, const char *, const char *fmt, ...) {
+  std::array<char, BUFSIZ> buffer;
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(buffer.data(), buffer.size(), fmt, args);
+  va_end(args);
+  last = buffer.data();
+}
+
 // Consumes the parsed spec's StrongRef on scope exit (via
 // Indexes_RemoveSpecFromGlobals), so the spec/prefix globals are cleaned up even
 // if an ASSERT_* aborts the test body. The StrongRef_Get check skips removal
@@ -1380,6 +1417,132 @@ struct SpecCleanupGuard {
     }
   }
 };
+
+TEST_F(IndexTest, testMetadataRegistryLoadsDefinitionsWithoutIndexStorage) {
+  auto freeName = [](HiddenString *name) { HiddenString_Free(name, true); };
+  std::unique_ptr<HiddenString, decltype(freeName)> name(NewHiddenString("products", 8, true), freeName);
+  std::unique_ptr<HiddenString, decltype(freeName)> alias(NewHiddenString("catalog", 7, true), freeName);
+  std::unique_ptr<HiddenString, decltype(freeName)> other(NewHiddenString("other", 5, true), freeName);
+  HiddenUnicodeString *prefixes[] = {NewHiddenUnicodeString("second:"),
+                                     NewHiddenUnicodeStringWithLen("first\0:", 7)};
+  FieldSpec field{};
+  field.fieldName = field.fieldPath = NewHiddenString("price", 5, true);
+  field.types = INDEXFLD_T_NUMERIC;
+  field.options = FieldSpec_Sortable;
+  field.sortIdx = 0;
+
+  IndexDefinitionParams params{};
+  params.name = name.get();
+  params.generation = 37;
+  params.schema_version = 2;
+  params.document_type = DocumentType_Hash;
+  params.fields = &field;
+  params.nfields = 1;
+  params.prefixes = prefixes;
+  params.num_prefixes = std::size(prefixes);
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> definition(
+      IndexDefinition_New(&params), IndexSpecCache_Decref);
+  HiddenString_Free(field.fieldName, true);
+  field.fieldName = field.fieldPath = nullptr;
+  params.name = other.get();
+  params.nfields = 0;
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> collision(
+      IndexDefinition_New(&params), IndexSpecCache_Decref);
+  for (auto *prefix : prefixes) {
+    HiddenUnicodeString_Free(prefix);
+  }
+
+  std::unique_ptr<IndexDefRegistry, decltype(&IndexDefRegistry_Free)> registry(
+      IndexDefRegistry_New(), IndexDefRegistry_Free);
+  const HiddenString *aliases[] = {alias.get()};
+  ASSERT_TRUE(IndexDefRegistry_Load(registry.get(), definition.get(), aliases, std::size(aliases)));
+  EXPECT_FALSE(IndexDefRegistry_Load(registry.get(), collision.get(), aliases, std::size(aliases)));
+  EXPECT_EQ(IndexDefRegistry_Get(registry.get(), other.get()), nullptr);
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> byName(
+      IndexDefRegistry_Get(registry.get(), name.get()), IndexSpecCache_Decref);
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> byAlias(
+      IndexDefRegistry_Get(registry.get(), alias.get()), IndexSpecCache_Decref);
+  EXPECT_EQ(byName.get(), definition.get());
+  ASSERT_EQ(byAlias.get(), definition.get());
+  registry.reset();
+  definition.reset();
+
+  EXPECT_EQ(byAlias->generation, 37u);
+  EXPECT_EQ(byAlias->schema_version, 2u);
+  ASSERT_EQ(byAlias->nfields, 1u);
+  EXPECT_EQ(byAlias->fields[0].sortIdx, 0);
+  EXPECT_STREQ(HiddenString_GetUnsafe(byAlias->fields[0].fieldName, nullptr), "price");
+  ASSERT_EQ(byAlias->num_prefixes, 2u);
+  size_t len;
+  const char *first = HiddenUnicodeString_GetUnsafe(byAlias->prefixes[0], &len);
+  EXPECT_EQ(std::string(first, len), "second:");
+  const char *second = HiddenUnicodeString_GetUnsafe(byAlias->prefixes[1], &len);
+  EXPECT_EQ(std::string(second, len), std::string("first\0:", 7));
+}
+
+TEST_F(IndexTest, testCombinedIndexSharesDefinitionAndPublishesAlter) {
+  std::array args{"ON", "HASH", "PREFIX", "1", "test-metadata:", "SCHEMA", "price", "NUMERIC"};
+  QueryError error = QueryError_Default();
+  const StrongRef ref =
+      IndexSpec_ParseC(nullptr, "shared_metadata", args.data(), args.size(), &error);
+  SpecCleanupGuard cleanup(ref);
+  auto *sp = static_cast<IndexSpec *>(StrongRef_Get(ref));
+  ASSERT_NE(sp, nullptr);
+  Spec_AddToDict(ref.rm);
+  auto freeName = [](HiddenString *name) { HiddenString_Free(name, true); };
+  std::unique_ptr<HiddenString, decltype(freeName)> alias(
+      NewHiddenString("shared_metadata_alias", 21, true), freeName);
+  ASSERT_EQ(IndexAlias_Add(alias.get(), ref, 0, &error), REDISMODULE_OK);
+
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> original(
+      Indexes_GetDefinition(alias.get()), IndexSpecCache_Decref);
+  ASSERT_EQ(original.get(), sp->spcache);
+  EXPECT_EQ(original->generation, sp->specId);
+  EXPECT_EQ(original->schema_version, 1u);
+
+  // A canonical name can shadow an alias until the canonical index is dropped.
+  {
+    const StrongRef shadowRef = IndexSpec_ParseC(
+        nullptr, HiddenString_GetUnsafe(alias.get(), nullptr), args.data(), args.size(), &error);
+    SpecCleanupGuard shadowCleanup(shadowRef);
+    auto *shadow = static_cast<IndexSpec *>(StrongRef_Get(shadowRef));
+    ASSERT_NE(shadow, nullptr);
+    Spec_AddToDict(shadowRef.rm);
+    std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> byName(
+        Indexes_GetDefinition(alias.get()), IndexSpecCache_Decref);
+    EXPECT_EQ(byName.get(), shadow->spcache);
+  }
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> byAlias(
+      Indexes_GetDefinition(alias.get()), IndexSpecCache_Decref);
+  EXPECT_EQ(byAlias.get(), original.get());
+
+  std::array fields{"rating", "NUMERIC", "SORTABLE"};
+  ArgsCursor cursor;
+  ArgsCursor_InitCString(&cursor, fields.data(), fields.size());
+  IndexSpec_LockWrite(sp);
+  IndexSpec_InitializeSynonym(sp);
+  int added = IndexSpec_AddFields(ref, sp, RSDummyContext, &cursor, &error);
+  IndexSpec_Unlock(sp);
+  ASSERT_EQ(added, 1);
+
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> updated(
+      Indexes_GetDefinition(alias.get()), IndexSpecCache_Decref);
+  ASSERT_EQ(updated.get(), sp->spcache);
+  EXPECT_NE(original.get(), updated.get());
+  EXPECT_EQ(updated->generation, original->generation);
+  EXPECT_EQ(updated->schema_version, original->schema_version + 1);
+  EXPECT_NE(sp->flags & Index_HasSmap, 0);
+  EXPECT_EQ(updated->flags, sp->flags & ~Index_HasSmap);
+  EXPECT_EQ(original->nfields, 1u);
+  ASSERT_EQ(updated->nfields, 2u);
+  EXPECT_TRUE(FieldSpec_IsSortable(&updated->fields[1]));
+
+  ASSERT_EQ(IndexAlias_Del(alias.get(), ref, 0, &error), REDISMODULE_OK);
+  EXPECT_EQ(Indexes_GetDefinition(alias.get()), nullptr);
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> canonical(
+      Indexes_GetDefinition(sp->specName), IndexSpecCache_Decref);
+  EXPECT_EQ(canonical.get(), updated.get());
+}
 
 // MOD-15148: disk HNSW validation accepts FLOAT16, FLOAT32 and FLOAT64, and keeps
 // rejecting every other element type. All schemas carry ON HASH SKIPINITIALSCAN
@@ -1678,6 +1841,101 @@ TEST_F(IndexTest, testDiskHnswAcceptsFloat64) {
   ASSERT_EQ(prim->algo, VecSimAlgo_HNSWLIB);
   ASSERT_EQ(prim->algoParams.hnswParams.type, VecSimType_FLOAT64);
   ASSERT_EQ(f->vectorOpts.expBlobSize, dim * 8);
+}
+
+// Parses a one-field FLOAT32 L2 HNSW schema; RERANK is disk-only.
+static StrongRef parseHnswSchema(size_t dim, bool onDisk, QueryError *err) {
+  const std::string dimStr = std::to_string(dim);
+  std::vector<const char *> args = {"ON",   "HASH", "SKIPINITIALSCAN", "SCHEMA", "v", "VECTOR",
+                                    "HNSW", nullptr};
+  const size_t countIdx = args.size() - 1;
+  args.insert(args.end(), {"TYPE", "FLOAT32", "DIM", dimStr.c_str(), "DISTANCE_METRIC", "L2", "M",
+                           "16", "EF_CONSTRUCTION", "200", "EF_RUNTIME", "10"});
+  if (onDisk) {
+    args.insert(args.end(), {"RERANK", "TRUE"});
+  }
+  const std::string count = std::to_string(args.size() - countIdx - 1);
+  args[countIdx] = count.c_str();
+  return IndexSpec_ParseC(nullptr, "idx_hnsw_log", args.data(), args.size(), err);
+}
+
+static const VecSimParams *primaryParams(const VecSimParams &params) {
+  return params.algo == VecSimAlgo_TIERED ? params.algoParams.tieredParams.primaryIndexParams
+                                          : &params;
+}
+
+static std::string expectedDiskHnswLog(const HNSWParams &hnsw, size_t overhead) {
+  VecSimParams flat = {};
+  flat.algo = VecSimAlgo_BF;
+  flat.algoParams.bfParams.type = hnsw.type;
+  flat.algoParams.bfParams.dim = hnsw.dim;
+  flat.algoParams.bfParams.metric = hnsw.metric;
+  flat.algoParams.bfParams.multi = hnsw.multi;
+
+  return "Creating vector index of type HNSW on disk. Block of " + std::to_string(hnsw.blockSize) +
+         " vectors: ~" + std::to_string((hnsw.dim + overhead) * hnsw.blockSize) +
+         "B RAM in the index (compressed vectors), ~" +
+         std::to_string(VecSimIndex_EstimateElementSize(&flat) * hnsw.blockSize) +
+         "B in the flat buffer (full vectors)";
+}
+
+TEST_F(IndexTest, testDiskHnswLogShowsIndexAndBufferRam) {
+  constexpr size_t kDiskSingleOverhead = 64;
+  constexpr size_t kDiskMultiOverhead = 128;
+  CaptureLogGuard logGuard;
+  const size_t dim = 768;
+
+  {
+    SimulateInFlexGuard flexGuard;
+    QueryError err = QueryError_Default();
+    const StrongRef ref = parseHnswSchema(dim, true, &err);
+    SpecCleanupGuard cleanup(ref);
+    ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+    const auto *spec = static_cast<IndexSpec *>(StrongRef_Get(ref));
+    const VecSimParams *primary = primaryParams(spec->fields[0].vectorOpts.vecSimParams);
+    const HNSWParams &hnsw = primary->algoParams.hnswParams;
+    ASSERT_FALSE(hnsw.multi);
+
+    EXPECT_EQ(CaptureLogGuard::last, expectedDiskHnswLog(hnsw, kDiskSingleOverhead));
+  }
+  {
+    SimulateInFlexGuard flexGuard;
+    VecSimParams primary = {};
+    primary.algo = VecSimAlgo_HNSWLIB;
+    primary.algoParams.hnswParams.type = VecSimType_FLOAT32;
+    primary.algoParams.hnswParams.dim = dim;
+    primary.algoParams.hnswParams.metric = VecSimMetric_L2;
+    primary.algoParams.hnswParams.multi = true;
+    primary.algoParams.hnswParams.initialCapacity = SIZE_MAX;
+    primary.algoParams.hnswParams.M = 16;
+    primary.algoParams.hnswParams.efConstruction = 200;
+    primary.algoParams.hnswParams.efRuntime = 10;
+    VecSimParams tiered = {};
+    tiered.algo = VecSimAlgo_TIERED;
+    tiered.algoParams.tieredParams.primaryIndexParams = &primary;
+    tiered.algoParams.tieredParams.flatBufferLimit = RSGlobalConfig.tieredVecSimIndexBufferLimit;
+    QueryError err = QueryError_Default();
+    ASSERT_EQ(VecSimIndex_validate_params(RSDummyContext, &tiered, &err), REDISMODULE_OK)
+        << QueryError_GetUserError(&err);
+
+    EXPECT_EQ(CaptureLogGuard::last,
+              expectedDiskHnswLog(primary.algoParams.hnswParams, kDiskMultiOverhead));
+  }
+  {
+    QueryError err = QueryError_Default();
+    const StrongRef ref = parseHnswSchema(dim, false, &err);
+    SpecCleanupGuard cleanup(ref);
+    ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+    const auto *spec = static_cast<IndexSpec *>(StrongRef_Get(ref));
+    const VecSimParams *primary = primaryParams(spec->fields[0].vectorOpts.vecSimParams);
+    const size_t blockSize = primary->algoParams.hnswParams.blockSize;
+    const size_t blockBytes = VecSimIndex_EstimateInitialSize(primary) +
+                              VecSimIndex_EstimateElementSize(primary) * blockSize;
+
+    EXPECT_EQ(CaptureLogGuard::last,
+              "Creating vector index of type HNSW. Required memory for a block of " +
+                  std::to_string(blockSize) + " vectors: " + std::to_string(blockBytes) + "B");
+  }
 }
 
 TEST_F(IndexTest, testDiskHnswForwardsOptionalSq8TrainingWithoutChangingSchema) {
@@ -2130,4 +2388,43 @@ TEST_F(IndexTest, testLazyKeyMapCursorOutlivesTable) {
   DocTable_KeyMapIteratorReleaseNext(&iter);
   EXPECT_EQ(iter.next, nullptr);
   DocTable_KeyMapIteratorReleaseNext(&iter);
+}
+
+// Terms of frequency 0 have no positions, so an aggregate of only those, or of those beside
+// `Virtual` results, has none and adds no distance to the slop. One holding a term of frequency 1
+// without positions, as in-memory tag values are, still reports them.
+TEST_F(IndexTest, aggregateOfZeroFrequencyTermsHasNoOffsets) {
+  for (bool besideVirtual : {false, true}) {
+    for (uint32_t freq : {0u, 1u}) {
+      RSIndexResult *term = NewTokenRecord(NULL, 1);
+      term->freq = freq;
+      RSIndexResult *other = besideVirtual ? NewVirtualResult(1, RS_FIELDMASK_ALL)
+                                           : NewTokenRecord(NULL, 1);
+      other->freq = besideVirtual ? 0 : freq;
+      for (RSIndexResult *agg : {NewUnionResult(2, 1), NewIntersectResult(2, 1)}) {
+        AggregateResult_AddChild(agg, other);
+        AggregateResult_AddChild(agg, term);
+        EXPECT_EQ(RSIndexResult_HasOffsets(agg), freq != 0)
+            << "freq " << freq << ", beside a virtual result " << besideVirtual;
+        IndexResult_Free(agg);
+      }
+      IndexResult_Free(term);
+      IndexResult_Free(other);
+    }
+  }
+}
+
+// A term of frequency 0 adds nothing under BM25STD, as a `Virtual` result of frequency 0 does,
+// even where the average document length is 0 because the index holds no text.
+TEST_F(IndexTest, bm25StdScoresAZeroFrequencyTermZero) {
+  ScoringFunctionArgs args = {};
+  ExtScoringFunctionCtx *scorer = Extensions_GetScoringFunction(&args, BM25_STD_SCORER_NAME);
+  ASSERT_TRUE(scorer);
+  args.indexStats.avgDocLen = 0;
+  RSDocumentMetadata dmd = {};
+  dmd.score = 1;
+  RSIndexResult *term = NewTokenRecord(makeTestQueryTerm(), 1);
+  ASSERT_EQ(term->freq, 0);
+  EXPECT_EQ(scorer->sf(&args, term, &dmd, 0), 0);
+  IndexResult_Free(term);
 }

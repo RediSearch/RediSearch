@@ -1863,6 +1863,34 @@ def testAggregateBadLoadArgs(env):
         env.expect('FT.AGGREGATE', 'idx', '*', 'LOAD', '3', '@title', 'AS', alias).error() \
             .contains("Alias for LOAD cannot be `AS`")
 
+@skip(cluster=False, min_shards=2)
+def testAggregateForwardsBinaryPrefixesThroughAlias(env):
+    """An alias query detects a shard prefix mismatch after an embedded NUL."""
+    prefix = 'tenant:\x00:active:'
+    env.expect('FT.CREATE', 'idx', 'PREFIX', 2, prefix, 'public:',
+               'SCHEMA', 'title', 'TEXT').ok()
+    env.expect('FT.ALIASADD', 'catalog', 'idx').ok()
+
+    conn = env.getClusterConnectionIfNeeded()
+    conn.execute_command('HSET', prefix + 'one', 'title', 'private')
+    conn.execute_command('HSET', 'public:one', 'title', 'public')
+    conn.execute_command('HSET', 'tenant:other', 'title', 'excluded')
+
+    query = ('FT.AGGREGATE', 'catalog', '*', 'LOAD', 1, '@title', 'SORTBY', 2, '@title', 'ASC')
+    env.expect(*query).equal([2, ['title', 'private'], ['title', 'public']])
+
+    # The default connection sends the query to shard 1. Change only shard 2.
+    shard = env.getConnection(shardId=2)
+    shard.execute_command('DEBUG', 'MARK-INTERNAL-CLIENT')
+    env.assertEqual(shard.execute_command('_FT.DROPINDEX', 'idx'), 'OK')
+    env.assertEqual(shard.execute_command(
+        '_FT.CREATE', 'idx', 'PREFIX', 2, 'tenant:\x00:closed:', 'public:',
+        'SCHEMA', 'title', 'TEXT'), 'OK')
+    env.assertEqual(shard.execute_command('_FT.ALIASADD', 'catalog', 'idx'), 'OK')
+
+    env.expect(*query).error().contains('Index mismatch: Shard index is different than queried index')
+
+
 def testAggregateLoadAliasWithASPrefix(env):
     """Tests that a LOAD alias merely starting with `AS` is not mistaken for the reserved `AS`"""
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'title', 'TEXT').ok()
@@ -1881,6 +1909,23 @@ def testeAggregateBadApplyFunction(env):
     env.expect('FT.AGGREGATE', 'idx', '*', 'APPLY', '!!unexisting_function(@title)').error() \
         .contains("Unknown function name 'unexisting_function'")
 
+
+def testAggregateManyReplyFields(env):
+    """Tests that FT.AGGREGATE replies with every field of a row that has many
+    APPLY fields, in order."""
+    n_fields = 200
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+    conn = getConnectionByEnv(env)
+    conn.execute_command('HSET', 'doc:1', 't', 'x')
+
+    apply_args = []
+    expected_row = []
+    for i in range(n_fields):
+        apply_args += ['APPLY', str(i), 'AS', f'f{i}']
+        expected_row += [f'f{i}', str(i)]
+
+    res = env.cmd('FT.AGGREGATE', 'idx', '*', *apply_args)
+    env.assertEqual(res, [1, expected_row])
 
 def testWithoutCountWithSortBy(env):
     """Tests that we sort correctly when using WITHOUTCOUNT and SORTBY"""

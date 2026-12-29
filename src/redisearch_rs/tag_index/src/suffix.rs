@@ -589,4 +589,24 @@ mod tests {
         assert_counter_is_exact(&short_idx);
         assert_counter_is_exact(&long_idx);
     }
+
+    #[test]
+    fn removing_a_term_keeps_the_suffixes_other_terms_share() {
+        let mut idx = TagSuffixIndex::new();
+        add(&mut idx, b"blue");
+        let alone = idx.mem_usage();
+        add(&mut idx, b"glue");
+        idx.remove(b"blue");
+        assert!(idx.find(b"blue").is_none());
+        assert!(idx.find(b"b").is_none());
+        let shared = idx.find(b"lue").expect("glue still ends with it");
+        assert_eq!(read_members(shared), [b"glue".to_vec()]);
+        assert_eq!(read_members(idx.find(b"glue").unwrap()), [b"glue".to_vec()]);
+        // Removing a term never added changes nothing.
+        idx.remove(b"red");
+        idx.remove(b"glue");
+        assert_eq!(idx.entries.n_unique_keys(), 0);
+        assert_eq!(idx.mem_usage(), TagSuffixIndex::new().mem_usage());
+        assert!(alone > idx.mem_usage());
+    }
 }

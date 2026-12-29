@@ -12,13 +12,21 @@
 #include <stdatomic.h>
 
 #include "config.h"
+#include "module.h"
 #include "query_error_ffi.h"
 #include "redismodule.h"
+#include "search_disk.h"
 #include "util/redis_mem_info.h"
 
 RS_Atomic(uint32_t) QueryMemory_ratioReadInterval = QUERY_MEMORY_RATIO_READ_INTERVAL;
 RS_Atomic(uint32_t) QueryMemory_pressureArmed = 0;
 static _Atomic(float) forcedRatio = -1;
+// The ratio at which queries stop, over the denominator of the used-memory ratio estimate. Starts
+// at the default headroom, which is also the answer when no limit is known.
+static _Atomic(float) oomThreshold = 1.0f + DEFAULT_QUERY_OOM_HEADROOM_PCT / 100.0f;
+// The limits oomThreshold was computed from, kept for FT.DEBUG.
+static _Atomic(uint64_t) cachedRamLimit = 0;
+static _Atomic(uint64_t) cachedProcessMemLimit = 0;
 static _Atomic(uint64_t) pressureAtCall = 0;
 static _Atomic(uint64_t) checkpointCalls = 0;
 
@@ -70,6 +78,63 @@ static bool isPressureAtThisCall(void) {
   return atomic_fetch_add_explicit(&checkpointCalls, 1, memory_order_relaxed) + 1 == at;
 }
 
+float QueryMemory_ComputeOomThreshold(uint64_t ramLimit, uint64_t processMemLimit,
+                                      uint32_t headroomPct, uint32_t processMemPct) {
+  // Computed in doubles and rounded to float once, so 18% gives exactly 1.18f.
+  const double headroom = 1.0 + headroomPct / 100.0;
+  const double share = processMemPct / 100.0;
+  if (processMemLimit == 0) {
+    // Redis divides by ramLimit (or by nothing, and the estimate is 0).
+    return (float)headroom;
+  }
+  if (ramLimit == 0 || processMemLimit < ramLimit) {
+    // Redis divides by processMemLimit. A set ramLimit is above it, so its headroom never binds.
+    return (float)share;
+  }
+  // Redis divides by ramLimit: the headroom, but never past the share of processMemLimit.
+  return (float)fmin(headroom, share * (double)processMemLimit / (double)ramLimit);
+}
+
+void QueryMemory_SetOomThreshold(float threshold) {
+  atomic_store_explicit(&oomThreshold, threshold, memory_order_relaxed);
+}
+
+float QueryMemory_GetOomThreshold(void) {
+  return atomic_load_explicit(&oomThreshold, memory_order_relaxed);
+}
+
+void QueryMemory_GetOomLimits(uint64_t* ramLimit, uint64_t* processMemLimit) {
+  *ramLimit = atomic_load_explicit(&cachedRamLimit, memory_order_relaxed);
+  *processMemLimit = atomic_load_explicit(&cachedProcessMemLimit, memory_order_relaxed);
+}
+
+void QueryMemory_RecomputeOomThreshold(void) {
+  // Atomic because CONFIG SET on the main thread writes them while queries read the threshold.
+  const uint32_t headroomPct =
+      __atomic_load_n(&RSGlobalConfig.queryOomHeadroomPct, __ATOMIC_RELAXED);
+  const uint32_t processMemPct =
+      __atomic_load_n(&RSGlobalConfig.queryOomProcessMemPct, __ATOMIC_RELAXED);
+  uint64_t ramLimit, processMemLimit;
+  QueryMemory_GetOomLimits(&ramLimit, &processMemLimit);
+  QueryMemory_SetOomThreshold(
+      QueryMemory_ComputeOomThreshold(ramLimit, processMemLimit, headroomPct, processMemPct));
+}
+
+void QueryMemory_UpdateOomThreshold(void) {
+  if (!RSDummyContext) {
+    return;
+  }
+  const RedisMemoryLimits limits =
+      RedisMemory_GetRatioLimits(RSDummyContext, SearchDisk_IsEnabled());
+  atomic_store_explicit(&cachedRamLimit, limits.ram, memory_order_relaxed);
+  atomic_store_explicit(&cachedProcessMemLimit, limits.processMem, memory_order_relaxed);
+  QueryMemory_RecomputeOomThreshold();
+}
+
+bool QueryMemory_RatioIsOom(float ratio) {
+  return ratio >= QueryMemory_GetOomThreshold();
+}
+
 static float readRatio(void) {
   const float forced = QueryMemory_GetForcedRatio();
   return forced >= 0 ? forced : RedisMemory_GetUsedMemoryRatioEstimate();
@@ -84,7 +149,7 @@ static bool oomPolicyIsIgnore(void) {
 
 // The memory read of a checkpoint: requests the memory stop under pressure.
 static bool memoryStops(QueryRequestLimits *limits, bool forcedPressure) {
-  if (oomPolicyIsIgnore() || !(forcedPressure || readRatio() >= REDIS_MEMORY_OOM_RATIO)) {
+  if (oomPolicyIsIgnore() || !(forcedPressure || QueryMemory_RatioIsOom(readRatio()))) {
     return false;
   }
   if (limits) {

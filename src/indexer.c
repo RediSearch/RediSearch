@@ -146,8 +146,7 @@ static const FieldIndexerData *fieldValue(const RSAddDocumentCtx *aCtx,
                                                   const t_fieldIndex f_idx) {
   const Document *doc = aCtx->doc;
   for (size_t ii = 0; ii < doc->numFields; ++ii) {
-    const FieldSpec *fs = aCtx->fspecs + ii;
-    if (!fs->fieldName || fs->index != f_idx) continue;
+    if (doc->fields[ii].schemaIndex != f_idx) continue;
     const FieldIndexerData *fdata = aCtx->fdatas + ii;
     return fdata->isNull ? NULL : fdata;
   }
@@ -258,11 +257,8 @@ void Indexer_HandleReplacedDocVectorAndGeometry(const IndexSpec *spec, t_docId o
 
 // Contract documented on the declaration in indexer_internal.h.
 void Indexer_RemoveOldDocStats(IndexSpec *spec, uint32_t oldDocLen) {
-  RS_LOG_ASSERT(spec->stats.scoring.numDocuments > 0, "numDocuments cannot be negative");
-  --spec->stats.scoring.numDocuments;
-  RS_LOG_ASSERT(spec->stats.scoring.totalDocsLen >= oldDocLen,
-                "totalDocsLen is smaller than oldDocLen");
-  spec->stats.scoring.totalDocsLen -= oldDocLen;
+  IndexSpec_SubtractScoringStat(&spec->stats.scoring.numDocuments, 1, "numDocuments");
+  IndexSpec_SubtractScoringStat(&spec->stats.scoring.totalDocsLen, oldDocLen, "totalDocsLen");
 }
 
 // Contract documented on the declaration in indexer_internal.h.
@@ -379,11 +375,17 @@ static void assignDocId(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx) {
       aCtx->sv = RSSortingVector_Empty();
     }
 
+    Document *doc = aCtx->doc;
+    for (size_t ii = 0; ii < doc->numFields; ++ii) {
+      if (doc->fields[ii].unionType == FLD_VAR_T_ARRAY) {
+        spec->fields[doc->fields[ii].schemaIndex].hasNonScalarValues = true;
+      }
+    }
+
     if (aCtx->byteOffsets) {
       DocTable_SetByteOffsets(md, ByteOffsetWriter_Move(&aCtx->offsetsWriter, aCtx->byteOffsets));
       aCtx->byteOffsets = NULL;
     }
-    Document* doc = aCtx->doc;
     const bool hasExpiration = doc->docExpirationTime.tv_sec || doc->docExpirationTime.tv_nsec || FieldExpirations_Len(&doc->fieldExpirations) > 0;
     if (hasExpiration) {
       DocTable_UpdateExpiration(&ctx->spec->docs, md, doc->docExpirationTime,
@@ -405,7 +407,7 @@ static void revertPendingRelabels(RSAddDocumentCtx *aCtx, const IndexSpec *spec,
   if (!aCtx->fieldChanges || !aCtx->oldDocId) return;
   const Document *doc = aCtx->doc;
   for (size_t ii = fromField; ii < doc->numFields; ++ii) {
-    const FieldSpec *fs = aCtx->fspecs + ii;
+    const FieldSpec *fs = &aCtx->spec->fields[doc->fields[ii].schemaIndex];
     const bool isVector = fs->types == INDEXFLD_T_VECTOR;
     const bool isGeometry = fs->types & INDEXFLD_T_GEOMETRY;
     if (!(isVector || isGeometry) || aCtx->fieldChanges[fs->index] != ChangedFieldInd_VerifiedNo) {
@@ -446,7 +448,7 @@ static void bulkIndexFields(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
 
   const Document *doc = aCtx->doc;
   for (size_t ii = 0; ii < doc->numFields; ++ii) {
-    const FieldSpec *fs = aCtx->fspecs + ii;
+    const FieldSpec *fs = &aCtx->spec->fields[doc->fields[ii].schemaIndex];
     FieldIndexerData *fdata = aCtx->fdatas + ii;
     if (fs->types == INDEXFLD_T_FULLTEXT || !FieldSpec_IsIndexable(fs) || fdata->isNull) {
       continue;
@@ -571,6 +573,7 @@ static void indexDocumentMemory(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx,
     indexText(aCtx, ctx);
   }
   bulkIndexFields(aCtx, ctx);
+  if (aCtx->stateFlags & ACTX_F_ERRORED) return;
   writeExistingDocs(aCtx, ctx);
   writeMissingFieldDocs(aCtx, ctx, fes);
 }
@@ -609,8 +612,11 @@ static void Indexer_Process(RSAddDocumentCtx *aCtx) {
 
 int IndexDocument(RSAddDocumentCtx *aCtx) {
   Indexer_Process(aCtx);
+  if (aCtx->stateFlags & ACTX_F_ERRORED) {
+    return REDISMODULE_ERR;
+  }
   AddDocumentCtx_Finish(aCtx);
-  return 0;
+  return REDISMODULE_OK;
 }
 
 bool g_isLoading = false;

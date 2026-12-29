@@ -407,11 +407,11 @@ bool GCContext_GetTimerInfo(const GCContext* gc, GCTimerPlan* plan, long long* r
   if (!gc->timerID) {
     return false;
   }
-  *plan = gc->armedPlan;
   uint64_t remaining = 0;
   if (RedisModule_GetTimerInfo(RSDummyContext, gc->timerID, &remaining, NULL) != REDISMODULE_OK) {
     return false;
   }
+  *plan = gc->armedPlan;
   *remainingMs = (long long)remaining;
   return true;
 }

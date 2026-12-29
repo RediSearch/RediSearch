@@ -7,6 +7,8 @@ members = [
     "c_wrappers/*",
     "cndict_loader",
     "cndict_loader_bencher",
+    "compound_field_index",
+    "compound_index",
     "deleted_docs",
     "document",
     "ffi",
@@ -67,6 +69,8 @@ members = [
     "timeout",
     "tokenize",
     "tokenize_bencher",
+    "tokenize_cn",
+    "tokenize_cn_bencher",
     "toksep",
     "toksep_bencher",
     "tools/license_header_linter",
@@ -145,6 +149,8 @@ byte_offsets = { path = "./byte_offsets" }
 c_ffi_utils = { path = "./c_entrypoint/c_ffi_utils" }
 c_trie = { path = "./c_wrappers/c_trie" }
 cndict_loader = { path = "./cndict_loader" }
+compound_field_index = { path = "./compound_field_index" }
+compound_index = { path = "./compound_index" }
 document = { path = "./document" }
 dict = { path = "./c_wrappers/dict" }
 document_metadata = { path = "./c_wrappers/document_metadata" }
@@ -211,6 +217,7 @@ term_suffix_index = { path = "./term_suffix_index" }
 thin_vec = { path = "./thin_vec" }
 timeout = { path = "timeout" }
 tokenize = { path = "./tokenize" }
+tokenize_cn = { path = "./tokenize_cn" }
 toksep = { path = "./toksep" }
 top_k = { path = "./top_k" }
 tracing_assert = { path = "./tracing_assert" }
@@ -305,7 +312,7 @@ zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
 
 [workspace.dependencies.redis-module]
 git = "https://github.com/RedisLabsModules/redismodule-rs.git"
-rev = "a808377ffde496d2cb8bcf26ee76a52080da9d89"
+rev = "8d5874d7d9ed33aafcc0aeee67fdcf659bff1a1d"
 # `default-features = false` is load-bearing. Members declare a plain
 # `redis-module.workspace = true` and rely on it contributing no features, so that
 # c_entrypoint/redisearch_rs/Cargo.toml is the only hand-written place choosing

@@ -10,6 +10,7 @@
 #include "redis_mem_info.h"
 
 #include <stddef.h>
+#include <string.h>
 
 #include "minmax.h"
 
@@ -67,4 +68,70 @@ RedisMemoryFlexRatios RedisMemory_GetFlexRatios(RedisModuleCtx *ctx) {
       .ram_ratio = ram_limit ? (float)used_ram / (float)ram_limit : 0,
       .ram_for_swapout_ratio = ram_limit ? (float)used_ram_for_swapout / (float)ram_limit : 0,
   };
+}
+
+// A numeric Redis config as a limit; 0 when Redis does not have it.
+static uint64_t configLimit(RedisModuleCtx *ctx, const char *name) {
+  long long value = 0;
+  if (RedisModule_ConfigGetNumeric(ctx, name, &value) != REDISMODULE_OK || value < 0) {
+    return 0;
+  }
+  return (uint64_t)value;
+}
+
+// A boolean Redis config as 0 or 1; -1 when Redis does not have it.
+static int configBool(RedisModuleCtx *ctx, const char *name) {
+  int value = 0;
+  return RedisModule_ConfigGetBool(ctx, name, &value) == REDISMODULE_OK ? value != 0 : -1;
+}
+
+bool RedisMemory_IgnoresMaxmemory(bool isMaster, int rlIgnore, bool ossIgnore) {
+  if (isMaster) {
+    return false;
+  }
+  return rlIgnore >= 0 ? rlIgnore != 0 : ossIgnore;
+}
+
+RedisMemoryLimits RedisMemory_GetRatioLimits(RedisModuleCtx *ctx, bool flex) {
+  RedisMemoryLimits limits = {0};
+  if (!RedisModule_ConfigGetNumeric) {
+    return limits;
+  }
+  limits.processMem = configLimit(ctx, "max-process-mem");
+  if (flex) {
+    // bigredis-max-ram does not depend on the role, loading or importing.
+    limits.ram = configLimit(ctx, "bigredis-max-ram");
+    return limits;
+  }
+  const int flags = RedisModule_GetContextFlags(ctx);
+  // Redis Enterprise drops maxmemory on a replica by slave-ignore-maxmemory-rl and leaves
+  // replica-ignore-maxmemory at its default, so its own config wins when it exists.
+  if (RedisMemory_IgnoresMaxmemory(flags & REDISMODULE_CTX_FLAGS_MASTER,
+                                   configBool(ctx, "slave-ignore-maxmemory-rl"),
+                                   configBool(ctx, "replica-ignore-maxmemory") != 0)) {
+    return limits;
+  }
+  limits.ram = configLimit(ctx, "maxmemory");
+  if ((flags & REDISMODULE_CTX_FLAGS_LOADING) || configBool(ctx, "importing") == 1) {
+    limits.ram = (uint64_t)(limits.ram * 1.1);  // Truncated, as Redis does.
+  }
+  return limits;
+}
+
+bool RedisMemory_IsRatioLimitConfig(const char *name) {
+  static const char *const configs[] = {
+      "maxmemory",
+      "bigredis-max-ram",
+      "max-process-mem",
+      "replica-ignore-maxmemory",
+      "slave-ignore-maxmemory",
+      "slave-ignore-maxmemory-rl",
+      "importing",
+  };
+  for (size_t i = 0; i < sizeof(configs) / sizeof(*configs); i++) {
+    if (!strcmp(name, configs[i])) {
+      return true;
+    }
+  }
+  return false;
 }

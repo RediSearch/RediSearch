@@ -317,6 +317,10 @@ def testGeoFilterInfiniteRadiusMatchesAll(env):
     conn.execute_command('HSET', 'far', 'g', '120,-60')
     env.expect('FT.SEARCH', 'idx', '@g:[1 2 $radius km]', 'PARAMS', 2,
                'radius', 'inf', 'NOCONTENT', 'DIALECT', 2).equal([2, 'near', 'far'])
+    # The legacy GEOFILTER argument reads its radius through the shared
+    # argument cursor, which must keep accepting infinity too.
+    env.expect('FT.SEARCH', 'idx', '*', 'GEOFILTER', 'g', 1, 2, 'inf', 'km',
+               'NOCONTENT').equal([2, 'near', 'far'])
 
 
 @skip(cluster=True)

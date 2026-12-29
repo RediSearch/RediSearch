@@ -154,27 +154,6 @@ size_t IndexGCSettings_CleanRatioPpm(const IndexGCSettings *settings) {
   return IndexGCSettings_Effective(settings, IndexGCSettings_ActiveKey(INDEX_GC_ROLE_CLEAN_RATIO));
 }
 
-// A non-negative decimal integer, digits only: no sign, fraction or exponent, so "-1" and "1.5"
-// are rejected rather than wrapped or truncated.
-static bool parseUnsigned(const char *str, size_t len, size_t *out) {
-  if (len == 0) {
-    return false;
-  }
-  size_t value = 0;
-  for (size_t i = 0; i < len; ++i) {
-    if (str[i] < '0' || str[i] > '9') {
-      return false;
-    }
-    const size_t digit = (size_t)(str[i] - '0');
-    if (value > (SIZE_MAX - digit) / 10) {
-      return false;
-    }
-    value = value * 10 + digit;
-  }
-  *out = value;
-  return true;
-}
-
 int IndexGCSettings_ParseSet(ArgsCursor *ac, IndexGCSettings *settings, bool *setsRunInterval,
                              QueryError *status) {
   if (AC_IsAtEnd(ac)) {
@@ -203,19 +182,18 @@ int IndexGCSettings_ParseSet(ArgsCursor *ac, IndexGCSettings *settings, bool *se
     }
     given[key] = true;
 
-    const char *value;
-    size_t valueLen;
-    if (AC_GetString(ac, &value, &valueLen, 0) != AC_OK) {
+    if (AC_IsAtEnd(ac)) {
       QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS,
                                        "Missing value for config %s", def->name);
       return REDISMODULE_ERR;
     }
-    if (STR_EQCASE(value, valueLen, INDEX_GC_SETTING_DEFAULT_STR)) {
+    if (AC_AdvanceIfMatch(ac, INDEX_GC_SETTING_DEFAULT_STR)) {
       updated.overrides[key] = (IndexGCOverride){false, 0};
       continue;
     }
+    // The parser FT.CONFIG SET uses for these settings, so both accept the same values.
     size_t parsed = 0;
-    if (!parseUnsigned(value, valueLen, &parsed) || !IndexGCSettings_IsValid(key, parsed)) {
+    if (AC_GetSize(ac, &parsed, 0) != AC_OK || !IndexGCSettings_IsValid(key, parsed)) {
       QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS,
                                        "Invalid value for config %s: expected an integer from "
                                        "%zu to %zu, or " INDEX_GC_SETTING_DEFAULT_STR,

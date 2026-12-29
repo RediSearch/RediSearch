@@ -1802,6 +1802,8 @@ configOnlyNumericConfigs = [
     ('search-gc-threads', 1, 1, 64, '_GC_THREADS'),
     ('search-gc-clean-ratio-ppm', 1000, 0, 1_000_000, 'GC_CLEAN_RATIO_PPM'),
     ('search-fork-gc-clean-ratio-ppm', 0, 0, 1_000_000, 'FORK_GC_CLEAN_RATIO_PPM'),
+    ('search-_query-oom-headroom-pct', 50, 0, 1000, '_QUERY_OOM_HEADROOM_PCT'),
+    ('search-_query-oom-process-mem-pct', 100, 1, 100, '_QUERY_OOM_PROCESS_MEM_PCT'),
     ('search-thread-gc-run-interval', 7, 1, LLONG_MAX // 4 // 1000 // 1000, 'THREAD_GC_RUN_INTERVAL'),
     ('search-thread-gc-clean-threshold', 100, 0, LLONG_MAX, 'THREAD_GC_CLEAN_THRESHOLD'),
 ]
@@ -1827,6 +1829,16 @@ def testConfigAPIConfigOnlyNumericParams():
 
         env.expect(config_cmd(), 'GET', legacyName).equal([])
         env.expect(config_cmd(), 'SET', legacyName, defaultValue).error().contains('Invalid option')
+
+@skip(redis_less_than='7.9.227')
+def testQueryOomConfigsAreHidden():
+    env = Env(noDefaultModuleArgs=True)
+    conn = env.getOSSMasterNodesConnectionList()[0] if env.isCluster() else env.getConnection()
+    listed = conn.execute_command('CONFIG', 'GET', 'search-*')
+    for name in ('search-_query-oom-headroom-pct', 'search-_query-oom-process-mem-pct'):
+        # Hidden from the pattern, still readable by exact name.
+        env.assertNotContains(name, listed[::2])
+        env.assertEqual(len(conn.execute_command('CONFIG', 'GET', name)), 2)
 
 def _testModuleLoadexBooleanParam(configName, argName, defaultValue, isFlag):
     """Run the MODULE LOADEX scenarios for a single boolean config."""
@@ -2414,15 +2426,15 @@ def testDefaultScorerConfig(env):
 @skip(cluster=True)
 def test_flex_disk_resource_configs(env):
     configs = {
-        'search-disk-cache-limit-percentage': '30',
+        'search-disk-buffer-cache-percentage': '20',
         'search-disk-sst-reader-pool-size': '50000',
         'search-disk-memory-limit-percentage': '60',
         'search-disk-write-buffer-min-percentage': '20',
         'search-disk-write-buffer-per-index-mb': '3',
         'search-disk-max-open-files': '200',
     }
-    mutable = 'search-disk-cache-limit-percentage'
-    visible = ('search-disk-cache-limit-percentage', 'search-disk-sst-reader-pool-size')
+    mutable = 'search-disk-buffer-cache-percentage'
+    visible = ('search-disk-buffer-cache-percentage', 'search-disk-sst-reader-pool-size')
     wildcard_result = env.cmd('CONFIG', 'GET', 'search-disk-*')
     for name, default in configs.items():
         env.expect('CONFIG', 'GET', name).equal([name, default])
@@ -2435,8 +2447,9 @@ def test_flex_disk_resource_configs(env):
 
     env.expect('CONFIG', 'SET', mutable, '45').ok()
     env.expect('CONFIG', 'GET', mutable).equal([mutable, '45'])
-    env.expect('CONFIG', 'SET', mutable, '101').error()
-    env.expect('CONFIG', 'GET', mutable).equal([mutable, '45'])
+    for out_of_range in ('4', '101'):
+        env.expect('CONFIG', 'SET', mutable, out_of_range).error()
+        env.expect('CONFIG', 'GET', mutable).equal([mutable, '45'])
     env.expect('CONFIG', 'SET', mutable, configs[mutable]).ok()
 
 
@@ -2463,11 +2476,11 @@ def _disk_resource_startup_log(log_dir):
 def test_flex_disk_resource_config_startup_boundaries():
     accepted = (
         {
-            'search-disk-cache-limit-percentage': '1',
+            'search-disk-buffer-cache-percentage': '5',
             'search-disk-sst-reader-pool-size': str(DISK_SST_READER_POOL_SIZE_MIN),
         },
         {
-            'search-disk-cache-limit-percentage': '100',
+            'search-disk-buffer-cache-percentage': '100',
             'search-disk-sst-reader-pool-size': str(DISK_SST_READER_POOL_SIZE_MAX),
         },
     )
@@ -2508,8 +2521,8 @@ def test_flex_ignored_disk_resource_configs_at_startup():
     )
     try:
         env.assertTrue(env.isUp())
-        env.expect('CONFIG', 'GET', 'search-disk-cache-limit-percentage').equal(
-            ['search-disk-cache-limit-percentage', '30']
+        env.expect('CONFIG', 'GET', 'search-disk-buffer-cache-percentage').equal(
+            ['search-disk-buffer-cache-percentage', '20']
         )
         env.expect('CONFIG', 'GET', 'search-disk-sst-reader-pool-size').equal(
             ['search-disk-sst-reader-pool-size', '50000']
@@ -2550,14 +2563,14 @@ def _assert_disk_resource_startup_rejected(directives, diagnostic, config_issue=
 def test_flex_disk_resource_config_startup_rejections():
     invalid = (
         (
-            (('search-disk-cache-limit-percentage', '0'),),
-            'argument must be between 1 and 100 inclusive',
-            'search-disk-cache-limit-percentage',
+            (('search-disk-buffer-cache-percentage', '4'),),
+            'argument must be between 5 and 100 inclusive',
+            'search-disk-buffer-cache-percentage',
         ),
         (
-            (('search-disk-cache-limit-percentage', '101'),),
-            'argument must be between 1 and 100 inclusive',
-            'search-disk-cache-limit-percentage',
+            (('search-disk-buffer-cache-percentage', '101'),),
+            'argument must be between 5 and 100 inclusive',
+            'search-disk-buffer-cache-percentage',
         ),
         (
             (('search-disk-sst-reader-pool-size', str(DISK_SST_READER_POOL_SIZE_MIN - 1)),),

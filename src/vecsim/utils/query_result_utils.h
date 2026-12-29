@@ -11,6 +11,8 @@
 #include "vecsim/query_result_definitions.h"
 #include <vecsim/utils/vec_utils.h>
 
+#include <optional>
+
 // Compare two results by score, and if the scores are equal, by id. The score comparison must be
 // exact: merge_results() walks lists that are ordered by exact score, and any tolerance here makes
 // this comparator disagree with that order, which breaks the merge's duplicate detection.
@@ -28,12 +30,12 @@ inline int cmpVecSimQueryResultByScoreThenId(const VecSimQueryResultContainer::i
 // Append the current result to the merged results, after verifying that it did not added yet (if
 // verification is needed). Also update the set, limit and the current result.
 template <bool withSet>
-inline constexpr void maybe_append(VecSimQueryResultContainer &results,
-                                   VecSimQueryResultContainer::iterator &cur_res,
-                                   std::unordered_set<size_t> &ids, size_t &limit) {
+inline constexpr void
+maybe_append(VecSimQueryResultContainer &results, VecSimQueryResultContainer::iterator &cur_res,
+             std::optional<vecsim_stl::unordered_set<size_t>> &ids, size_t &limit) {
     // In a single line, checks (only if a check is needed) if we already inserted the current id to
     // the merged results, add it to the set if not, and returns its conclusion.
-    if (!withSet || ids.insert(cur_res->id).second) {
+    if (!withSet || ids->insert(cur_res->id).second) {
         results.push_back(*cur_res);
         limit--;
     }
@@ -53,7 +55,10 @@ std::pair<size_t, size_t> merge_results(VecSimQueryResultContainer &results,
     results.reserve(std::min(limit, first.size() + second.size()));
     // Will hold the ids of the results we've already added to the merged results.
     // Will be used only if withSet is true.
-    std::unordered_set<size_t> ids;
+    std::optional<vecsim_stl::unordered_set<size_t>> ids;
+    if constexpr (withSet) {
+        ids.emplace(results.getAllocator());
+    }
     auto cur_first = first.begin();
     auto cur_second = second.begin();
 

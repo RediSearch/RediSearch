@@ -218,6 +218,14 @@ TEST_F(JSONPathIndexingTest, schemaFieldsLoadThroughUpdatesAndAlter) {
   Document_Free(&loaded);
   QueryError_ClearError(&loadError);
 
+  doc.erase("$.price");
+  Document sparse = {};
+  Document_Init(&sparse, keyName, 1, DEFAULT_LANGUAGE, DocumentType_Json);
+  ASSERT_EQ(Document_LoadSchemaFieldJson(&sparse, &sctx, key, &loadError), REDISMODULE_OK);
+  ASSERT_EQ(sparse.numFields, 1);
+  EXPECT_EQ(sparse.fields[0].schemaIndex, 2);
+  Document_Free(&sparse);
+
   // The existing paths survived document updates and ALTER without another compile per load.
   EXPECT_EQ(parses, 3);
   EXPECT_EQ(stringGets, 0);
@@ -247,9 +255,14 @@ TEST_F(JSONPathIndexingTest, emptyLanguageFallsBackToDefault) {
   // An empty value whose pointer is followed by a valid language name: a lookup that reads past
   // the reported length finds English instead of falling back to the index default.
   Root doc = {{"$.lang", {0, "english", 0}}};
+  // The mock has no hide-user-data-from-logs config, so logs hide user data by default.
+  // Turn hiding off so the warning names the key.
+  const bool prevHide = RSGlobalConfig.hideUserDataFromLog;
+  RSGlobalConfig.hideUserDataFromLog = false;
   testing::internal::CaptureStderr();
   EXPECT_EQ(SchemaRule_JsonLang(ctx, spec->rule, &doc, "doc"), RS_LANG_ITALIAN);
   std::string log = testing::internal::GetCapturedStderr();
+  RSGlobalConfig.hideUserDataFromLog = prevHide;
   EXPECT_NE(log.find("invalid language for key doc"), std::string::npos) << log;
 }
 
