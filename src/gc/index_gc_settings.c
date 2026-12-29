@@ -10,14 +10,17 @@
 #include "index_gc_settings.h"
 
 #include <limits.h>
+#include <stdint.h>
 #include <string.h>
 #include <strings.h>
 
 #include "config.h"
 #include "gc.h"  // MAX_THREAD_GC_RUN_INTERVAL
 #include "module.h"
+#include "query_error_ffi.h"
 #include "rdb.h"
 #include "rmutil/rm_assert.h"
+#include "util/strconv.h"
 
 // The allowlist. A new setting is one more row and key; its rdbId is the next unused number.
 static const IndexGCSettingDef settingDefs_g[] = {
@@ -124,6 +127,64 @@ size_t IndexGCSettings_RunIntervalSec(const IndexGCSettings *settings) {
 size_t IndexGCSettings_CleanThreshold(const IndexGCSettings *settings) {
   return IndexGCSettings_Effective(settings,
                                    IndexGCSettings_ActiveKey(INDEX_GC_ROLE_CLEAN_THRESHOLD));
+}
+
+int IndexGCSettings_ParseSet(ArgsCursor *ac, IndexGCSettings *settings, bool *setsRunInterval,
+                             QueryError *status) {
+  if (AC_IsAtEnd(ac)) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                        "CONFIG SET requires at least one config name and value");
+    return REDISMODULE_ERR;
+  }
+  IndexGCSettings updated = *settings;
+  bool given[INDEX_GC_SETTINGS_COUNT] = {0};
+  while (!AC_IsAtEnd(ac)) {
+    const char *name;
+    size_t nameLen;
+    AC_GetString(ac, &name, &nameLen, 0);
+    IndexGCSettingKey key;
+    if (!IndexGCSettings_FindByName(name, nameLen, &key)) {
+      QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                                    "Config can't be set per index", ": `%.*s`", (int)nameLen,
+                                    name);
+      return REDISMODULE_ERR;
+    }
+    const IndexGCSettingDef *def = IndexGCSettings_Def(key);
+    if (given[key]) {
+      QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                                       "Config %s given more than once", def->name);
+      return REDISMODULE_ERR;
+    }
+    given[key] = true;
+
+    if (AC_IsAtEnd(ac)) {
+      QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                                       "Missing value for config %s", def->name);
+      return REDISMODULE_ERR;
+    }
+    if (AC_AdvanceIfMatch(ac, INDEX_GC_SETTING_DEFAULT_STR)) {
+      updated.overrides[key] = (IndexGCOverride){false, 0};
+      continue;
+    }
+    // The parser FT.CONFIG SET uses for these settings, so both accept the same values.
+    size_t parsed = 0;
+    if (AC_GetSize(ac, &parsed, 0) != AC_OK || !IndexGCSettings_IsValid(key, parsed)) {
+      QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                                       "Invalid value for config %s: expected an integer from "
+                                       "%zu to %zu, or " INDEX_GC_SETTING_DEFAULT_STR,
+                                       def->name, def->min, def->max);
+      return REDISMODULE_ERR;
+    }
+    updated.overrides[key] = (IndexGCOverride){true, parsed};
+  }
+  *settings = updated;
+  *setsRunInterval = false;
+  for (size_t i = 0; i < INDEX_GC_SETTINGS_COUNT; ++i) {
+    if (given[i] && settingDefs_g[i].role == INDEX_GC_ROLE_RUN_INTERVAL) {
+      *setsRunInterval = true;
+    }
+  }
+  return REDISMODULE_OK;
 }
 
 // The key whose row has `rdbId`, or false for an id this binary does not know.
