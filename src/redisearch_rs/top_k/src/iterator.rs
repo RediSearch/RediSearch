@@ -542,7 +542,7 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
             TopKMode::Batches | TopKMode::ForcedBatches => self.collect_batches(),
             TopKMode::AdhocBF => self.collect_adhoc(),
         };
-        if result.is_err() {
+        if result.is_err() && self.phase == Phase::Collecting {
             // An aborted scan is not resumable: the collection paths append to the
             // heap without de-duping against it, so a second pass would re-admit
             // doc ids already held. Move to the yield phase instead, so what was
@@ -581,9 +581,12 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
             && self.child.is_some()
             && let Some(batch) = self.source.try_filtered_top_k(self.mode)?
         {
-            self.source.check_memory_now()?;
+            // Preserve the completed reply before polling. A final memory stop
+            // must reach the caller without replacing the reply with an empty heap.
             self.direct_batch = Some(batch);
+            self.source.finish_collection();
             self.phase = Phase::YieldingDirect;
+            self.source.check_memory_now()?;
             return Ok(true);
         }
         Ok(false)

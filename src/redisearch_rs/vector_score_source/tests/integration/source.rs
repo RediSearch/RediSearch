@@ -829,6 +829,55 @@ fn suspend_drops_the_document_predicate_before_collection() {
 
 #[test]
 #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+fn suspend_after_first_filtered_scan_hit_keeps_only_the_remaining_reply() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let index = TestIndex::flat(5, DIM);
+    let ctx = MockContext::new(0, 0);
+    let mut source = make_source(&index, 5, 2, 2);
+    let binding = Arc::new(AtomicBool::new(false));
+    let observer = Arc::downgrade(&binding);
+    // SAFETY: (1) The predicate matches the plain IdList exactly. Its virtual
+    // records have no scores or yielded values. (2) This test owns the fixture.
+    // The callback only records a probe and compares IDs.
+    unsafe {
+        source.set_label_predicate(move |id| {
+            binding.store(true, Ordering::Relaxed);
+            matches!(id, 2 | 4)
+        })
+    };
+    let mut it = Box::new(
+        TopKIterator::new_with_mode(
+            source,
+            Some(IdList::<true>::new(vec![2, 4])),
+            NonZeroUsize::new(2).unwrap(),
+            asc(),
+            TopKMode::AdhocBF,
+        )
+        .with_trim_deep_results(true),
+    );
+    assert_eq!(it.read().unwrap().unwrap().doc_id, 4);
+    assert!(observer.upgrade().unwrap().load(Ordering::Relaxed));
+
+    let suspended = it.suspend();
+    assert!(observer.upgrade().is_none());
+    // Move the second hit onto the query vector. Resume must still yield
+    // its original squared L2 distance from the buffered reply.
+    index.add(2, &[5.0; DIM]);
+    let mut resumed = resume_ok(suspended, &ctx);
+    let remaining = resumed.read().unwrap().unwrap();
+    assert_eq!(remaining.doc_id, 2);
+    assert_eq!(remaining.as_numeric(), Some(9.0 * DIM as f64));
+    assert!(resumed.read().unwrap().is_none());
+
+    // Rewind re-scores the child against the updated index.
+    resumed.rewind();
+    assert_eq!(collect_ids(&mut *resumed), vec![2, 4]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
 fn filtered_scan_declines_inside_an_active_adhoc_scope() {
     let index = TestIndex::flat(5, DIM);
     let mut source = make_source(&index, 5, 2, 5);

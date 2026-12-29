@@ -13,6 +13,7 @@
 //! would stop the first batch inside VecSim.
 
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ffi::QueryMemory_GetCheckpointCalls;
@@ -191,6 +192,44 @@ fn adhoc_top_k(index: &TestIndex) -> FarFilterTopK<'_> {
         asc(),
         TopKMode::AdhocBF,
     )
+}
+
+/// VecSim completes the exact scan before the closing memory check fires.
+/// The iterator must report the stop first, then serve the already collected
+/// hits once, just as it does when collecting them in the heap.
+#[test]
+#[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+fn filtered_scan_retains_the_reply_on_a_final_memory_stop() {
+    let index = TestIndex::flat(N, DIM);
+    let _pressure = FakeMemoryPressure::forced_ratio(1.0);
+    let mut source = index.source(uniform_blob(N as f32, DIM), N, K, FILTERED as usize);
+    let probed = Arc::new(AtomicBool::new(false));
+    let witness = Arc::clone(&probed);
+    // SAFETY: (1) The predicate matches the plain IdList exactly. Its virtual
+    // records have no scores or yielded values. (2) This test owns the fixture.
+    // The callback only records a probe and compares IDs.
+    unsafe {
+        source.set_label_predicate(move |id| {
+            witness.store(true, Ordering::Relaxed);
+            (1..=FILTERED as usize).contains(&id)
+        })
+    };
+    let mut it = TopKIterator::new_with_mode(
+        source,
+        Some(make_child((1..=FILTERED).collect())),
+        NonZeroUsize::new(K).unwrap(),
+        asc(),
+        TopKMode::AdhocBF,
+    )
+    .with_trim_deep_results(true);
+
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
+    assert!(memory_stopped(&index));
+    assert!(probed.load(Ordering::Relaxed));
+    probed.store(false, Ordering::Relaxed);
+    let expected: Vec<_> = (1..=FILTERED).rev().take(K).collect();
+    assert_eq!(collect_ids(&mut it), expected);
+    assert!(!probed.load(Ordering::Relaxed), "the scan ran twice");
 }
 
 #[test]
