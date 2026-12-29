@@ -34,6 +34,7 @@ typedef struct IndexSpecCache {
   DocumentType document_type;
   HiddenUnicodeString **prefixes;
   size_t num_prefixes;
+  bool owns_nested_defs;
 } IndexSpecCache;
 
 typedef struct {
