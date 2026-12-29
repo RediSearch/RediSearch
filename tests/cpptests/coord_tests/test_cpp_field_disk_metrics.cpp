@@ -506,11 +506,13 @@ TEST_F(FieldDiskMetricsTest, InfoReducerAggregatesTopLevelDocStatsAndColumnFamil
       .str("column_families")
       .arr(2)
       .str("doc_table")
-      .arr(4)
+      .arr(6)
       .str("memtable_bytes")
       .integer(20)
       .str("storage_bytes")
-      .integer(1000);
+      .integer(1000)
+      .str("resident_doc_metadata_bytes")
+      .integer(4096);
   Resp resp3;
   resp3.map(9)
       .str("num_docs")
@@ -532,11 +534,13 @@ TEST_F(FieldDiskMetricsTest, InfoReducerAggregatesTopLevelDocStatsAndColumnFamil
       .str("column_families")
       .map(1)
       .str("doc_table")
-      .map(2)
+      .map(3)
       .str("memtable_bytes")
       .integer(50)
       .str("storage_bytes")
-      .integer(4000);
+      .integer(4000)
+      .str("resident_doc_metadata_bytes")
+      .integer(8192);
   const auto output = reduceInfoReplies({parseReply(resp2.s), parseReply(resp3.s)});
 
   const std::vector<std::string> topLevel = {"string:num_docs",
@@ -568,7 +572,9 @@ TEST_F(FieldDiskMetricsTest, InfoReducerAggregatesTopLevelDocStatsAndColumnFamil
                                               "integer:70",
                                               "string:storage_bytes",
                                               "integer:5000",
-                                              "setmap:2",
+                                              "string:resident_doc_metadata_bytes",
+                                              "integer:12288",
+                                              "setmap:3",
                                               "setmap:1"};
   EXPECT_NE(std::search(output.begin(), output.end(), resources.begin(), resources.end()),
             output.end());
