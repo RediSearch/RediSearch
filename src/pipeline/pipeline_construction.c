@@ -580,7 +580,7 @@ void Pipeline_BuildQueryPart(Pipeline *pipeline, QueryPipelineParams *params, Qu
   pipeline->qctx.rootProc = pipeline->qctx.endProc = rp;
   PUSH_RP();
   RPQueryIterator_ConfigureAsyncIO(rpUpstream);
-  RPQueryIterator_SetHotBypass(rpUpstream, true);
+  RPQueryIterator_SetHotBypass(rpUpstream, params->reqConfig->docTableHotBypass);
 
   // Load the values the iterators yielded into each row, under their RLookup keys.
   // We need this RP only if yieldRequests is not empty.
