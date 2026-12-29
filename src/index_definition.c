@@ -16,6 +16,7 @@
 // Both dictionaries point to this entry, so an alias follows definition replacements.
 typedef struct {
   IndexSpecCache *definition;  // One reference owned by the entry.
+  StrongRef registration;
   // Borrowed keys let removal unlink this index's aliases directly.
   arrayof(const HiddenString *) aliases;
 } IndexDefEntry;
@@ -148,17 +149,24 @@ IndexDefRegistry *IndexDefRegistry_New(void) {
   return registry;
 }
 
-static void freeEntry(IndexDefEntry *entry) {
+static void freeEntry(void *ptr) {
+  IndexDefEntry *entry = ptr;
   IndexSpecCache_Decref(entry->definition);
   array_free(entry->aliases);
   rm_free(entry);
+}
+
+static void invalidateEntry(IndexDefEntry *entry) {
+  StrongRef registration = entry->registration;
+  StrongRef_Invalidate(registration);
+  StrongRef_Release(registration);
 }
 
 void IndexDefRegistry_Free(IndexDefRegistry *registry) {
   dictIterator *iter = dictGetIterator(registry->by_name);
   dictEntry *entry;
   while ((entry = dictNext(iter))) {
-    freeEntry(dictGetVal(entry));
+    invalidateEntry(dictGetVal(entry));
   }
   dictReleaseIterator(iter);
   dictRelease(registry->by_alias);
@@ -209,6 +217,7 @@ bool IndexDefRegistry_Load(IndexDefRegistry *registry, IndexSpecCache *definitio
   }
   IndexDefEntry *entry = rm_calloc(1, sizeof(*entry));
   entry->definition = IndexSpecCache_Incref(definition);
+  entry->registration = StrongRef_New(entry, freeEntry);
   dictSetVal(registry->by_name, slot, entry);
   for (size_t i = 0; i < num_aliases; ++i) {
     if (!IndexDefRegistry_AddAlias(registry, definition->name, aliases[i])) {
@@ -228,7 +237,7 @@ void IndexDefRegistry_Remove(IndexDefRegistry *registry, const HiddenString *nam
     dictDelete(registry->by_alias, entry->aliases[i]);
   }
   dictDelete(registry->by_name, name);
-  freeEntry(entry);
+  invalidateEntry(entry);
 }
 
 bool IndexDefRegistry_Replace(IndexDefRegistry *registry, IndexSpecCache *definition) {
@@ -243,10 +252,44 @@ bool IndexDefRegistry_Replace(IndexDefRegistry *registry, IndexSpecCache *defini
   return true;
 }
 
-IndexSpecCache *IndexDefRegistry_Get(const IndexDefRegistry *registry, const HiddenString *name) {
+static IndexDefEntry *lookupEntry(const IndexDefRegistry *registry, const HiddenString *name) {
   IndexDefEntry *entry = dictFetchValue(registry->by_name, name);
-  if (!entry) {
-    entry = dictFetchValue(registry->by_alias, name);
-  }
+  return entry ? entry : dictFetchValue(registry->by_alias, name);
+}
+
+IndexSpecCache *IndexDefRegistry_Get(const IndexDefRegistry *registry, const HiddenString *name) {
+  const IndexDefEntry *entry = lookupEntry(registry, name);
   return entry ? IndexSpecCache_Incref(entry->definition) : NULL;
+}
+
+IndexDefinitionRef IndexDefRegistry_Acquire(const IndexDefRegistry *registry,
+                                           const HiddenString *name) {
+  const IndexDefEntry *entry = lookupEntry(registry, name);
+  if (!entry) {
+    return (IndexDefinitionRef){0};
+  }
+  return (IndexDefinitionRef){
+      .definition = IndexSpecCache_Incref(entry->definition),
+      .registration = StrongRef_Demote(entry->registration),
+  };
+}
+
+bool IndexDefinitionRef_IsRegistered(const IndexDefinitionRef *ref) {
+  if (!ref->registration.rm) {
+    return false;
+  }
+  StrongRef registration = WeakRef_Promote(ref->registration);
+  if (!registration.rm) {
+    return false;
+  }
+  StrongRef_Release(registration);
+  return true;
+}
+
+void IndexDefinitionRef_Release(IndexDefinitionRef *ref) {
+  if (ref->registration.rm) {
+    WeakRef_Release(ref->registration);
+  }
+  IndexSpecCache_Decref(ref->definition);
+  *ref = (IndexDefinitionRef){0};
 }

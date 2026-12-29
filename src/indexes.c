@@ -166,13 +166,12 @@ bool Indexes_RegisterSpec(StrongRef spec_ref) {
     return false;
   }
   if (sp->spcache) {
-    if (!definitionRegistry) {
-      definitionRegistry = IndexDefRegistry_New();
+    if (!Indexes_RegisterDefinition(sp->spcache, (const HiddenString *const *)sp->aliases,
+                                    array_len(sp->aliases))) {
+      SpecIdRegistry_Remove(sp->specId);
+      dictDelete(specDict_g, sp->specName);
+      return false;
     }
-    // Register aliases already attached by callers that build specs directly.
-    RS_ASSERT_ALWAYS(IndexDefRegistry_Load(definitionRegistry, sp->spcache,
-                                           (const HiddenString *const *)sp->aliases,
-                                           array_len(sp->aliases)));
     sp->definitionRegistry = definitionRegistry;
   }
   // A per-key RDB load can return before the index is registered. Publishing aliases during
@@ -203,12 +202,8 @@ void Indexes_RemoveSpecFromGlobals(StrongRef spec_ref, bool removeActive) {
   dictDelete(specDict_g, spec->specName);
   SpecIdRegistry_Remove(spec->specId);
   if (spec->definitionRegistry) {
-    IndexDefRegistry_Remove(definitionRegistry, spec->specName);
+    Indexes_RemoveDefinition(spec->specName);
     spec->definitionRegistry = NULL;
-    if (IndexDefRegistry_IsEmpty(definitionRegistry)) {
-      IndexDefRegistry_Free(definitionRegistry);
-      definitionRegistry = NULL;
-    }
   }
 
   // Unwind the spec's remaining global state and consume the reference.
@@ -224,6 +219,29 @@ void Indexes_RemoveSpecFromGlobals(StrongRef spec_ref, bool removeActive) {
 static StrongRef lookupSpecByName(const HiddenString *name, bool allowAlias) {
   StrongRef ref = {dictFetchValue(specDict_g, name)};
   return !ref.rm && allowAlias ? IndexAlias_Get(name) : ref;
+}
+
+bool Indexes_RegisterDefinition(IndexSpecCache *definition,
+                               const HiddenString *const *aliases, size_t numAliases) {
+  if (!definitionRegistry) {
+    definitionRegistry = IndexDefRegistry_New();
+  }
+  return IndexDefRegistry_Load(definitionRegistry, definition, aliases, numAliases);
+}
+
+void Indexes_RemoveDefinition(const HiddenString *name) {
+  if (definitionRegistry) {
+    IndexDefRegistry_Remove(definitionRegistry, name);
+    if (IndexDefRegistry_IsEmpty(definitionRegistry)) {
+      IndexDefRegistry_Free(definitionRegistry);
+      definitionRegistry = NULL;
+    }
+  }
+}
+
+IndexDefinitionRef Indexes_AcquireDefinition(const HiddenString *name) {
+  return definitionRegistry ? IndexDefRegistry_Acquire(definitionRegistry, name)
+                            : (IndexDefinitionRef){0};
 }
 
 IndexSpecCache *Indexes_GetDefinition(const HiddenString *name) {
@@ -314,6 +332,10 @@ void Indexes_Free(RedisModuleCtx *ctx, dict *d, bool deleteDiskData) {
     Indexes_RemoveSpecFromGlobals(specs[i], false);
   }
   array_free(specs);
+  if (definitionRegistry) {
+    IndexDefRegistry_Free(definitionRegistry);
+    definitionRegistry = NULL;
+  }
 }
 
 // Load one spec from the RDB stream and resolve its registry-dependent state:

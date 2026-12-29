@@ -25,8 +25,13 @@ extern "C" {
 // (spec_id_registry_ffi.h) maps each specId to the same RefManager*.
 extern dict *specDict_g;
 
-// Resolve a name or alias to the same retained definition used by the local index.
-// Requires the GIL.
+// Definition registration works without local index storage. The registry
+// retains the definition and copies the alias keys. These operations require the GIL.
+bool Indexes_RegisterDefinition(IndexSpecCache *definition,
+                               const HiddenString *const *aliases, size_t numAliases);
+// Use Indexes_RemoveSpecFromGlobals for a definition attached to a local spec.
+void Indexes_RemoveDefinition(const HiddenString *name);
+IndexDefinitionRef Indexes_AcquireDefinition(const HiddenString *name);
 IndexSpecCache *Indexes_GetDefinition(const HiddenString *name);
 
 //---------------------------------------------------------------------------------------------

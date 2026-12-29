@@ -18,6 +18,7 @@
 #include "rmutil/rm_assert.h"
 #include "shard_window_ratio.h"
 #include "coord/special_case_ctx.h"
+#include "index_definition.h"
 #include "rs_wall_clock.h"
 #include "thpool/thpool.h"
 #include "profile/options.h"
@@ -115,9 +116,8 @@ typedef struct {
   /* Owns the initial reference to the shared context. Dispatch, fanout and reducer retain it
    * separately because request cleanup after UnblockClient can precede their final release. */
   struct MRCtx *mrctx;
-  /* Owns a weak reference so queued dispatch can promote the original index for prefix
-   * preparation without keeping a dropped index alive. */
-  WeakRef spec_ref;
+  // Retains the metadata and tracks whether the index is still registered at dispatch.
+  IndexDefinitionRef index;
   rs_wall_clock_ns_t coordStartTime;
 
   long long offset;

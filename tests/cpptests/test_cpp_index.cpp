@@ -1464,7 +1464,19 @@ TEST_F(IndexTest, testMetadataRegistryLoadsDefinitionsWithoutIndexStorage) {
       IndexDefRegistry_Get(registry.get(), alias.get()), IndexSpecCache_Decref);
   EXPECT_EQ(byName.get(), definition.get());
   ASSERT_EQ(byAlias.get(), definition.get());
+  IndexDefinitionRef queued = IndexDefRegistry_Acquire(registry.get(), alias.get());
+  params.name = name.get();
+  params.prefixes = nullptr;
+  params.num_prefixes = 0;
+  ++params.schema_version;
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> revision(
+      IndexDefinition_New(&params), IndexSpecCache_Decref);
+  EXPECT_TRUE(IndexDefRegistry_Replace(registry.get(), revision.get()));
+  EXPECT_TRUE(IndexDefinitionRef_IsRegistered(&queued));
+  EXPECT_EQ(queued.definition, definition.get());
   registry.reset();
+  EXPECT_FALSE(IndexDefinitionRef_IsRegistered(&queued));
+  IndexDefinitionRef_Release(&queued);
   definition.reset();
 
   EXPECT_EQ(byAlias->generation, 37u);
@@ -1478,6 +1490,52 @@ TEST_F(IndexTest, testMetadataRegistryLoadsDefinitionsWithoutIndexStorage) {
   EXPECT_EQ(std::string(first, len), "second:");
   const char *second = HiddenUnicodeString_GetUnsafe(byAlias->prefixes[1], &len);
   EXPECT_EQ(std::string(second, len), std::string("first\0:", 7));
+}
+
+TEST_F(IndexTest, testCoordinatorResolvesDefinitionWithoutLocalSpec) {
+  const std::string canonical = "metadata_only_index";
+  const std::string alias = "metadata_only_alias";
+  auto freeName = [](HiddenString *name) { HiddenString_Free(name, true); };
+  std::unique_ptr<HiddenString, decltype(freeName)> name(
+      NewHiddenString(canonical.data(), canonical.size(), true), freeName);
+  std::unique_ptr<HiddenString, decltype(freeName)> aliasName(
+      NewHiddenString(alias.data(), alias.size(), true), freeName);
+
+  IndexDefinitionParams params{};
+  params.name = name.get();
+  params.generation = 19;
+  params.document_type = DocumentType_Hash;
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> definition(
+      IndexDefinition_New(&params), IndexSpecCache_Decref);
+  const HiddenString *aliases[] = {aliasName.get()};
+  ASSERT_TRUE(Indexes_RegisterDefinition(definition.get(), aliases, std::size(aliases)));
+  // Remove the registry entry even when an expectation below fails.
+  auto removeDefinition = [](const HiddenString *name) { Indexes_RemoveDefinition(name); };
+  std::unique_ptr<const HiddenString, decltype(removeDefinition)> registered(
+      name.get(), removeDefinition);
+
+  dict *localSpecs = specDict_g;
+  specDict_g = nullptr;
+  const auto localLookup = Indexes_LoadIndexSpecUnsafe(canonical.c_str());
+  IndexDefinitionRef byAlias = Indexes_AcquireDefinition(aliasName.get());
+  specDict_g = localSpecs;
+  EXPECT_EQ(localLookup.rm, nullptr);
+  EXPECT_EQ(Indexes_LoadIndexSpecUnsafe(alias.c_str()).rm, nullptr);
+  EXPECT_EQ(byAlias.definition, definition.get());
+  EXPECT_TRUE(IndexDefinitionRef_IsRegistered(&byAlias));
+
+  Indexes_RemoveDefinition(name.get());
+  EXPECT_FALSE(IndexDefinitionRef_IsRegistered(&byAlias));
+  params.generation++;
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> recreated(
+      IndexDefinition_New(&params), IndexSpecCache_Decref);
+  EXPECT_TRUE(Indexes_RegisterDefinition(recreated.get(), aliases, std::size(aliases)));
+  IndexDefinitionRef byName = Indexes_AcquireDefinition(name.get());
+  EXPECT_EQ(byName.definition, recreated.get());
+  EXPECT_TRUE(IndexDefinitionRef_IsRegistered(&byName));
+  EXPECT_FALSE(IndexDefinitionRef_IsRegistered(&byAlias));
+  IndexDefinitionRef_Release(&byName);
+  IndexDefinitionRef_Release(&byAlias);
 }
 
 TEST_F(IndexTest, testCombinedIndexSharesDefinitionAndPublishesAlter) {
