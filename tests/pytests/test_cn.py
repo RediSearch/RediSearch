@@ -171,6 +171,15 @@ def testChineseEmbeddedNul(env):
     env.expect('FT.SEARCH', 'idx', 'hidden', 'NOCONTENT').equal([0])
 
 @skip(cluster=True)
+def testChineseMalformedLeadKeepsFollowingTerm(env):
+    """Index valid words after a malformed UTF-8 lead byte."""
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'LANGUAGE', 'chinese',
+               'SCHEMA', 'txt', 'TEXT').ok()
+    conn = getConnectionByEnv(env)
+    conn.execute_command('HSET', 'malformed', 'txt', b'\xffhello')
+    env.expect('FT.SEARCH', 'idx', 'hello', 'NOCONTENT').equal([1, 'malformed'])
+
+@skip(cluster=True)
 def testCustomChineseDictionary():
     """Use FRISOINI's dictionary while overriding English secondary segmentation."""
     with tempfile.TemporaryDirectory() as directory:

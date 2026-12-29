@@ -40,6 +40,10 @@ pub struct Config {
     /// Minimum number of children for a union iterator to use a heap-based
     /// implementation instead of a flat linear scan.
     pub min_union_iter_heap: usize,
+    /// The most alternatives one `@field:( … )` group on a NESTED field may expand to once
+    /// its ORs are distributed. Past it the query fails rather than return partial results; the
+    /// request's timeout and memory limits bound the rest of the group's work.
+    pub max_nested_branches: usize,
 }
 
 impl Default for Config {
@@ -61,6 +65,7 @@ impl Default for Config {
             min_term_prefix,
             max_prefix_expansions,
             min_union_iter_heap,
+            max_nested_branches: 16,
         }
     }
 }

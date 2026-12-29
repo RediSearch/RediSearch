@@ -182,7 +182,7 @@ enum QEFlag
    */
   QEFlag_HasDepleter = 0x10000000,
   /**
-   * The query has an explicit WITHCOUNT (for FT.AGGREGATE).
+   * The query has an explicit WITHCOUNT (FT.SEARCH or FT.AGGREGATE).
    */
   QEFlag_HasWithcount = 0x20000000,
   /**

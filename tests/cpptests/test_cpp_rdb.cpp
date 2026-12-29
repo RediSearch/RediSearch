@@ -13,6 +13,7 @@ extern "C" {
 #include "util/dict.h"
 }
 #include "common.h"
+#include "redismock/internal.h"
 #include "redismock/redismock.h"
 #include "synonym_map.h"
 #include "../charbuf_test_utils.h"
@@ -520,6 +521,7 @@ TEST_F(RdbMockTest, testDuplicateIndexRdbLoad) {
     for (int i = 0; i < 30; i++) {
         IndexSpec_RdbSave(io, spec, 0);
     }
+    RMCK_SaveUnsigned(io, IndexSpec_NextSpecId());
     EXPECT_EQ(0, RMCK_IsIOError(io));
 
     // Remove the original spec from globals before loading from RDB
@@ -544,6 +546,81 @@ TEST_F(RdbMockTest, testDuplicateIndexRdbLoad) {
 
     // Clean up
     Indexes_RemoveSpecFromGlobals(loaded_spec_ref, false);
+}
+
+namespace {
+// Loads an aux payload with no indexes and the given saved specId counter.
+int loadSavedSpecIdCounter(uint64_t savedNext) {
+  RedisModuleIO *io = RMCK_CreateRdbIO();
+  std::unique_ptr<RedisModuleIO, void (*)(RedisModuleIO *)> ioPtr(io, RMCK_FreeRdbIO);
+  RMCK_SaveUnsigned(io, 0);
+  RMCK_SaveUnsigned(io, savedNext);
+  io->read_pos = 0;
+  return Indexes_RdbLoad(io, INDEX_CURRENT_VERSION, REDISMODULE_AUX_BEFORE_RDB);
+}
+}  // namespace
+
+// A restart must not reissue the specId of an index dropped before the save: keys on
+// flash may still carry DocIdMeta entries under it.
+TEST_F(RdbMockTest, testSavedSpecIdCounterIsNotReissued) {
+  const uint64_t savedNext = IndexSpec_NextSpecId() + 1000;
+  ASSERT_EQ(REDISMODULE_OK, loadSavedSpecIdCounter(savedNext));
+  EXPECT_EQ(savedNext, IndexSpec_NextSpecId());
+
+  const char *args[] = {"ON", "HASH", "SCHEMA", "title", "TEXT"};
+  QueryError err = QueryError_Default();
+  StrongRef spec_ref =
+      IndexSpec_ParseC(NULL, "test_spec_id_counter_idx", args, std::size(args), &err);
+  ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+  EXPECT_EQ(savedNext, ((IndexSpec *)StrongRef_Get(spec_ref))->specId);
+  Indexes_RemoveSpecFromGlobals(spec_ref, false);
+}
+
+TEST_F(RdbMockTest, testOlderSavedSpecIdCounterDoesNotMoveCounterBack) {
+  const uint64_t current = IndexSpec_NextSpecId();
+  ASSERT_EQ(REDISMODULE_OK, loadSavedSpecIdCounter(1));
+  EXPECT_EQ(current, IndexSpec_NextSpecId());
+}
+
+TEST_F(RdbMockTest, testInvalidSavedSpecIdCounterFailsLoad) {
+  const uint64_t current = IndexSpec_NextSpecId();
+  EXPECT_EQ(REDISMODULE_ERR, loadSavedSpecIdCounter(0));
+  EXPECT_EQ(REDISMODULE_ERR, loadSavedSpecIdCounter((uint64_t)INT64_MAX + 2));
+  EXPECT_EQ(current, IndexSpec_NextSpecId());
+}
+
+// Once the last index is dropped, the aux payload is the only place the counter survives.
+TEST_F(RdbMockTest, testAuxSaveKeepsSpecIdCounterAfterLastIndexDropped) {
+  ASSERT_EQ(0, dictSize(specDict_g));
+  const char *args[] = {"ON", "HASH", "SCHEMA", "title", "TEXT"};
+  QueryError err = QueryError_Default();
+  StrongRef spec_ref =
+      IndexSpec_ParseC(NULL, "test_aux_save_counter_idx", args, std::size(args), &err);
+  ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+  Indexes_RemoveSpecFromGlobals(spec_ref, false);
+  ASSERT_EQ(0, dictSize(specDict_g));
+  const uint64_t next = IndexSpec_NextSpecId();
+
+  const auto type = RedisModuleType::typemap.find("ft_index0");
+  ASSERT_NE(type, RedisModuleType::typemap.end());
+  const auto auxSave2 = type->second->typemeths.aux_save2;
+  ASSERT_NE(auxSave2, nullptr);
+
+  using Io = std::unique_ptr<RedisModuleIO, void (*)(RedisModuleIO *)>;
+  Io diskIo(RMCK_CreateRdbIO(), RMCK_FreeRdbIO);
+  Io ramIo(RMCK_CreateRdbIO(), RMCK_FreeRdbIO);
+  const bool savedFlex = isFlex;
+  isFlex = true;
+  auxSave2(diskIo.get(), REDISMODULE_AUX_BEFORE_RDB);
+  isFlex = false;
+  auxSave2(ramIo.get(), REDISMODULE_AUX_BEFORE_RDB);
+  isFlex = savedFlex;
+
+  ASSERT_EQ(2 * sizeof(uint64_t), diskIo->buffer.size());
+  EXPECT_EQ(0, RMCK_LoadUnsigned(diskIo.get()));
+  EXPECT_EQ(next, RMCK_LoadUnsigned(diskIo.get()));
+  // Without disk mode an RDB with no indexes still holds no module data.
+  EXPECT_TRUE(ramIo->buffer.empty());
 }
 
 namespace {
@@ -599,6 +676,7 @@ void ExpectFailedLoadUnpublishes() {
     std::unique_ptr<RedisModuleIO, void (*)(RedisModuleIO *)> ioPtr(io, RMCK_FreeRdbIO);
     RMCK_SaveUnsigned(io, 1);
     IndexSpec_RdbSave(io, (IndexSpec *)StrongRef_Get(spec_ref), 0);
+    RMCK_SaveUnsigned(io, IndexSpec_NextSpecId());
     ASSERT_EQ(0, RMCK_IsIOError(io));
 
     Indexes_RemoveSpecFromGlobals(spec_ref, false);
@@ -658,6 +736,7 @@ TEST_F(RdbMockTest, testDuplicateIndexRdbLoadWithRegisteredAlias) {
   for (size_t i = 0; i < nCopies; i++) {
     IndexSpec_RdbSave(io, spec, 0);
   }
+  RMCK_SaveUnsigned(io, IndexSpec_NextSpecId());
   io->read_pos = 0;
 
   dirtyStackForUninitializedQueryError();
@@ -1559,7 +1638,7 @@ TEST_F(RdbMockTest, testHnswSq8ParamsRdbRoundtripAndLegacyDefaults) {
   legacyIo->read_pos = 0;
 
   VecSimParams legacyParams = {};
-  ASSERT_EQ(REDISMODULE_OK, VecSim_RdbLoad_v4(legacyIo, &legacyParams, originalRef, "v"));
+  ASSERT_EQ(REDISMODULE_OK, VecSim_RdbLoad_v4(legacyIo, &legacyParams, originalRef, "v", 0));
   const HNSWParams *legacyHnsw =
       &legacyParams.algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams;
   EXPECT_EQ(VecSimQuant_NONE, legacyHnsw->quantType);
@@ -1633,7 +1712,7 @@ TEST_F(RdbMockTest, testHnswSq8ValidatesRdbParameters) {
     bool disk = false;
     int expectedResult = REDISMODULE_ERR;
   };
-  const std::array<TestParams, 25> cases{{
+  const std::array<TestParams, 27> cases{{
       {VecSimQuant_NONE, 0, VecSimType_FLOAT32, 0, SIZE_MAX / 4 + 2},
       {5, 0, VecSimType_FLOAT32, 0},
       {(uint64_t{1} << 32) + VecSimQuant_SQ8, 0, VecSimType_FLOAT32, 0},
@@ -1660,8 +1739,10 @@ TEST_F(RdbMockTest, testHnswSq8ValidatesRdbParameters) {
       {VecSimQuant_TQ2, 4, VecSimType_FLOAT16, 0, 64, VecSimMetric_IP},
       {VecSimQuant_TQ3, 4, VecSimType_FLOAT32, 0, 64, VecSimMetric_L2},
       {VecSimQuant_TQ2, 4, VecSimType_FLOAT32, 0, 96, VecSimMetric_IP},
-      {VecSimQuant_TQ2, 4, VecSimType_FLOAT32, 0, 64, VecSimMetric_IP, true},
-      {VecSimQuant_TQ3, 0, VecSimType_FLOAT32, 0, 128, VecSimMetric_Cosine, true},
+      {VecSimQuant_TQ2, 4, VecSimType_FLOAT32, 0, 64, VecSimMetric_IP, true, REDISMODULE_OK},
+      {VecSimQuant_TQ2, 4, VecSimType_FLOAT32, 0, 1'000'064, VecSimMetric_IP, true, REDISMODULE_OK},
+      {VecSimQuant_TQ3, 0, VecSimType_FLOAT32, 0, 128, VecSimMetric_Cosine, true, REDISMODULE_OK},
+      {VecSimQuant_TQ3, 4, VecSimType_FLOAT32, 0, 1'000'064, VecSimMetric_IP, true, REDISMODULE_OK},
   }};
   for (const auto &test : cases) {
     SCOPED_TRACE(::testing::Message()
@@ -1688,10 +1769,13 @@ TEST_F(RdbMockTest, testHnswSq8ValidatesRdbParameters) {
     RSGlobalConfig.simulateInFlex = test.disk;
     const bool previousSq8Gate = RSGlobalConfig.diskSq8Enabled;
     RSGlobalConfig.diskSq8Enabled = false;
+    const bool previousTurboQuantGate = RSGlobalConfig.diskTurboQuantEnabled;
+    RSGlobalConfig.diskTurboQuantEnabled = false;
     const bool previousFloat64Gate = RSGlobalConfig.diskFloat64Enabled;
     RSGlobalConfig.diskFloat64Enabled = false;
-    const int result = VecSim_RdbLoad_v5(io, &loaded, specRef, "v");
+    const int result = VecSim_RdbLoad_v5(io, &loaded, specRef, "v", 0);
     RSGlobalConfig.diskSq8Enabled = previousSq8Gate;
+    RSGlobalConfig.diskTurboQuantEnabled = previousTurboQuantGate;
     RSGlobalConfig.diskFloat64Enabled = previousFloat64Gate;
     RSGlobalConfig.simulateInFlex = previousFlex;
     EXPECT_EQ(test.expectedResult, result);
@@ -1726,7 +1810,7 @@ TEST_F(RdbMockTest, testSvsQuantBitsRdbLoad) {
     VecSim_RdbSave(io, &spec->fields[0].vectorOpts.vecSimParams);
     memcpy(io->buffer.data() + io->buffer.size() - quantBitsOffsetFromEnd, &quantBits,
            sizeof(quantBits));
-    const int result = VecSim_RdbLoad_v5(io, loaded, specRef, "v");
+    const int result = VecSim_RdbLoad_v5(io, loaded, specRef, "v", 0);
     RMCK_FreeRdbIO(io);
     return result;
   };
@@ -1785,7 +1869,7 @@ TEST_F(RdbMockTest, testSvsLeanVecReduceAboveDimIsClampedOnRdbLoad) {
     VecSim_RdbSave(io, params);
 
     VecSimParams loaded = {};
-    ASSERT_EQ(REDISMODULE_OK, VecSim_RdbLoad_v5(io, &loaded, specRef, "v"));
+    ASSERT_EQ(REDISMODULE_OK, VecSim_RdbLoad_v5(io, &loaded, specRef, "v", 0));
     EXPECT_EQ(0, RMCK_IsIOError(io));
     EXPECT_EQ(dim,
               loaded.algoParams.tieredParams.primaryIndexParams->algoParams.svsParams.leanvec_dim);
@@ -2394,6 +2478,7 @@ TEST_F(RdbMockTest, testGCSettingsUnknownIdsAreReportedOncePerLoad) {
     RMCK_SaveUnsigned(io.get(), 1);
     saveRawGCSetting(io.get(), 99, "FORK");
   }
+  RMCK_SaveUnsigned(io.get(), IndexSpec_NextSpecId());
 
   IndexGCSettings_ReportSkipped();  // nothing left over from an earlier test
   testing::internal::CaptureStderr();
@@ -2712,8 +2797,8 @@ TEST_F(RdbMockTest, ReqCapsNotWrittenForSingleValueVector) {
   EXPECT_TRUE(SaveReqCaps(true)->buffer.empty());
 }
 
-TEST_F(RdbMockTest, ReqCapsNotWrittenForFlatMultiVector) {
-  ScopedVectorSpec spec(kMulti, kFlat);
+TEST_F(RdbMockTest, ReqCapsNotWrittenForFlatSingleValueVector) {
+  ScopedVectorSpec spec(!kMulti, kFlat);
   EXPECT_TRUE(SaveReqCaps(true)->buffer.empty());
 }
 
@@ -2731,6 +2816,14 @@ TEST_F(RdbMockTest, ReqCapsWrittenForFlexMultiVectorAndAccepted) {
   EXPECT_EQ(REDISMODULE_OK,
             Indexes_ReqCapsAuxLoad(io.get(), REQCAPS_ENCVER, REDISMODULE_AUX_BEFORE_RDB));
   EXPECT_EQ(0, RMCK_IsIOError(io.get()));
+}
+
+TEST_F(RdbMockTest, ReqCapsWrittenForFlexFlatMultiVector) {
+  ScopedVectorSpec spec(kMulti, kFlat);
+  const IoPtr io = SaveReqCaps(true);
+  ASSERT_EQ(io->buffer.size(), sizeof(uint64_t));
+
+  EXPECT_EQ(RMCK_LoadUnsigned(io.get()), REQCAP_DISK_MULTI_VECTOR);
 }
 
 TEST_F(RdbMockTest, ReqCapsWrittenOnceForSeveralFlexMultiVectorIndexes) {
@@ -2797,6 +2890,7 @@ static void expectUnterminatedLoadFails(bool unterminatedName) {
   std::unique_ptr<RedisModuleIO, void (*)(RedisModuleIO *)> ioPtr(io, &RMCK_FreeRdbIO);
   RMCK_SaveUnsigned(io, 1);
   IndexSpec_RdbSave(io, spec, 0);
+  RMCK_SaveUnsigned(io, IndexSpec_NextSpecId());
   ASSERT_EQ(0, RMCK_IsIOError(io));
   Indexes_RemoveSpecFromGlobals(ref, false);
   io->read_pos = 0;
@@ -2841,6 +2935,7 @@ TEST_F(RdbMockTest, testRdbLoadUsesSavedNameAndAliasLengths) {
     // Unregisters the alias too, so the load below can register it again.
     Indexes_RemoveSpecFromGlobals(ref, false);
   }
+  RMCK_SaveUnsigned(io, IndexSpec_NextSpecId());
   io->read_pos = 0;
 
   ASSERT_EQ(REDISMODULE_OK, Indexes_RdbLoad(io, INDEX_CURRENT_VERSION, REDISMODULE_AUX_BEFORE_RDB));

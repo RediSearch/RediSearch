@@ -277,6 +277,27 @@ bool VecSimIndex_PreferAdHocSearch(VecSimIndex *index, size_t subsetSize, size_t
                                    bool initial_check);
 
 /**
+ * @brief The question of VecSimIndex_PreferAdHocSearch, asked by a caller that runs the query in
+ * batches and knows the batch it would request next. An index whose batch cost depends on the
+ * batch size answers from that batch. Any other index answers as VecSimIndex_PreferAdHocSearch
+ * does.
+ *
+ * @param subsetSize as in VecSimIndex_PreferAdHocSearch.
+ *
+ * @param k as in VecSimIndex_PreferAdHocSearch.
+ *
+ * @param initial_check as in VecSimIndex_PreferAdHocSearch.
+ *
+ * @param nextBatchSize the number of vectors the next batch has to request from the index to be
+ * expected to hold the results still missing, given the filter's estimate. Neither the index
+ * size nor a batch size pinned by the query bounds it.
+ *
+ * @param found the number of results that passed the filter in the batches run so far.
+ */
+bool VecSimIndex_PreferAdHocSearchOverBatch(VecSimIndex *index, size_t subsetSize, size_t k,
+                                            bool initial_check, size_t nextBatchSize, size_t found);
+
+/**
  * @brief Acquire/Release the required locks of the tiered index externally before executing an
  * an unsafe *READ* operation (as the locks are acquired for shared ownership).
  * @param index the tiered index to protect (no nothing for non-tiered indexes).

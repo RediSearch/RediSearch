@@ -25,7 +25,7 @@ use nul_terminated_bytes::NulTerminatedBytes;
 pub type RSTokenFlags = u32;
 
 /// Where the pipeline loads the string of a tag reader's query term, for a
-/// tag clause that loads the tag it matched (`$as`).
+/// tag clause that loads the tag it matched (`$yield_value_as`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct YieldTarget {
     /// The index of the clause's yield request: the key the string is loaded
@@ -59,7 +59,7 @@ pub struct RSQueryTerm {
     /// Inverse document frequency for BM25 scoring.
     bm25_idf: f64,
     /// Where the pipeline loads this term's string, for the term of a tag
-    /// reader whose clause loads the matched tag (`$as`).
+    /// reader whose clause loads the matched tag (`$yield_value_as`).
     yield_target: Option<YieldTarget>,
 }
 
@@ -84,7 +84,7 @@ impl RSQueryTerm {
     }
 
     /// Like [`new_bytes`](Self::new_bytes), for the query term of a tag reader
-    /// whose clause loads the tag it matched (`$as`): see
+    /// whose clause loads the tag it matched (`$yield_value_as`): see
     /// [`yield_target`](Self::yield_target).
     pub fn new_bytes_with_yield_target(
         s: &[u8],

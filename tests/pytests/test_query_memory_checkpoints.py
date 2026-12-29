@@ -258,7 +258,7 @@ def test_safe_loader_stops_loading_while_memory_stays_over_after_a_stop(env):
                         sorted(f'hello{i}' for i in range(at_call - BUILD_CHECKPOINTS)), message=res)
         env.assertEqual(res['warning'], [COORD_OOM_WARNING], message=res)
 
-        res = run_parked_at_safe_loader(env, query, at_call, ratio_while_parked=1)
+        res = run_parked_at_safe_loader(env, query, at_call, ratio_while_parked=2)
         env.assertEqual(res['results'], [], message=res)
         env.assertEqual(res['warning'], [COORD_OOM_WARNING], message=res)
     finally:
@@ -1130,7 +1130,7 @@ def check_held_prefix_cut_under_pressure(env, k, count):
             memory_pressure(env, 'RESET')
         rows, warnings = list(res['results']), [res['warning']]
         memory_pressure(env, 'READ_INTERVAL', 1)
-        memory_pressure(env, 'RATIO', '1.5')
+        memory_pressure(env, 'RATIO', '2')
         try:
             while cursor:
                 res, cursor = env.cmd('FT.CURSOR', 'READ', 'idx', cursor)

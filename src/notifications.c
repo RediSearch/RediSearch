@@ -17,10 +17,13 @@
 
 #include "config.h"
 #include "notifications.h"
+#include "query_memory.h"
+#include "util/redis_mem_info.h"
 #include "disk_events.h"
 #include "doc_id_meta.h"
 #include "spec.h"
 #include "indexes.h"
+#include "indexes_scan.h"
 #include "indexer.h"
 #include "doc_types.h"
 #include "redismodule.h"
@@ -529,12 +532,15 @@ void ClusterSlotMigrationEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64
     case REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_IMPORT_STARTED:
       RedisModule_Log(RSDummyContext, "notice", "Got ASM import started event.");
       ASM_StateMachine_StartImport(slots);
+      Indexes_OnImportStarted(info->task_id);
       workersThreadPool_OnEventStart();
       break;
     case REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_IMPORT_COMPLETED:
       ASM_StateMachine_CompleteImport(slots);
     case REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_IMPORT_FAILED:
       RedisModule_Log(RSDummyContext, "notice", "Got ASM import %s event.", subevent == REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_IMPORT_FAILED ? "failed" : "completed");
+      // After CompleteImport the node serves the slots, so a waiting backfill now sees their keys.
+      Indexes_OnImportEnded(info->task_id);
       // Since importing is done in a part-time job while redis is running other commands, we notify
       // the thread pool to no longer receive new jobs, and terminate the threads ONCE ALL PENDING JOBS ARE DONE.
       workersThreadPool_OnEventEnd(false);
@@ -642,11 +648,12 @@ void ShutdownEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subevent,
 #define REDIS_LOGLEVEL "loglevel"
 
 bool getHideUserDataFromLogs() {
-  return getRedisConfigBool(RSDummyContext, HIDE_USER_DATA_FROM_LOGS, false);
+  return getRedisConfigBool(RSDummyContext, HIDE_USER_DATA_FROM_LOGS, true);
 }
 
 void onUpdatedHideUserDataFromLogs(RedisModuleCtx *ctx) {
-  RSGlobalConfig.hideUserDataFromLog = getHideUserDataFromLogs();
+  __atomic_store_n(&RSGlobalConfig.hideUserDataFromLog, getHideUserDataFromLogs(),
+                   __ATOMIC_RELAXED);
   DiskEvents_OnHideUserDataFromLogsChanged();
   if (RSGlobalConfig.hideUserDataFromLog) {
     RedisModule_Log(ctx, "notice", "Hide user data from search logs is now enabled, "
@@ -672,8 +679,10 @@ void ConfigChangedCallback(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t e
     return;
   }
   RedisModuleConfigChangeV1 *ei = data;
+  bool queryOomLimitChanged = false;
   for (unsigned int i = 0; i < ei->num_changes; i++) {
     const char *conf = ei->config_names[i];
+    queryOomLimitChanged |= RedisMemory_IsRatioLimitConfig(conf);
     if (!strcmp(conf, HIDE_USER_DATA_FROM_LOGS)) {
       onUpdatedHideUserDataFromLogs(ctx);
     }
@@ -681,6 +690,9 @@ void ConfigChangedCallback(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t e
     if (strcmp(conf, REDIS_LOGLEVEL) == 0) {
       onUpdatedLogLevel(ctx);
     }
+  }
+  if (queryOomLimitChanged) {
+    QueryMemory_UpdateOomThreshold();
   }
 }
 
@@ -791,6 +803,9 @@ void Initialize_ServerEventNotifications(RedisModuleCtx *ctx) {
 
   RedisModule_Log(ctx, "notice", "Subscribe to config changes");
   RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Config, ConfigChangedCallback);
+  // Config events fire only on CONFIG SET, so read the startup value now.
+  __atomic_store_n(&RSGlobalConfig.hideUserDataFromLog, getHideUserDataFromLogs(),
+                   __ATOMIC_RELAXED);
 
   RedisModule_Log(ctx, "notice", "Subscribe to cluster slot migration events");
   RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_ClusterSlotMigration, ClusterSlotMigrationEvent);
@@ -826,6 +841,8 @@ void RoleChangeCallback(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t sube
     Indexes_SetTempSpecsTimers(TimerOp_Del);
     break;
   }
+  // A replica ignores maxmemory, which changes the denominator of the memory ratio.
+  QueryMemory_UpdateOomThreshold();
 }
 
 void Initialize_RoleChangeNotifications(RedisModuleCtx *ctx) {
@@ -865,6 +882,8 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     workersThreadPool_OnEventStart();
     RedisModule_Log(RSDummyContext, "notice", "LOAD start source=%s sst=%s disk=%s", source,
                     useSst ? "true" : "false", useSst ? "reuse-from-SST" : "rebuild-from-keyspace");
+    // Redis Enterprise gives maxmemory a loading grace (see QueryMemory_UpdateOomThreshold).
+    QueryMemory_UpdateOomThreshold();
     break;
   }
   case REDISMODULE_SUBEVENT_LOADING_SST_START:
@@ -886,6 +905,7 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     Indexes_EndLoading();
     RedisModule_Log(RSDummyContext, "notice", "LOAD end disk=%s ok=true",
                     finishSst ? "reuse-from-SST" : "rebuild-from-keyspace");
+    QueryMemory_UpdateOomThreshold();
     break;
   }
   case REDISMODULE_SUBEVENT_LOADING_FAILED:
@@ -893,6 +913,7 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     workersThreadPool_OnEventEnd(true);
     Indexes_EndLoading();
     RedisModule_Log(RSDummyContext, "notice", "LOAD end ok=false");
+    QueryMemory_UpdateOomThreshold();
     break;
   default:
     RS_LOG_ASSERT_FMT(0, "Unknown sub-event %llu", (unsigned long long)subevent);

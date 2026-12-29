@@ -146,8 +146,7 @@ static const FieldIndexerData *fieldValue(const RSAddDocumentCtx *aCtx,
                                                   const t_fieldIndex f_idx) {
   const Document *doc = aCtx->doc;
   for (size_t ii = 0; ii < doc->numFields; ++ii) {
-    const FieldSpec *fs = aCtx->fspecs + ii;
-    if (!fs->fieldName || fs->index != f_idx) continue;
+    if (doc->fields[ii].schemaIndex != f_idx) continue;
     const FieldIndexerData *fdata = aCtx->fdatas + ii;
     return fdata->isNull ? NULL : fdata;
   }
@@ -379,6 +378,15 @@ static void assignDocId(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx) {
       aCtx->sv = RSSortingVector_Empty();
     }
 
+    if (aCtx->fspecs) {
+      const Document *doc = aCtx->doc;
+      for (size_t ii = 0; ii < doc->numFields; ++ii) {
+        if (aCtx->fspecs[ii].fieldName && doc->fields[ii].unionType == FLD_VAR_T_ARRAY) {
+          spec->fields[aCtx->fspecs[ii].index].hasNonScalarValues = true;
+        }
+      }
+    }
+
     if (aCtx->byteOffsets) {
       DocTable_SetByteOffsets(md, ByteOffsetWriter_Move(&aCtx->offsetsWriter, aCtx->byteOffsets));
       aCtx->byteOffsets = NULL;
@@ -405,7 +413,7 @@ static void revertPendingRelabels(RSAddDocumentCtx *aCtx, const IndexSpec *spec,
   if (!aCtx->fieldChanges || !aCtx->oldDocId) return;
   const Document *doc = aCtx->doc;
   for (size_t ii = fromField; ii < doc->numFields; ++ii) {
-    const FieldSpec *fs = aCtx->fspecs + ii;
+    const FieldSpec *fs = &aCtx->spec->fields[doc->fields[ii].schemaIndex];
     const bool isVector = fs->types == INDEXFLD_T_VECTOR;
     const bool isGeometry = fs->types & INDEXFLD_T_GEOMETRY;
     if (!(isVector || isGeometry) || aCtx->fieldChanges[fs->index] != ChangedFieldInd_VerifiedNo) {
@@ -446,7 +454,7 @@ static void bulkIndexFields(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
 
   const Document *doc = aCtx->doc;
   for (size_t ii = 0; ii < doc->numFields; ++ii) {
-    const FieldSpec *fs = aCtx->fspecs + ii;
+    const FieldSpec *fs = &aCtx->spec->fields[doc->fields[ii].schemaIndex];
     FieldIndexerData *fdata = aCtx->fdatas + ii;
     if (fs->types == INDEXFLD_T_FULLTEXT || !FieldSpec_IsIndexable(fs) || fdata->isNull) {
       continue;
@@ -571,6 +579,7 @@ static void indexDocumentMemory(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx,
     indexText(aCtx, ctx);
   }
   bulkIndexFields(aCtx, ctx);
+  if (aCtx->stateFlags & ACTX_F_ERRORED) return;
   writeExistingDocs(aCtx, ctx);
   writeMissingFieldDocs(aCtx, ctx, fes);
 }
@@ -609,8 +618,11 @@ static void Indexer_Process(RSAddDocumentCtx *aCtx) {
 
 int IndexDocument(RSAddDocumentCtx *aCtx) {
   Indexer_Process(aCtx);
+  if (aCtx->stateFlags & ACTX_F_ERRORED) {
+    return REDISMODULE_ERR;
+  }
   AddDocumentCtx_Finish(aCtx);
-  return 0;
+  return REDISMODULE_OK;
 }
 
 bool g_isLoading = false;

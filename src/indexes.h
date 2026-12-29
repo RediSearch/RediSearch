@@ -11,8 +11,8 @@
 
 // indexes.h -- the global index registry and keyspace dispatch API.
 //
-// Owns the global spec dictionaries (specDict_g / specIdDict_g), defined in
-// indexes.c and declared here. The shared SpecOp* / TimerOp types live in
+// Owns the global index registry: specDict_g, defined in indexes.c and declared
+// here, and the spec-id registry. The shared SpecOp* / TimerOp types live in
 // spec.h, which this header includes.
 
 #include "spec.h"
@@ -21,9 +21,9 @@
 extern "C" {
 #endif
 
-// The global index registry, keyed by name and by spec id (defined in indexes.c).
+// The global index registry by name (defined in indexes.c). The spec-id registry
+// (spec_id_registry_ffi.h) maps each specId to the same RefManager*.
 extern dict *specDict_g;
-extern dict *specIdDict_g;  // Maps specId (uint64_t) -> RefManager* (same as specDict_g values)
 
 //---------------------------------------------------------------------------------------------
 
@@ -38,12 +38,19 @@ IndexSpec *Indexes_CreateNewSpec(RedisModuleCtx *ctx, RedisModuleString **argv, 
                              QueryError *status);
 
 /**
+ * Add the spec to the global registry (specDict_g and the spec-id registry), or to neither:
+ * returns false, leaving both unchanged, if its name or spec id is already registered. On
+ * success the registry owns the reference passed in, until Indexes_RemoveSpecFromGlobals.
+ */
+bool Indexes_RegisterSpec(StrongRef spec_ref);
+
+/**
  * Add an already-built spec to the global registry directly. For testing only.
  */
 void Spec_AddToDict(RefManager *w_spec);
 
 /**
- * @brief Remove the spec from the global registry (specDict_g/specIdDict_g) and
+ * @brief Remove the spec from the global registry (specDict_g and the spec-id registry) and
  * tear down its remaining global state. Delegates the non-registry teardown to
  * IndexSpec_Unlink. This function consumes the strong reference it gets.
  *
@@ -145,7 +152,7 @@ void Indexes_ReqCapsAuxSave2(RedisModuleIO *rdb, int when);
 int Indexes_ReqCapsAuxLoad(RedisModuleIO *rdb, int encver, int when);
 
 // Finalize a spec just loaded from RDB by publishing it into the global registry
-// (specDict_g/specIdDict_g) and starting its GC, or discarding it if a spec with
+// (specDict_g and the spec-id registry) and starting its GC, or discarding it if a spec with
 // the same name already exists. Consumes the spec's reference on the duplicate
 // path. Accepts NULL (returns REDISMODULE_ERR). Callers obtain the spec from the
 // IndexSpec core (e.g. IndexSpec_RdbLoad / IndexSpec_Deserialize) and pass it here.
@@ -159,20 +166,6 @@ void Indexes_EndRDBLoadingEvent(RedisModuleCtx *ctx);
 
 // This function is to be called when loading finishes (failed or not)
 void Indexes_EndLoading();
-
-// Replica-side SST replication completion.
-//
-// Upon SST and RDB replication ending, complete the binding
-void Indexes_FinishSSTReplication(RedisModuleCtx *ctx);
-
-// Replica-side SST replication abort.
-//
-// Tear down everything staged for SST replication. Frees any pending disk RDB
-// state, closes any opened-but-unregistered disk specs, and unregisters +
-// closes any specs that had already been registered. Removes the affected
-// specs from specDict_g. Called from the REDISMODULE_SUBEVENT_SST_REPL_ABORT
-// handler.
-void Indexes_AbortSSTReplicationLoading(RedisModuleCtx *ctx);
 
 #ifdef __cplusplus
 }

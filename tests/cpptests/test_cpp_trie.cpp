@@ -282,8 +282,10 @@ TEST_F(TrieTest, testPayload) {
   ASSERT_EQ(strncmp((char*)triePayload(t, buf2, 4, 1), "work", 4), 0);
 
   // testing with exact = 0
-  // "wor" node exists with NULL payload.
-  ASSERT_TRUE((char*)triePayload(t, buf1, 3, 0) == NULL);
+  // "wor" is deleted but still roots "work" and "world", so a prefix lookup finds it.
+  std::vector<std::string> underWor = trieIterPrefix(t, "wor");
+  std::sort(underWor.begin(), underWor.end());
+  ASSERT_EQ(underWor, (std::vector<std::string>{"work", "world"}));
   // "worl" does not exist but is partial offset of =>`wor`+`ld`.
   // payload of `ld` is returned.
   ASSERT_EQ(strncmp((char*)triePayload(t, buf1, 4, 0), "world", 5), 0);
@@ -355,6 +357,47 @@ TEST_F(TrieTest, testLexOrder) {
   TrieIterator_Free(iter);
 
   TrieType_Free(t);
+}
+
+// Deleting a term whose node has 2+ children leaves that node in place, flagged as
+// deleted. A prefix lookup that ends on or inside it must still reach the live terms
+// below, while an exact lookup must not report the deleted term.
+static void checkPrefixUnderDeletedNode(TrieSortMode mode, std::vector<std::string> children) {
+  Trie *t = NewTrie(NULL, mode);
+  trieInsert(t, "johndoe");
+  for (const std::string &c : children) {
+    trieInsert(t, c);
+  }
+  ASSERT_EQ(1, Trie_Delete(t, "johndoe", 7));
+
+  std::sort(children.begin(), children.end());
+  for (const char *prefix : {"johndoe", "johnd", "j"}) {
+    std::vector<std::string> found = trieIterPrefix(t, prefix);
+    std::sort(found.begin(), found.end());
+    EXPECT_EQ(found, children) << "prefix " << prefix;
+  }
+
+  runeBuf buf;
+  size_t len = 7;
+  rune *runes = runeBufFill("johndoe", len, &buf, &len);
+  EXPECT_EQ(nullptr, Trie_GetNode(t, runes, len, true, NULL));
+  // A prefix lookup returns either the kept deleted node or, after a merge, the child that
+  // absorbed it; neither may read as the term "johndoe" itself.
+  int offset = 0;
+  TrieNode *prefixNode = Trie_GetNode(t, runes, len, false, &offset);
+  ASSERT_NE(nullptr, prefixNode);
+  EXPECT_FALSE(TrieNode_IsTerminal(prefixNode) && offset + prefixNode->len == len);
+  runeBufFree(&buf);
+
+  TrieType_Free(t);
+}
+
+TEST_F(TrieTest, testPrefixUnderDeletedNode) {
+  for (TrieSortMode mode : {Trie_Sort_Lex, Trie_Sort_Score}) {
+    checkPrefixUnderDeletedNode(mode, {"johndoefree"});
+    checkPrefixUnderDeletedNode(mode, {"johndoefree", "johndoevip"});
+    checkPrefixUnderDeletedNode(mode, {"johndoea1", "johndoeb1", "johndoec1"});
+  }
 }
 
 bool trieInsertByScore(Trie *t, const char *s, float score) {
