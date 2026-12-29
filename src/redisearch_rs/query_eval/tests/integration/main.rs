@@ -21,6 +21,7 @@ mod missing;
 mod not;
 mod null;
 mod numeric;
+mod numeric_predicate;
 mod optimizer;
 mod optional;
 mod phrase;

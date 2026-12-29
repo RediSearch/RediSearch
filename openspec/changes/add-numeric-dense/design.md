@@ -23,15 +23,40 @@ ranges inline. NumericPredicate binds distinct schema fields in first-use
 order and owns the expression. Its caller supplies values by ordinal. No parser,
 index or vector pointer escapes into the expression.
 
-## Step 3, option C — direct document ID storage
+## Value providers
 
-This alternative keeps one Rust store per index, independent of VecSim.
+The filter needs two operations from a value provider. Resolve a schema
+field to a key once, then borrow a live row by document ID. The row reads
+numbers using those keys. The key can be a column ID, a slot in a sorting
+vector or another handle chosen by the provider.
+
+`BoundNumericPredicate::from_node` binds the resolved subtree before child
+evaluation can rewrite it. All fields must bind. The predicate owns its
+bounds and keys, keeps the simple paths inline and checks each row through
+`NumericValues`. It resolves the row once even for compound expressions.
+A missing row rejects the document before negation. A missing field on a
+live row supplies NaN, so the range fails and its negation succeeds.
+`NumericPredicate::matches` remains available to callers that already have
+a scalar value callback and need no document or vector index.
+
+The first KNN provider is `DenseStore`. A future SORTABLE implementation
+can resolve a field to a sorting slot and borrow the vector once per
+candidate. It must guarantee the same visibility and numeric semantics as
+postings, including compressed numeric endpoints. A SORTABLE declaration
+alone does not enable this optimization. Provider selection belongs in
+query preparation. VecSim receives only a label predicate and knows
+nothing about storage. See [the experiments](experiments.md) for the
+trade-offs motivating this boundary.
+
+## Direct document ID storage
+
+DENSE keeps one Rust store per index, independent of VecSim.
 For a document ID `d`, the directory entry is `d / 512` and the position is
 `d % 512`. Each allocated chunk has a 512-bit live bitmap, a live count
 and a lazily allocated array of 512 doubles per populated DENSE column.
 A query consumer can borrow the store once under the spec lock. Each row
 lookup then needs only a document ID. No owner pointers or row translations
-are needed. Query execution is outside this step.
+are needed.
 
 A cleared bit means the document is absent. A live document with a missing
 value returns NaN, including when no column array exists. This distinction
@@ -74,3 +99,30 @@ Exact scans test each eligible external label before computing its distance.
 The tiered scan uses the ad-hoc lock order and gives the buffer precedence
 when a label is also present in the graph. Unsupported indexes can decline
 the scan before touching the posting child.
+
+## Document predicates for hybrid KNN
+
+Prepare the resolved numeric filter before evaluating the child. Keep the
+child for estimates, unsupported execution paths and resumption. Bind each
+field to a provider key under the spec lock. The DENSE adapter borrows the
+store once from the document table. Per-candidate reads go directly to the
+chunk and live bitmap. The source drops every binding before suspension
+releases the spec lock.
+
+Both query switches must be enabled. The fast path requires a single-value
+RAM FLOAT32 FLAT or tiered HNSW index, K from 1 through 128 and a complete
+scalar DENSE child. Use postings if a clause yields a value, scoring needs
+the child records, or the table tracks expirations or pending slot deletions.
+
+AUTO makes its initial choice using the posting estimate. Once HNSW starts
+filtered traversal, it requests the remaining K matches unless the user set
+a batch size. VecSim expands rejected nodes internally, so a short reply
+does not measure selectivity. Continue to K or iterator exhaustion without
+switching to an exact rescan. This also applies while the FLAT buffer holds
+all vectors in a tiered index.
+
+Standalone FLAT AUTO can filter before scoring. Its batch path still filters
+raw candidates and can switch to an exact scan after releasing the iterator.
+A quantized backend can filter batches but declines the exact scan. The
+posting child remains available for that case. An exact DENSE scan examines
+all vector labels, which may cost more than postings on a selective filter.

@@ -152,6 +152,93 @@ impl NumericPredicate {
     }
 }
 
+/// Read one live document at a time. The provider picks its own column keys
+/// and row representation. A key must remain stable while a predicate is bound.
+pub trait NumericValues {
+    /// A resolved field, such as a column handle or a sorting-vector slot.
+    type Column: Copy;
+
+    /// Resolve a schema field once. Return [None] to decline the whole filter.
+    fn column(&self, field: usize) -> Option<Self::Column>;
+
+    /// Return [None] for a document that must never match, even under negation.
+    /// A live row returns [f64::NAN] for each missing numeric value.
+    fn row(&self, id: u64) -> Option<impl Fn(Self::Column) -> f64 + '_>;
+}
+
+/// A scalar filter with its schema fields resolved against a [NumericValues] provider.
+/// Single ranges and pairs need no expression tree or heap allocation.
+pub struct BoundNumericPredicate<C>(Bound<C>);
+
+/// Column keys follow the order of the corresponding ranges or expression ordinals.
+enum Bound<C> {
+    /// A single comparison.
+    Single(NumericRange, C),
+    /// A conjunction or disjunction. Stop when the first result equals the last flag.
+    Pair(NumericRange, C, NumericRange, C, bool),
+    /// Nested expressions have one column per distinct field.
+    Complex(NumericPredicate, Vec<C>),
+}
+
+impl<C: Copy> BoundNumericPredicate<C> {
+    /// Resolve every field before accepting the filter. Callers can reject
+    /// ineligible fields in `bind` before looking up the provider's column.
+    pub fn from_node(node: &QueryNodeRef, bind: impl Fn(usize) -> Option<C>) -> Option<Self> {
+        let pair = |a: NumericRange, b: NumericRange, union| {
+            let x = bind(a.field)?;
+            let y = if a.field == b.field {
+                x
+            } else {
+                bind(b.field)?
+            };
+            Some(Bound::Pair(a, x, b, y, union))
+        };
+        let bound = match SimplePredicate::from_node(node) {
+            Some(SimplePredicate::Single(a)) => Bound::Single(a, bind(a.field)?),
+            Some(SimplePredicate::And(a, b)) => pair(a, b, false)?,
+            Some(SimplePredicate::Or(a, b)) => pair(a, b, true)?,
+            None => {
+                let expression = NumericPredicate::from_node(node)?;
+                let columns = expression
+                    .fields()
+                    .iter()
+                    .copied()
+                    .map(bind)
+                    .collect::<Option<_>>()?;
+                Bound::Complex(expression, columns)
+            }
+        };
+        Some(Self(bound))
+    }
+
+    /// Resolve the document once using the provider that supplied the column keys.
+    #[inline]
+    pub fn matches(&self, values: &impl NumericValues<Column = C>, id: u64) -> bool {
+        let Some(read) = values.row(id) else {
+            return false;
+        };
+        match &self.0 {
+            Bound::Single(a, x) => a.matches(read(*x)),
+            Bound::Pair(a, x, b, y, union) => {
+                let first = read(*x);
+                let hit = a.matches(first);
+                if hit == *union {
+                    hit
+                } else {
+                    b.matches(if a.field == b.field { first } else { read(*y) })
+                }
+            }
+            Bound::Complex(expression, columns) => expression.matches(|ordinal| {
+                read(
+                    *columns
+                        .get(ordinal)
+                        .expect("every predicate field is bound"),
+                )
+            }),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

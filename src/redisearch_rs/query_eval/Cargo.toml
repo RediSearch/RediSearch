@@ -15,11 +15,13 @@ build_utils.workspace = true
 
 [dependencies]
 c_trie.workspace = true
+dense_numeric.workspace = true
 dict.workspace = true
 doc_key_map_ffi = { path = "../c_entrypoint/doc_key_map_ffi" }
 fat_array.workspace = true
 ffi.workspace = true
 field.workspace = true
+field_spec.workspace = true
 hidden_string.workspace = true
 index_result.workspace = true
 inverted_index.workspace = true
@@ -54,6 +56,7 @@ query_eval = { path = ".", features = ["unittest"] }
 redis_mock.workspace = true
 redisearch_rs = { workspace = true, features = ["mock_allocator"] }
 rqe_iterators_test_utils.workspace = true
+slots_tracker.workspace = true
 
 [lints]
 workspace = true

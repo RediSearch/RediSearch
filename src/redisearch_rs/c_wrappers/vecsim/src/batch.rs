@@ -70,6 +70,37 @@ impl<'index, 'params> BatchIterator<'index, 'params> {
         unsafe { VecSimBatchIterator_HasNext(self.inner.as_ptr()) }
     }
 
+    /// HNSW requests up to `n` matches across both tiers. Each tier can test
+    /// the same label. Standalone FLAT filters `n` candidates and may return
+    /// an empty batch before exhaustion. Check [`Self::has_next`] for more.
+    ///
+    /// Matches can be buffered. Use a fresh iterator to change eligibility
+    /// or switch between filtered and unfiltered batches.
+    ///
+    /// # Safety
+    /// 1. The callback must not unwind, reenter VecSim or access the iterator's stop context.
+    pub unsafe fn next_filtered<F: FnMut(usize) -> bool>(
+        &mut self,
+        n: NonZeroUsize,
+        order: ReplyOrder,
+        mut matches: F,
+    ) -> Result<Option<QueryReply>, QueryError> {
+        // SAFETY: The iterator is live. VecSim neither retains the context nor
+        // accesses it concurrently. Both arguments describe the same F. The
+        // caller excludes reentrancy and stop context aliasing by (1).
+        let raw = unsafe {
+            ffi::VecSimBatchIterator_NextFiltered(
+                self.inner.as_ptr(),
+                n.get(),
+                order.as_raw(),
+                Some(crate::invoke_label_predicate::<F>),
+                std::ptr::from_mut(&mut matches).cast(),
+            )
+        };
+        // SAFETY: The caller owns the fresh reply just as for next().
+        unsafe { QueryReply::from_raw_checked(raw, order) }
+    }
+
     /// Fetch the next batch of at most `n` results.
     ///
     /// Returns `Ok(None)` if VecSim returned a null reply (depleted iterator
