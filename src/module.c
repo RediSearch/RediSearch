@@ -54,6 +54,7 @@
 #include "resp3.h"
 #include "query_error_ffi.h"
 #include "coord/rmr/rmr.h"
+#include "shard_window_ratio.h"
 #include "coord/rmr/reply.h"
 #include "coord/rmr/redis_cluster.h"
 #include "coord/rmr/redise.h"
@@ -62,10 +63,7 @@
 #include "uv.h"
 #include "profile/profile.h"
 #include "profile/options.h"
-#include "coord/dist_aggregate.h"
 #include "coord/dist_profile.h"
-#include "coord/dist_search.h"
-#include "coord/dist_utils.h"
 #include "coord/cluster_spell_check.h"
 #include "coord/info_command.h"
 #include "coord/index_list_command.h"
@@ -124,6 +122,7 @@
 #include "vector_index.h"
 #include "version.h"
 
+#include "coord/query_dispatch.h"
 #include "coord/search_reducer.h"
 struct MRCtx;
 #ifdef ENABLE_ASSERT
@@ -175,6 +174,7 @@ RedisModuleString *config_friso_ini = NULL;
 RedisModuleString *config_default_scorer = NULL;
 
 /* ======================= DEBUG ONLY DECLARATIONS ======================= */
+static void DEBUG_DistSearchCommandHandler(void* pd);
 /* ======================= DEBUG ONLY DECLARATIONS ======================= */
 
 static inline bool SearchCluster_Ready() {
@@ -224,6 +224,31 @@ static bool ACLUserMayAccessPrefixes(RedisModuleCtx *ctx,
   RedisModule_FreeModuleUser(user);
   RedisModule_FreeString(ctx, user_name);
   return ret;
+}
+
+static IndexSpecCache *lookupIndexDefinition(const char *indexName) {
+  HiddenString *name = NewHiddenString(indexName, strlen(indexName), false);
+  IndexSpecCache *definition = Indexes_GetDefinition(name);
+  HiddenString_Free(name, false);
+  return definition;
+}
+
+static StrongRef lookupMatchingLocalIndex(const char *indexName, const IndexSpecCache *definition) {
+  IndexLoadOptions options = {
+      .nameC = indexName,
+      .flags = INDEXSPEC_LOAD_NOCOUNTERINC | INDEXSPEC_LOAD_NOTIMERUPDATE,
+  };
+  StrongRef spec_ref = Indexes_LoadIndexSpecUnsafeEx(&options);
+  IndexSpec *local = StrongRef_Get(spec_ref);
+  if (!local || local->spcache != definition) {
+    return INVALID_STRONG_REF;
+  }
+  // Preserve the temporary index's foreground refresh before waiting for fan-out.
+  if (local->flags & Index_Temporary) {
+    options.flags &= ~INDEXSPEC_LOAD_NOTIMERUPDATE;
+    IndexSpec_OnAcquire(spec_ref, &options);
+  }
+  return spec_ref;
 }
 
 bool ACLUserMayAccessIndex(RedisModuleCtx *ctx, IndexSpec *sp) {
@@ -2825,6 +2850,27 @@ static int FanoutCommandHandlerIndexless(RedisModuleCtx *ctx,
   return MastersFanoutCommandHandler(ctx, argv, argc, -1, 0);
 }
 
+void RSExecDistAggregate(void *arg);
+int RSAggregateCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
+
+int DistAggregateReplyCallback(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
+int DistAggregateTimeoutFailCallback(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
+int DistAggregateTimeoutReturnStrictCallback(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
+
+// Forward declaration for initQueryTimeout (defined later in file)
+static int initQueryTimeout(size_t *timeout, bool *wasCapped, RedisModuleString **argv, int argc,
+                            QueryError *status);
+
+static const char *coordinatorDebugPolicyError(bool isDebug) {
+  if (isDebug && RSGlobalConfig.timeoutConfigParams.timeoutPolicy != TimeoutPolicy_Return) {
+    return "_FT.DEBUG for Coordinator is only supported with ON_TIMEOUT RETURN";
+  }
+  return NULL;
+}
+
+/** Debug */
+void DEBUG_RSExecDistAggregate(void *arg);
+
 int DistAggregateCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   return DistAggregateCommandImp(ctx, argv, argc, false);
 }
@@ -2833,8 +2879,7 @@ int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int a
   // Capture start time for coordinator dispatch time tracking
   rs_wall_clock_ns_t coordInitialTime = rs_wall_clock_now_ns();
 
-  const size_t numShards = GetNumShards_UnSafe();
-  if (numShards == 0) {
+  if (NumShards == 0) {
     return RedisModule_ReplyWithError(ctx, CLUSTERDOWN_ERR);
   } else if (argc < 3) {
     return RedisModule_WrongArity(ctx);
@@ -2849,7 +2894,7 @@ int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int a
     }
     // Assuming OOM policy is return since we didn't ignore the memory guardrail
     RS_ASSERT(RSGlobalConfig.requestConfigParams.oomPolicy == OomPolicy_Return);
-    if (numShards > 1) {
+    if (NumShards > 1) {
       // Handle OOM policy return in Coord, return empty results
       return coord_aggregate_query_reply_empty(ctx, argv, argc, QUERY_ERROR_CODE_OUT_OF_MEMORY);
     } else {
@@ -2858,13 +2903,20 @@ int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int a
     }
   }
 
-  const char *debugPolicyError = Coord_DebugPolicyError(isDebug && numShards > 1);
+  const char *debugPolicyError = coordinatorDebugPolicyError(isDebug && NumShards > 1);
   if (debugPolicyError) {
     return RedisModule_ReplyWithError(ctx, debugPolicyError);
   }
 
+  // Coord callback
+  void (*dist_callback)(void *) = RSExecDistAggregate;
+
+  if (isDebug) {
+    dist_callback = DEBUG_RSExecDistAggregate;
+  }
+
   const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
-  IndexSpecCache *definition = Coord_LookupIndexDefinition(idx);
+  IndexSpecCache *definition = lookupIndexDefinition(idx);
   if (!definition) {
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
   }
@@ -2885,7 +2937,7 @@ int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int a
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
   }
 
-  if (numShards == 1) {
+  if (NumShards == 1) {
     IndexSpecCache_Decref(definition);
     // There is only one shard in the cluster. We can handle the command locally.
     if (isDebug) {
@@ -2902,7 +2954,7 @@ int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int a
   size_t queryTimeoutMS;
   bool timeoutWasCapped;
   QueryError status = QueryError_Default();
-  if (Coord_InitQueryTimeout(&queryTimeoutMS, &timeoutWasCapped, argv, argc, &status) !=
+  if (initQueryTimeout(&queryTimeoutMS, &timeoutWasCapped, argv, argc, &status) !=
       REDISMODULE_OK) {
     QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(&status), 1, COORD_ERR_WARN);
     IndexSpecCache_Decref(definition);
@@ -2927,9 +2979,44 @@ int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int a
   }
   // BG parsing borrows the arguments held by the request.
 
+  // Arm RETURN before dispatch so time spent in the coordinator queue is part of the deadline.
+  // initQueryTimeout already resolved the command override and foreground cap.
+  r->base.limits.timeout.config.queryTimeoutMS = (long long)queryTimeoutMS;
+  if (timeoutWasCapped) {
+    r->stateflags |= QEXEC_S_MAX_TIMEOUT_CAPPED;
+  }
+  if (r->base.limits.timeout.config.timeoutPolicy == TimeoutPolicy_Return) {
+    QueryRequestLimits_BeginCycle(&r->base.limits,
+                                   QUERY_REQUEST_TIMEOUT_CLOCK_DEADLINE);
+  }
+
+  RedisModuleCmdFunc reply_cb = NULL, timeout_cb = NULL;
+  rs_wall_clock_ms_t timeout_ms = 0;
+
   r->profileClocks.coordStartTime = coordInitialTime;
-  return Coord_DispatchAggregate(ctx, r, spec_ref, definition, isDebug, queryTimeoutMS,
-                                 timeoutWasCapped);
+
+  RSTimeoutPolicy policy = r->base.limits.timeout.config.timeoutPolicy;
+  if (policy == TimeoutPolicy_Fail || policy == TimeoutPolicy_ReturnStrict) {
+    r->encodeReplyInBackground = policy == TimeoutPolicy_Fail;
+    reply_cb = policy == TimeoutPolicy_ReturnStrict ? DistAggregateReplyCallback : NULL;
+    timeout_cb = (policy == TimeoutPolicy_Fail) ? DistAggregateTimeoutFailCallback
+                                                : DistAggregateTimeoutReturnStrictCallback;
+    timeout_ms = queryTimeoutMS;
+    if (policy == TimeoutPolicy_ReturnStrict) {
+      r->base.async.requiresAggregateResultsSync = true;
+    }
+  }
+
+  DistQueryDispatchCtx *dispatch = rm_new(DistQueryDispatchCtx);
+  *dispatch = (DistQueryDispatchCtx){
+      .request = &r->base,
+      .spec_ref = StrongRef_Demote(spec_ref),
+      .definition = definition,
+      .numShards = NumShards,
+      .bc = BlockQueryClientWithTimeout(ctx, &r->base, reply_cb, timeout_cb, timeout_ms),
+  };
+  ConcurrentSearch_ThreadPoolRun(dist_callback, dispatch);
+  return REDISMODULE_OK;
 }
 
 int DistHybridCommandInternal(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
@@ -2955,9 +3042,15 @@ int DistHybridCommandInternal(RedisModuleCtx *ctx, RedisModuleString **argv, int
     return common_hybrid_query_reply_empty(ctx, QUERY_ERROR_CODE_OUT_OF_MEMORY, false, isProfile);
   }
 
-  const char *debugPolicyError = Coord_DebugPolicyError(isDebug && NumShards > 1);
+  const char *debugPolicyError = coordinatorDebugPolicyError(isDebug && NumShards > 1);
   if (debugPolicyError) {
     return RedisModule_ReplyWithError(ctx, debugPolicyError);
+  }
+
+  // Coord callback
+  void (*dist_callback)(void *) = RSExecDistHybrid;
+  if (isDebug) {
+    dist_callback = DEBUG_RSExecDistHybrid;
   }
 
   // Prepare the spec ref for the background thread
@@ -2988,7 +3081,7 @@ int DistHybridCommandInternal(RedisModuleCtx *ctx, RedisModuleString **argv, int
   size_t queryTimeoutMS;
   bool timeoutWasCapped;
   QueryError status = QueryError_Default();
-  if (Coord_InitQueryTimeout(&queryTimeoutMS, &timeoutWasCapped, argv, argc, &status) !=
+  if (initQueryTimeout(&queryTimeoutMS, &timeoutWasCapped, argv, argc, &status) !=
       REDISMODULE_OK) {
     QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(&status), 1, COORD_ERR_WARN);
     return QueryError_ReplyAndClear(ctx, &status);
@@ -3002,8 +3095,51 @@ int DistHybridCommandInternal(RedisModuleCtx *ctx, RedisModuleString **argv, int
   RS_ASSERT(sctx != NULL);  // the index was validated above in the same GIL window
   // Construction holds the arguments on the main thread for BG parsing.
   HybridRequest *hreq = MakeDefaultHybridRequest(sctx, argv, argc);
+  // Arm RETURN before dispatch so time spent in the coordinator queue is part of the deadline.
+  // initQueryTimeout already resolved the command override and foreground cap.
+  hreq->base.limits.timeout.config.queryTimeoutMS = (long long)queryTimeoutMS;
+  if (timeoutWasCapped) {
+    hreq->requests[SEARCH_INDEX]->stateflags |= QEXEC_S_MAX_TIMEOUT_CAPPED;
+  }
+  for (size_t i = 0; i < hreq->nrequests; i++) {
+    AREQ *subquery = hreq->requests[i];
+    subquery->base.limits.timeout.config.queryTimeoutMS = hreq->base.limits.timeout.config.queryTimeoutMS;
+  }
+  if (hreq->base.limits.timeout.config.timeoutPolicy == TimeoutPolicy_Return) {
+    HybridRequest_BeginTimeoutCycle(hreq, QUERY_REQUEST_TIMEOUT_CLOCK_DEADLINE);
+  }
+  // The tail and sub sctxs aliased this handler's ctx, which dies when the
+  // handler returns. The BG executor re-points the tail at its own thread-safe
+  // ctx; the coordinator pipelines (RPNet chains) never read a sub's ctx.
+  sctx->redisCtx = NULL;
+  for (size_t i = 0; i < hreq->nrequests; i++) {
+    AREQ_SearchCtx(hreq->requests[i])->redisCtx = NULL;
+  }
+
+  RSTimeoutPolicy policy = hreq->base.limits.timeout.config.timeoutPolicy;
+  hreq->base.async.requiresAggregateResultsSync = (policy == TimeoutPolicy_ReturnStrict);
+
+  RedisModuleCmdFunc reply_cb = NULL, timeout_cb = NULL;
+  rs_wall_clock_ms_t timeout_ms = 0;
+
   hreq->profileClocks.coordStartTime = coordInitialTime;
-  return Coord_DispatchHybrid(ctx, hreq, spec_ref, isDebug, queryTimeoutMS, timeoutWasCapped);
+
+  if (policy != TimeoutPolicy_Return) {
+    reply_cb = policy == TimeoutPolicy_ReturnStrict ? DistHybridReplyCallback : NULL;
+    timeout_cb = (policy == TimeoutPolicy_Fail) ? DistHybridTimeoutFailCallback
+                                                : DistHybridTimeoutReturnStrictCallback;
+    timeout_ms = queryTimeoutMS;
+  }
+
+  DistQueryDispatchCtx *dispatch = rm_new(DistQueryDispatchCtx);
+  *dispatch = (DistQueryDispatchCtx){
+      .request = &hreq->base,
+      .spec_ref = StrongRef_Demote(spec_ref),
+      .numShards = NumShards,
+      .bc = BlockQueryClientWithTimeout(ctx, &hreq->base, reply_cb, timeout_cb, timeout_ms),
+  };
+  ConcurrentSearch_ThreadPoolRun(dist_callback, dispatch);
+  return REDISMODULE_OK;
 }
 
 int DistHybridCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
@@ -3162,13 +3298,194 @@ int InfoCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) 
   return REDISMODULE_OK;
 }
 
+void sendRequiredFields(const searchRequestCtx *req, MRCommand *cmd) {
+  if(req->requiredFields) {
+    MRCommand_AppendLiteral(cmd, "_REQUIRED_FIELDS");
+    int numberOfFields = array_len(req->requiredFields);
+    char snum[8];
+    int len = sprintf(snum, "%d", numberOfFields);
+    MRCommand_Append(cmd, snum, len);
+    for(size_t i = 0; i < numberOfFields; i++) {
+        MRCommand_Append(cmd, req->requiredFields[i], strlen(req->requiredFields[i]));
+    }
+  }
+}
+
+// Use this function to bail out of a query and unblock the client.
+// Use only for errors cases that can occur in background threads (e.g., index dropped)
+// before the uv-thread has started fanout.
+static void bailOut(RedisModuleBlockedClient *bc, QueryError *status) {
+  QueryRequest *request = RedisModule_BlockClientGetPrivateData(bc);
+  // RETURN-STRICT may own reduction on main; only the result owner can publish an error.
+  if (QueryRequest_TryClaimResults(request)) {
+    QueryError_CloneFrom(status, &request->reply.err);
+    CoordSearchReducer_ReplyFromBackground(QueryRequest_GetSearch(request));
+    QueryRequest_SignalResultsComplete(request);
+  }
+  // Clear the original status after cloning (or if timeout owns reply) to avoid double-free or
+  // leaks
+  QueryError_ClearError(status);
+  if (!QueryRequestLimits_IsBlockedClientTimedOut(&request->limits)) {
+    RedisModule_BlockedClientMeasureTimeEnd(bc);
+  }
+  RedisModule_UnblockClient(bc, request);
+}
+
+static int prepareCommand(MRCommand *cmd, const searchRequestCtx *req, RedisModuleString **argv,
+                          int argc, QueryError *status) {
+  cmd->protocol = MRCtx_GetCommandProtocol(req->mrctx);
+
+  // Handle KNN with shard ratio optimization for both multi-shard and standalone
+  if (req->specialCases) {
+    for (size_t i = 0; i < array_len(req->specialCases); ++i) {
+      if (req->specialCases[i]->specialCaseType == SPECIAL_CASE_KNN) {
+        specialCaseCtx* knnCtx = req->specialCases[i];
+        KNNVectorQuery *knn_query = &knnCtx->knn.queryNode->vn.vq->knn;
+        double ratio = knn_query->shardWindowRatio;
+
+        // Apply optimization only if ratio is valid and < 1.0 (ratio = 1.0 means no optimization)
+        if (ratio < MAX_SHARD_WINDOW_RATIO) {
+          // Calculate effective K based on deployment mode
+          size_t effectiveK = calculateEffectiveK(knn_query->k, ratio, NumShards);
+          // No modification needed if K values are the same
+          if (knn_query->k == effectiveK) break;
+          // Modify the command to replace KNN k (shards will ignore $SHARD_K_RATIO)
+          modifyKNNCommand(cmd, 2 + req->profileArgs, knn_query->k, effectiveK,
+                           knn_query->k_token_pos, knn_query->k_token_len);
+        }
+        break; // Only handle KNN context
+      }
+    }
+  }
+
+  // replace the LIMIT {offset} {limit} with LIMIT 0 {limit}, because we need all top N to merge
+  int limitIndex = RMUtil_ArgExists("LIMIT", argv, argc, 3);
+  if (limitIndex && req->limit > 0 && limitIndex < argc - 2) {
+    size_t k =0;
+    MRCommand_ReplaceArg(cmd, limitIndex + 1, "0", 1);
+    char buf[32];
+    int bufLen = snprintf(buf, sizeof(buf), "%lld", req->requestedResultsCount);
+    MRCommand_ReplaceArg(cmd, limitIndex + 2, buf, bufLen);
+  } else if (!limitIndex && req->requestedResultsCount > req->limit) {
+    // No LIMIT: shards would stop at the default page size, below K (see setKNNSpecialCase).
+    // Capped at MAXSEARCHRESULTS, above which the shards reject the LIMIT.
+    long long num = MIN(req->requestedResultsCount, (long long)RSGlobalConfig.maxSearchResults);
+    if (num > req->limit) {
+      MRCommand_AppendLiteral(cmd, "LIMIT");
+      MRCommand_AppendLiteral(cmd, "0");
+      char buf[32];
+      int bufLen = snprintf(buf, sizeof(buf), "%lld", num);
+      MRCommand_Append(cmd, buf, bufLen);
+    }
+  }
+
+  /* Replace our own FT command with _FT. command */
+  if (req->profileArgs == 0) {
+    MRCommand_ReplaceArg(cmd, 0, "_FT.SEARCH", sizeof("_FT.SEARCH") - 1);
+  } else {
+    MRCommand_ReplaceArg(cmd, 0, "_FT.PROFILE", sizeof("_FT.PROFILE") - 1);
+  }
+
+  // adding the WITHSCORES option only if there is no SORTBY (hence the score is the default sort key)
+  if (!req->withSortby) {
+    MRCommand_Insert(cmd, 3 + req->profileArgs, "WITHSCORES", sizeof("WITHSCORES") - 1);
+  }
+
+  // Append required fields if any
+  sendRequiredFields(req, cmd);
+
+  StrongRef localSpec = INVALID_STRONG_REF;
+  if (req->spec_ref.rm) {
+    localSpec = IndexSpecRef_Promote(req->spec_ref);
+    if (!localSpec.rm) {
+      MRCommand_Free(cmd);
+      QueryError_SetCode(status, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
+      return REDISMODULE_ERR;
+    }
+  }
+  size_t count;
+  HiddenUnicodeString *const *prefixes = IndexDefinition_GetPrefixes(req->definition, &count);
+  uint32_t arg_pos = MRCommand_InsertIndexPrefixes(cmd, 3 + req->profileArgs, prefixes, count);
+
+  // Prepare command for slot info (Cluster mode)
+  MRCommand_PrepareForSlotInfo(cmd, arg_pos);
+  arg_pos += 2;
+
+  // Prepare placeholder for dispatch time (will be filled in when sending to shards)
+  MRCommand_PrepareForDispatchTime(cmd, arg_pos);
+  arg_pos += 2;
+
+  if (localSpec.rm) {
+    IndexSpecRef_Release(localSpec);
+  }
+  return REDISMODULE_OK;
+}
+
+static int FlatSearchCommandHandler(searchRequestCtx *req) {
+  struct MRCtx *mrctx = req->mrctx;
+  RedisModuleBlockedClient *bc = MRCtx_GetBlockedClient(mrctx);
+  RedisModuleString **argv = req->base.args.argv;
+  int argc = req->base.args.argc;
+  QueryError status = QueryError_Default();
+
+  if (QueryRequestLimits_IsBlockedClientTimedOut(&req->base.limits)) {
+    RedisModule_UnblockClient(bc, &req->base);
+    return REDISMODULE_OK;
+  }
+#ifdef ENABLE_ASSERT
+  SyncPoint_Wait("BeforeCoordSearchPrepare");
+#endif
+
+  MRCommand cmd = MR_NewCommandFromRedisStrings(argc, argv);
+
+  // Set coordinator start time for dispatch time tracking
+  cmd.coordStartTime = req->coordStartTime;
+  int rc = prepareCommand(&cmd, req, argv, argc, &status);
+  if (!(rc == REDISMODULE_OK)) {
+    bailOut(bc, &status);
+    return REDISMODULE_OK;
+  }
+
+#ifdef ENABLE_ASSERT
+  SyncPoint_Wait("AfterCoordSearchPrepare");
+#endif
+  if (QueryRequestLimits_IsBlockedClientTimedOut(&req->base.limits)) {
+    MRCommand_Free(&cmd);
+    RedisModule_UnblockClient(bc, &req->base);
+    return REDISMODULE_OK;
+  }
+
+  MRCtx_SetReduceFunction(mrctx, CoordSearchReducer_Schedule);
+  MR_FanoutSearch(mrctx, cmd);
+  return REDISMODULE_OK;
+}
+
+static void DistSearchCommandHandler(void *pd) {
+  searchRequestCtx *req = pd;
+  struct MRCtx *mrctx = req->mrctx;
+  if (req->profileArgs) {
+    req->coordQueueTime = rs_wall_clock_now_ns() - req->coordStartTime;
+  }
+  if (!QueryRequestLimits_IsBlockedClientTimedOut(&req->base.limits)) {
+    searchReqCtx_SetExecutionStage(req, QUERY_TIMEOUT_STAGE_PIPELINE);
+  }
+  FlatSearchCommandHandler(req);
+  // Dispatch can unblock the client and free req before this worker returns.
+#ifdef ENABLE_ASSERT
+  SyncPoint_Wait("CoordSearchWorkerDone");
+#endif
+  MRCtx_DecrRef(mrctx);
+}
+
+typedef RedisModuleCmdFunc BlockedClientTimeoutCB;
+
 // Initialize query timeout from command args or global config.
 // Always assigns a non-negative timeout value to *timeout.
 // The value is also silently capped to search-_max-foreground-timeout-limit when the limit is
 // active. If wasCapped is provided, it records that decision so callers which seed request parsing
 // with the effective value can still surface the MAX_TIMEOUT_CAPPED warning.
-int Coord_InitQueryTimeout(size_t *timeout, bool *wasCapped, RedisModuleString **argv, int argc,
-                           QueryError *status) {
+static int initQueryTimeout(size_t *timeout, bool *wasCapped, RedisModuleString **argv, int argc,
+                            QueryError *status) {
   RS_ASSERT(timeout != NULL);
 
   *timeout = RSGlobalConfig.timeoutConfigParams.queryTimeoutMS;
@@ -3195,17 +3512,44 @@ int Coord_InitQueryTimeout(size_t *timeout, bool *wasCapped, RedisModuleString *
   return REDISMODULE_OK;
 }
 
+// Block client with timeout callback.
+// Returns a blocked client with the appropriate timeout from query args or global config.
+// The timeout callback is selected based on the timeout policy.
+static RedisModuleBlockedClient *DistSearchBlockClientWithTimeout(RedisModuleCtx *ctx,
+                                                                  QueryRequest *request,
+                                                                  size_t queryTimeout) {
+  // Block client with timeout callback - timeout is in milliseconds from query arg or global config
+  BlockedClientTimeoutCB timeoutCallback = NULL;
+
+  if (request->limits.timeout.config.timeoutPolicy == TimeoutPolicy_Fail) {
+    timeoutCallback = CoordSearchReducer_TimeoutFail;
+  } else if (request->limits.timeout.config.timeoutPolicy == TimeoutPolicy_ReturnStrict) {
+    timeoutCallback = CoordSearchReducer_TimeoutPartial;
+  } else {
+    queryTimeout = 0;
+  }
+
+  return BlockQueryClientWithTimeout(ctx, request, CoordSearchReducer_Reply, timeoutCallback,
+                                     queryTimeout);
+}
+
 int RSSearchCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 
 int DistSearchCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   return DistSearchCommandImp(ctx, argv, argc, false);
 }
 
-static searchRequestCtx *prepareDistSearch(RedisModuleString **argv, int argc, bool isDebug,
-                                           size_t *queryTimeoutMS, QueryError *status) {
-  // Resolve TIMEOUT before the coordinator blocks the client.
-  if (Coord_InitQueryTimeout(queryTimeoutMS, NULL, argv, argc, status) != REDISMODULE_OK) {
-    return NULL;
+static int dispatchDistSearch(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
+                              bool isDebug, rs_wall_clock_ns_t coordInitialTime,
+                              IndexSpecCache **definition, StrongRef localSpec) {
+  void (*dist_callback)(void *) = isDebug ? DEBUG_DistSearchCommandHandler : DistSearchCommandHandler;
+
+  // Early TIMEOUT argument parsing, required for DistSearchBlockClientWithTimeout.
+  size_t queryTimeoutMS;
+  QueryError status = QueryError_Default();
+  if (initQueryTimeout(&queryTimeoutMS, NULL, argv, argc, &status) != REDISMODULE_OK) {
+    QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(&status), 1, COORD_ERR_WARN);
+    return QueryError_ReplyAndClear(ctx, &status);
   }
 
   // For debug commands, parse debug params first to get the correct argc for rscParseRequest.
@@ -3213,9 +3557,10 @@ static searchRequestCtx *prepareDistSearch(RedisModuleString **argv, int argc, b
   // and must be excluded from the search query parsing to avoid false keyword matches.
   int parse_argc = argc;
   if (isDebug) {
-    AREQ_Debug_params debug_params = parseAggregateDebugParamsCount(argv, argc, status);
-    if (QueryError_HasError(status)) {
-      return NULL;
+    AREQ_Debug_params debug_params = parseAggregateDebugParamsCount(argv, argc, &status);
+    if (QueryError_HasError(&status)) {
+      QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(&status), 1, COORD_ERR_WARN);
+      return QueryError_ReplyAndClear(ctx, &status);
     }
     // Calculate base_argc excluding debug params: argc - (debug_params_count + 2)
     // The +2 accounts for "DEBUG_PARAMS_COUNT" and "<count>" arguments
@@ -3223,7 +3568,42 @@ static searchRequestCtx *prepareDistSearch(RedisModuleString **argv, int argc, b
   }
 
   // Parse before blocking so partial timeout callbacks can always access the request.
-  return initSearchRequestCtx(argv, argc, parse_argc, *queryTimeoutMS, status);
+  searchRequestCtx *req = initSearchRequestCtx(argv, argc, parse_argc, queryTimeoutMS, &status);
+  if (!req) {
+    QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(&status), 1, COORD_ERR_WARN);
+    return QueryError_ReplyAndClear(ctx, &status);
+  }
+
+  req->definition = *definition;
+  *definition = NULL;
+  if (localSpec.rm) {
+    req->spec_ref = StrongRef_Demote(localSpec);
+  }
+  req->coordStartTime = coordInitialTime;
+  const bool useBlockedClientTimeout = req->base.limits.timeout.config.timeoutPolicy != TimeoutPolicy_Return;
+  QueryRequestLimits_BeginCycle(&req->base.limits, useBlockedClientTimeout
+                                                         ? QUERY_REQUEST_TIMEOUT_BLOCKED_CLIENT
+                                                         : QUERY_REQUEST_TIMEOUT_CLOCK_DEADLINE);
+  req->base.async.requiresAggregateResultsSync = true;
+
+  // MRCtx borrows req, which is owned by the blocked-client cycle.
+  // NumShards is used as a hint for reply capacity - unsafe read is fine.
+  struct MRCtx *mrctx = MR_CreateCtx(ctx, NULL, req, NumShards);
+  if (useBlockedClientTimeout) {
+    MRCtx_SetAbortFlag(mrctx, QueryRequestLimits_GetBlockedClientFlag(&req->base.limits));
+  }
+
+  req->mrctx = mrctx;
+  // Block client with the base request available to every search callback.
+  RedisModuleBlockedClient *bc = DistSearchBlockClientWithTimeout(ctx, &req->base, queryTimeoutMS);
+
+  // Set the blocked client in MRCtx
+  MRCtx_SetBlockedClient(mrctx, bc);
+
+  MRCtx_IncrRef(mrctx);
+  ConcurrentSearch_ThreadPoolRun(dist_callback, req);
+
+  return REDISMODULE_OK;
 }
 
 int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug) {
@@ -3253,13 +3633,13 @@ int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
     }
   }
 
-  const char *debugPolicyError = Coord_DebugPolicyError(isDebug);
+  const char *debugPolicyError = coordinatorDebugPolicyError(isDebug);
   if (NumShards > 1 && debugPolicyError) {
     return RedisModule_ReplyWithError(ctx, debugPolicyError);
   }
 
   const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
-  IndexSpecCache *definition = Coord_LookupIndexDefinition(idx);
+  IndexSpecCache *definition = lookupIndexDefinition(idx);
   if (!definition) {
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
   }
@@ -3271,7 +3651,7 @@ int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
     return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
   }
 
-  StrongRef localSpec = Coord_LookupMatchingLocalIndex(idx, definition);
+  StrongRef localSpec = lookupMatchingLocalIndex(idx, definition);
   if (NumShards == 1 && localSpec.rm) {
     IndexSpecCache_Decref(definition);
     return isDebug ? DEBUG_RSSearchCommand(ctx, argv, argc) : RSSearchCommand(ctx, argv, argc);
@@ -3285,21 +3665,9 @@ int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
     return ReplyBlockDeny(ctx, argv[0]);
   }
 
-  size_t queryTimeoutMS;
-  QueryError status = QueryError_Default();
-  searchRequestCtx *req = prepareDistSearch(argv, argc, isDebug, &queryTimeoutMS, &status);
-  if (!req) {
-    IndexSpecCache_Decref(definition);
-    QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(&status), 1, COORD_ERR_WARN);
-    return QueryError_ReplyAndClear(ctx, &status);
-  }
-
-  req->definition = definition;
-  if (localSpec.rm) {
-    req->spec_ref = StrongRef_Demote(localSpec);
-  }
-  req->coordStartTime = coordInitialTime;
-  return Coord_DispatchSearch(ctx, req, isDebug, queryTimeoutMS);
+  int rc = dispatchDistSearch(ctx, argv, argc, isDebug, coordInitialTime, &definition, localSpec);
+  IndexSpecCache_Decref(definition);
+  return rc;
 }
 
 int ProfileCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
@@ -3315,8 +3683,7 @@ int ProfileCommandHandlerImp(RedisModuleCtx *ctx, RedisModuleString **argv, int 
     return RedisModule_ReplyWithError(ctx, "FT.PROFILE does not support cursor");
   }
 
-  const size_t numShards = GetNumShards_UnSafe();
-  const char *debugPolicyError = Coord_DebugPolicyError(isDebug && numShards > 1);
+  const char *debugPolicyError = coordinatorDebugPolicyError(isDebug && NumShards > 1);
   if (debugPolicyError) {
     return RedisModule_ReplyWithError(ctx, debugPolicyError);
   }
@@ -3325,12 +3692,12 @@ int ProfileCommandHandlerImp(RedisModuleCtx *ctx, RedisModuleString **argv, int 
   const bool aggregateProfile = RMUtil_ArgExists("AGGREGATE", argv, 3, 2);
   if (searchProfile || aggregateProfile) {
     const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
-    IndexSpecCache *definition = Coord_LookupIndexDefinition(idx);
+    IndexSpecCache *definition = lookupIndexDefinition(idx);
     if (!definition) {
       return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
     }
     bool allowed = ACLUserMayAccessDefinition(ctx, definition);
-    const bool useLocal = allowed && numShards == 1 && Coord_LookupMatchingLocalIndex(idx, definition).rm;
+    const bool useLocal = allowed && NumShards == 1 && lookupMatchingLocalIndex(idx, definition).rm;
     IndexSpecCache_Decref(definition);
     if (!allowed) {
       return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
@@ -3345,7 +3712,7 @@ int ProfileCommandHandlerImp(RedisModuleCtx *ctx, RedisModuleString **argv, int 
     VERIFY_ACL(ctx, argv[1])
   }
 
-  if (numShards == 1) {
+  if (NumShards == 1) {
     // There is only one shard in the cluster. We can handle the command locally.
     // We must first check that we don't have a cursor, as the local command handler allows cursors
     // for multi-shard clusters support.
@@ -3702,4 +4069,78 @@ int RedisModule_OnUnload(RedisModuleCtx *ctx) {
   SearchDisk_Close(ctx);
 
   return REDISMODULE_OK;
+}
+/* ======================= DEBUG ONLY ======================= */
+
+static int DEBUG_FlatSearchCommandHandler(searchRequestCtx *req) {
+  struct MRCtx *mrctx = req->mrctx;
+  RedisModuleBlockedClient *bc = MRCtx_GetBlockedClient(mrctx);
+  RedisModuleString **argv = req->base.args.argv;
+  int argc = req->base.args.argc;
+  QueryError status = QueryError_Default();
+
+  if (QueryRequestLimits_IsBlockedClientTimedOut(&req->base.limits)) {
+    RedisModule_UnblockClient(bc, &req->base);
+    return REDISMODULE_OK;
+  }
+#ifdef ENABLE_ASSERT
+  SyncPoint_Wait("BeforeCoordSearchPrepare");
+#endif
+
+  // Parse debug params to extract the debug argument count
+  AREQ_Debug_params debug_params = parseAggregateDebugParamsCount(argv, argc, &status);
+
+  if (QueryError_HasError(&status)) {
+    RS_ASSERT(debug_params.debug_params_count == 0);
+    bailOut(bc, &status);
+    return REDISMODULE_OK;
+  }
+
+  int debug_argv_count = debug_params.debug_params_count + 2;
+  int base_argc = argc - debug_argv_count;
+
+  MRCommand cmd = MR_NewCommandFromRedisStrings(base_argc, argv);
+  cmd.coordStartTime = req->coordStartTime;
+  int rc = prepareCommand(&cmd, req, argv, argc, &status);
+  if (!(rc == REDISMODULE_OK)) {
+    bailOut(bc, &status);
+    return REDISMODULE_OK;
+  }
+
+  MRCommand_Insert(&cmd, 0, "_FT.DEBUG", sizeof("_FT.DEBUG") - 1);
+  // insert also debug params at the end
+  for (size_t i = 0; i < debug_argv_count; i++) {
+    size_t n;
+    const char *arg = RedisModule_StringPtrLen(debug_params.debug_argv[i], &n);
+    MRCommand_Append(&cmd, arg, n);
+  }
+
+#ifdef ENABLE_ASSERT
+  SyncPoint_Wait("AfterCoordSearchPrepare");
+#endif
+  if (QueryRequestLimits_IsBlockedClientTimedOut(&req->base.limits)) {
+    MRCommand_Free(&cmd);
+    RedisModule_UnblockClient(bc, &req->base);
+    return REDISMODULE_OK;
+  }
+
+  MRCtx_SetReduceFunction(mrctx, CoordSearchReducer_Schedule);
+  MR_FanoutSearch(mrctx, cmd);
+  return REDISMODULE_OK;
+}
+
+static void DEBUG_DistSearchCommandHandler(void *pd) {
+  searchRequestCtx *req = pd;
+  struct MRCtx *mrctx = req->mrctx;
+  if (req->profileArgs) {
+    req->coordQueueTime = rs_wall_clock_now_ns() - req->coordStartTime;
+  }
+  if (!QueryRequestLimits_IsBlockedClientTimedOut(&req->base.limits)) {
+    searchReqCtx_SetExecutionStage(req, QUERY_TIMEOUT_STAGE_PIPELINE);
+  }
+  DEBUG_FlatSearchCommandHandler(req);
+#ifdef ENABLE_ASSERT
+  SyncPoint_Wait("CoordSearchWorkerDone");
+#endif
+  MRCtx_DecrRef(mrctx);
 }
