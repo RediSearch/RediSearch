@@ -15,6 +15,7 @@
 #include "aggregate/internal_resp_schema.h"
 #include "index_definition.h"
 #include "query_error.h"
+#include "util/references.h"
 
 #define CURSOR_EOF 0
 
@@ -37,6 +38,7 @@ static inline bool isRespSchemaReply(const MRReply *rows) {
 
 // Returns a retained definition. The caller holds the Redis GIL.
 IndexSpecCache *Coord_LookupIndexDefinition(const char *indexName);
+StrongRef Coord_LookupMatchingLocalIndex(const char *indexName, const IndexSpecCache *definition);
 bool Coord_CannotBlock(RedisModuleCtx *ctx);
 int Coord_ReplyBlockDeny(RedisModuleCtx *ctx, const RedisModuleString *cmd);
 const char *Coord_DebugPolicyError(bool isDebug);

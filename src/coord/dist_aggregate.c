@@ -33,6 +33,7 @@
 #include "coord/dist_utils.h"
 #include "info/global_stats.h"
 #include "info/info_redis/block_client.h"
+#include "index_acl.h"
 #include "indexes.h"
 #include "query_memory.h"
 #include "search_disk.h"

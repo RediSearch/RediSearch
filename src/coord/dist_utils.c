@@ -330,6 +330,24 @@ IndexSpecCache *Coord_LookupIndexDefinition(const char *indexName) {
   return definition;
 }
 
+StrongRef Coord_LookupMatchingLocalIndex(const char *indexName, const IndexSpecCache *definition) {
+  IndexLoadOptions options = {
+      .nameC = indexName,
+      .flags = INDEXSPEC_LOAD_NOCOUNTERINC | INDEXSPEC_LOAD_NOTIMERUPDATE,
+  };
+  StrongRef spec_ref = Indexes_LoadIndexSpecUnsafeEx(&options);
+  IndexSpec *local = StrongRef_Get(spec_ref);
+  if (!local || local->spcache != definition) {
+    return INVALID_STRONG_REF;
+  }
+  // Preserve the temporary index's foreground refresh before waiting for fan-out.
+  if (local->flags & Index_Temporary) {
+    options.flags &= ~INDEXSPEC_LOAD_NOTIMERUPDATE;
+    IndexSpec_OnAcquire(spec_ref, &options);
+  }
+  return spec_ref;
+}
+
 bool Coord_CannotBlock(RedisModuleCtx *ctx) {
   return RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_DENY_BLOCKING;
 }
