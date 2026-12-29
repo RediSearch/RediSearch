@@ -8,6 +8,7 @@
 */
 #include "spec.h"
 #include "util/gil_gate.h"
+#include "doc_pages_ffi.h"
 
 #include <math.h>
 #include <limits.h>
@@ -443,6 +444,8 @@ static size_t indexSpecTotalMemUsage(IndexSpec *sp, size_t tags_overhead, size_t
   }
 
   res += sp->docs.memsize;
+  // The page store's copy of the scalars. `doc_table_size_mb` reports the metadata only.
+  res += DocPages_MemoryUsage(sp->docs.pages);
   res += DocTable_DeletedDocsMemoryUsage(&sp->docs);
   res += DocTable_KeyMapMemoryUsage(&sp->docs);
   res += sp->docs.sortablesSize;

@@ -29,6 +29,7 @@
 #include "spec.h"
 #include "indexes.h"
 #include "doc_id_meta.h"
+#include "doc_pages_ffi.h"
 #include "info/index_error.h"
 #include "vecsim/vec_sim.h"
 
@@ -331,6 +332,45 @@ TEST_F(ReindexSkipTest, scoreAndPayloadChangesPreserveMetadataIdentity) {
   RMCK::hset(ctx, "doc:1", "unread", "x");
   notifyUpdate("doc:1", {"__payload", "unread", "__score", "__payload"});
   expectMetadata(0.75, "second");
+}
+
+// The page store's row of a document follows its metadata through indexing, a score-only update
+// in place and a reindex under a new doc-id.
+TEST_F(ReindexSkipTest, pageStoreRowFollowsTheMetadata) {
+  createIndex({"SCORE_FIELD", "__score"});
+  auto expectRow = [&](t_docId id) {
+    const RSDocumentMetadata *dmd = DocTable_Borrow(&spec->docs, id);
+    ASSERT_NE(dmd, nullptr);
+    DocScalars row = {};
+    ASSERT_TRUE(DocPages_Get(spec->docs.pages, id, &row));
+    EXPECT_FLOAT_EQ(row.score, dmd->score);
+    EXPECT_EQ(row.doc_len, dmd->docLen);
+    EXPECT_EQ(row.max_term_freq, dmd->maxTermFreq);
+    EXPECT_EQ(row.expiration, DocExpiration_None);
+    DMD_Return(dmd);
+  };
+
+  RMCK::hset(ctx, "doc:1", "title", "hello hello world");
+  notifyUpdate("doc:1", {"title"});
+  const t_docId first = docIdOf("doc:1");
+  expectRow(first);
+  DocScalars row = {};
+  ASSERT_TRUE(DocPages_Get(spec->docs.pages, first, &row));
+  EXPECT_EQ(row.max_term_freq, 2u);
+
+  RMCK::hset(ctx, "doc:1", "__score", "0.5");
+  notifyUpdate("doc:1", {"__score"});
+  ASSERT_EQ(docIdOf("doc:1"), first) << "a score-only change updates the metadata in place";
+  expectRow(first);
+  ASSERT_TRUE(DocPages_Get(spec->docs.pages, first, &row));
+  EXPECT_FLOAT_EQ(row.score, 0.5f);
+
+  RMCK::hset(ctx, "doc:1", "title", "bye");
+  notifyUpdate("doc:1", {"title"});
+  const t_docId second = docIdOf("doc:1");
+  ASSERT_GT(second, first);
+  EXPECT_FALSE(DocPages_Get(spec->docs.pages, first, &row));
+  expectRow(second);
 }
 
 TEST_F(ReindexSkipTest, metadataUpdateReadsOnlyChangedFields) {

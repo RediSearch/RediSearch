@@ -934,6 +934,7 @@ static bool updateHashMetadata(IndexSpec *spec, RSDocumentMetadata *dmd, IndexUp
   }
   if (success && (action & IndexUpdate_Score)) {
     dmd->score = score;
+    DocTable_SyncScalars(&spec->docs, dmd);
   }
   return success;
 }
@@ -1118,9 +1119,10 @@ void Indexes_UpdateMatchingDocExpiration(RedisModuleCtx *ctx, RedisModuleString 
       continue;
     }
     RedisSearchCtx sctx = SEARCH_CTX_STATIC(ctx, spec);
-    // Read lock is sufficient: the only mutation is the relaxed atomic store on
+    // Read lock is sufficient: the only mutations are the relaxed atomic store on
     // `dmd->expirationTimeNs` inside DocTable_SetDocExpiration (paired with a
-    // relaxed atomic load in DocTable_IsDocExpired). The DMD chain traversal
+    // relaxed atomic load in DocTable_IsDocExpired) and the relaxed atomic
+    // expiration flag of the document's row in the page store. The DMD chain traversal
     // and refcount manipulation in IndexSpec_BorrowDocByKeyR / DMD_Return are
     // explicitly documented as safe under either lock mode (doc_table.c, near
     // DocTable_GetOwn). Concurrent writers cannot race here because keyspace
@@ -1134,7 +1136,7 @@ void Indexes_UpdateMatchingDocExpiration(RedisModuleCtx *ctx, RedisModuleString 
       // HEXPIRE state, and the per-field TTL table must be left untouched —
       // mutating it would also require the spec write lock, which we do not
       // hold on this fast path.
-      DocTable_SetDocExpiration((RSDocumentMetadata *)cdmd, ttl);
+      DocTable_SetDocExpiration(&spec->docs, (RSDocumentMetadata *)cdmd, ttl);
       DMD_Return(cdmd);
     }
     IndexSpec_Unlock(sctx.spec);
