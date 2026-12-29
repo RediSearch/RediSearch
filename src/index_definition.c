@@ -12,11 +12,17 @@
 #include "rmalloc.h"
 #include "util/arr/arr.h"
 #include "util/dict.h"
+#ifdef ENABLE_ASSERT
+#include "debug_commands.h"
+#endif
 
 // Both dictionaries point to this entry, so an alias follows definition replacements.
-typedef struct {
-  IndexSpecCache *definition;  // One reference owned by the entry.
-  StrongRef registration;
+typedef struct IndexDefinitionRegistration {
+  IndexSpecCache *definition;  // One reference owned by the entry while registered.
+  // The registry and each acquired reference own one count. Workers only read
+  // registered. The definition and aliases are managed under the registry lock.
+  size_t refcount;
+  bool registered;
   // Borrowed keys let removal unlink this index's aliases directly.
   arrayof(const HiddenString *) aliases;
 } IndexDefEntry;
@@ -149,17 +155,20 @@ IndexDefRegistry *IndexDefRegistry_New(void) {
   return registry;
 }
 
-static void freeEntry(void *ptr) {
-  IndexDefEntry *entry = ptr;
-  IndexSpecCache_Decref(entry->definition);
-  array_free(entry->aliases);
-  rm_free(entry);
+static void releaseEntry(IndexDefEntry *entry) {
+  if (__atomic_sub_fetch(&entry->refcount, 1, __ATOMIC_ACQ_REL) == 0) {
+#ifdef ENABLE_ASSERT
+    SyncPoint_Wait("IndexDefinitionRegistrationFreed");
+#endif
+    rm_free(entry);
+  }
 }
 
 static void invalidateEntry(IndexDefEntry *entry) {
-  StrongRef registration = entry->registration;
-  StrongRef_Invalidate(registration);
-  StrongRef_Release(registration);
+  __atomic_store_n(&entry->registered, false, __ATOMIC_RELEASE);
+  IndexSpecCache_Decref(entry->definition);
+  array_free(entry->aliases);
+  releaseEntry(entry);
 }
 
 void IndexDefRegistry_Free(IndexDefRegistry *registry) {
@@ -217,7 +226,8 @@ bool IndexDefRegistry_Load(IndexDefRegistry *registry, IndexSpecCache *definitio
   }
   IndexDefEntry *entry = rm_calloc(1, sizeof(*entry));
   entry->definition = IndexSpecCache_Incref(definition);
-  entry->registration = StrongRef_New(entry, freeEntry);
+  entry->refcount = 1;
+  entry->registered = true;
   dictSetVal(registry->by_name, slot, entry);
   for (size_t i = 0; i < num_aliases; ++i) {
     if (!IndexDefRegistry_AddAlias(registry, definition->name, aliases[i])) {
@@ -264,31 +274,24 @@ IndexSpecCache *IndexDefRegistry_Get(const IndexDefRegistry *registry, const Hid
 
 IndexDefinitionRef IndexDefRegistry_Acquire(const IndexDefRegistry *registry,
                                            const HiddenString *name) {
-  const IndexDefEntry *entry = lookupEntry(registry, name);
+  IndexDefEntry *entry = lookupEntry(registry, name);
   if (!entry) {
     return (IndexDefinitionRef){0};
   }
+  __atomic_fetch_add(&entry->refcount, 1, __ATOMIC_RELAXED);
   return (IndexDefinitionRef){
       .definition = IndexSpecCache_Incref(entry->definition),
-      .registration = StrongRef_Demote(entry->registration),
+      .registration = entry,
   };
 }
 
 bool IndexDefinitionRef_IsRegistered(const IndexDefinitionRef *ref) {
-  if (!ref->registration.rm) {
-    return false;
-  }
-  StrongRef registration = WeakRef_Promote(ref->registration);
-  if (!registration.rm) {
-    return false;
-  }
-  StrongRef_Release(registration);
-  return true;
+  return ref->registration && __atomic_load_n(&ref->registration->registered, __ATOMIC_ACQUIRE);
 }
 
 void IndexDefinitionRef_Release(IndexDefinitionRef *ref) {
-  if (ref->registration.rm) {
-    WeakRef_Release(ref->registration);
+  if (ref->registration) {
+    releaseEntry(ref->registration);
   }
   IndexSpecCache_Decref(ref->definition);
   *ref = (IndexDefinitionRef){0};

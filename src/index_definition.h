@@ -13,7 +13,6 @@
 #include "index_flags.h"
 #include "obfuscation/hidden_unicode.h"
 #include "redisearch.h"
-#include "util/references.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -79,12 +78,14 @@ bool IndexDefRegistry_AddAlias(IndexDefRegistry *registry, const HiddenString *n
                                const HiddenString *alias);
 void IndexDefRegistry_RemoveAlias(IndexDefRegistry *registry, const HiddenString *alias);
 
-// A retained revision and a weak reference to its registration. Replacing the
+typedef struct IndexDefinitionRegistration IndexDefinitionRegistration;
+
+// A retained revision and a reference to its registration. Replacing the
 // revision keeps a registration live, while dropping and recreating the index
 // invalidates the old registration even if the canonical name is reused.
 typedef struct {
   IndexSpecCache *definition;
-  WeakRef registration;
+  IndexDefinitionRegistration *registration;
 } IndexDefinitionRef;
 
 IndexDefinitionRef IndexDefRegistry_Acquire(const IndexDefRegistry *registry,

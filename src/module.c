@@ -233,6 +233,24 @@ static IndexSpecCache *lookupIndexDefinition(const char *indexName) {
   return definition;
 }
 
+static bool hasMatchingLocalIndex(const char *indexName, const IndexSpecCache *definition) {
+  IndexLoadOptions options = {
+      .nameC = indexName,
+      .flags = INDEXSPEC_LOAD_NOCOUNTERINC | INDEXSPEC_LOAD_NOTIMERUPDATE,
+  };
+  StrongRef spec_ref = Indexes_LoadIndexSpecUnsafeEx(&options);
+  IndexSpec *local = StrongRef_Get(spec_ref);
+  if (!local || local->spcache != definition) {
+    return false;
+  }
+  // Preserve the temporary index's foreground refresh before waiting for fan-out.
+  if (local->flags & Index_Temporary) {
+    options.flags &= ~INDEXSPEC_LOAD_NOTIMERUPDATE;
+    IndexSpec_OnAcquire(spec_ref, &options);
+  }
+  return true;
+}
+
 bool ACLUserMayAccessIndex(RedisModuleCtx *ctx, IndexSpec *sp) {
   return ACLUserMayAccessPrefixes(ctx, sp->rule->prefixes, array_len(sp->rule->prefixes));
 }
@@ -3627,14 +3645,11 @@ int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
     return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
   }
 
-  if (NumShards == 1) {
-    // The standalone fast path applies only when this process owns the local index.
-    IndexLoadOptions options = {.nameC = idx, .flags = INDEXSPEC_LOAD_NOCOUNTERINC};
-    IndexSpec *local = StrongRef_Get(Indexes_LoadIndexSpecUnsafeEx(&options));
-    if (local && local->spcache == definition) {
-      IndexDefinitionRef_Release(&index);
-      return isDebug ? DEBUG_RSSearchCommand(ctx, argv, argc) : RSSearchCommand(ctx, argv, argc);
-    }
+  const bool checkLocal = NumShards == 1 || (definition->flags & Index_Temporary);
+  const bool hasLocal = checkLocal && hasMatchingLocalIndex(idx, definition);
+  if (NumShards == 1 && hasLocal) {
+    IndexDefinitionRef_Release(&index);
+    return isDebug ? DEBUG_RSSearchCommand(ctx, argv, argc) : RSSearchCommand(ctx, argv, argc);
   }
   if (debugPolicyError) {
     IndexDefinitionRef_Release(&index);
@@ -3677,12 +3692,7 @@ int ProfileCommandHandlerImp(RedisModuleCtx *ctx, RedisModuleString **argv, int 
       return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
     }
     bool allowed = ACLUserMayAccessPrefixes(ctx, definition->prefixes, definition->num_prefixes);
-    IndexSpec *local = NULL;
-    if (allowed && NumShards == 1) {
-      IndexLoadOptions options = {.nameC = idx, .flags = INDEXSPEC_LOAD_NOCOUNTERINC};
-      local = StrongRef_Get(Indexes_LoadIndexSpecUnsafeEx(&options));
-    }
-    const bool useLocal = local && local->spcache == definition;
+    const bool useLocal = allowed && NumShards == 1 && hasMatchingLocalIndex(idx, definition);
     IndexSpecCache_Decref(definition);
     if (!allowed) {
       return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
