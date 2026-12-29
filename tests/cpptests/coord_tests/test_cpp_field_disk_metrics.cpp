@@ -574,6 +574,27 @@ TEST_F(FieldDiskMetricsTest, InfoReducerAggregatesTopLevelDocStatsAndColumnFamil
             output.end());
 }
 
+TEST_F(FieldDiskMetricsTest, InfoReducerSumsWholeIndexResources) {
+  auto shardReply = [](bool resp3, long long ram, long long storage) {
+    Resp r;
+    r.map(2, resp3).str("ram_usage_bytes").integer(ram).str("storage_bytes").integer(storage);
+    return parseReply(r.s);
+  };
+  for (bool resp3 : {false, true}) {
+    const auto output = reduceInfoReplies(
+        {shardReply(resp3, 100, 2000), shardReply(resp3, 300, 4000), shardReply(resp3, 0, 0)});
+    for (const auto &expected :
+         {std::vector<std::string>{"string:ram_usage_bytes", "integer:400"},
+          std::vector<std::string>{"string:storage_bytes", "integer:6000"}}) {
+      EXPECT_NE(std::search(output.begin(), output.end(), expected.begin(), expected.end()),
+                output.end());
+    }
+    const auto ramOnly = reduceInfoReplies({parseReply(Resp{}.map(0, resp3).s)});
+    EXPECT_EQ(std::find(ramOnly.begin(), ramOnly.end(), "string:ram_usage_bytes"), ramOnly.end());
+    EXPECT_EQ(std::find(ramOnly.begin(), ramOnly.end(), "string:storage_bytes"), ramOnly.end());
+  }
+}
+
 namespace {
 // An empty `deletedIds` models a shard that predates `deleted_ids_count`.
 MRReply *infoReplyWithDocTable(bool resp3, std::optional<long long> deletedIds) {
