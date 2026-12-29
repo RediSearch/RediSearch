@@ -78,21 +78,6 @@ bool IndexDefRegistry_AddAlias(IndexDefRegistry *registry, const HiddenString *n
                                const HiddenString *alias);
 void IndexDefRegistry_RemoveAlias(IndexDefRegistry *registry, const HiddenString *alias);
 
-typedef struct IndexDefinitionRegistration IndexDefinitionRegistration;
-
-// A retained revision and a reference to its registration. Replacing the
-// revision keeps a registration live, while dropping and recreating the index
-// invalidates the old registration even if the canonical name is reused.
-typedef struct {
-  IndexSpecCache *definition;
-  IndexDefinitionRegistration *registration;
-} IndexDefinitionRef;
-
-IndexDefinitionRef IndexDefRegistry_Acquire(const IndexDefRegistry *registry,
-                                           const HiddenString *name);
-bool IndexDefinitionRef_IsRegistered(const IndexDefinitionRef *ref);
-void IndexDefinitionRef_Release(IndexDefinitionRef *ref);
-
 // Returns an owning reference. Canonical names take precedence over aliases.
 IndexSpecCache *IndexDefRegistry_Get(const IndexDefRegistry *registry, const HiddenString *name);
 

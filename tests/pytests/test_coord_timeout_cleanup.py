@@ -76,9 +76,9 @@ def _exercise_cleanup(stage, debug_query=False, hold_worker=False, protocol=3):
             if hold_worker:
                 env.expect(debug_cmd(), 'SYNC_POINT', 'ARM', worker_done_point).ok()
             if stage in ('queued', 'prepare', 'prepared'):
-                # Search keeps the registration alive while the request owns it.
+                # Only this index owns a reference manager on the coordinator.
                 # Destruction can run on main, so the observation must self-release.
-                env.expect(debug_cmd(), 'SYNC_POINT', 'ARM', 'IndexDefinitionRegistrationFreed', 1).ok()
+                env.expect(debug_cmd(), 'SYNC_POINT', 'ARM', 'RefManagerFreed', 1).ok()
             coord_paused = stage == 'queued'
             if coord_paused:
                 env.expect(debug_cmd(), 'COORD_THREADS', 'PAUSE').ok()
@@ -175,8 +175,8 @@ def _exercise_cleanup(stage, debug_query=False, hold_worker=False, protocol=3):
                     if stage in ('queued', 'prepare', 'prepared'):
                         wait_for_condition(
                             lambda: (env.cmd(debug_cmd(), 'SYNC_POINT', 'HIT_COUNT',
-                                             'IndexDefinitionRegistrationFreed') == 1, {}),
-                            'Cancelled query leaked its index definition registration', timeout=5)
+                                             'RefManagerFreed') == 1, {}),
+                            'Cancelled query leaked its index reference manager', timeout=5)
                 finally:
                     env.cmd(debug_cmd(), 'SYNC_POINT', 'CLEAR')
                 getConnectionByEnv(env).execute_command('DEL', '{doc}:1')

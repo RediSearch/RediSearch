@@ -31,7 +31,6 @@ bool Indexes_RegisterDefinition(IndexSpecCache *definition,
                                const HiddenString *const *aliases, size_t numAliases);
 // Use Indexes_RemoveSpecFromGlobals for a definition attached to a local spec.
 void Indexes_RemoveDefinition(const HiddenString *name);
-IndexDefinitionRef Indexes_AcquireDefinition(const HiddenString *name);
 IndexSpecCache *Indexes_GetDefinition(const HiddenString *name);
 
 //---------------------------------------------------------------------------------------------

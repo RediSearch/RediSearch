@@ -116,8 +116,8 @@ typedef struct {
   /* Owns the initial reference to the shared context. Dispatch, fanout and reducer retain it
    * separately because request cleanup after UnblockClient can precede their final release. */
   struct MRCtx *mrctx;
-  // Retains the metadata and tracks whether the index is still registered at dispatch.
-  IndexDefinitionRef index;
+  IndexSpecCache *definition;  // Retained for prefix forwarding.
+  WeakRef spec_ref;  // Local index lifetime, when the coordinator also owns the index.
   rs_wall_clock_ns_t coordStartTime;
 
   long long offset;

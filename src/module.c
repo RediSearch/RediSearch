@@ -233,7 +233,7 @@ static IndexSpecCache *lookupIndexDefinition(const char *indexName) {
   return definition;
 }
 
-static bool hasMatchingLocalIndex(const char *indexName, const IndexSpecCache *definition) {
+static StrongRef lookupMatchingLocalIndex(const char *indexName, const IndexSpecCache *definition) {
   IndexLoadOptions options = {
       .nameC = indexName,
       .flags = INDEXSPEC_LOAD_NOCOUNTERINC | INDEXSPEC_LOAD_NOTIMERUPDATE,
@@ -241,14 +241,14 @@ static bool hasMatchingLocalIndex(const char *indexName, const IndexSpecCache *d
   StrongRef spec_ref = Indexes_LoadIndexSpecUnsafeEx(&options);
   IndexSpec *local = StrongRef_Get(spec_ref);
   if (!local || local->spcache != definition) {
-    return false;
+    return INVALID_STRONG_REF;
   }
   // Preserve the temporary index's foreground refresh before waiting for fan-out.
   if (local->flags & Index_Temporary) {
     options.flags &= ~INDEXSPEC_LOAD_NOTIMERUPDATE;
     IndexSpec_OnAcquire(spec_ref, &options);
   }
-  return true;
+  return spec_ref;
 }
 
 bool ACLUserMayAccessIndex(RedisModuleCtx *ctx, IndexSpec *sp) {
@@ -2292,7 +2292,10 @@ void searchRequestCtx_Free(searchRequestCtx *r) {
   if(r->requiredFields) {
     array_free(r->requiredFields);
   }
-  IndexDefinitionRef_Release(&r->index);
+  IndexSpecCache_Decref(r->definition);
+  if (r->spec_ref.rm) {
+    WeakRef_Release(r->spec_ref);
+  }
   QueryRequest_Destroy(&r->base);
   if (r->mrctx) {
     MRCtx_DecrRef(r->mrctx);
@@ -3385,12 +3388,16 @@ static int prepareCommand(MRCommand *cmd, const searchRequestCtx *req, RedisModu
   // Append required fields if any
   sendRequiredFields(req, cmd);
 
-  if (!IndexDefinitionRef_IsRegistered(&req->index)) {
-    MRCommand_Free(cmd);
-    QueryError_SetCode(status, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
-    return REDISMODULE_ERR;
+  StrongRef localSpec = INVALID_STRONG_REF;
+  if (req->spec_ref.rm) {
+    localSpec = IndexSpecRef_Promote(req->spec_ref);
+    if (!localSpec.rm) {
+      MRCommand_Free(cmd);
+      QueryError_SetCode(status, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
+      return REDISMODULE_ERR;
+    }
   }
-  const IndexSpecCache *definition = req->index.definition;
+  const IndexSpecCache *definition = req->definition;
 
   uint16_t arg_pos = 3 + req->profileArgs;
   MRCommand_Insert(cmd, arg_pos++, "_INDEX_PREFIXES", sizeof("_INDEX_PREFIXES") - 1);
@@ -3413,6 +3420,9 @@ static int prepareCommand(MRCommand *cmd, const searchRequestCtx *req, RedisModu
   MRCommand_PrepareForDispatchTime(cmd, arg_pos);
   arg_pos += 2;
 
+  if (localSpec.rm) {
+    IndexSpecRef_Release(localSpec);
+  }
   return REDISMODULE_OK;
 }
 
@@ -3536,7 +3546,7 @@ int DistSearchCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
 
 static int dispatchDistSearch(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
                               bool isDebug, rs_wall_clock_ns_t coordInitialTime,
-                              IndexDefinitionRef *index) {
+                              IndexSpecCache **definition, StrongRef localSpec) {
   void (*dist_callback)(void *) = isDebug ? DEBUG_DistSearchCommandHandler : DistSearchCommandHandler;
 
   // Early TIMEOUT argument parsing, required for DistSearchBlockClientWithTimeout.
@@ -3569,8 +3579,11 @@ static int dispatchDistSearch(RedisModuleCtx *ctx, RedisModuleString **argv, int
     return QueryError_ReplyAndClear(ctx, &status);
   }
 
-  req->index = *index;
-  *index = (IndexDefinitionRef){0};
+  req->definition = *definition;
+  *definition = NULL;
+  if (localSpec.rm) {
+    req->spec_ref = StrongRef_Demote(localSpec);
+  }
   req->coordStartTime = coordInitialTime;
   const bool useBlockedClientTimeout = req->base.limits.timeout.config.timeoutPolicy != TimeoutPolicy_Return;
   QueryRequestLimits_BeginCycle(&req->base.limits, useBlockedClientTimeout
@@ -3631,10 +3644,7 @@ int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
   }
 
   const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
-  HiddenString *name = NewHiddenString(idx, strlen(idx), false);
-  IndexDefinitionRef index = Indexes_AcquireDefinition(name);
-  HiddenString_Free(name, false);
-  const IndexSpecCache *definition = index.definition;
+  IndexSpecCache *definition = lookupIndexDefinition(idx);
   if (!definition) {
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
   }
@@ -3642,27 +3652,26 @@ int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
   const bool isProfile = RMUtil_ArgIndex("FT.PROFILE", argv, 1) != -1;
   // FT.PROFILE checked ACL before entering the query handler.
   if (!isProfile && !ACLUserMayAccessPrefixes(ctx, definition->prefixes, definition->num_prefixes)) {
-    IndexDefinitionRef_Release(&index);
+    IndexSpecCache_Decref(definition);
     return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
   }
 
-  const bool checkLocal = NumShards == 1 || (definition->flags & Index_Temporary);
-  const bool hasLocal = checkLocal && hasMatchingLocalIndex(idx, definition);
-  if (NumShards == 1 && hasLocal) {
-    IndexDefinitionRef_Release(&index);
+  StrongRef localSpec = lookupMatchingLocalIndex(idx, definition);
+  if (NumShards == 1 && localSpec.rm) {
+    IndexSpecCache_Decref(definition);
     return isDebug ? DEBUG_RSSearchCommand(ctx, argv, argc) : RSSearchCommand(ctx, argv, argc);
   }
   if (debugPolicyError) {
-    IndexDefinitionRef_Release(&index);
+    IndexSpecCache_Decref(definition);
     return RedisModule_ReplyWithError(ctx, debugPolicyError);
   }
   if (cannotBlockCtx(ctx)) {
-    IndexDefinitionRef_Release(&index);
+    IndexSpecCache_Decref(definition);
     return ReplyBlockDeny(ctx, argv[0]);
   }
 
-  int rc = dispatchDistSearch(ctx, argv, argc, isDebug, coordInitialTime, &index);
-  IndexDefinitionRef_Release(&index);
+  int rc = dispatchDistSearch(ctx, argv, argc, isDebug, coordInitialTime, &definition, localSpec);
+  IndexSpecCache_Decref(definition);
   return rc;
 }
 
@@ -3693,7 +3702,7 @@ int ProfileCommandHandlerImp(RedisModuleCtx *ctx, RedisModuleString **argv, int 
       return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
     }
     bool allowed = ACLUserMayAccessPrefixes(ctx, definition->prefixes, definition->num_prefixes);
-    const bool useLocal = allowed && NumShards == 1 && hasMatchingLocalIndex(idx, definition);
+    const bool useLocal = allowed && NumShards == 1 && lookupMatchingLocalIndex(idx, definition).rm;
     IndexSpecCache_Decref(definition);
     if (!allowed) {
       return RedisModule_ReplyWithError(ctx, NOPERM_ERR);

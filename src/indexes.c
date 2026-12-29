@@ -239,11 +239,6 @@ void Indexes_RemoveDefinition(const HiddenString *name) {
   }
 }
 
-IndexDefinitionRef Indexes_AcquireDefinition(const HiddenString *name) {
-  return definitionRegistry ? IndexDefRegistry_Acquire(definitionRegistry, name)
-                            : (IndexDefinitionRef){0};
-}
-
 IndexSpecCache *Indexes_GetDefinition(const HiddenString *name) {
   return definitionRegistry ? IndexDefRegistry_Get(definitionRegistry, name) : NULL;
 }

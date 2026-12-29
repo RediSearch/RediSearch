@@ -12,17 +12,10 @@
 #include "rmalloc.h"
 #include "util/arr/arr.h"
 #include "util/dict.h"
-#ifdef ENABLE_ASSERT
-#include "debug_commands.h"
-#endif
 
 // Both dictionaries point to this entry, so an alias follows definition replacements.
-typedef struct IndexDefinitionRegistration {
-  IndexSpecCache *definition;  // One reference owned by the entry while registered.
-  // The registry and each acquired reference own one count. Workers only read
-  // registered. The definition and aliases are managed under the registry lock.
-  size_t refcount;
-  bool registered;
+typedef struct {
+  IndexSpecCache *definition;  // One reference owned by the entry.
   // Borrowed keys let removal unlink this index's aliases directly.
   arrayof(const HiddenString *) aliases;
 } IndexDefEntry;
@@ -155,27 +148,17 @@ IndexDefRegistry *IndexDefRegistry_New(void) {
   return registry;
 }
 
-static void releaseEntry(IndexDefEntry *entry) {
-  if (__atomic_sub_fetch(&entry->refcount, 1, __ATOMIC_ACQ_REL) == 0) {
-#ifdef ENABLE_ASSERT
-    SyncPoint_Wait("IndexDefinitionRegistrationFreed");
-#endif
-    rm_free(entry);
-  }
-}
-
-static void invalidateEntry(IndexDefEntry *entry) {
-  __atomic_store_n(&entry->registered, false, __ATOMIC_RELEASE);
+static void freeEntry(IndexDefEntry *entry) {
   IndexSpecCache_Decref(entry->definition);
   array_free(entry->aliases);
-  releaseEntry(entry);
+  rm_free(entry);
 }
 
 void IndexDefRegistry_Free(IndexDefRegistry *registry) {
   dictIterator *iter = dictGetIterator(registry->by_name);
   dictEntry *entry;
   while ((entry = dictNext(iter))) {
-    invalidateEntry(dictGetVal(entry));
+    freeEntry(dictGetVal(entry));
   }
   dictReleaseIterator(iter);
   dictRelease(registry->by_alias);
@@ -226,8 +209,6 @@ bool IndexDefRegistry_Load(IndexDefRegistry *registry, IndexSpecCache *definitio
   }
   IndexDefEntry *entry = rm_calloc(1, sizeof(*entry));
   entry->definition = IndexSpecCache_Incref(definition);
-  entry->refcount = 1;
-  entry->registered = true;
   dictSetVal(registry->by_name, slot, entry);
   for (size_t i = 0; i < num_aliases; ++i) {
     if (!IndexDefRegistry_AddAlias(registry, definition->name, aliases[i])) {
@@ -247,7 +228,7 @@ void IndexDefRegistry_Remove(IndexDefRegistry *registry, const HiddenString *nam
     dictDelete(registry->by_alias, entry->aliases[i]);
   }
   dictDelete(registry->by_name, name);
-  invalidateEntry(entry);
+  freeEntry(entry);
 }
 
 bool IndexDefRegistry_Replace(IndexDefRegistry *registry, IndexSpecCache *definition) {
@@ -262,37 +243,10 @@ bool IndexDefRegistry_Replace(IndexDefRegistry *registry, IndexSpecCache *defini
   return true;
 }
 
-static IndexDefEntry *lookupEntry(const IndexDefRegistry *registry, const HiddenString *name) {
-  IndexDefEntry *entry = dictFetchValue(registry->by_name, name);
-  return entry ? entry : dictFetchValue(registry->by_alias, name);
-}
-
 IndexSpecCache *IndexDefRegistry_Get(const IndexDefRegistry *registry, const HiddenString *name) {
-  const IndexDefEntry *entry = lookupEntry(registry, name);
-  return entry ? IndexSpecCache_Incref(entry->definition) : NULL;
-}
-
-IndexDefinitionRef IndexDefRegistry_Acquire(const IndexDefRegistry *registry,
-                                           const HiddenString *name) {
-  IndexDefEntry *entry = lookupEntry(registry, name);
+  IndexDefEntry *entry = dictFetchValue(registry->by_name, name);
   if (!entry) {
-    return (IndexDefinitionRef){0};
+    entry = dictFetchValue(registry->by_alias, name);
   }
-  __atomic_fetch_add(&entry->refcount, 1, __ATOMIC_RELAXED);
-  return (IndexDefinitionRef){
-      .definition = IndexSpecCache_Incref(entry->definition),
-      .registration = entry,
-  };
-}
-
-bool IndexDefinitionRef_IsRegistered(const IndexDefinitionRef *ref) {
-  return ref->registration && __atomic_load_n(&ref->registration->registered, __ATOMIC_ACQUIRE);
-}
-
-void IndexDefinitionRef_Release(IndexDefinitionRef *ref) {
-  if (ref->registration) {
-    releaseEntry(ref->registration);
-  }
-  IndexSpecCache_Decref(ref->definition);
-  *ref = (IndexDefinitionRef){0};
+  return entry ? IndexSpecCache_Incref(entry->definition) : NULL;
 }
