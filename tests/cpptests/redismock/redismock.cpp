@@ -1505,10 +1505,15 @@ static int RMCK_AddPostNotificationJob(RedisModuleCtx *ctx, RedisModulePostNotif
   return REDISMODULE_OK;
 }
 
+static bool refusePostNotificationJobsForKey = false;
+
 static int RMCK_AddPostNotificationJobForKey(RedisModuleCtx *ctx,
                                              RedisModulePostNotifyJobPerKeyFunc callback,
                                              RedisModuleString *key, void *pd,
                                              void (*free_pd)(void *)) {
+  if (refusePostNotificationJobsForKey) {
+    return REDISMODULE_ERR;
+  }
   callback(ctx, key, pd);
   if (free_pd) {
     free_pd(pd);
@@ -1522,6 +1527,7 @@ static int RMCK_RegisterCommandFilter(RedisModuleCtx *ctx, RedisModuleCommandFil
 }
 
 static std::vector<RedisModuleEventCallback> flushCallbacks;
+static std::map<uint64_t, std::vector<RedisModuleEventCallback>> serverEventCallbacks;
 
 static int RMCK_SubscribeToServerEvent(RedisModuleCtx *ctx, RedisModuleEvent event,
                                        RedisModuleEventCallback callback) {
@@ -1529,6 +1535,7 @@ static int RMCK_SubscribeToServerEvent(RedisModuleCtx *ctx, RedisModuleEvent eve
   if (event.id == REDISMODULE_EVENT_FLUSHDB) {
     flushCallbacks.push_back(callback);
   }
+  serverEventCallbacks[event.id].push_back(callback);
   return REDISMODULE_OK;
 }
 
@@ -2059,6 +2066,17 @@ extern "C" {
 
 void RMCK_Notify(const char *action, int events, const char *key) {
   KeyspaceEventFunction::notify("hset", REDISMODULE_NOTIFY_HASH, key);
+}
+
+void RMCK_RefusePostNotificationJobsForKey(bool refuse) {
+  refusePostNotificationJobsForKey = refuse;
+}
+
+void RMCK_FireServerEvent(RedisModuleCtx *ctx, RedisModuleEvent event, uint64_t subevent,
+                          void *data) {
+  for (auto cb : serverEventCallbacks[event.id]) {
+    cb(ctx, event, subevent, data);
+  }
 }
 
 void RMCK_Bootstrap(RMCKModuleLoadFunction fn, const char **s, size_t n) {
