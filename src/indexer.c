@@ -257,11 +257,8 @@ void Indexer_HandleReplacedDocVectorAndGeometry(const IndexSpec *spec, t_docId o
 
 // Contract documented on the declaration in indexer_internal.h.
 void Indexer_RemoveOldDocStats(IndexSpec *spec, uint32_t oldDocLen) {
-  RS_LOG_ASSERT(spec->stats.scoring.numDocuments > 0, "numDocuments cannot be negative");
-  --spec->stats.scoring.numDocuments;
-  RS_LOG_ASSERT(spec->stats.scoring.totalDocsLen >= oldDocLen,
-                "totalDocsLen is smaller than oldDocLen");
-  spec->stats.scoring.totalDocsLen -= oldDocLen;
+  IndexSpec_SubtractScoringStat(&spec->stats.scoring.numDocuments, 1, "numDocuments");
+  IndexSpec_SubtractScoringStat(&spec->stats.scoring.totalDocsLen, oldDocLen, "totalDocsLen");
 }
 
 // Contract documented on the declaration in indexer_internal.h.
@@ -378,11 +375,17 @@ static void assignDocId(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx) {
       aCtx->sv = RSSortingVector_Empty();
     }
 
+    Document *doc = aCtx->doc;
+    for (size_t ii = 0; ii < doc->numFields; ++ii) {
+      if (doc->fields[ii].unionType == FLD_VAR_T_ARRAY) {
+        spec->fields[doc->fields[ii].schemaIndex].hasNonScalarValues = true;
+      }
+    }
+
     if (aCtx->byteOffsets) {
       DocTable_SetByteOffsets(md, ByteOffsetWriter_Move(&aCtx->offsetsWriter, aCtx->byteOffsets));
       aCtx->byteOffsets = NULL;
     }
-    Document* doc = aCtx->doc;
     const bool hasExpiration = doc->docExpirationTime.tv_sec || doc->docExpirationTime.tv_nsec || FieldExpirations_Len(&doc->fieldExpirations) > 0;
     if (hasExpiration) {
       DocTable_UpdateExpiration(&ctx->spec->docs, md, doc->docExpirationTime,

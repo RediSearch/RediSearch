@@ -15,11 +15,12 @@ use std::{collections::TryReserveError, num::NonZeroUsize};
 use inverted_index::NumericFilter;
 use numeric_range_tree::RangeWindow;
 use rqe_iterators::{ExpirationChecker, RQEIterator, c2rust::CRQEIterator, utils::TimeoutContext};
-use top_k::{ChildReduction, RuntimeOrder, TopKHeap, reduce_child};
+use top_k::{ChildReduction, ScoreOrdering, TopKHeap, reduce_child};
 
 use crate::{
-    DocValidity, NumericOptimizerMode, NumericRangeIndex, NumericScoreSource, NumericTopKIterator,
-    assemble, range_index::FilteredTree, range_iterator::NumericTreeRef, source::estimate_limit,
+    DocValidity, NoTieBreak, NumericOptimizerMode, NumericOrder, NumericRangeIndex,
+    NumericScoreSource, NumericTopKIterator, UnscoredLiveDocsFn, assemble,
+    range_index::FilteredTree, range_iterator::NumericTreeRef, source::estimate_limit,
 };
 
 /// Error of [`new_numeric_top_k`]: the heap's initial, capped reservation
@@ -86,15 +87,15 @@ where
 
 /// What [`new_numeric_top_k_over`] builds: the iterator, [`None`] when the
 /// query can yield nothing, or the heap reservation failure.
-pub type NumericTopKBuild<'index, V, E, T, R> =
-    Result<Option<NumericTopKIterator<'index, V, E, T, CRQEIterator, R>>, HeapReserveError>;
+pub type NumericTopKBuild<'index, V, E, T, R, O = NumericOrder<NoTieBreak>> =
+    Result<Option<NumericTopKIterator<'index, V, E, T, CRQEIterator, R, O>>, HeapReserveError>;
 
 /// [`new_numeric_top_k`] over any [`NumericRangeIndex`].
 ///
 /// # Errors
 ///
-/// Returns [`HeapReserveError`] when the heap for `k` results cannot be
-/// reserved.
+/// Returns [`HeapReserveError`] when the heap's initial, capped reservation
+/// fails; `k` alone does not cause it, as the heap grows towards `k` on demand.
 #[expect(clippy::too_many_arguments, reason = "one parameter per query input")]
 pub fn new_numeric_top_k_over<'index, V, E, T, R>(
     index: R,
@@ -112,10 +113,95 @@ where
     T: TimeoutContext + 'index,
     R: NumericRangeIndex<'index> + 'index,
 {
+    let ascending = index.filter().ascending;
+    new_numeric_top_k_over_with_order(
+        index,
+        k,
+        num_docs,
+        mode,
+        NumericOrder::<NoTieBreak>::single_key(ascending),
+        None,
+        validity,
+        expiration,
+        timeout,
+        child,
+    )
+}
+
+/// Like [`new_numeric_top_k`], with an explicit [`ScoreOrdering`] (for
+/// multi-key tie-breaks and direction-aware doc-id tie-breaking) and optional
+/// `unscored_live_docs` enumerator to collect matches lacking the sort field
+/// when an unbounded walk finishes short of `k`.
+///
+/// # Errors
+///
+/// Returns [`HeapReserveError`] when the heap's initial, capped reservation
+/// fails; `k` alone does not cause it, as the heap grows towards `k` on demand.
+#[expect(clippy::too_many_arguments, reason = "one parameter per query input")]
+pub fn new_numeric_top_k_with_order<'index, V, E, T, O>(
+    tree: impl Into<NumericTreeRef<'index>>,
+    filter: NumericFilter,
+    k: usize,
+    num_docs: usize,
+    mode: NumericOptimizerMode,
+    order: O,
+    unscored_live_docs: Option<UnscoredLiveDocsFn>,
+    validity: V,
+    expiration: E,
+    timeout: T,
+    child: Option<CRQEIterator>,
+) -> NumericTopKBuild<'index, V, E, T, FilteredTree<'index>, O>
+where
+    V: DocValidity + 'index,
+    E: ExpirationChecker + 'index,
+    T: TimeoutContext + 'index,
+    O: ScoreOrdering + 'index,
+{
+    new_numeric_top_k_over_with_order(
+        FilteredTree::new(tree, filter),
+        k,
+        num_docs,
+        mode,
+        order,
+        unscored_live_docs,
+        validity,
+        expiration,
+        timeout,
+        child,
+    )
+}
+
+/// Like [`new_numeric_top_k_over`], with an explicit [`ScoreOrdering`] and
+/// optional `unscored_live_docs` enumerator.
+///
+/// # Errors
+///
+/// Returns [`HeapReserveError`] when the heap's initial, capped reservation
+/// fails; `k` alone does not cause it, as the heap grows towards `k` on demand.
+#[expect(clippy::too_many_arguments, reason = "one parameter per query input")]
+pub fn new_numeric_top_k_over_with_order<'index, V, E, T, R, O>(
+    index: R,
+    k: usize,
+    num_docs: usize,
+    mode: NumericOptimizerMode,
+    order: O,
+    unscored_live_docs: Option<UnscoredLiveDocsFn>,
+    validity: V,
+    expiration: E,
+    timeout: T,
+    child: Option<CRQEIterator>,
+) -> NumericTopKBuild<'index, V, E, T, R, O>
+where
+    V: DocValidity + 'index,
+    E: ExpirationChecker + 'index,
+    T: TimeoutContext + 'index,
+    R: NumericRangeIndex<'index> + 'index,
+    O: ScoreOrdering + 'index,
+{
     let Some(k) = NonZeroUsize::new(k) else {
         return Ok(None);
     };
-    let heap = match TopKHeap::try_new(k, RuntimeOrder::new(index.filter().ascending)) {
+    let heap = match TopKHeap::try_new(k, order) {
         Ok(heap) => heap,
         Err(error) => return Err(HeapReserveError { error, child }),
     };
@@ -136,13 +222,14 @@ where
             (source, Some(child))
         }
     };
-    Ok(Some(assemble(
-        source
-            .with_optimizer_mode(mode)
-            .with_validity(validity)
-            .with_expiration(expiration)
-            .with_timeout(timeout),
-        child,
-        heap,
-    )))
+    let source = source
+        .with_optimizer_mode(mode)
+        .with_validity(validity)
+        .with_expiration(expiration)
+        .with_timeout(timeout);
+    let source = match unscored_live_docs {
+        Some(live_docs) => source.with_collect_missing(live_docs),
+        None => source,
+    };
+    Ok(Some(assemble(source, child, heap)))
 }

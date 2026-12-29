@@ -58,6 +58,9 @@ static int AliasTable_Add(AliasTable *table, const HiddenString *alias, StrongRe
     HiddenString *dup = HiddenString_Duplicate(alias);
     spec->aliases = array_ensure_append_1(spec->aliases, dup);
   }
+  if (spec->definitionRegistry) {
+    RS_ASSERT_ALWAYS(IndexDefRegistry_AddAlias(spec->definitionRegistry, spec->specName, alias));
+  }
   if (table->on_add) {
     table->on_add(alias, spec);
   }
@@ -88,6 +91,9 @@ static int AliasTable_Del(AliasTable *table, const HiddenString *alias, StrongRe
   }
   int rc = dictDelete(table->d, alias);
   RS_LOG_ASSERT(rc == DICT_OK, "Dictionary delete failed");
+  if (spec->definitionRegistry) {
+    IndexDefRegistry_RemoveAlias(spec->definitionRegistry, alias);
+  }
   if (table->on_del) {
     table->on_del(alias, spec);
   }

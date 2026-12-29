@@ -27,6 +27,7 @@ if [ -z "$BM_TYPE"  ] || [ "$BM_TYPE" = "benchmarks-all" ]; then
     echo spaces_sq8_fp32
     echo spaces_sq8_fp16
     echo spaces_sq8_sq8
+    echo spaces_sq8_fp64
     echo spaces_sq4_fp32
     echo spaces_sq4_sq4
 
@@ -42,6 +43,7 @@ elif [ "$BM_TYPE" = "benchmarks-default" ]; then
     echo spaces_sq8_fp32
     echo spaces_sq8_fp16
     echo spaces_sq8_sq8
+    echo spaces_sq8_fp64
     echo spaces_sq4_fp32
     echo spaces_sq4_sq4
 
@@ -138,6 +140,7 @@ elif [ "$BM_TYPE" = "bm-spaces-sq8-full" ] ; then
     echo spaces_sq8_fp32
     echo spaces_sq8_fp16
     echo spaces_sq8_sq8
+    echo spaces_sq8_fp64
 
 
 # Spaces benchmarks
@@ -151,6 +154,7 @@ elif [ "$BM_TYPE" = "bm-spaces" ] ; then
     echo spaces_sq8_fp32
     echo spaces_sq8_fp16
     echo spaces_sq8_sq8
+    echo spaces_sq8_fp64
     echo spaces_sq4_fp32
     echo spaces_sq4_sq4
 
@@ -172,6 +176,8 @@ elif [ "$BM_TYPE" = "bm-spaces-sq8-fp16" ] ; then
     echo spaces_sq8_fp16
 elif [ "$BM_TYPE" = "bm-spaces-sq8-sq8" ] ; then
     echo spaces_sq8_sq8
+elif [ "$BM_TYPE" = "bm-spaces-sq8-fp64" ] ; then
+    echo spaces_sq8_fp64
 elif [ "$BM_TYPE" = "bm-spaces-sq4-fp32" ] ; then
     echo spaces_sq4_fp32
 elif [ "$BM_TYPE" = "bm-spaces-sq4-sq4" ] ; then

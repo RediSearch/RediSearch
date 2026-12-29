@@ -46,6 +46,15 @@ typedef struct {
   void *privdata;
 } IndexGCHook;
 
+// How the last scheduled cycle left the schedule, which decides the next timer. Only scheduled
+// cycles change it: a forced run's result is its caller's, not the schedule's. Written by a
+// scheduled cycle while it holds RUN_PENDING and read when arming on the main thread, which
+// never happens while that bit is held.
+typedef enum {
+  INDEX_GC_SCHED_OK = 0,       // wait the run interval
+  INDEX_GC_SCHED_FORK_FAILED,  // the last fork failed; retry after the retry interval
+} IndexGCSchedState;
+
 /* Internal definition of the garbage collector context (each index has one) */
 typedef struct IndexGC {
 
@@ -64,11 +73,16 @@ typedef struct IndexGC {
   // as it reads, NULL otherwise.
   void *readBuffer;
 
-  long long retryIntervalMs;
+  IndexGCSchedState schedState;
 
   // Deletions and updates not collected yet. A FORK cycle resets it as it forks; under THREAD it
   // counts the doc table's deleted set, and a cycle subtracts the IDs it prunes from it.
   RS_Atomic(size_t) deletedOrUpdatedDocsFromLastRun;
+
+  // The index's effective clean threshold, copied by the GCCallbacks.onQueueRun hook. The only
+  // threshold a scheduled cycle checks. Written on the main thread; the GC pool's queue lock
+  // publishes it to the run.
+  size_t cleanThreshold;
 
   // current value of RSGlobalConfig.gcConfigParams.gcSettings.forkGCCleanNumericEmptyNodes
   // This value is updated during the periodic callback execution.
@@ -80,6 +94,11 @@ IndexGC *IndexGC_Create(StrongRef spec_ref, GCCallbacks *callbacks);
 // Run one full GC cycle. In production, called via the GCCallbacks with hooks=NULL.
 // Tests call this directly with hooks to inject mutations at specific lifecycle points.
 bool IndexGC_RunCycle(IndexGC *gc, GCForcedRun *forced, const IndexGCHook *hook);
+
+// The run interval `gc`'s index uses, which its run-interval timers arm with, or the global one
+// once the index is unlinked: an unlinked index must still arm, since that timer's run is what
+// finds the drop and frees the GC (see GCContext_BeginDrop). Main thread only.
+size_t IndexGC_RunIntervalSec(const IndexGC *gc);
 
 // Move the deletions `sp` deferred (made where the GC could not be called) into `gc`'s count.
 struct IndexSpec;

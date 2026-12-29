@@ -950,6 +950,49 @@ def testGCContinueScheduleDuringRun_MOD_17309():
     env.expect('PING').equal(True)
 
 
+def queuedRunKeepsItsCleanThreshold(env, raiseThreshold):
+    """A run checks the clean threshold the index had when the run was queued. Raising it while
+    the run waits reaches only the runs queued after the change. `env` runs the GC every second
+    with a threshold of 0; `raiseThreshold` raises it to 1000."""
+    skipIfNoEnableAssert(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+
+    def oneShotArms():
+        return int(env.cmd(debug_cmd(), 'GC_TIMER_ARMS', 'FROM_ONESHOT'))
+
+    armParkedGCRun(env)  # queued with threshold 0
+    before = gcCycles(env, 'idx')
+    raiseThreshold()
+    arms = oneShotArms()
+    env.cmd(debug_cmd(), 'SYNC_POINT', 'SIGNAL', SYNC_POINT_GC_TASK_START)
+
+    # Nothing was deleted, so only a threshold of 0 lets the parked run collect.
+    collected = waitForGCCycles(env, 'idx', before, timeout=30)
+    env.assertEqual(collected, before + 1)
+
+    # Each finished run re-arms once, so two more arms mean a run queued after the change has
+    # finished too -- and it skipped, under the new threshold.
+    wait_for_condition(lambda: (oneShotArms() >= arms + 2, {'arms': oneShotArms()}),
+                       'GC stopped rescheduling itself', timeout=60)
+    env.assertEqual(gcCycles(env, 'idx'), collected,
+                    message='a run queued after the change collected below the new threshold')
+
+
+@skip(cluster=True)
+def testGCQueuedRunKeepsItsCleanThresholdFork():
+    env = Env(moduleArgs='GC_POLICY FORK FORK_GC_RUN_INTERVAL 1 FORK_GC_CLEAN_THRESHOLD 0')
+    queuedRunKeepsItsCleanThreshold(
+        env, lambda: env.expect(config_cmd(), 'SET', 'FORK_GC_CLEAN_THRESHOLD', 1000).ok())
+
+
+@skip(cluster=True)
+def testGCQueuedRunKeepsItsCleanThresholdThread():
+    env = Env(moduleArgs='GC_POLICY THREAD',
+              redisConfigFile=thread_gc_conf(run_interval=1, clean_threshold=0))
+    queuedRunKeepsItsCleanThreshold(
+        env, lambda: env.expect('CONFIG', 'SET', 'search-thread-gc-clean-threshold', 1000).ok())
+
+
 @skip(cluster=True)
 def testGCTerminatesAfterDropWhileStopped(env):
     """A GC stopped by GC_STOP_SCHEDULE still has to terminate when its index is dropped.
@@ -1055,6 +1098,95 @@ def testGCTeardownWhenDropOvertakesPendingRearm_MOD_17309():
         lambda: (logicallyDeletedDocs(env) == 0, {'not_collected': logicallyDeletedDocs(env)}),
         'a drop that overtook the pending re-arm never tore the context down', timeout=30)
     env.expect('FT._LIST').equal(['keep'])
+
+
+# The run interval is read when a timer is armed, on the main thread. These start from a run
+# interval of 1000s, so a second cycle or arm inside the test can only come from a new value.
+# GC_STOP_SCHEDULE / GC_CONTINUE_SCHEDULE stand in for the waiting timer firing: CONTINUE queues
+# a scheduled run at once, so no test waits out the old period.
+def oneShotArms(env):
+    return int(env.cmd(debug_cmd(), 'GC_TIMER_ARMS', 'FROM_ONESHOT'))
+
+
+@skip(cluster=True)
+def testGCIdleIndexPicksUpNewRunInterval():
+    """An index below the clean threshold never forks, and used to keep the run interval it had
+    when it last forked -- or was created -- however often the global value changed."""
+    env = Env(moduleArgs='GC_POLICY FORK FORK_GC_RUN_INTERVAL 1000 FORK_GC_CLEAN_THRESHOLD 1000')
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+    env.expect(debug_cmd(), 'GC_STOP_SCHEDULE', 'idx').ok()
+    env.expect(config_cmd(), 'SET', 'FORK_GC_RUN_INTERVAL', 1).ok()
+    try:
+        env.expect(debug_cmd(), 'GC_TIMER_ARMS', 'RESET').ok()
+        # Skipped cycles leave total_cycles alone, so count re-arms instead. The first follows
+        # the run CONTINUE queued; the next two need timers armed with the new interval.
+        env.expect(debug_cmd(), 'GC_CONTINUE_SCHEDULE', 'idx').ok()
+        wait_for_condition(lambda: (oneShotArms(env) >= 3, {'arms': oneShotArms(env)}),
+                           'the idle index kept its old run interval', timeout=30)
+    finally:
+        env.expect(config_cmd(), 'SET', 'FORK_GC_RUN_INTERVAL', 1000).ok()
+
+
+@skip(cluster=True)
+def testGCRearmReadsIntervalChangedWhileRearmIsPending():
+    """A change that lands after a pass finished but before its re-arm drains reaches that
+    re-arm. The pass used to capture the interval before posting the re-arm."""
+    env = Env(moduleArgs='GC_POLICY FORK FORK_GC_RUN_INTERVAL 1000 FORK_GC_CLEAN_THRESHOLD 0')
+    skipIfNoEnableAssert(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+    env.expect(debug_cmd(), 'GC_STOP_SCHEDULE', 'idx').ok()
+    env.cmd(debug_cmd(), 'SYNC_POINT', 'CLEAR')
+    env.expect(debug_cmd(), 'SYNC_POINT', 'ARM', SYNC_POINT_GC_BEFORE_REARM_POST, 10000).ok()
+    env.expect(debug_cmd(), 'GC_CONTINUE_SCHEDULE', 'idx').ok()
+    waitForSyncPoint(env, SYNC_POINT_GC_BEFORE_REARM_POST,
+                     'Timeout waiting for the GC run to park before its re-arm')
+    parked = gcCycles(env, 'idx')  # the parked pass is already counted
+
+    env.expect(config_cmd(), 'SET', 'FORK_GC_RUN_INTERVAL', 1).ok()
+    try:
+        env.cmd(debug_cmd(), 'SYNC_POINT', 'SIGNAL', SYNC_POINT_GC_BEFORE_REARM_POST)
+        waitForGCCycles(env, 'idx', parked, 2, timeout=30)
+    finally:
+        env.expect(config_cmd(), 'SET', 'FORK_GC_RUN_INTERVAL', 1000).ok()
+
+
+@skip(cluster=True)
+def testGCScheduledForkFailureRetriesAtRetryInterval():
+    """A scheduled cycle that cannot fork arms with search-fork-gc-retry-interval, not the run
+    interval, until a fork succeeds -- read when the retry timer is armed. The retry interval
+    changes after the fork failed and before its re-arm drains, where the fork-failure path
+    used to fix it."""
+    env = Env(moduleArgs='GC_POLICY FORK FORK_GC_RUN_INTERVAL 1000 '
+                         'FORK_GC_RETRY_INTERVAL 1000 FORK_GC_CLEAN_THRESHOLD 0')
+    skipIfNoEnableAssert(env)
+    indexWithCollectableDocs(env)
+    base = gcCycles(env, 'idx')
+    env.cmd(debug_cmd(), 'SYNC_POINT', 'CLEAR')
+    env.expect(debug_cmd(), 'SYNC_POINT', 'ARM', SYNC_POINT_GC_BEFORE_FORK, 10000).ok()
+    env.expect(debug_cmd(), 'SYNC_POINT', 'ARM', SYNC_POINT_GC_BEFORE_REARM_POST, 10000).ok()
+    try:
+        # The scheduled run parks before its fork, so the bgsave holds the slot when it tries.
+        env.expect(debug_cmd(), 'GC_CONTINUE_SCHEDULE', 'idx').ok()
+        waitForSyncPoint(env, SYNC_POINT_GC_BEFORE_FORK,
+                         'Timeout waiting for the scheduled GC run to park before its fork')
+        # 50 live keys at 0.1s each hold the slot for about 5s, several retries' worth.
+        holdForkSlot(env, 100000)
+        env.cmd(debug_cmd(), 'SYNC_POINT', 'SIGNAL', SYNC_POINT_GC_BEFORE_FORK)
+        waitForSyncPoint(env, SYNC_POINT_GC_BEFORE_REARM_POST,
+                         'Timeout waiting for the failed GC run to park before its re-arm')
+        env.assertEqual(gcCycles(env, 'idx'), base,
+                        message='the scheduled fork did not fail, so nothing below tests the retry')
+
+        env.expect(config_cmd(), 'SET', 'FORK_GC_RETRY_INTERVAL', 1).ok()
+        env.cmd(debug_cmd(), 'SYNC_POINT', 'SIGNAL', SYNC_POINT_GC_BEFORE_REARM_POST)
+        # Once the bgsave ends, only a 1s retry timer brings the next cycle within the timeout.
+        waitForGCCycles(env, 'idx', base, timeout=60)
+    finally:
+        # The bgsave keeps the delay it was forked with, so an early failure still has to wait
+        # it out before the next test.
+        env.cmd('CONFIG', 'SET', 'rdb-key-save-delay', '0')
+        waitForRdbSaveToFinish(env)
+        env.expect(config_cmd(), 'SET', 'FORK_GC_RETRY_INTERVAL', 1000).ok()
 
 
 @skip(cluster=True)
@@ -1201,3 +1333,27 @@ def testForcedGCReportsWhenItCannotFork():
 
     env.assertContains('GC_NO_FORK', forced.get('error', ''),
                        message=f'expected an error, got {forced}')
+
+
+@skip(cluster=True, redis_less_than='7.2')  # 7.2 added eventloop_cycles
+@env_spec(moduleArgs='GC_POLICY FORK FORK_GC_RUN_INTERVAL 2147484')  # the policy this interval sets
+def testLongGCIntervalKeepsTheEventLoopIdle(env):
+    """Redis truncates the ms until the next module timer to an `int` (MOD-21060). A GC timer
+    armed past INT_MAX ms, left as the earliest module timer once another one fires, made the
+    event loop wake on every pass -- 100% CPU on an idle server. Every delay this interval can
+    draw truncates negative, but the loop only spins on a host up for longer than that negative
+    value in ms (up to 24.86 days), since ae's clock counts from boot; on a younger host the
+    timer stalls instead. So this catches a regression on long-lived hosts only, and
+    GCTimerDelayTest in the C++ tests is the guard everywhere."""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+    # The other module timer: its expiry leaves idx's GC timer as the earliest one.
+    env.expect('FT.CREATE', 'tmp', 'TEMPORARY', 1, 'SCHEMA', 't', 'TEXT').ok()
+    wait_for_condition(lambda: ('tmp' not in env.cmd('FT._LIST'), {}),
+                       'TEMPORARY index never expired', timeout=30)
+
+    cycles = lambda: env.cmd('INFO', 'stats')['eventloop_cycles']
+    before = cycles()
+    time.sleep(1)
+    spent = cycles() - before
+    # An idle second takes about hz (10) cycles; a spinning loop takes millions.
+    env.assertLess(spent, 1000, message=f'{spent} event-loop cycles in an idle second')
