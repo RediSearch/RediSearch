@@ -45,8 +45,10 @@ candidate. It must guarantee the same visibility and numeric semantics as
 postings, including compressed numeric endpoints. A SORTABLE declaration
 alone does not enable this optimization. Provider selection belongs in
 query preparation. VecSim receives only a label predicate and knows
-nothing about storage. See [the experiments](experiments.md) for the
-trade-offs motivating this boundary.
+nothing about storage. The [PR description][benchmarks] covers the
+benchmark results behind this choice.
+
+[benchmarks]: https://github.com/RediSearch/RediSearch/pull/13050
 
 ## Direct document ID storage
 
