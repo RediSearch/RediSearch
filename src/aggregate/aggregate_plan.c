@@ -10,14 +10,17 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 
 #include "obfuscation/hidden.h"
 #include "query_error.h"
+#include "query_error_ffi.h"
 #include "rlookup_ffi.h"
 #include "rmalloc.h"
 #include "rmutil/rm_assert.h"
 #include "spec.h"
 #include "util/dllist.h"
+#include "util/misc.h"
 
 static const char *steptypeToString(PLN_StepType type) {
   switch (type) {
@@ -69,6 +72,7 @@ void AGPLN_AddAfter(AGGPlan *pln, PLN_BaseStep *posstp, PLN_BaseStep *newstp) {
     AGPLN_AddStep(pln, newstp);
   } else {
     dllist_insert(&posstp->llnodePln, posstp->llnodePln.next, &newstp->llnodePln);
+    pln->steptypes |= (1 << (newstp->type - 1));
   }
 }
 
@@ -238,17 +242,80 @@ PLN_LoadStep *PLNLoadStep_Clone(const PLN_LoadStep *original) {
   return cloned;
 }
 
+int PLNLoadStep_NextArg(ArgsCursor *ac, bool strictPrefix, PLN_LoadArg *out, QueryError *status) {
+  size_t pathLen = 0;
+  const char *rawPath = AC_GetStringNC(ac, &pathLen);
+  if (rawPath && memchr(rawPath, '\0', pathLen) != NULL) {
+    if (status) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                          "Invalid LOAD field name: contains NUL byte");
+    }
+    return REDISMODULE_ERR;
+  }
+
+  const char *path = ExtractKeyName(rawPath, &pathLen, status, strictPrefix, "LOAD");
+  if (!path) {
+    return REDISMODULE_ERR;
+  }
+
+  const char *name = path;
+  size_t nameLen = pathLen;
+  if (AC_AdvanceIfMatch(ac, SPEC_AS_STR)) {
+    int rv = AC_GetString(ac, &name, &nameLen, 0);
+    if (rv != AC_OK) {
+      if (status) {
+        QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                            "LOAD path AS name - must be accompanied with NAME");
+      }
+      return REDISMODULE_ERR;
+    }
+    if (memchr(name, '\0', nameLen) != NULL) {
+      if (status) {
+        QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                            "Invalid LOAD alias: contains NUL byte");
+      }
+      return REDISMODULE_ERR;
+    }
+    if (nameLen == sizeof(SPEC_AS_STR) - 1 && !strncasecmp(name, SPEC_AS_STR, nameLen)) {
+      if (status) {
+        QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Alias for LOAD cannot be `AS`");
+      }
+      return REDISMODULE_ERR;
+    }
+  }
+
+  if (out) {
+    out->path = path;
+    out->pathLen = pathLen;
+    out->name = name;
+    out->nameLen = nameLen;
+  }
+  return REDISMODULE_OK;
+}
+
 int PLNLoadStep_ValidateArgs(const ArgsCursor *args, QueryError *status) {
   ArgsCursor ac = *args;
   while (!AC_IsAtEnd(&ac)) {
-    AC_Advance(&ac);  // the field path
+    size_t pathLen = 0;
+    const char *rawPath = AC_GetStringNC(&ac, &pathLen);
+    if (rawPath && memchr(rawPath, '\0', pathLen) != NULL) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                          "Invalid LOAD field name: contains NUL byte");
+      return REDISMODULE_ERR;
+    }
     if (AC_AdvanceIfMatch(&ac, SPEC_AS_STR)) {
       if (AC_IsAtEnd(&ac)) {
         QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS,
                             "LOAD path AS name - must be accompanied with NAME");
         return REDISMODULE_ERR;
       }
-      AC_Advance(&ac);  // the alias
+      size_t aliasLen = 0;
+      const char *alias = AC_GetStringNC(&ac, &aliasLen);
+      if (alias && memchr(alias, '\0', aliasLen) != NULL) {
+        QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                            "Invalid LOAD alias: contains NUL byte");
+        return REDISMODULE_ERR;
+      }
     }
   }
   return REDISMODULE_OK;

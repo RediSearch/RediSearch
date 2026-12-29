@@ -18,6 +18,7 @@
 #include "aggregate/aggregate.h"
 #include "vector_index.h"
 #include "config.h"
+#include "document.h"
 #include "hybrid/hybrid_lookup_context.h"
 #include "hybrid/vector_query_utils.h"
 #include "pipeline/pipeline.h"
@@ -435,5 +436,14 @@ SearchResult* mergeSearchResults(HybridSearchResult *hybridResult, HybridScoring
   // Use a temporary row in the merge to avoid modifying `primary` while we
   // still read from it.
   mergeRLookupRowsFromSourcesIntoTarget(hybridResult, lookupCtx, primary);
+
+  // Reattach the primary result's sorting vector borrow that
+  // hybridMergerStoreUpstreamResult dropped when rebuilding the row against
+  // tailLookup. Doing this after merging source rows also keeps
+  // RLookupRow_MoveFieldsFrom from cloning SVSRC values into dynamic slots.
+  const RSDocumentMetadata *dmd = SearchResult_GetDocumentMetadata(primary);
+  if (dmd) {
+    RLookupRow_SetSortingVector(SearchResult_GetRowDataMut(primary), &dmd->sortVector);
+  }
   return primary;
 }

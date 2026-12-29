@@ -29,6 +29,12 @@ extern "C" {
 
 #define HYBRID_DEFAULT_KNN_K 10
 
+typedef enum {
+    HYBRID_PARSE_STANDALONE = 0,
+    HYBRID_PARSE_SHARD,
+    HYBRID_PARSE_COORDINATOR,
+} HybridParseMode;
+
 typedef struct ParseHybridCommandCtx {
     AREQ *search;
     AREQ *vector;
@@ -47,7 +53,7 @@ typedef struct ParseHybridCommandCtx {
 // Function for parsing hybrid command arguments - exposed for testing
 int parseHybridCommand(RedisModuleCtx *ctx, ArgsCursor *ac,
                        RedisSearchCtx *sctx, ParseHybridCommandCtx *parsedCmdCtx,
-                       QueryError *status, bool internal, ProfileOptions profileOptionsl);
+                       QueryError *status, HybridParseMode parseMode, ProfileOptions profileOptions);
 
 #ifdef __cplusplus
 }

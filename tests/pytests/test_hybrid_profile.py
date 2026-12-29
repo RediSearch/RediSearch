@@ -14,7 +14,7 @@ def _index_profile(count):
             'Deleted candidates discarded', 0, 'Candidates not discarded', count]
 
 
-# search result processors
+# search result processors (cluster shard: hoisted LOAD runs inside subqueries)
 search_result_processors = [
     _index_profile(ANY),
     ['Type', 'Scorer', 'Results processed', ANY],
@@ -23,13 +23,33 @@ search_result_processors = [
     ['Type', 'Depleter', 'Results processed', ANY],
 ]
 
-search_result_processors_background_depletion = [
+# standalone search result processors (LOAD runs on the tail pipeline, not subqueries)
+standalone_search_result_processors = [
     _index_profile(ANY),
     ['Type', 'Scorer', 'Results processed', ANY],
     ['Type', 'Sorter', 'Results processed', ANY],
-    ['Type', 'Threadsafe-Loader', 'GIL-Time', ANY, 'Results processed', ANY],
+    ['Type', 'Depleter', 'Results processed', ANY],
+]
+
+standalone_search_result_processors_background_depletion = [
+    _index_profile(ANY),
+    ['Type', 'Scorer', 'Results processed', ANY],
+    ['Type', 'Sorter', 'Results processed', ANY],
     ['Type', 'Threadsafe-Depleter', 'Results processed', ANY]
 ]
+
+
+def _to_background_tail_profile(profile):
+    """Convert foreground tail Loader entries to Threadsafe-Loader for WORKERS > 0."""
+    out = []
+    for item in profile:
+        if isinstance(item, list) and len(item) >= 2 and item[0] == 'Type' and item[1] == 'Loader':
+            out.append(['Type', 'Threadsafe-Loader', 'GIL-Time', ANY] + item[2:])
+        elif isinstance(item, list):
+            out.append(_to_background_tail_profile(item))
+        else:
+            out.append(item)
+    return out
 def _make_shard_standalone_profile(search_rp, vsim_rp):
     """Build a standalone shard profile for 'SEARCH hello' hybrid queries.
 
@@ -70,23 +90,21 @@ def _make_shard_standalone_profile(search_rp, vsim_rp):
 
 # This is common for all tests with `SEARCH hello`, no background depletion
 expected_shard_standalone_profile = _make_shard_standalone_profile(
-    search_result_processors,
+    standalone_search_result_processors,
     [
         _index_profile(ANY),
         ['Type', 'Metrics Applier', 'Results processed', ANY],
         ['Type', 'Vector Normalizer', 'Results processed', ANY],
-        ['Type', 'Loader', 'Results processed', ANY],
         ['Type', 'Depleter', 'Results processed', ANY]
     ]
 )
 
 expected_shard_standalone_profile_background_depletion = _make_shard_standalone_profile(
-    search_result_processors_background_depletion,
+    standalone_search_result_processors_background_depletion,
     [
         _index_profile(ANY),
         ['Type', 'Metrics Applier', 'Results processed', ANY],
         ['Type', 'Vector Normalizer', 'Results processed', ANY],
-        ['Type', 'Threadsafe-Loader', 'GIL-Time', ANY, 'Results processed', ANY],
         ['Type', 'Threadsafe-Depleter', 'Results processed', ANY]
     ]
 )
@@ -254,7 +272,8 @@ query_and_profile = [
             'Result processors profile',
             [
                 ['Type', 'Hybrid Merger', 'Results processed', 4],
-                ['Type', 'Sorter', 'Results processed', 4]
+                ['Type', 'Sorter', 'Results processed', 4],
+                ['Type', 'Loader', 'Results processed', 4]
             ]
         ],
         # expected_shard_cluster_profile
@@ -284,6 +303,7 @@ query_and_profile = [
             'Result processors profile',
             [
                 ['Type', 'Hybrid Merger', 'Results processed', 4],
+                ['Type', 'Loader', 'Results processed', 4],
             ]
         ],
         # expected_shard_cluster_profile
@@ -312,8 +332,9 @@ query_and_profile = [
             'Result processors profile',
             [
                 ['Type', 'Hybrid Merger', 'Results processed', 4],
-                # The limit is applied by the sorter.
-                ['Type', 'Sorter', 'Results processed', 2]
+                # The limit is applied by the sorter before implicit key loading.
+                ['Type', 'Sorter', 'Results processed', 2],
+                ['Type', 'Loader', 'Results processed', 2]
             ]
         ],
         # expected_shard_cluster_profile
@@ -400,7 +421,6 @@ query_and_profile = [
                     _index_profile(2),
                     ['Type', 'Scorer', 'Results processed', 2],
                     ['Type', 'Sorter', 'Results processed', 2],
-                    ['Type', 'Loader', 'Results processed', 2],
                     ['Type', 'Depleter', 'Results processed', 2]
                 ]
             ],
@@ -415,7 +435,6 @@ query_and_profile = [
                     _index_profile(4),
                     ['Type', 'Metrics Applier', 'Results processed', 4],
                     ['Type', 'Vector Normalizer', 'Results processed', 4],
-                    ['Type', 'Loader', 'Results processed', 4],
                     ['Type', 'Depleter', 'Results processed', 4]
                 ]
             ]
@@ -428,7 +447,8 @@ query_and_profile = [
             'Result processors profile',
             [
                 ['Type', 'Hybrid Merger', 'Results processed', 4],
-                ['Type', 'Sorter', 'Results processed', 4]
+                ['Type', 'Sorter', 'Results processed', 4],
+                ['Type', 'Loader', 'Results processed', 4]
             ]
         ],
         # expected_shard_cluster_profile
@@ -529,7 +549,6 @@ query_and_profile = [
                     _index_profile(2),
                     ['Type', 'Scorer', 'Results processed', 2],
                     ['Type', 'Sorter', 'Results processed', 2],
-                    ['Type', 'Loader', 'Results processed', 2],
                     ['Type', 'Depleter', 'Results processed', 2]
                 ]
             ],
@@ -544,7 +563,6 @@ query_and_profile = [
                     _index_profile(4),
                     ['Type', 'Metrics Applier', 'Results processed', 4],
                     ['Type', 'Vector Normalizer', 'Results processed', 4],
-                    ['Type', 'Loader', 'Results processed', 4],
                     ['Type', 'Depleter', 'Results processed', 4]
                 ]
             ]
@@ -557,7 +575,8 @@ query_and_profile = [
             'Result processors profile',
             [
                 ['Type', 'Hybrid Merger', 'Results processed', 4],
-                ['Type', 'Sorter', 'Results processed', 4]
+                ['Type', 'Sorter', 'Results processed', 4],
+                ['Type', 'Loader', 'Results processed', 4]
             ]
         ],
         # expected_shard_cluster_profile
@@ -676,12 +695,13 @@ def test_profile_standalone_with_background_depletion():
     env = Env(moduleArgs='WORKERS 2 DEFAULT_DIALECT 2 _PRINT_PROFILE_CLOCK false',
               enableDebugCommand=True)
     _setup_index_and_data(env)
-    for query, _, expected_shard_profile, expected_coordinator_profile, _, _ in query_and_profile[0:3]:
+    for query, _, expected_shard_profile, expected_coordinator_profile, _, _ in query_and_profile[0:4]:
         actual_res = env.execute_command(*query)
         _verify_profile_structure(env, env.protocol, actual_res)
         env.assertEqual(actual_res[8][1], expected_shard_profile,
                         message=f'query: {query}')
-        env.assertEqual(actual_res[8][3], expected_coordinator_profile,
+        env.assertEqual(actual_res[8][3],
+                        _to_background_tail_profile(expected_coordinator_profile),
                         message=f'query: {query}')
         # Drain the thread pool to make sure all background jobs are done
         env.expect(debug_cmd(), 'WORKERS', 'DRAIN').ok()

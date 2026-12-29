@@ -48,6 +48,9 @@ typedef enum {
 
   // Plan to load all fields by RPLoader
   PLN_F_LOAD_ALL = 0x04,
+
+  // Implicit LOAD step synthesized by FT.HYBRID when no explicit LOAD was given
+  PLN_F_IMPLICIT_LOAD = 0x08,
 } PlanFlags;
 
 typedef struct PLN_BaseStep {
@@ -183,13 +186,27 @@ PLN_MapFilterStep *PLNMapFilterStep_New(const char *expr, size_t len, int mode);
  */
 PLN_LoadStep *PLNLoadStep_Clone(const PLN_LoadStep *original);
 
+typedef struct {
+  const char *path;
+  size_t pathLen;
+  const char *name;
+  size_t nameLen;
+} PLN_LoadArg;
+
+/**
+ * Parse the next `path [AS alias]` entry from `ac`.
+ * Rejects embedded NUL bytes, missing prefix (when `strictPrefix` is true),
+ * missing `AS` alias, and `AS AS`.
+ */
+int PLNLoadStep_NextArg(ArgsCursor *ac, bool strictPrefix, PLN_LoadArg *out, QueryError *status);
+
 /**
 * Validate that the LOAD arguments are syntactically correct
  *
  * @param args the sliced LOAD arguments; the cursor itself is not advanced
  * @param status receives the client-facing error when the slice is rejected;
  *               must not be NULL
- * @return `REDISMODULE_OK` when every `AS` is followed by an alias
+ * @return `REDISMODULE_OK` when every `AS` is followed by an alias and no token contains NUL
  */
 int PLNLoadStep_ValidateArgs(const ArgsCursor *args, QueryError *status);
 

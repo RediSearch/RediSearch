@@ -140,7 +140,9 @@ class ParseHybridTest : public ::testing::Test {
       recreateHybridRequest(args);
     }
     HybridRequest_InitArgsCursor(hybridRequest, &ac, args.size());
-    int rc = parseHybridCommand(ctx, &ac, hybridRequest->sctx, &result, &status, internal, EXEC_NO_FLAGS);
+    int rc = parseHybridCommand(ctx, &ac, hybridRequest->sctx, &result, &status,
+                                internal ? HYBRID_PARSE_SHARD : HYBRID_PARSE_STANDALONE,
+                                EXEC_NO_FLAGS);
     EXPECT_TRUE(QueryError_IsOk(&status)) << "Parse failed: " << QueryError_GetDisplayableError(&status, false);
     return rc;
   }
@@ -1178,7 +1180,7 @@ TEST_F(ParseHybridTest, testExternalCommandWith_NUM_SSTRING) {
   ArgsCursor ac = {0};
   recreateHybridRequest(args);
   HybridRequest_InitArgsCursor(hybridRequest, &ac, args.size());
-  parseHybridCommand(ctx, &ac, hybridRequest->sctx, &result, &status, false, EXEC_NO_FLAGS);
+  parseHybridCommand(ctx, &ac, hybridRequest->sctx, &result, &status, HYBRID_PARSE_STANDALONE, EXEC_NO_FLAGS);
   EXPECT_EQ(QueryError_GetCode(&status), QUERY_ERROR_CODE_PARSE_ARGS) << "Should fail as external command";
   QueryError_ClearError(&status);
 
@@ -1199,7 +1201,7 @@ TEST_F(ParseHybridTest, testExternalCommandWithWithScores) {
   ArgsCursor ac = {0};
   recreateHybridRequest(args);
   HybridRequest_InitArgsCursor(hybridRequest, &ac, args.size());
-  parseHybridCommand(ctx, &ac, hybridRequest->sctx, &result, &status, false, EXEC_NO_FLAGS);
+  parseHybridCommand(ctx, &ac, hybridRequest->sctx, &result, &status, HYBRID_PARSE_STANDALONE, EXEC_NO_FLAGS);
   EXPECT_EQ(QueryError_GetCode(&status), QUERY_ERROR_CODE_PARSE_ARGS) << "Public FT.HYBRID should reject WITHSCORES";
   QueryError_ClearError(&status);
 
@@ -1233,7 +1235,7 @@ TEST_F(ParseHybridTest, testInternalCommandWith_NUM_SSTRING) {
   ASSERT_FALSE(result.hybridParams->aggregationParams.common.reqflags & QEXEC_F_TYPED);
   ArgsCursor ac = {0};
   HybridRequest_InitArgsCursor(hybridRequest, &ac, args.size());
-  parseHybridCommand(ctx, &ac, hybridRequest->sctx, &result, &status, true, EXEC_NO_FLAGS);
+  parseHybridCommand(ctx, &ac, hybridRequest->sctx, &result, &status, HYBRID_PARSE_SHARD, EXEC_NO_FLAGS);
   EXPECT_EQ(QueryError_GetCode(&status), QUERY_ERROR_CODE_OK) << "Should succeed as internal command";
   QueryError_ClearError(&status);
 
@@ -1257,7 +1259,9 @@ void ParseHybridTest::testErrorCode(RMCK::ArgvList& args, QueryErrorCode expecte
   ArgsCursor ac = {0};
   recreateHybridRequest(args);
   HybridRequest_InitArgsCursor(hybridRequest, &ac, args.size());
-  int rc = parseHybridCommand(ctx, &ac, hybridRequest->sctx, &result, &status, internal, EXEC_NO_FLAGS);
+  int rc = parseHybridCommand(ctx, &ac, hybridRequest->sctx, &result, &status,
+                              internal ? HYBRID_PARSE_SHARD : HYBRID_PARSE_STANDALONE,
+                              EXEC_NO_FLAGS);
   ASSERT_TRUE(rc == REDISMODULE_ERR) << "parsing error: " << QueryError_GetUserError(&status);
   ASSERT_EQ(QueryError_GetCode(&status), expected_code) << "parsing error: " << QueryError_GetUserError(&status);
 

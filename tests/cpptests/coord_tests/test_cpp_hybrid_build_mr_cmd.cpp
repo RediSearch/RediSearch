@@ -400,7 +400,7 @@ protected:
         HybridRequest_InitArgsCursor(hreq, &ac, args.size());
 
         QueryError status = QueryError_Default();
-        if (int rc = parseHybridCommand(ctx, &ac, sctx, &cmd, &status, false, EXEC_NO_FLAGS); rc != REDISMODULE_OK) {
+        if (int rc = parseHybridCommand(ctx, &ac, sctx, &cmd, &status, HYBRID_PARSE_COORDINATOR, EXEC_NO_FLAGS); rc != REDISMODULE_OK) {
             if (hybridParams.scoringCtx) {
                 HybridScoringContext_Free(hybridParams.scoringCtx);
             }
@@ -499,7 +499,7 @@ protected:
         ArgsCursor ac = {};
         HybridRequest_InitArgsCursor(hreq, &ac, args.size());
         QueryError status = QueryError_Default();
-        int rc = parseHybridCommand(ctx, &ac, sctx, &cmd, &status, false, EXEC_NO_FLAGS);
+        int rc = parseHybridCommand(ctx, &ac, sctx, &cmd, &status, HYBRID_PARSE_COORDINATOR, EXEC_NO_FLAGS);
         EXPECT_EQ(rc, REDISMODULE_OK) << QueryError_GetDisplayableError(&status, false);
         if (rc != REDISMODULE_OK) {
             if (hybridParams.scoringCtx) HybridScoringContext_Free(hybridParams.scoringCtx);
@@ -622,7 +622,7 @@ protected:
         ArgsCursor ac = {};
         HybridRequest_InitArgsCursor(hreq, &ac, args.size());
         QueryError status = QueryError_Default();
-        int rc = parseHybridCommand(ctx, &ac, sctx, &cmd, &status, false, EXEC_NO_FLAGS);
+        int rc = parseHybridCommand(ctx, &ac, sctx, &cmd, &status, HYBRID_PARSE_COORDINATOR, EXEC_NO_FLAGS);
         EXPECT_EQ(rc, REDISMODULE_OK) << QueryError_GetDisplayableError(&status, false);
         if (rc != REDISMODULE_OK) {
             if (hybridParams.scoringCtx) HybridScoringContext_Free(hybridParams.scoringCtx);
