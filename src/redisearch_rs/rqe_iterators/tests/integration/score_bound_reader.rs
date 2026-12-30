@@ -528,6 +528,36 @@ fn thresholded_skip_through_the_default_reader_method_decodes_the_target_block()
 }
 
 #[test]
+fn thresholded_skip_through_an_unrestricted_mask_passes_over_the_target_block() {
+    let reader = BlockedReader::new(weak_strong_weak());
+    let log = reader.log();
+    let mut it = iterator(FilterMaskReader::new(RS_FIELDMASK_ALL, reader));
+
+    let outcome = it.skip_to_with_threshold(2, threshold(1.0)).unwrap();
+    assert_eq!(skip_outcome(outcome), Some((3, false)));
+    let log = log.borrow();
+    assert_eq!(log.decoded, [3]);
+    assert_eq!(log.blocks_skipped, 1);
+}
+
+#[test]
+fn thresholded_skip_through_a_mask_reads_on_past_a_rejected_competitive_record() {
+    let mut blocks = weak_strong_weak();
+    blocks.push(Block::tight(&[(6, 4.0)]));
+    // Document 3 is the first competitive one, but outside the queried field.
+    let reader = BlockedReader::new(blocks).with_masks([(3, 0b01)]);
+    let log = reader.log();
+    let mut it = iterator(FilterMaskReader::new(0b10, reader));
+
+    let outcome = it.skip_to_with_threshold(2, threshold(1.0)).unwrap();
+    assert_eq!(skip_outcome(outcome), Some((6, false)));
+    let log = log.borrow();
+    // Reading on from 3 drops 4 by its own bound and passes over the block of 5 from its bound.
+    assert_eq!(log.decoded, [3, 4, 6]);
+    assert_eq!(log.blocks_skipped, 2);
+}
+
+#[test]
 fn thresholded_skip_ends_without_reading_when_its_list_bound_is_below_the_threshold() {
     let reader = BlockedReader::new(weak_strong_weak()).with_list_bound(5.0);
     let log = reader.log();
