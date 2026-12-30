@@ -1052,6 +1052,9 @@ static void runCoordinatorChild(void *arg, size_t ordinal) {
   HybridDispatchCtx *dispatch = arg;
   CurrentThread_SetIndexSpec(dispatch->indexSpecRef);
   HybridRequest *hreq = dispatch->hreq;
+#ifdef ENABLE_ASSERT
+  if (ordinal == 1) SyncPoint_Wait("BeforeSecondHybridProducer");
+#endif
   RPSafeDepleter_RunPreparedJob(findSafeDepleter(hreq, ordinal));
   if (HybridRequest_RequiresThreadsSyncResults(hreq)) {
     RS_AtomicUintFetchAndRelaxed(&hreq->pendingProducers, ~(1u << ordinal));
@@ -1362,12 +1365,13 @@ int DistHybridTimeoutReturnStrictCallback(RedisModuleCtx *ctx, RedisModuleString
     for (size_t i = 0; pending; ++i, pending >>= 1) {
       if (pending & 1u) suffixes[count++] = i == 0 ? SEARCH_SUFFIX : VSIM_SUFFIX;
     }
-    coord_hybrid_query_reply_empty(ctx, argv, argc, QUERY_ERROR_CODE_TIMED_OUT, suffixes, count);
+    coord_hybrid_query_reply_empty(ctx, argv, argc, QUERY_ERROR_CODE_TIMED_OUT, suffixes, count,
+                                   count && hreq->coordTimeoutCapped);
     return REDISMODULE_OK;
   }
 
   if (HybridRequest_TimeoutPreemptSafeLoaderGIL(hreq)) {
-    coord_hybrid_query_reply_empty(ctx, argv, argc, QUERY_ERROR_CODE_TIMED_OUT, NULL, 0);
+    coord_hybrid_query_reply_empty(ctx, argv, argc, QUERY_ERROR_CODE_TIMED_OUT, NULL, 0, false);
     return REDISMODULE_OK;
   }
 

@@ -4046,10 +4046,7 @@ class TestCoordinatorTimeout:
         blocked_client_id = wait_for_blocked_query_client(env, 'FT.HYBRID')
 
         try:
-            # Wait for the coordinator dispatch thread to park between scheduling
-            # the depleters and scheduling the tail merger. At this point hreq
-            # exists and is set in the CoordRequestCtx, but no tail can contend
-            # for the aggregate-results claim yet.
+            # The last producer is parked before the tail can claim the reply.
             wait_for_condition(
                 lambda: (env.cmd(debug_cmd(), 'SYNC_POINT', 'IS_WAITING', sync_point) == 1, {}),
                 f'Timeout waiting for dispatcher to park at {sync_point}'
@@ -4058,9 +4055,7 @@ class TestCoordinatorTimeout:
             env.cmd('CLIENT', 'UNBLOCK', blocked_client_id, 'TIMEOUT')
             wait_for_client_unblocked(env, blocked_client_id)
 
-            # Release the dispatcher so it schedules the tail into the
-            # already-replied request. The tail must lose the claim, drain the
-            # depleters, and free hreq without a second reply.
+            # The resumed worker must clean up without replying again.
             env.cmd(debug_cmd(), 'SYNC_POINT', 'SIGNAL', sync_point)
 
             t_query.join(timeout=10)
@@ -9862,3 +9857,39 @@ def test_hybrid_cursor_read_timeout_during_background_encoding():
                     client.close()
                     pool.disconnect()
                     shard.execute_command(debug_cmd(), 'SYNC_POINT', 'CLEAR')
+
+
+@skip(cluster=False)
+def test_hybrid_timeout_before_second_producer():
+    env = Env(moduleArgs='WORKERS 0 SEARCH_THREADS 1 ON_TIMEOUT RETURN-STRICT', protocol=3)
+    skipIfNoEnableAssert(env)
+    env.expect('CONFIG', 'SET', 'search-_max-foreground-timeout-limit', 10000).ok()
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT', 'v', 'VECTOR', 'FLAT', 6,
+               'TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2').ok()
+    point = 'BeforeSecondHybridProducer'
+    replies = []
+    query = ['FT.HYBRID', 'idx', 'SEARCH', '*', 'VSIM', '@v', '$v', 'TIMEOUT', 50000,
+             'PARAMS', 2, 'v', bytes(8)]
+    worker = threading.Thread(target=call_and_store, args=(env.cmd, query, replies), daemon=True)
+    before = int(info_modules_to_dict(env)[COORD_WARN_ERR_SECTION][TIMEOUT_WARNING_COORD_METRIC])
+    env.expect(debug_cmd(), 'SYNC_POINT', 'ARM', point).ok()
+    try:
+        worker.start()
+        wait_for_condition(
+            lambda: (env.cmd(debug_cmd(), 'SYNC_POINT', 'IS_WAITING', point) == 1, {}),
+            'Second producer never started')
+        client = wait_for_blocked_query_client(env, 'FT.HYBRID')
+        env.expect('CLIENT', 'UNBLOCK', client, 'TIMEOUT').equal(1)
+        worker.join(timeout=5)
+        env.assertFalse(worker.is_alive())
+        env.assertEqual(len(replies), 1)
+        warnings = replies[0]['warnings']
+        env.assertEqual(len(warnings), 2, message=replies)
+        env.assertContains('effective timeout was capped', warnings[0])
+        env.assertEqual(warnings[1], f'{TIMEOUT_WARNING} (VSIM)')
+        after = int(info_modules_to_dict(env)[COORD_WARN_ERR_SECTION][TIMEOUT_WARNING_COORD_METRIC])
+        env.assertEqual(after, before + 1)
+    finally:
+        env.cmd(debug_cmd(), 'SYNC_POINT', 'SIGNAL', point)
+        worker.join(timeout=5)
+        env.cmd(debug_cmd(), 'SYNC_POINT', 'CLEAR')

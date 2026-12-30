@@ -813,7 +813,7 @@ void serializeStoredResults_hybrid(HybridRequest *hreq, RedisModule_Reply *reply
 // Currently used during OOM conditions early bailout and return empty results instead of failing.
 // Based on sendChunk_hybrid patterns.
 void sendChunk_ReplyOnly_HybridEmptyResults(RedisModule_Reply *reply, QueryError *err,
-                                            const char **suffixes, size_t count) {
+                                            const char **suffixes, size_t count, bool capped) {
     RedisModule_Reply_Map(reply);
 
     // total_results
@@ -827,6 +827,9 @@ void sendChunk_ReplyOnly_HybridEmptyResults(RedisModule_Reply *reply, QueryError
     RedisModule_ReplyKV_Array(reply, "warnings");
     if (QueryError_GetCode(err) == QUERY_ERROR_CODE_TIMED_OUT) {
         QueryWarningsGlobalStats_UpdateWarning(QUERY_WARNING_CODE_TIMED_OUT, 1, COORD_ERR_WARN);
+        if (capped) {
+          RedisModule_Reply_SimpleString(reply, QueryWarning_Strwarning(QUERY_WARNING_CODE_MAX_TIMEOUT_CAPPED));
+        }
         const char *warning = QueryWarning_Strwarning(QUERY_WARNING_CODE_TIMED_OUT);
         if (!count) ReplyWarning(reply, warning, NULL);
         for (size_t i = 0; i < count; ++i) ReplyWarning(reply, warning, suffixes[i]);
