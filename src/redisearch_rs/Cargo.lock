@@ -1341,6 +1341,7 @@ dependencies = [
 name = "index_spec_cache"
 version = "0.0.1"
 dependencies = [
+ "document",
  "ffi",
  "field_spec",
  "redis-module",
@@ -1838,6 +1839,7 @@ name = "numeric_score_source"
 version = "0.0.1"
 dependencies = [
  "build_utils",
+ "document_metadata",
  "ffi",
  "field",
  "index_result",
@@ -1854,7 +1856,9 @@ dependencies = [
  "rqe_iterators_test_utils",
  "search_disk",
  "slots_tracker",
+ "sorting_vector",
  "top_k",
+ "value",
  "workspace_hack",
 ]
 
@@ -2571,6 +2575,7 @@ dependencies = [
  "slots_tracker_ffi",
  "sorting_vector_ffi",
  "sparse_vector_index_ffi",
+ "spec_id_registry_ffi",
  "spellcheck_dictionary_ffi",
  "stemmer_ffi",
  "stopwords_ffi",
@@ -2972,6 +2977,7 @@ dependencies = [
  "slots_tracker_ffi",
  "sorting_vector_ffi",
  "sparse_vector_index_ffi",
+ "spec_id_registry_ffi",
  "stemmer_ffi",
  "stopwords_ffi",
  "tokenize_ffi",
@@ -3414,6 +3420,14 @@ dependencies = [
  "ffi",
  "redis_reply",
  "sparse_vector_index",
+ "workspace_hack",
+]
+
+[[package]]
+name = "spec_id_registry_ffi"
+version = "0.0.1"
+dependencies = [
+ "libc",
  "workspace_hack",
 ]
 

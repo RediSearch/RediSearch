@@ -512,76 +512,20 @@ fn decode<'index>(
     base: DocId,
     result: &mut RSIndexResult<'index>,
 ) -> Result<(), std::io::Error> {
-    let mut header = [0; 1];
-    cursor.read_exact(&mut header)?;
-
-    let header = header[0];
-    let delta_bytes = (header & 0b111) as usize;
-    let type_bits = (header >> 3) & 0b11;
-    let upper_bits = header >> 5;
-
-    let (delta, num) = match type_bits {
-        Numeric::TINY_TYPE => {
-            let delta = read_only_u64(cursor, delta_bytes)?;
-            let num = upper_bits;
-
-            (delta, num as f64)
+    let (delta, num) = if next_is_decimal(cursor) {
+        let mut header = [0; 1];
+        cursor.read_exact(&mut header)?;
+        let (delta_bytes, _, upper_bits) = split_header(header[0]);
+        let (delta, num) = read_u64_and_decimal(cursor, delta_bytes)?;
+        match upper_bits {
+            DECIMAL_NEGATIVE => (delta, num.copysign(-1.0)),
+            _ => (delta, num),
         }
-        Numeric::INT_POS_TYPE => {
-            let (delta, num) = read_u64_and_u64(cursor, delta_bytes, upper_bits as usize + 1)?;
-
-            (delta, num as f64)
-        }
-        Numeric::INT_NEG_TYPE => {
-            let (delta, num) = read_u64_and_u64(cursor, delta_bytes, upper_bits as usize + 1)?;
-
-            (delta, (num as f64).copysign(-1.0))
-        }
-        Numeric::FLOAT_TYPE => match upper_bits {
-            FLOAT32_POSITIVE => {
-                let (delta, num) = read_u64_and_f32(cursor, delta_bytes)?;
-
-                (delta, num as f64)
-            }
-            FLOAT32_NEGATIVE => {
-                let (delta, num) = read_u64_and_f32(cursor, delta_bytes)?;
-
-                (delta, num.copysign(-1.0) as f64)
-            }
-            FLOAT64_POSITIVE => {
-                let (delta, num) = read_u64_and_f64(cursor, delta_bytes)?;
-
-                (delta, num)
-            }
-            FLOAT64_NEGATIVE => {
-                let (delta, num) = read_u64_and_f64(cursor, delta_bytes)?;
-
-                (delta, num.copysign(-1.0))
-            }
-            FLOAT_INFINITE => {
-                let delta = read_only_u64(cursor, delta_bytes)?;
-
-                (delta, f64::INFINITY)
-            }
-            FLOAT_NEGATIVE_INFINITE => {
-                let delta = read_only_u64(cursor, delta_bytes)?;
-
-                (delta, f64::NEG_INFINITY)
-            }
-            DECIMAL_POSITIVE => read_u64_and_decimal(cursor, delta_bytes)?,
-            DECIMAL_NEGATIVE => {
-                let (delta, num) = read_u64_and_decimal(cursor, delta_bytes)?;
-
-                (delta, num.copysign(-1.0))
-            }
-            _ => unreachable!("All upper bits combinations are covered"),
-        },
-        _ => unreachable!("All four possible combinations are covered"),
+    } else {
+        decode_fixed_width(cursor)?
     };
 
-    let doc_id = base + delta;
-
-    result.doc_id = doc_id;
+    result.doc_id = base + delta;
     // SAFETY: Caller must ensure `result` is numeric
     unsafe {
         *result.as_numeric_unchecked_mut() = num;
@@ -590,57 +534,105 @@ fn decode<'index>(
     Ok(())
 }
 
+/// Whether the record at the cursor is a [decimal](self#decimal-value).
 #[inline(always)]
-fn read_only_u64<R: Read>(reader: &mut R, len: usize) -> std::io::Result<u64> {
-    let mut bytes = [0; 8];
-    reader.read_exact(&mut bytes[..len])?;
-    Ok(u64::from_le_bytes(bytes))
+fn next_is_decimal(cursor: &Cursor<&[u8]>) -> bool {
+    let header = usize::try_from(cursor.position())
+        .ok()
+        .and_then(|at| cursor.get_ref().get(at));
+    header.is_some_and(|&header| {
+        let (_, type_bits, upper_bits) = split_header(header);
+        type_bits == Numeric::FLOAT_TYPE
+            && matches!(upper_bits, DECIMAL_POSITIVE | DECIMAL_NEGATIVE)
+    })
 }
 
+/// Splits a record [header](self#header-layout) into the length of its delta in bytes, its
+/// type bits and its upper bits.
 #[inline(always)]
-fn read_u64_and_u64<R: Read>(
-    reader: &mut R,
-    first_bytes: usize,
-    second_bytes: usize,
-) -> std::io::Result<(u64, u64)> {
-    let mut buffer = [0; 16];
-    let total_bytes = first_bytes + second_bytes;
-
-    // Use one read since it is faster
-    reader.read_exact(&mut buffer[..total_bytes])?;
-
-    let first = u64::from_slice(&buffer[..first_bytes]);
-    let second = u64::from_slice(&buffer[first_bytes..first_bytes + second_bytes]);
-
-    Ok((first, second))
+const fn split_header(header: u8) -> (usize, u8, u8) {
+    ((header & 0b111) as usize, (header >> 3) & 0b11, header >> 5)
 }
 
+/// The bytes [`decode_window`] loads: the header, a 7-byte delta and an 8-byte value.
+const FIXED_WIDTH_WINDOW: usize = 1 + 7 + 8;
+
+/// Decodes one record other than a [decimal](self#decimal-value) and advances the cursor past
+/// it.
+///
+/// A record closer than [`FIXED_WIDTH_WINDOW`] bytes to the end of the buffer goes through
+/// [`decode_tail`] instead, which pads it to a full window.
 #[inline(always)]
-fn read_u64_and_f32<R: Read>(reader: &mut R, first_bytes: usize) -> std::io::Result<(u64, f32)> {
-    let mut buffer = [0; 12];
-    let total_bytes = first_bytes + 4;
-
-    // Use one read since it is faster
-    reader.read_exact(&mut buffer[..total_bytes])?;
-
-    let first = u64::from_slice(&buffer[..first_bytes]);
-    let second = f32::from_slice(&buffer[first_bytes..first_bytes + 4]);
-
-    Ok((first, second))
+fn decode_fixed_width(cursor: &mut Cursor<&[u8]>) -> std::io::Result<(u64, f64)> {
+    let start = cursor.position() as usize;
+    let rest = cursor.get_ref().get(start..);
+    let (delta, num, len) = match rest.and_then(<[u8]>::first_chunk) {
+        Some(window) => decode_window(window),
+        None => decode_tail(rest.unwrap_or_default())?,
+    };
+    cursor.set_position((start + len) as u64);
+    Ok((delta, num))
 }
 
+/// Decodes the record at the start of `rest`, which is shorter than [`FIXED_WIDTH_WINDOW`], from
+/// a copy padded with zeroes to a full window, returning what [`decode_window`] does.
+///
+/// Kept out of line so that the copy stays off the path of the other records: only the last few
+/// records of a block end this close to the end of its buffer.
+///
+/// # Errors
+///
+/// Returns [`UnexpectedEof`](std::io::ErrorKind::UnexpectedEof) if the record runs past the end
+/// of `rest`.
+#[cold]
+#[inline(never)]
+fn decode_tail(rest: &[u8]) -> std::io::Result<(u64, f64, usize)> {
+    let mut window = [0; FIXED_WIDTH_WINDOW];
+    window[..rest.len()].copy_from_slice(rest);
+    let (delta, num, len) = decode_window(&window);
+    if len > rest.len() {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok((delta, num, len))
+}
+
+/// Decodes the record at the start of `window`, other than a [decimal](self#decimal-value), with
+/// two fixed-width loads, returning its delta, its value and its length in bytes.
+///
+/// Length-dependent copies would leave the value they assemble behind a store the following
+/// load cannot be forwarded from, which stalls every record.
 #[inline(always)]
-fn read_u64_and_f64<R: Read>(reader: &mut R, first_bytes: usize) -> std::io::Result<(u64, f64)> {
-    let mut buffer = [0; 16];
-    let total_bytes = first_bytes + 8;
+fn decode_window(window: &[u8; FIXED_WIDTH_WINDOW]) -> (u64, f64, usize) {
+    let (delta_bytes, type_bits, upper_bits) = split_header(window[0]);
 
-    // Use one read since it is faster
-    reader.read_exact(&mut buffer[..total_bytes])?;
+    // `at` is at most 8, so the window holds the eight bytes it reads.
+    let load =
+        |at: usize| u64::from_le_bytes(*window[at..].first_chunk().expect("`at` is at most 8"));
+    // `delta_bytes` is at most 7, so the shift stays below the width of a `u64`.
+    let delta = load(1) & ((1u64 << (8 * delta_bytes)) - 1);
+    let raw = load(1 + delta_bytes);
+    // An integer takes 1 to 8 bytes, so this shift stays below the width of a `u64` too.
+    let int_bytes = upper_bits as usize + 1;
+    let int = (raw & (u64::MAX >> (64 - 8 * int_bytes))) as f64;
 
-    let first = u64::from_slice(&buffer[..first_bytes]);
-    let second = f64::from_slice(&buffer[first_bytes..first_bytes + 8]);
+    let (num, value_bytes) = match type_bits {
+        Numeric::TINY_TYPE => (upper_bits as f64, 0),
+        Numeric::INT_POS_TYPE => (int, int_bytes),
+        Numeric::INT_NEG_TYPE => (int.copysign(-1.0), int_bytes),
+        Numeric::FLOAT_TYPE => match upper_bits {
+            FLOAT32_POSITIVE => (f32::from_bits(raw as u32) as f64, 4),
+            FLOAT32_NEGATIVE => (f32::from_bits(raw as u32).copysign(-1.0) as f64, 4),
+            FLOAT64_POSITIVE => (f64::from_bits(raw), 8),
+            FLOAT64_NEGATIVE => (f64::from_bits(raw).copysign(-1.0), 8),
+            FLOAT_INFINITE => (f64::INFINITY, 0),
+            FLOAT_NEGATIVE_INFINITE => (f64::NEG_INFINITY, 0),
+            DECIMAL_POSITIVE | DECIMAL_NEGATIVE => unreachable!("decode reads decimals itself"),
+            _ => unreachable!("All upper bits combinations are covered"),
+        },
+        _ => unreachable!("All four possible combinations are covered"),
+    };
 
-    Ok((first, second))
+    (delta, num, 1 + delta_bytes + value_bytes)
 }
 
 /// Reads a delta followed by a [decimal value](self#decimal-value), returning its magnitude.
@@ -706,28 +698,6 @@ impl FromSlice for u64 {
         let mut bytes = [0; 8];
         bytes[..slice.len()].copy_from_slice(slice);
         u64::from_le_bytes(bytes)
-    }
-}
-
-impl FromSlice for f32 {
-    #[inline(always)]
-    fn from_slice(slice: &[u8]) -> Self {
-        debug_assert!(slice.len() == 4, "Slice length must be exactly 4 bytes");
-
-        let mut bytes = [0; 4];
-        bytes.copy_from_slice(slice);
-        f32::from_le_bytes(bytes)
-    }
-}
-
-impl FromSlice for f64 {
-    #[inline(always)]
-    fn from_slice(slice: &[u8]) -> Self {
-        debug_assert!(slice.len() == 8, "Slice length must be exactly 8 bytes");
-
-        let mut bytes = [0; 8];
-        bytes.copy_from_slice(slice);
-        f64::from_le_bytes(bytes)
     }
 }
 
@@ -916,9 +886,10 @@ impl Value {
 
     /// The `f64` a reader decodes for this representation.
     ///
-    /// Mirrors [`decode`] arm for arm rather than sharing code with it: `decode` is on
-    /// the read hot path and rebuilds the number straight from the bytes. The
-    /// `numeric_stored_value_matches_encode_decode` proptest keeps the two in step.
+    /// Mirrors [`decode`] arm for arm rather than sharing code with it: `decode` is on the
+    /// read hot path and rebuilds the number straight from the bytes. The
+    /// `numeric_stored_value_matches_encode_decode` proptest decodes each value both at the
+    /// end of a buffer and with bytes after it, and keeps the two in step.
     const fn to_f64(self) -> f64 {
         match self {
             Value::TinyInteger(i) => i as f64,

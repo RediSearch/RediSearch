@@ -50,10 +50,9 @@
 
 extern DebugCTX globalDebugCtx;
 
-// Registry globals (data-only dependency): specDict_g/specIdDict_g are defined
-// in indexes.c, legacySpecDict in spec.c.
+// Registry globals (data-only dependency): specDict_g is defined in indexes.c,
+// legacySpecDict in spec.c.
 extern dict *specDict_g;
-extern dict *specIdDict_g;
 extern dict *legacySpecDict;
 
 typedef struct {
@@ -677,10 +676,17 @@ void ReindexPool_ThreadPoolDrain() {
   }
 }
 
+// Whether a backfill would find no key. DbSize leaves out the keys of the slots being imported,
+// so it is 0 on a destination that holds nothing else; the backfill must still run, to index
+// those keys once the imports end. Main thread only, as importTasks.
+static bool ReindexPool_NothingToScan(RedisModuleCtx *ctx) {
+  const bool importing = importTasks && array_len(importTasks) > 0;
+  return !importing && RedisModule_DbSize(ctx) == 0;
+}
+
 // Assumes that the spec is in a safe state to set a scanner on it (write lock or main thread)
 void IndexSpec_ScanAndReindex(RedisModuleCtx *ctx, StrongRef spec_ref) {
-  size_t nkeys = RedisModule_DbSize(ctx);
-  if (nkeys > 0) {
+  if (!ReindexPool_NothingToScan(ctx)) {
     IndexSpec_ScanAndReindexAsync(spec_ref, (AddedFieldsRange){0});
   }
 }
@@ -698,8 +704,7 @@ void IndexSpec_ScanAndReindexForAlter(RedisModuleCtx *ctx, StrongRef spec_ref,
   RS_LOG_ASSERT(sp, "caller must hold a strong ref to the spec being scanned");
   RS_ASSERT(addedFieldsStart < sp->numFields);
 
-  size_t nkeys = RedisModule_DbSize(ctx);
-  if (nkeys == 0) {
+  if (ReindexPool_NothingToScan(ctx)) {
     return;
   }
 
@@ -780,9 +785,7 @@ void Indexes_UpgradeLegacyIndexes() {
     // Init the index error
     sp->stats.indexError = IndexError_Init();
 
-    // put the new index in the global spec dictionaries (by name and by specId)
-    dictAdd(specDict_g, (void*)sp->specName, spec_ref.rm);
-    dictAdd(specIdDict_g, (void*)(uintptr_t)sp->specId, spec_ref.rm);
+    RS_ASSERT_ALWAYS(Indexes_RegisterSpec(spec_ref));
     SearchDisk_ActivateUsage(sp);
   }
   dictReleaseIterator(iter);
