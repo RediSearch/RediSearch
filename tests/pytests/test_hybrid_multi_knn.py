@@ -15,12 +15,12 @@ def test_dense_fusion(env):
     fields = ('title', 'image', 'description')
     schema = [token for field in fields for token in
               (field, 'VECTOR', 'FLAT', 6, 'TYPE', 'FLOAT32', 'DIM', 1, 'DISTANCE_METRIC', 'L2')]
-    env.cmd('FT.CREATE', 'idx', 'SCHEMA', *schema)
+    env.cmd('FT.CREATE', 'idx', 'SCHEMA', 'ordinal', 'NUMERIC', *schema)
     coordinates = ((0, 2, None), (1, None, 0), (2, 0, 1), (None, 1, 2))
     for doc, row in enumerate(coordinates):
         args = [token for field, coord in zip(fields, row) if coord is not None
                 for token in (field, struct.pack('f', coord))]
-        conn.execute_command('HSET', f'doc:{doc}', *args)
+        conn.execute_command('HSET', f'doc:{doc}', 'ordinal', doc, *args)
     waitForIndex(env, 'idx')
     zero = struct.pack('f', 0)
 
@@ -59,6 +59,22 @@ def test_dense_fusion(env):
     docs, _ = get_results_from_hybrid_response(reply)
     env.assertEqual(list(docs), ['doc:2'])
     env.assertAlmostEqual(float(docs['doc:2']['score']), 6.0, delta=1e-6)
+
+    env.assertAlmostEqual(float(docs['doc:2']['description_score']), 1.0, delta=1e-6)
+
+    # The first arm filters out the closest title. The second arm still sees it.
+    reply = env.cmd('FT.HYBRID', 'idx', 2,
+                    'VSIM', '@title', '$q', 'KNN', 2, 'K', 1, 'FILTER', '@ordinal:[1 1]',
+                    'VSIM', '@title', '$q', 'KNN', 2, 'K', 1,
+                    'COMBINE', 'LINEAR', 4, 'WEIGHTS', 2, 3, 2, 'EXPLAINSCORE',
+                    'PARAMS', 2, 'q', zero)
+    docs, _ = get_results_from_hybrid_response(reply)
+    env.assertEqual(set(docs), {'doc:0', 'doc:1'})
+    for key, score, contribution in [('doc:0', 2.0, '2.0000 * 1.0000'),
+                                     ('doc:1', 1.5, '3.0000 * 0.5000')]:
+        value, explanation = docs[key]['score']
+        env.assertAlmostEqual(float(value), score, delta=1e-6)
+        env.assertContains(contribution, str(explanation))
 
     profile = env.cmd('FT.PROFILE', 'idx', 'HYBRID', 'LIMITED', 'QUERY', 3,
                       'VSIM', '@title', '$q', 'VSIM', '@image', '$q', 'VSIM', '@description', '$q',

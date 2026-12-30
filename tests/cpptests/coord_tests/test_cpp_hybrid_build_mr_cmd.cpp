@@ -527,7 +527,14 @@ protected:
         // additionally pins the extracted clause against a literal vector, so the
         // two oracles stay independent.
         EXPECT_STREQ(xcmd.strs[0], "_FT.HYBRID");
-        verifyArgsPreservedWithReconstructedCombine(&xcmd, inputArgs, &shardWireParams.combine);
+        auto expectedArgs = inputArgs;
+        const auto &vsim = shardWireParams.arms[1];
+        const std::string resolvedK = std::to_string(vsim.knn.resolvedKnnK);
+        if (vsim.knn.forwardResolvedKnnK && !vsim.kOffset) {
+            expectedArgs.insert(expectedArgs.begin() + vsim.offset + 3,
+                                {"KNN", "2", "K", resolvedK.c_str()});
+        }
+        verifyArgsPreservedWithReconstructedCombine(&xcmd, expectedArgs, &shardWireParams.combine);
 
         out = extractReconstructedCombineClause(&xcmd);
 
@@ -631,9 +638,9 @@ protected:
         HybridShardWireParams shardWireParams = {};
         shardWireParams.combine = HybridCombineWireParams{
             hybridParams.scoringCtx, hybridParams.aggregationParams.common.scoreAlias};
-        shardWireParams.knn = HybridKnnWireParams_Resolve(cmd.vector);
-        out->forwardResolvedKnnK = shardWireParams.knn.forwardResolvedKnnK;
-        out->resolvedKnnK = shardWireParams.knn.resolvedKnnK;
+        HybridShardWireParams_SetArms(&shardWireParams, hreq);
+        out->forwardResolvedKnnK = shardWireParams.arms[1].knn.forwardResolvedKnnK;
+        out->resolvedKnnK = shardWireParams.arms[1].knn.resolvedKnnK;
 
         int kIndices[HYBRID_MAX_SUBQUERIES];
         HybridRequest_buildMRCommand(args, args.size(), &shardWireParams, &out->xcmd, nullptr,
