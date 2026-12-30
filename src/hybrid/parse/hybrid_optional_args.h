@@ -49,6 +49,7 @@ typedef struct {
     QueryError *status;                     // Error reporting
     SpecifiedArg specifiedArgs;             // Bitmask of specified arguments
     HybridScoringContext *hybridScoringCtx; // Hybrid scoring context for COMBINE
+    bool vectorOnly;
     size_t numSubqueries;                   // Number of subqueries for weight validation
 
     AGGPlan *plan;                          // Aggregate plan for LIMIT/SORTBY

@@ -14,6 +14,7 @@
 #include "pipeline/pipeline.h"
 #include "hybrid/hybrid_scoring.h"
 #include "hybrid/hybrid_debug.h"
+#include "hybrid/hybrid_arm.h"
 #include "util/references.h"
 #include "redismodule.h"
 
@@ -25,14 +26,13 @@ struct Cursor;
 
 // Number of requests in a hybrid command: SEARCH + VSIM
 #define HYBRID_REQUEST_NUM_SUBQUERIES 2
-#define SEARCH_INDEX 0
-#define VECTOR_INDEX 1
 // Field name for implicit key loading in hybrid requests
 #define HYBRID_IMPLICIT_KEY_FIELD "__key"
 
 typedef struct HybridRequest {
     QueryRequest base;
 
+    // Subqueries in command order.
     arrayof(AREQ*) requests;
     size_t nrequests;
     // Strict coordinator timeout snapshots unfinished sources before waking their channels.
@@ -55,7 +55,7 @@ typedef struct HybridRequest {
     // optimization.
     // Set during command building, used by command modifier callback. -1 if
     // not applicable.
-    int kArgIndex;
+    int kArgIndices[HYBRID_MAX_SUBQUERIES];
 } HybridRequest;
 
 #ifdef __cplusplus
@@ -65,6 +65,10 @@ static_assert(offsetof(HybridRequest, base) == 0,
 _Static_assert(offsetof(HybridRequest, base) == 0,
                "QueryRequest must be HybridRequest's first member");
 #endif
+
+/* Immutable labels may outlive the request in a shard cursor callback. */
+const char *HybridRequest_ArmLabel(const HybridRequest *req, size_t position);
+const char *HybridRequest_ArmSuffix(const HybridRequest *req, size_t position);
 
 static inline HybridRequest *QueryRequest_GetHybrid(QueryRequest *request) {
   RS_ASSERT(request != NULL);
@@ -252,7 +256,8 @@ int HybridRequest_GetError(HybridRequest *req, QueryError *status);
 
 void HybridRequest_ClearErrors(HybridRequest *req);
 
-HybridRequest *MakeDefaultHybridRequest(RedisSearchCtx *sctx, RedisModuleString **argv, uint32_t argc);
+HybridRequest *MakeDefaultHybridRequest(RedisSearchCtx *sctx, RedisModuleString **argv,
+                                        uint32_t argc, uint32_t offset);
 
 /**
  * Add information to validation error messages based on request type (VSIM/SEARCH subquery).

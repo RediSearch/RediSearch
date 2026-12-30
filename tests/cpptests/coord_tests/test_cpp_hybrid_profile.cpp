@@ -78,6 +78,9 @@ class HybridProfileTest : public ::testing::TestWithParam<std::tuple<bool, bool>
     AREQ *requests[] = {&searchAreq, &vsimAreq};
     HybridRequest hreq = {};
     hreq.requests = requests;
+    hreq.nrequests = 2;
+    searchAreq.reqflags |= QEXEC_F_IS_HYBRID_SEARCH_SUBQUERY;
+    vsimAreq.reqflags |= QEXEC_F_IS_HYBRID_VECTOR_AGGREGATE_SUBQUERY;
 
     RMCK_GetReplyLog(ctx).clear();
     RedisModule_Reply reply = RedisModule_NewReply(ctx);

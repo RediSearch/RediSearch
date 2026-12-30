@@ -4517,6 +4517,12 @@ class TestCoordinatorTimeout:
             assert_reply=assert_reply)
 
     def test_timeout_before_hybrid_read_arming(self):
+        self._timeout_before_hybrid_read_arming(['SEARCH', '*', 'VSIM', '@embedding', '$BLOB'])
+
+    def test_multi_knn_timeout_before_read_arming(self):
+        self._timeout_before_hybrid_read_arming([3] + ['VSIM', '@embedding', '$BLOB'] * 3)
+
+    def _timeout_before_hybrid_read_arming(self, clauses):
         """A request may time out and be torn down before its reads are armed.
 
         Parks the coordinator IO thread at BeforeHybridArmReads — a shard's
@@ -4547,8 +4553,7 @@ class TestCoordinatorTimeout:
         query_result = []
         query_args = [
             'FT.HYBRID', 'hybrid_idx',
-            'SEARCH', '*',
-            'VSIM', '@embedding', '$BLOB',
+            *clauses,
             'KNN', '2', 'K', '10',
             'COMBINE', 'RRF', '2', 'WINDOW', '10',
             'PARAMS', '2', 'BLOB', self.hybrid_query_vec,
@@ -9861,6 +9866,15 @@ def test_hybrid_cursor_read_timeout_during_background_encoding():
 
 @skip(cluster=False)
 def test_hybrid_timeout_before_second_producer():
+    _timeout_before_second_producer(['SEARCH', '*', 'VSIM', '@v', '$v'], ['VSIM'])
+
+
+@skip(cluster=False)
+def test_multi_knn_timeout_before_second_producer():
+    _timeout_before_second_producer([3] + ['VSIM', '@v', '$v'] * 3, ['VSIM 2', 'VSIM 3'])
+
+
+def _timeout_before_second_producer(clauses, pending):
     env = Env(moduleArgs='WORKERS 0 SEARCH_THREADS 1 ON_TIMEOUT RETURN-STRICT', protocol=3)
     skipIfNoEnableAssert(env)
     env.expect('CONFIG', 'SET', 'search-_max-foreground-timeout-limit', 10000).ok()
@@ -9868,7 +9882,7 @@ def test_hybrid_timeout_before_second_producer():
                'TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2').ok()
     point = 'BeforeSecondHybridProducer'
     replies = []
-    query = ['FT.HYBRID', 'idx', 'SEARCH', '*', 'VSIM', '@v', '$v', 'TIMEOUT', 50000,
+    query = ['FT.HYBRID', 'idx', *clauses, 'TIMEOUT', 50000,
              'PARAMS', 2, 'v', bytes(8)]
     worker = threading.Thread(target=call_and_store, args=(env.cmd, query, replies), daemon=True)
     before = int(info_modules_to_dict(env)[COORD_WARN_ERR_SECTION][TIMEOUT_WARNING_COORD_METRIC])
@@ -9884,9 +9898,9 @@ def test_hybrid_timeout_before_second_producer():
         env.assertFalse(worker.is_alive())
         env.assertEqual(len(replies), 1)
         warnings = replies[0]['warnings']
-        env.assertEqual(len(warnings), 2, message=replies)
+        env.assertEqual(len(warnings), 1 + len(pending), message=replies)
         env.assertContains('effective timeout was capped', warnings[0])
-        env.assertEqual(warnings[1], f'{TIMEOUT_WARNING} (VSIM)')
+        env.assertEqual(warnings[1:], [f'{TIMEOUT_WARNING} ({source})' for source in pending])
         after = int(info_modules_to_dict(env)[COORD_WARN_ERR_SECTION][TIMEOUT_WARNING_COORD_METRIC])
         env.assertEqual(after, before + 1)
     finally:

@@ -197,6 +197,14 @@ class TestMaxForegroundTimeoutLimit:
         env.assertContains(CAP_WARNING, _get_warnings(res),
                            message=f"FT.HYBRID expected MAX_TIMEOUT_CAPPED warning, got: {res}")
 
+    def test_multi_knn_timeout_capped(self):
+        self._reset(workers=0, timeout=100, limit=1000)
+        env = self.env
+        blob = np.zeros(2, dtype=np.float32).tobytes()
+        res = env.cmd('FT.HYBRID', 'idx', 3, *(['VSIM', '@v', '$BLOB'] * 3),
+                      'PARAMS', 2, 'BLOB', blob, 'TIMEOUT', 5000)
+        env.assertEqual(_get_warnings(res).count(CAP_WARNING), 1, message=res)
+
     def test_no_cap_when_within_limit(self):
         self._reset(workers=0, timeout=100, limit=1000)
         env = self.env
