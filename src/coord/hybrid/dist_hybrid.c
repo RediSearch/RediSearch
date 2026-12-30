@@ -312,13 +312,11 @@ static void MRCommand_appendVsim(MRCommand *xcmd, RedisModuleString **argv,
 // coordinator's resolved scoring parameters. All scoring arguments are emitted
 // explicitly with a positive, even argument count and YIELD_SCORE_AS (when
 // present) counted inside the block, so shards of any version parse it and never
-// fall back on their own (possibly different) defaults.
-//
-// WINDOW is omitted when it resolved to 0 (MAXSEARCHRESULTS 0): 0 is outside the
-// shard-side input range [1, maxWindow] and would be rejected. The shard derives
-// the same 0 from its own MAXSEARCHRESULTS, and the tail's MAXSEARCHRESULTS cap
-// keeps the result empty either way. Any positive window is forwarded explicitly.
-static void MRCommand_appendCombine(MRCommand *xcmd, const HybridCombineWireParams *cp) {
+// fall back on their own (possibly different) defaults. Fusion runs on the
+// coordinator, so RRF WEIGHTS are not forwarded, and two LINEAR WEIGHTS go out as
+// ALPHA and BETA: a shard without WEIGHTS support accepts both.
+static void MRCommand_appendCombine(MRCommand *xcmd, const HybridShardWireParams *wp) {
+  const HybridCombineWireParams *cp = &wp->combine;
   RS_ASSERT(cp != NULL);
   if (!cp->scoringCtx) {
     return;
@@ -340,6 +338,22 @@ static void MRCommand_appendCombine(MRCommand *xcmd, const HybridCombineWirePara
     MRCommand_AppendLiteral(xcmd, "CONSTANT");
     n = snprintf(numBuf, numBufSize, "%.17g", sc->rrfCtx.constant);
     MRCommand_Append(xcmd, numBuf, n);
+  } else if ((wp->numArms && !wp->arms[0].isSearch) ||
+             sc->linearCtx.numWeights != HYBRID_REQUEST_NUM_SUBQUERIES) {
+    // COMBINE LINEAR <count> WEIGHTS <n> <w1> ... <wn> WINDOW <w> [YIELD_SCORE_AS <alias>]
+    // Only a query with other than two subqueries has other than two weights, and only a
+    // shard that parses such a query reads this.
+    const size_t numWeights = sc->linearCtx.numWeights;
+    n = snprintf(numBuf, numBufSize, "%zu", numWeights + 2 + (hasWindow ? 2 : 0) + (hasAlias ? 2 : 0));
+    MRCommand_AppendLiteral(xcmd, "LINEAR");
+    MRCommand_Append(xcmd, numBuf, n);
+    MRCommand_AppendLiteral(xcmd, "WEIGHTS");
+    n = snprintf(numBuf, numBufSize, "%zu", numWeights);
+    MRCommand_Append(xcmd, numBuf, n);
+    for (size_t i = 0; i < numWeights; i++) {
+      n = snprintf(numBuf, numBufSize, "%.17g", sc->linearCtx.linearWeights[i]);
+      MRCommand_Append(xcmd, numBuf, n);
+    }
   } else {
     // COMBINE LINEAR <count> ALPHA <a> BETA <b> [WINDOW <w>] [YIELD_SCORE_AS <alias>]
     n = snprintf(numBuf, numBufSize, "%d", 4 + (hasWindow ? 2 : 0) + (hasAlias ? 2 : 0));
@@ -410,12 +424,30 @@ static void MRCommand_appendParams(MRCommand *xcmd, dict *params) {
   dictReleaseIterator(it);
 }
 
+void HybridShardWireParams_SetArms(HybridShardWireParams *params, const HybridRequest *hreq) {
+  params->numArms = hreq->nrequests;
+  for (size_t i = 0; i < hreq->nrequests; i++) {
+    const AREQ *arm = hreq->requests[i];
+    if (IsHybridSearchSubquery(arm)) {
+      params->arms[i].isSearch = true;
+      params->arms[i].offset = arm->base.args.queryOffset - 1;
+      params->arms[i].endOffset = hreq->requests[i + 1]->parsedVectorData->argOffset;
+    } else {
+      const ParsedVectorData *pvd = arm->parsedVectorData;
+      params->arms[i].knn = HybridKnnWireParams_Resolve(arm);
+      params->arms[i].offset = pvd->argOffset;
+      params->arms[i].endOffset = pvd->endOffset;
+      params->arms[i].kOffset = pvd->kOffset;
+    }
+  }
+}
+
 void HybridRequest_buildMRCommand(RedisModuleString **argv, int argc,
                                   const HybridShardWireParams *shardWireParams,
                                   MRCommand *xcmd,
-                                  arrayof(char *) serialized, IndexSpec *sp, int *outKArgIndex) {
+                                  arrayof(char *) serialized, IndexSpec *sp, int outKIndices[HYBRID_MAX_SUBQUERIES]) {
   RS_ASSERT(shardWireParams != NULL);
-  RS_ASSERT(outKArgIndex != NULL);
+  RS_ASSERT(outKIndices != NULL);
   size_t index_name_len;
   const char *index_name = RedisModule_StringPtrLen(argv[1], &index_name_len);
 
@@ -437,16 +469,52 @@ void HybridRequest_buildMRCommand(RedisModuleString **argv, int argc,
   }
   *xcmd = MR_NewCommandArgvLen(cmdArgCount, cmdArgs, cmdLens);
 
-  // Add all SEARCH-related arguments (SEARCH, query, optional SCORER, YIELD_SCORE_AS)
-  int searchOffset = RMUtil_ArgIndex("SEARCH", argv, argc);
-  MRCommand_appendSearch(xcmd, argv, argc, searchOffset);
-
-  // Add all VSIM-related arguments (VSIM, field, vector, methods, filter).
-  // K here is shardWireParams->knn's capped value (see HybridKnnWireParams), not a
-  // verbatim argv copy. SHARD_K_RATIO further shrinks it later, via
-  // HybridKnnCommandModifier on the IO thread once topology/numShards is known.
-  int vsimOffset = RMUtil_ArgIndex("VSIM", argv, argc);
-  MRCommand_appendVsim(xcmd, argv, argc, vsimOffset, &shardWireParams->knn, outKArgIndex);
+  // Apply the window cap per clause here. Further shard scaling is deferred to
+  // the command modifier callback (HybridKnnCommandModifier) which runs on the
+  // IO thread with access to the actual topology/numShards.
+  const size_t numArms = shardWireParams->numArms;
+  RS_LOG_ASSERT(numArms <= HYBRID_MAX_SUBQUERIES, "a request has at most one arm per slot");
+  if (numArms == 0) {
+    // Add all SEARCH-related arguments (SEARCH, query, optional SCORER, YIELD_SCORE_AS)
+    MRCommand_appendSearch(xcmd, argv, argc, RMUtil_ArgIndex("SEARCH", argv, argc));
+    // Add all VSIM-related arguments (VSIM, field, vector, methods, filter)
+    MRCommand_appendVsim(xcmd, argv, argc, RMUtil_ArgIndex("VSIM", argv, argc), &shardWireParams->knn, &outKIndices[1]);
+  } else {
+    // SEARCH then one VSIM goes out in the count-less form every shard version parses; any
+    // other set of arms needs the count, which only a shard with N-arm support accepts.
+    const bool stable =
+        numArms == HYBRID_REQUEST_NUM_SUBQUERIES && shardWireParams->arms[0].isSearch;
+    if (!stable) {
+      char numBuf[HYBRID_NUM_BUF_SIZE];
+      int n = snprintf(numBuf, sizeof(numBuf), "%zu", numArms);
+      MRCommand_Append(xcmd, numBuf, n);
+    }
+    for (size_t i = 0; i < numArms; i++) {
+      outKIndices[i] = -1;
+      const HybridKnnWireParams *knn = &shardWireParams->arms[i].knn;
+      const unsigned start = shardWireParams->arms[i].offset;
+      const unsigned kOffset = shardWireParams->arms[i].kOffset;
+      for (unsigned j = start; j < shardWireParams->arms[i].endOffset; j++) {
+        if (j == kOffset) outKIndices[i] = xcmd->num;
+        if (j != kOffset || !knn->forwardResolvedKnnK) {
+          MRCommand_AppendRstr(xcmd, argv[j]);
+        }
+        // A bare VSIM needs the capped default K before FILTER or YIELD_SCORE_AS.
+        if (!knn->forwardResolvedKnnK || (j != kOffset && (kOffset || j != start + 2))) {
+          continue;
+        }
+        if (!kOffset) {
+          MRCommand_AppendLiteral(xcmd, "KNN");
+          MRCommand_AppendLiteral(xcmd, "2");
+          MRCommand_AppendLiteral(xcmd, "K");
+          outKIndices[i] = xcmd->num;
+        }
+        char kBuf[32];
+        int n = snprintf(kBuf, sizeof(kBuf), "%zu", knn->resolvedKnnK);
+        MRCommand_Append(xcmd, kBuf, n);
+      }
+    }
+  }
 
   // Always reconstruct and forward the coordinator's resolved COMBINE clause
   // (in the legacy counted form).
@@ -457,7 +525,7 @@ void HybridRequest_buildMRCommand(RedisModuleString **argv, int argc,
   // each shard falling back on its own (possibly changed) defaults. This also
   // normalizes the positional YIELD_SCORE_AS form and a zero argument count
   // into the counted form that all shard versions accept.
-  MRCommand_appendCombine(xcmd, &shardWireParams->combine);
+  MRCommand_appendCombine(xcmd, shardWireParams);
 
   if (serialized) {
     for (size_t ii = 0; ii < array_len(serialized); ++ii) {
@@ -560,7 +628,8 @@ static void HybridRequest_buildDistRPChain(AREQ *r, MRCommand *cmd,
   }
 }
 
-static void setupCoordinatorArrangeSteps(AREQ *searchRequest, AREQ *vectorRequest, HybridPipelineParams *hybridParams) {
+// Each arm's coordinator sorter keeps what the merger can use of the shards' merged replies.
+static void setupCoordinatorArrangeSteps(HybridRequest *hreq, HybridPipelineParams *hybridParams) {
   const bool isRRF = hybridParams->scoringCtx->scoringType == HYBRID_SCORING_RRF;
   const size_t window =
       isRRF ? hybridParams->scoringCtx->rrfCtx.window : hybridParams->scoringCtx->linearCtx.window;
@@ -569,24 +638,20 @@ static void setupCoordinatorArrangeSteps(AREQ *searchRequest, AREQ *vectorReques
   // follows non-deterministic shard arrival order. Break ties by `__key` (multi-shard path only).
   const char *scoreTieBreakField = isRRF ? UNDERSCORE_KEY : NULL;
 
-  // TODO: would be better to look for a vector node (recursive search on the ast) and decide according to its query type (knn/range)
-  const bool isKNN = vectorRequest->ast.root->type == QN_VECTOR;
-  const size_t K = isKNN ? vectorRequest->ast.root->vn.vq->knn.k : 0;
-
-  PLN_ArrangeStep *searchArrangeStep = AGPLN_GetOrCreateArrangeStep(AREQ_AGGPlan(searchRequest));
-  searchArrangeStep->limit = window;
-  searchArrangeStep->scoreTieBreakField = scoreTieBreakField;
-
-  PLN_ArrangeStep *vectorArrangeStep = AGPLN_GetOrCreateArrangeStep(AREQ_AGGPlan(vectorRequest));
-  vectorArrangeStep->scoreTieBreakField = scoreTieBreakField;
-  if (isKNN) {
-    // Vector subquery is a KNN query
-    // Heapsize should be min(window, KNN K)
-    // ast structure is: root = vector node <- filter node <- ... rest
-    vectorArrangeStep->limit = MIN(window, K);
-  } else {
-    // its range, limit = window
-    vectorArrangeStep->limit = window;
+  for (size_t i = 0; i < hreq->nrequests; i++) {
+    AREQ *arm = hreq->requests[i];
+    PLN_ArrangeStep *arrangeStep = AGPLN_GetOrCreateArrangeStep(AREQ_AGGPlan(arm));
+    arrangeStep->scoreTieBreakField = scoreTieBreakField;
+    arrangeStep->limit = window;
+    if (IsHybridSearchSubquery(arm)) {
+      continue;
+    }
+    // A VSIM arm: a KNN arm returns at most K per shard, and the merged top K is exact, so the
+    // sorter keeps min(window, K). A RANGE arm keeps the window.
+    const ParsedVectorData *pvd = arm->parsedVectorData;
+    if (pvd->explainQueryType == VECSIM_QT_KNN) {
+      arrangeStep->limit = MIN(window, pvd->knnK);
+    }
   }
 }
 
@@ -659,54 +724,47 @@ static void printProfileExcludingShardId(RedisModule_Reply *reply, MRReply *prof
   RedisModule_Reply_MapEnd(reply);
 }
 
+typedef struct {
+  const char *shardId;
+  MRReply *profile;
+  size_t arm;
+} ArmProfile;
+
+static int compareArmProfiles(const void *left, const void *right) {
+  const ArmProfile *a = left, *b = right;
+  const int order = strcmp(a->shardId, b->shardId);
+  return order ? order : (int)a->arm - (int)b->arm;
+}
+
 void printShardsHybridProfile(RedisModule_Reply *reply, void *ctx) {
   HybridRequest *hreq = ctx;
-  // New format: group by shard with Shard ID printed once per shard
-  // [{"Shard ID": "id", "SEARCH": profile (without Shard ID), "VSIM": profile (without Shard ID)},
-  // ...]
-
-  // Get RPNets for SEARCH and VSIM requests
-  AREQ *searchAreq = hreq->requests[SEARCH_INDEX];
-  AREQ *vsimAreq = hreq->requests[VECTOR_INDEX];
-  RPNet *searchRpnet = (RPNet *)AREQ_QueryProcessingCtx(searchAreq)->rootProc;
-  RPNet *vsimRpnet = (RPNet *)AREQ_QueryProcessingCtx(vsimAreq)->rootProc;
-
-  size_t searchCount = array_len(searchRpnet->shardsProfile);
-  size_t vsimCount = array_len(vsimRpnet->shardsProfile);
-
-  // The subqueries collect profiles independently; a timeout can leave either list shorter.
-  // Decode using each shard command's protocol, which can differ from the client's protocol.
-  for (size_t i = 0; i < MAX(searchCount, vsimCount); i++) {
-    MRReply *searchProfile = i < searchCount ? extractShardProfile(searchRpnet->shardsProfile[i],
-                                                                   searchRpnet->cmd.protocol == 3)
-                                             : NULL;
-    MRReply *vsimProfile = i < vsimCount ? extractShardProfile(vsimRpnet->shardsProfile[i],
-                                                               vsimRpnet->cmd.protocol == 3)
-                                         : NULL;
-    RedisModule_Reply_Map(reply);  // Start shard map
-
-    // Use the available profile when SEARCH is missing or contains an error.
-    MRReply *shardIdReply = extractShardIdReply(searchProfile);
-    if (!shardIdReply) {
-      shardIdReply = extractShardIdReply(vsimProfile);
+  arrayof(ArmProfile) profiles = array_new(ArmProfile, hreq->nrequests);
+  for (size_t arm = 0; arm < hreq->nrequests; arm++) {
+    RPNet *rp = (RPNet *)AREQ_QueryProcessingCtx(hreq->requests[arm])->rootProc;
+    if (!rp || !rp->shardsProfile) continue;
+    for (size_t i = 0; i < array_len(rp->shardsProfile); i++) {
+      MRReply *profile = extractShardProfile(rp->shardsProfile[i], rp->cmd.protocol == 3);
+      if (!profile) continue;
+      MRReply *id = extractShardIdReply(profile);
+      ArmProfile entry = {
+          .shardId = id ? MRReply_String(id, NULL) : "", .profile = profile, .arm = arm};
+      profiles = array_ensure_append_1(profiles, entry);
     }
-    RedisModule_Reply_SimpleString(reply, "Shard ID");
-    MR_ReplyWithMRReply(reply, shardIdReply);
-
-    // Print SEARCH profile for this shard (excluding Shard ID)
-    if (searchProfile) {
-      RedisModule_Reply_SimpleString(reply, "SEARCH");
-      printProfileExcludingShardId(reply, searchProfile);
-    }
-
-    // Print VSIM profile for this shard (excluding Shard ID)
-    if (vsimProfile) {
-      RedisModule_Reply_SimpleString(reply, "VSIM");
-      printProfileExcludingShardId(reply, vsimProfile);
-    }
-
-    RedisModule_Reply_MapEnd(reply);  // End shard map
   }
+  // Cursor streams can finish in a different shard order for every arm.
+  qsort(profiles, array_len(profiles), sizeof(*profiles), compareArmProfiles);
+  for (size_t i = 0; i < array_len(profiles);) {
+    const char *id = profiles[i].shardId;
+    RedisModule_Reply_Map(reply);
+    if (*id) RedisModule_ReplyKV_SimpleString(reply, "Shard ID", id);
+    do {
+      RedisModule_Reply_SimpleString(reply, HybridRequest_ArmLabel(hreq, profiles[i].arm));
+      printProfileExcludingShardId(reply, profiles[i].profile);
+      i++;
+    } while (*id && i < array_len(profiles) && !strcmp(id, profiles[i].shardId));
+    RedisModule_Reply_MapEnd(reply);
+  }
+  array_free(profiles);
 }
 
 // Callback to print subquery result processors for the coordinator profile
@@ -720,12 +778,7 @@ static void printDistHybridSubqueryRPs(RedisModule_Reply *reply, void *ctx) {
 
   for (size_t i = 0; i < hreq->nrequests; i++) {
     AREQ *areq = hreq->requests[i];
-    const char *subqueryType = "N/A";
-    if (AREQ_RequestFlags(areq) & QEXEC_F_IS_HYBRID_SEARCH_SUBQUERY) {
-      subqueryType = "SEARCH";
-    } else if (AREQ_RequestFlags(areq) & QEXEC_F_IS_HYBRID_VECTOR_AGGREGATE_SUBQUERY) {
-      subqueryType = "VSIM";
-    }
+    const char *subqueryType = HybridRequest_ArmLabel(hreq, i);
 
     ResultProcessor *rp = AREQ_QueryProcessingCtx(areq)->endProc;
     RedisModule_ReplyKV_Array(reply, subqueryType);
@@ -757,8 +810,7 @@ static int HybridRequest_prepareForExecution(HybridRequest *hreq,
     // Parse the hybrid command (equivalent to AREQ_Compile)
     HybridPipelineParams hybridParams = {0};
     ParseHybridCommandCtx cmd = {0};
-    cmd.search = hreq->requests[SEARCH_INDEX];
-    cmd.vector = hreq->requests[VECTOR_INDEX];
+    cmd.hreq = hreq;
     cmd.cursorConfig = &hreq->base.cursorConfig;
     cmd.hybridParams = &hybridParams;
     cmd.tailPlan = &hreq->tailPipeline->ap;
@@ -810,8 +862,8 @@ static int HybridRequest_prepareForExecution(HybridRequest *hreq,
         }
     }
     // apply the sorting changes after the distribute phase
-    setupCoordinatorArrangeSteps(hreq->requests[SEARCH_INDEX], hreq->requests[VECTOR_INDEX], &hybridParams);
-    RLookup *lookups[HYBRID_REQUEST_NUM_SUBQUERIES] = {0};
+    setupCoordinatorArrangeSteps(hreq, &hybridParams);
+    RLookup *lookups[HYBRID_MAX_SUBQUERIES] = {0};
 
     // Capture the parsed state forwarded to the shards, used to build the
     // per-shard command below. This must happen here, before
@@ -824,10 +876,12 @@ static int HybridRequest_prepareForExecution(HybridRequest *hreq,
         .sendExplainScore = (hreq->reqflags & QEXEC_F_SEND_SCOREEXPLAIN) != 0,
         .combine = {.scoringCtx = hybridParams.scoringCtx,
                     .scoreAlias = hybridParams.aggregationParams.common.scoreAlias},
-        .params = cmd.search->searchopts.params,
+        // Every arm holds a copy of the same PARAMS.
+        .params = hreq->requests[0]->searchopts.params,
         .forwardTimeout = cmd.timeoutSpecified,
         .timeoutMS = cmd.clientTimeoutMS,
     };
+    HybridShardWireParams_SetArms(&shardWireParams, hreq);
 
     arrayof(char*) serialized = HybridRequest_BuildDistributedPipeline(hreq, &hybridParams, lookups, status);
     if (!serialized) {
@@ -835,12 +889,10 @@ static int HybridRequest_prepareForExecution(HybridRequest *hreq,
       return REDISMODULE_ERR;
     }
 
-    shardWireParams.knn = HybridKnnWireParams_Resolve(hreq->requests[VECTOR_INDEX]);
-
     // Construct the command string.
     MRCommand xcmd;
     HybridRequest_buildMRCommand(argv, argc, &shardWireParams, &xcmd, serialized, sp,
-                                 &hreq->kArgIndex);
+                                 hreq->kArgIndices);
 
     xcmd.protocol = HYBRID_RESP_PROTOCOL_VERSION;
     xcmd.forCursor = hreq->reqflags & QEXEC_F_IS_CURSOR;
@@ -855,7 +907,9 @@ static int HybridRequest_prepareForExecution(HybridRequest *hreq,
       // The _FT.DEBUG prefix shifts every existing argument by one; adjust the
       // saved K argument index so the SHARD_K_RATIO modifier rewrites the right
       // slot.
-      if (hreq->kArgIndex >= 0) hreq->kArgIndex += 1;
+      for (size_t i = 0; i < hreq->nrequests; i++) {
+        if (hreq->kArgIndices[i] >= 0) hreq->kArgIndices[i]++;
+      }
       int debug_argv_count = (int)debugParams->debug_params_count + 2;
       for (int i = 0; i < debug_argv_count; i++) {
         size_t n;
@@ -865,12 +919,14 @@ static int HybridRequest_prepareForExecution(HybridRequest *hreq,
     }
 
     // The RPNets consume cursor-read streams whose iterators are created and
-    // wired by HybridRequest_prepareCursors below. The search RPNet carries the
-    // fan-out command until then; the VSIM RPNet's command is only ever the
-    // cursor-read template, so it starts empty.
-    MRCommand vsimCmd = {0};
+    // wired by HybridRequest_prepareCursors below. The first arm's RPNet carries the
+    // fan-out command until then; the other RPNets' commands are only ever the
+    // cursor-read template, so they start empty.
     HybridRequest_buildDistRPChain(hreq->requests[0], &xcmd, lookups[0], rpnetNext);
-    HybridRequest_buildDistRPChain(hreq->requests[1], &vsimCmd, lookups[1], rpnetNext);
+    for (size_t i = 1; i < hreq->nrequests; i++) {
+      MRCommand readCmd = {0};
+      HybridRequest_buildDistRPChain(hreq->requests[i], &readCmd, lookups[i], rpnetNext);
+    }
 
     if (profileOptions != EXEC_NO_FLAGS) {
       rs_wall_clock pipelineClock;
@@ -901,9 +957,9 @@ static void wireReadIterator(RPNet *nc, MRIterator *it, MRCommand *readTemplate)
 #endif
 }
 
-// Dispatch the arming fan-out for the hybrid request. Non-blocking: three
-// sibling iterators are bound to one IO runtime — two inert cursor-read
-// iterators (one per subquery, owned by their RPNets) and the `_FT.HYBRID`
+// Dispatch the arming fan-out for the hybrid request. Non-blocking: sibling
+// iterators are bound to one IO runtime — one inert cursor-read iterator per
+// subquery, owned by its RPNet, and the `_FT.HYBRID`
 // fan-out whose reply callback arms each shard's reads the moment that shard
 // publishes its cursor ids (see hybridArmingCallback). Every published shard
 // cursor id thus lives in a live iterator command from the moment the
@@ -912,14 +968,16 @@ static void wireReadIterator(RPNet *nc, MRIterator *it, MRCommand *readTemplate)
 // (MOD-17913).
 static int HybridRequest_prepareCursors(HybridRequest *hreq, QueryError *status) {
 
-    // Get RPNet structures from query context
-    QueryProcessingCtx *searchQctx = AREQ_QueryProcessingCtx(hreq->requests[0]);
-    QueryProcessingCtx *vsimQctx = AREQ_QueryProcessingCtx(hreq->requests[1]);
-    RPNet *searchRPNet = (RPNet *)searchQctx->rootProc;
-    RPNet *vsimRPNet = (RPNet *)vsimQctx->rootProc;
+  // Get each arm's RPNet from its query context
+  const size_t numArms = hreq->nrequests;
+  RS_LOG_ASSERT(numArms > 0 && numArms <= HYBRID_MAX_SUBQUERIES, "invalid hybrid subquery count");
+  RPNet *rpnets[HYBRID_MAX_SUBQUERIES] = {0};
+  for (size_t i = 0; i < numArms; i++) {
+    rpnets[i] = (RPNet *)AREQ_QueryProcessingCtx(hreq->requests[i])->rootProc;
+  }
 
     // The _FT.HYBRID fan-out command (set during prepareForExecution).
-    MRCommand *xcmd = &searchRPNet->cmd;
+    MRCommand *xcmd = &rpnets[0]->cmd;
     xcmd->coordStartTime = hreq->profileClocks.coordStartTime;
 
     // Per-shard cursor-read placeholder: the arming callback plants each
@@ -936,70 +994,51 @@ static int HybridRequest_prepareCursors(HybridRequest *hreq, QueryError *status)
     readTemplate.protocol = HYBRID_RESP_PROTOCOL_VERSION;
     readTemplate.forProfiling = IsProfile(hreq->requests[0]);
 
-    // Create KNN context for SHARD_K_RATIO optimization if applicable
-    HybridKnnContext *knnCtx = NULL;
-    if (hreq->kArgIndex >= 0) {
-        // Get the VectorQuery from the vector request's AST
-        const AREQ *vectorRequest = hreq->requests[VECTOR_INDEX];
-        const VectorQuery *vq = (vectorRequest->ast.root && vectorRequest->ast.root->type == QN_VECTOR)
-                          ? vectorRequest->ast.root->vn.vq : NULL;
-        if (vq && vq->type == VECSIM_QT_KNN) {
-            knnCtx = rm_calloc(1, sizeof(HybridKnnContext));
-            *knnCtx = (HybridKnnContext){
-                .originalK = vq->knn.k,
-                .shardWindowRatio = vq->knn.shardWindowRatio,
-                .kArgIndex = hreq->kArgIndex,
-            };
-        }
+    HybridArmingCtx *armingCtx = rm_calloc(1, sizeof(*armingCtx));
+    armingCtx->numArms = numArms;
+    for (size_t i = 0; i < numArms; i++) {
+      if (hreq->kArgIndices[i] < 0) continue;
+      const VectorQuery *vq = hreq->requests[i]->ast.root->vn.vq;
+      armingCtx->knn[armingCtx->numKnn++] =
+          (HybridKnnContext){.originalK = vq->knn.k,
+                             .shardWindowRatio = vq->knn.shardWindowRatio,
+                             .kArgIndex = hreq->kArgIndices[i]};
+    }
+    IORuntimeCtx *ioRuntime = NULL;
+    for (size_t i = 0; i < numArms; i++) {
+      armingCtx->its[i] = MR_CreateIterator(&readTemplate, &(MRIteratorConfig){
+                                                               .successCB = netCursorCallback,
+                                                               .ioRuntime = ioRuntime,
+                                                           });
+      ioRuntime = MRIterator_GetIORuntime(armingCtx->its[i]);
+      armingCtx->suffixes[i] = HybridRequest_ArmSuffix(hreq, i);
     }
 
-    MRIterator *searchIt = MR_CreateIterator(
-      &readTemplate,
-      &(MRIteratorConfig){
-        .successCB = netCursorCallback,
-      }
-    );
-    // The three iterators must share one IO runtime (assigned round-robin to
-    // the first) so the arming callbacks touch the siblings on one IO thread.
-    IORuntimeCtx *ioRuntime = MRIterator_GetIORuntime(searchIt);
-    MRIterator *vsimIt = MR_CreateIterator(
-      &readTemplate,
-      &(MRIteratorConfig){
-        .successCB = netCursorCallback,
-        .ioRuntime = ioRuntime,
-      }
-    );
-
-    HybridArmingCtx *armingCtx = rm_calloc(1, sizeof(*armingCtx));
-    armingCtx->searchIt = searchIt;
-    armingCtx->vsimIt = vsimIt;
-    armingCtx->knnCtx = knnCtx;
-
     MRIterator *hybridIt = MR_CreateIteratorTakingCmd(
-      xcmd,
-      &(MRIteratorConfig){
-        .successCB = hybridArmingCallback,
-        .errorCB = hybridArmingErrorCallback,
-        .cbPrivateData = armingCtx,
-        .cbPrivateDataDestructor = HybridArmingCtx_Free,
-        .commandModifier = knnCtx ? HybridKnnCommandModifier : NULL,
-        .ioRuntime = ioRuntime,
-      }
-    );
+        xcmd, &(MRIteratorConfig){
+                  .successCB = hybridArmingCallback,
+                  .errorCB = hybridArmingErrorCallback,
+                  .cbPrivateData = armingCtx,
+                  .cbPrivateDataDestructor = HybridArmingCtx_Free,
+                  .commandModifier = armingCtx->numKnn ? HybridKnnCommandModifier : NULL,
+                  .ioRuntime = ioRuntime,
+              });
 
     // Hand the read iterators (and read-shaped commands) to their RPNets
     // before anything is scheduled, so no reply can beat the wiring. The
-    // SEARCH iterator is wired last so FT.DEBUG BG_PENDING_REPLIES (a single
+    // first arm's iterator is wired last so FT.DEBUG BG_PENDING_REPLIES (a single
     // global handle, last-set wins) observes the subquery-0 stream, which is
     // what the choreographed timeout tests gate on.
-    MRCommand vsimTemplate = MRCommand_Copy(&readTemplate);
-    wireReadIterator(vsimRPNet, vsimIt, &vsimTemplate);
-    wireReadIterator(searchRPNet, searchIt, &readTemplate);
+    for (size_t i = numArms; i-- > 1;) {
+      MRCommand armTemplate = MRCommand_Copy(&readTemplate);
+      wireReadIterator(rpnets[i], armingCtx->its[i], &armTemplate);
+    }
+    wireReadIterator(rpnets[0], armingCtx->its[0], &readTemplate);
 
-    // One start job for all three iterators (hybridArmingStartCb expands the
+    // One start job for all the iterators (hybridArmingStartCb expands the
     // read placeholders and dispatches the fan-out): a single topology
-    // snapshot, so per-shard indices agree across the iterators and both read
-    // iterators are expanded before any mapping reply can be processed.
+    // snapshot, so per-shard indices agree across the iterators and every read
+    // iterator is expanded before any mapping reply can be processed.
     MR_StartIterator(hybridIt, hybridArmingStartCb);
     // The fan-out's reader side is unused (its callbacks never queue replies);
     // the IO-thread writers drive it to completion and free it.
@@ -1360,10 +1399,10 @@ int DistHybridTimeoutReturnStrictCallback(RedisModuleCtx *ctx, RedisModuleString
     // (startPipelineCommon) yet. Reply with empty results. coord_hybrid_query_reply_empty
     // derives isProfile from the command so the profile envelope is preserved for
     // FT.PROFILE ... HYBRID even on this fast path.
-    const char *suffixes[HYBRID_REQUEST_NUM_SUBQUERIES];
+    const char *suffixes[HYBRID_MAX_SUBQUERIES];
     size_t count = 0;
     for (size_t i = 0; pending; ++i, pending >>= 1) {
-      if (pending & 1u) suffixes[count++] = i == 0 ? SEARCH_SUFFIX : VSIM_SUFFIX;
+      if (pending & 1u) suffixes[count++] = HybridRequest_ArmSuffix(hreq, i);
     }
     coord_hybrid_query_reply_empty(ctx, argv, argc, QUERY_ERROR_CODE_TIMED_OUT, suffixes, count,
                                    count && hreq->coordTimeoutCapped);
