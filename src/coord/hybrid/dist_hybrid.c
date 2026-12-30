@@ -736,8 +736,62 @@ static int compareArmProfiles(const void *left, const void *right) {
   return order ? order : (int)a->arm - (int)b->arm;
 }
 
+static void printSearchVsimProfiles(RedisModule_Reply *reply, HybridRequest *hreq) {
+  // New format: group by shard with Shard ID printed once per shard
+  // [{"Shard ID": "id", "SEARCH": profile (without Shard ID), "VSIM": profile (without Shard ID)},
+  // ...]
+
+  // Get RPNets for SEARCH and VSIM requests
+  AREQ *searchAreq = hreq->requests[0];
+  AREQ *vsimAreq = hreq->requests[1];
+  RPNet *searchRpnet = (RPNet *)AREQ_QueryProcessingCtx(searchAreq)->rootProc;
+  RPNet *vsimRpnet = (RPNet *)AREQ_QueryProcessingCtx(vsimAreq)->rootProc;
+
+  size_t searchCount = array_len(searchRpnet->shardsProfile);
+  size_t vsimCount = array_len(vsimRpnet->shardsProfile);
+
+  // The subqueries collect profiles independently; a timeout can leave either list shorter.
+  // Decode using each shard command's protocol, which can differ from the client's protocol.
+  for (size_t i = 0; i < MAX(searchCount, vsimCount); i++) {
+    MRReply *searchProfile = i < searchCount ? extractShardProfile(searchRpnet->shardsProfile[i],
+                                                                   searchRpnet->cmd.protocol == 3)
+                                             : NULL;
+    MRReply *vsimProfile = i < vsimCount ? extractShardProfile(vsimRpnet->shardsProfile[i],
+                                                               vsimRpnet->cmd.protocol == 3)
+                                         : NULL;
+    RedisModule_Reply_Map(reply);  // Start shard map
+
+    // Use the available profile when SEARCH is missing or contains an error.
+    MRReply *shardIdReply = extractShardIdReply(searchProfile);
+    if (!shardIdReply) {
+      shardIdReply = extractShardIdReply(vsimProfile);
+    }
+    RedisModule_Reply_SimpleString(reply, "Shard ID");
+    MR_ReplyWithMRReply(reply, shardIdReply);
+
+    // Print SEARCH profile for this shard (excluding Shard ID)
+    if (searchProfile) {
+      RedisModule_Reply_SimpleString(reply, "SEARCH");
+      printProfileExcludingShardId(reply, searchProfile);
+    }
+
+    // Print VSIM profile for this shard (excluding Shard ID)
+    if (vsimProfile) {
+      RedisModule_Reply_SimpleString(reply, "VSIM");
+      printProfileExcludingShardId(reply, vsimProfile);
+    }
+
+    RedisModule_Reply_MapEnd(reply);  // End shard map
+  }
+}
+
 void printShardsHybridProfile(RedisModule_Reply *reply, void *ctx) {
   HybridRequest *hreq = ctx;
+  // Preserve the original pairing and error shape even when a profile has no shard ID.
+  if (IsHybridSearchSubquery(hreq->requests[0])) {
+    printSearchVsimProfiles(reply, hreq);
+    return;
+  }
   arrayof(ArmProfile) profiles = array_new(ArmProfile, hreq->nrequests);
   for (size_t arm = 0; arm < hreq->nrequests; arm++) {
     RPNet *rp = (RPNet *)AREQ_QueryProcessingCtx(hreq->requests[arm])->rootProc;
@@ -756,7 +810,8 @@ void printShardsHybridProfile(RedisModule_Reply *reply, void *ctx) {
   for (size_t i = 0; i < array_len(profiles);) {
     const char *id = profiles[i].shardId;
     RedisModule_Reply_Map(reply);
-    if (*id) RedisModule_ReplyKV_SimpleString(reply, "Shard ID", id);
+    RedisModule_Reply_SimpleString(reply, "Shard ID");
+    MR_ReplyWithMRReply(reply, extractShardIdReply(profiles[i].profile));
     do {
       RedisModule_Reply_SimpleString(reply, HybridRequest_ArmLabel(hreq, profiles[i].arm));
       printProfileExcludingShardId(reply, profiles[i].profile);
