@@ -9,6 +9,7 @@
 #ifndef QUERY_DISPATCH_H__
 #define QUERY_DISPATCH_H__
 
+#include "index_definition.h"
 #include "query_request.h"
 #include "redismodule.h"
 #include "rmalloc.h"
@@ -21,12 +22,14 @@ typedef struct {
   QueryRequest *request;
   RedisModuleBlockedClient *bc;
   WeakRef spec_ref;
+  IndexSpecCache *definition;  // Owned by the aggregate dispatch job.
   size_t numShards;
 } DistQueryDispatchCtx;
 
 static inline void DistQueryDispatchCtx_Finish(DistQueryDispatchCtx *dispatch,
                                                RedisModuleCtx *ctx) {
   RedisModule_FreeThreadSafeContext(ctx);
+  IndexSpecCache_Decref(dispatch->definition);
   if (dispatch->spec_ref.rm) {
     WeakRef_Release(dispatch->spec_ref);
   }

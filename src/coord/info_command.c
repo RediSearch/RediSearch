@@ -76,29 +76,34 @@ static InfoFieldSpec toplevelSpecs_g[] = {
     {.name = "sparse_vector_index_sz_mb", .type = InfoField_DoubleSum},
 };
 
+static InfoFieldSpec wholeIndexResourceSpecs[] = {
+    {.name = "ram_usage_bytes", .type = InfoField_WholeSum},
+    {.name = "storage_bytes", .type = InfoField_WholeSum},
+};
+
 static InfoFieldSpec docTableSpecs[] = {
-    {.name = "memtable_bytes", .type = InfoField_WholeSum},
+    {.name = "write_buffer_ram_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
     {.name = "deleted_ids_count", .type = InfoField_WholeSum},
 };
 
 static InfoFieldSpec textResourceSpecs[] = {
-    {.name = "memtable_bytes", .type = InfoField_WholeSum},
+    {.name = "write_buffer_ram_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
 };
 
 static InfoFieldSpec tagResourceSpecs[] = {
-    {.name = "memtable_bytes", .type = InfoField_WholeSum},
+    {.name = "write_buffer_ram_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
 };
 
 static InfoFieldSpec storageResourceSpecs[] = {
-    {.name = "memtable_bytes", .type = InfoField_WholeSum},
+    {.name = "write_buffer_ram_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
 };
 
 static InfoFieldSpec missingResourceSpecs[] = {
-    {.name = "memtable_bytes", .type = InfoField_WholeSum},
+    {.name = "write_buffer_ram_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
     {.name = "active_memtable_bytes", .type = InfoField_WholeSum},
     {.name = "immutable_memtable_count", .type = InfoField_WholeSum},
@@ -113,7 +118,7 @@ static InfoFieldSpec vectorResourceSpecs[] = {
     {.name = "frontend_ram_bytes", .type = InfoField_WholeSum},
     {.name = "backend_ram_bytes", .type = InfoField_WholeSum},
     {.name = "management_ram_bytes", .type = InfoField_WholeSum},
-    {.name = "memtable_bytes", .type = InfoField_WholeSum},
+    {.name = "write_buffer_ram_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
 };
 
@@ -178,6 +183,7 @@ typedef struct {
   InfoValue cursorValues[NUM_CURSOR_FIELDS_SPEC];
   MRReply *stopWordList;
   InfoValue dialectValues[NUM_DIALECT_FIELDS_SPEC];
+  InfoValue wholeIndexResources[ARRAY_SIZE(wholeIndexResourceSpecs)];
   InfoValue textResources[ARRAY_SIZE(textResourceSpecs)];
   InfoValue tagResources[ARRAY_SIZE(tagResourceSpecs)];
   InfoValue missingResources[ARRAY_SIZE(missingResourceSpecs)];
@@ -354,7 +360,7 @@ static void handleSpecialField(InfoFields *fields, const char *name, MRReply *va
     if (!fields->stopWordList) {
       fields->stopWordList = value;
     }
-  } else if (!strcmp(name, "column_families")) {
+  } else if (!strcmp(name, "components")) {
     if (MRReply_Type(value) == MR_REPLY_ARRAY || MRReply_Type(value) == MR_REPLY_MAP) {
       for (size_t i = 0; i + 1 < MRReply_Length(value); i += 2) {
         const char *group = MRReply_String(MRReply_ArrayElement(value, i), NULL);
@@ -535,11 +541,13 @@ static void generateFieldsReply(InfoFields *fields, RedisModule_Reply *reply, bo
     RedisModule_Reply_ArrayEnd(reply); // >Field statistics
   }
 
+  replyKvArray(reply, fields, fields->wholeIndexResources, wholeIndexResourceSpecs,
+               ARRAY_SIZE(wholeIndexResourceSpecs));
   if (fields->textResources[0].isSet || fields->docTable[0].isSet ||
       fields->missingResources[0].isSet || fields->tagResources[0].isSet ||
       fields->numericResources[0].isSet || fields->geoResources[0].isSet ||
       fields->vectorResources[0].isSet) {
-    RedisModule_ReplyKV_Map(reply, "column_families");
+    RedisModule_ReplyKV_Map(reply, "components");
     if (fields->textResources[0].isSet) {
       RedisModule_ReplyKV_Map(reply, "text");
       replyKvArray(reply, fields, fields->textResources, textResourceSpecs,
@@ -617,6 +625,8 @@ int InfoReplyReducer(struct MRCtx *mc, int count, MRReply **replies) {
     if (QueryError_HasError(&error)) {
       break;
     }
+    processKvArray(&fields, replies[ii], fields.wholeIndexResources, wholeIndexResourceSpecs,
+                   ARRAY_SIZE(wholeIndexResourceSpecs), 1, &error);
   }
 
   // Now we've received all the replies.

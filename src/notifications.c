@@ -17,6 +17,8 @@
 
 #include "config.h"
 #include "notifications.h"
+#include "query_memory.h"
+#include "util/redis_mem_info.h"
 #include "disk_events.h"
 #include "doc_id_meta.h"
 #include "spec.h"
@@ -217,7 +219,9 @@ int KeySpaceNotificationCallback(RedisModuleCtx *ctx, int type, const char *even
   if (ShouldDeferKeyspaceNotification(redisCommand)) {
     int rc = RedisModule_AddPostNotificationJobForKey(ctx, HandlePerKeyJobFunc, key,
                                                      (void *)(uintptr_t)redisCommand, NULL);
-    RS_LOG_ASSERT(rc == REDISMODULE_OK, "Failed to add post-notification job for key");
+    // Redis refuses only on API misuse. Handling the event inline instead would run
+    // while the command still holds its key handles open.
+    RS_LOG_ASSERT_ALWAYS(rc == REDISMODULE_OK, "Failed to add post-notification job for key");
     return REDISMODULE_OK;
   }
   return HandleKeyspaceNotification(ctx, redisCommand, key, NULL, 0);
@@ -264,11 +268,8 @@ void KeySpaceNotificationWithSubkeysCallback(RedisModuleCtx *ctx, int type, cons
 
   int rc = RedisModule_AddPostNotificationJobForKey(ctx, HandleSubkeyPerKeyJobFunc, key, jobCtx,
                                                    freeSubkeyJobCtx);
-  if (rc != REDISMODULE_OK) {
-    // The job never runs, so nothing else will release the payload.
-    freeSubkeyJobCtx(jobCtx);
-    RS_LOG_ASSERT(false, "Failed to add post-notification job for key");
-  }
+  // See KeySpaceNotificationCallback.
+  RS_LOG_ASSERT_ALWAYS(rc == REDISMODULE_OK, "Failed to add post-notification job for key");
 }
 
 int HandleKeyspaceNotification(RedisModuleCtx *ctx, enum RedisCmd redisCommand,
@@ -677,8 +678,10 @@ void ConfigChangedCallback(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t e
     return;
   }
   RedisModuleConfigChangeV1 *ei = data;
+  bool queryOomLimitChanged = false;
   for (unsigned int i = 0; i < ei->num_changes; i++) {
     const char *conf = ei->config_names[i];
+    queryOomLimitChanged |= RedisMemory_IsRatioLimitConfig(conf);
     if (!strcmp(conf, HIDE_USER_DATA_FROM_LOGS)) {
       onUpdatedHideUserDataFromLogs(ctx);
     }
@@ -686,6 +689,9 @@ void ConfigChangedCallback(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t e
     if (strcmp(conf, REDIS_LOGLEVEL) == 0) {
       onUpdatedLogLevel(ctx);
     }
+  }
+  if (queryOomLimitChanged) {
+    QueryMemory_UpdateOomThreshold();
   }
 }
 
@@ -834,6 +840,8 @@ void RoleChangeCallback(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t sube
     Indexes_SetTempSpecsTimers(TimerOp_Del);
     break;
   }
+  // A replica ignores maxmemory, which changes the denominator of the memory ratio.
+  QueryMemory_UpdateOomThreshold();
 }
 
 void Initialize_RoleChangeNotifications(RedisModuleCtx *ctx) {
@@ -873,6 +881,8 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     workersThreadPool_OnEventStart();
     RedisModule_Log(RSDummyContext, "notice", "LOAD start source=%s sst=%s disk=%s", source,
                     useSst ? "true" : "false", useSst ? "reuse-from-SST" : "rebuild-from-keyspace");
+    // Redis Enterprise gives maxmemory a loading grace (see QueryMemory_UpdateOomThreshold).
+    QueryMemory_UpdateOomThreshold();
     break;
   }
   case REDISMODULE_SUBEVENT_LOADING_SST_START:
@@ -894,6 +904,7 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     Indexes_EndLoading();
     RedisModule_Log(RSDummyContext, "notice", "LOAD end disk=%s ok=true",
                     finishSst ? "reuse-from-SST" : "rebuild-from-keyspace");
+    QueryMemory_UpdateOomThreshold();
     break;
   }
   case REDISMODULE_SUBEVENT_LOADING_FAILED:
@@ -901,6 +912,7 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     workersThreadPool_OnEventEnd(true);
     Indexes_EndLoading();
     RedisModule_Log(RSDummyContext, "notice", "LOAD end ok=false");
+    QueryMemory_UpdateOomThreshold();
     break;
   default:
     RS_LOG_ASSERT_FMT(0, "Unknown sub-event %llu", (unsigned long long)subevent);
