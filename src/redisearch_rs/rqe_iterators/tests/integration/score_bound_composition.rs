@@ -193,9 +193,9 @@ fn a_weighted_sum_union_scales_its_bound_by_a_weight_below_one() {
             weighted.iter().all(|doc| conservative.contains(doc)),
             "{name}"
         );
-        // A quick-exit heap union reads plainly, so it visits the same documents either way.
+        // A quick-exit union reads plainly, so it visits the same documents either way.
         assert!(
-            name == "quick heap" || weighted_visits < conservative_visits,
+            name.starts_with("quick") || weighted_visits < conservative_visits,
             "{name}: {weighted_visits} >= {conservative_visits}"
         );
     }
@@ -422,4 +422,81 @@ fn a_quick_exit_heap_union_backs_a_document_with_the_child_a_plain_read_picks() 
     let plain = next(None);
     assert_eq!(plain, 12, "the plain read keeps the first child's record");
     assert_eq!(next(Some(4.0)), plain);
+}
+
+/// A quick-exit flat union backs a document with the first child on it in slot order, and a
+/// MaxScore step that ends children early reorders the slots. A top-1 reader, raising the
+/// threshold to the best score kept so far, still gets the plain read's record on each document.
+#[test]
+fn a_quick_exit_flat_union_backs_a_document_with_the_child_a_plain_read_picks() {
+    // Each child's documents and scores; a child marked `true` holds one block per document.
+    let spec: [(bool, &[(DocId, f64)]); 6] = [
+        (true, &[(1, 0.5), (2, 1.0), (4, 0.25)]),
+        (true, &[(3, 0.5), (4, 2.0)]),
+        (false, &[(1, 0.75), (2, 0.5), (5, 3.0)]),
+        (true, &[(1, 2.0), (3, 3.0)]),
+        (true, &[(4, 3.0), (5, 2.0)]),
+        (true, &[(3, 0.25), (5, 0.75)]),
+    ];
+    // A child's record at index `i` of its documents has position `10 * child + i + 11`.
+    let score_of = |pos: u8| {
+        let pos = usize::from(pos) - 11;
+        spec[pos / 10].1[pos % 10].1
+    };
+    let union = || {
+        let children = spec
+            .iter()
+            .enumerate()
+            .map(|(c, &(per_document, docs))| {
+                let positions: Vec<u8> = (0..docs.len()).map(|i| (c * 10 + i + 11) as u8).collect();
+                let blocks = if per_document {
+                    docs.iter().map(|&doc| Block::tight(&[doc])).collect()
+                } else {
+                    vec![Block::tight(docs)]
+                };
+                Blocked::new(blocks)
+                    .with_list_bound(0.0)
+                    .with_positions(&positions)
+            })
+            .collect::<Vec<_>>();
+        let mut union =
+            UnionQuickFlat::new(children).with_bound_composition(BoundComposition::WeightedSum);
+        // A weight of 0 would bound every document by 0 and end the union at once.
+        union
+            .current()
+            .expect("an unread union holds a result")
+            .weight = 1.0;
+        union
+    };
+
+    let mut plain = std::collections::BTreeMap::new();
+    let mut it = union();
+    while let Some(result) = it.read().expect("read failed") {
+        plain.insert(result.doc_id, backing_position(result));
+    }
+    assert_eq!(
+        plain.get(&5),
+        Some(&62),
+        "the plain read backs document 5 with the sixth child"
+    );
+
+    let mut it = union();
+    let mut best = 0.0f64;
+    loop {
+        let result = if best > 0.0 {
+            it.read_with_threshold(min_competitive(best))
+        } else {
+            it.read()
+        }
+        .expect("read failed");
+        let Some(result) = result else { break };
+        let position = backing_position(result);
+        assert_eq!(
+            plain.get(&result.doc_id),
+            Some(&position),
+            "document {} backed by another child under threshold {best}",
+            result.doc_id
+        );
+        best = best.max(score_of(position));
+    }
 }
