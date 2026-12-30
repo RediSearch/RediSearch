@@ -22,7 +22,9 @@
 #include <mutex>
 #include <condition_variable>
 #include <chrono>
+#include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 extern "C" {
 #include "indexes.h"
@@ -69,7 +71,23 @@ struct TrimState {
   RedisModuleEventCallback persistenceEvent = nullptr, sstEvent = nullptr, cronEvent = nullptr;
   size_t windowsOpened = 0, windowsClosed = 0, flushes = 0;
   bool lastReopenGate = false;
+  int consistencyLockDepth = 0;
+  size_t consistencyLockAcquires = 0;
 } state;
+}  // namespace
+
+// Stand in for vecsim_disk's lock, a std::shared_mutex: taking it twice on one thread is
+// undefined behaviour (EDEADLK in practice), so a second acquire fails the test instead.
+extern "C" void VecSimDisk_AcquireConsistencyLock(void) {
+  if (state.consistencyLockDepth > 0) ADD_FAILURE() << "consistency lock taken twice";
+  ++state.consistencyLockDepth;
+  ++state.consistencyLockAcquires;
+}
+extern "C" void VecSimDisk_ReleaseConsistencyLock(void) {
+  --state.consistencyLockDepth;
+}
+
+namespace {
 
 struct WriteBatchState {
   IndexSpec *spec;
@@ -1511,21 +1529,26 @@ TEST_F(DiskSlotTrimTest, SstCheckpointKeepsCleanupPausedUntilAbort) {
 
 // A foreground SST-persistence save (SAVE) runs between PRE_FORK and POST_FORK and carries no
 // hot-restart flag: it must neither reopen nor close the window, which POST_FORK, or ABORT on
-// failure, gives back so the process keeps running unfrozen.
+// failure, gives back so the process keeps running unfrozen. Flex may open that window with
+// the full checkpoint sequence or with PRE_FORK alone; both must end in the same state.
 class SstPersistenceSaveTest : public DiskSlotTrimTest,
-                               public ::testing::WithParamInterface<bool> {};
+                               public ::testing::WithParamInterface<std::tuple<bool, bool>> {};
 
 TEST_P(SstPersistenceSaveTest, LeavesTheWindowToTheSstEvents) {
-  const bool saveSucceeds = GetParam();
+  const auto [openedByCheckpoint, saveSucceeds] = GetParam();
   mockConsistencyWindows();
   ServerEventHooks hooks;
   ASSERT_NE(state.sstEvent, nullptr);
   ASSERT_NE(state.persistenceEvent, nullptr);
-  for (const auto event :
-       {REDISMODULE_SUBEVENT_SST_REPL_PRE_CHECKPOINT, REDISMODULE_SUBEVENT_SST_REPL_POST_CHECKPOINT,
-        REDISMODULE_SUBEVENT_SST_REPL_PRE_FORK}) {
-    state.sstEvent(RSDummyContext, RedisModuleEvent_SSTReplication, event, nullptr);
+  if (openedByCheckpoint) {
+    for (const auto event : {REDISMODULE_SUBEVENT_SST_REPL_PRE_CHECKPOINT,
+                             REDISMODULE_SUBEVENT_SST_REPL_POST_CHECKPOINT}) {
+      state.sstEvent(RSDummyContext, RedisModuleEvent_SSTReplication, event, nullptr);
+    }
   }
+  state.sstEvent(RSDummyContext, RedisModuleEvent_SSTReplication,
+                 REDISMODULE_SUBEVENT_SST_REPL_PRE_FORK, nullptr);
+  EXPECT_EQ(state.consistencyLockDepth, 1);
   state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
                          REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START, &sstPersistenceSave);
   state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
@@ -1542,12 +1565,60 @@ TEST_P(SstPersistenceSaveTest, LeavesTheWindowToTheSstEvents) {
       nullptr);
   EXPECT_EQ(state.windowsClosed, 1u);
   EXPECT_TRUE(state.lastReopenGate);
+  EXPECT_EQ(state.consistencyLockDepth, 0);
   EXPECT_EQ(trim(), INDEX_DISK_TRIM_FINISHED);
   EXPECT_EQ(state.applyCalls, 1u);
 }
 
-INSTANTIATE_TEST_SUITE_P(SaveOutcome, SstPersistenceSaveTest, ::testing::Bool(),
-                         [](const auto &info) { return info.param ? "Ended" : "Failed"; });
+INSTANTIATE_TEST_SUITE_P(WindowAndOutcome, SstPersistenceSaveTest,
+                         ::testing::Combine(::testing::Bool(), ::testing::Bool()),
+                         [](const auto &info) {
+                           return std::string(std::get<0>(info.param) ? "Checkpoint"
+                                                                      : "PreForkOnly") +
+                                  (std::get<1>(info.param) ? "Ended" : "Failed");
+                         });
+
+// PRE_FORK seals a window that is already open, even when POST_CHECKPOINT never released the
+// lock: it must not take the non-recursive consistency lock a second time.
+TEST_F(DiskSlotTrimTest, PreForkWithoutPostCheckpointTakesTheConsistencyLockOnce) {
+  mockConsistencyWindows();
+  ServerEventHooks hooks;
+  ASSERT_NE(state.sstEvent, nullptr);
+  for (const auto event :
+       {REDISMODULE_SUBEVENT_SST_REPL_PRE_CHECKPOINT, REDISMODULE_SUBEVENT_SST_REPL_PRE_FORK}) {
+    state.sstEvent(RSDummyContext, RedisModuleEvent_SSTReplication, event, nullptr);
+  }
+  EXPECT_EQ(state.windowsOpened, 1u);
+  EXPECT_EQ(state.flushes, 2u);
+  EXPECT_EQ(state.consistencyLockAcquires, 1u);
+  EXPECT_EQ(state.consistencyLockDepth, 1);
+
+  state.sstEvent(RSDummyContext, RedisModuleEvent_SSTReplication,
+                 REDISMODULE_SUBEVENT_SST_REPL_POST_FORK, nullptr);
+  EXPECT_EQ(state.windowsClosed, 1u);
+  EXPECT_EQ(state.consistencyLockDepth, 0);
+}
+
+// A hot-restart save that starts while an SST session holds the lock seals over that window
+// instead of taking the lock again, and its end gives everything back.
+TEST_F(DiskSlotTrimTest, HotRestartInsideAnSstWindowTakesTheConsistencyLockOnce) {
+  mockConsistencyWindows();
+  ServerEventHooks hooks;
+  ASSERT_NE(state.sstEvent, nullptr);
+  ASSERT_NE(state.persistenceEvent, nullptr);
+  state.sstEvent(RSDummyContext, RedisModuleEvent_SSTReplication,
+                 REDISMODULE_SUBEVENT_SST_REPL_PRE_CHECKPOINT, nullptr);
+  state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
+                         REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START, &hotRestartSave);
+  EXPECT_EQ(state.windowsOpened, 1u);
+  EXPECT_EQ(state.consistencyLockAcquires, 1u);
+
+  state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
+                         REDISMODULE_SUBEVENT_PERSISTENCE_ENDED, nullptr);
+  EXPECT_EQ(state.windowsClosed, 1u);
+  EXPECT_FALSE(state.lastReopenGate);
+  EXPECT_EQ(state.consistencyLockDepth, 0);
+}
 
 // DEBUG RELOAD HOT keeps the process running after a hot-restart save, so a later SST
 // persistence save must not be taken for one.

@@ -599,10 +599,11 @@ typedef struct IndexDiskAPI {
    * @brief Open a consistency window on one index. Main thread; no IndexSpec lock held.
    *
    * Replaces the former preCheckpoint/preFork pair. Called exactly once per window, at the
-   * point that starts it (SST PRE_CHECKPOINT, or a foreground hot-restart save) - and for a
-   * spec created while a window is already open, when it is created. PRE_FORK does not call
-   * this: it inherits the window and only re-flushes under the vector lock. The caller owns
-   * that pairing, so this needs no idempotence of its own.
+   * point that starts it (SST PRE_CHECKPOINT, an SST PRE_FORK with no checkpoint before it,
+   * or a foreground hot-restart save) - and for a spec created while a window is already
+   * open, when it is created. An event that finds the window open does not call this: it
+   * inherits the window and only re-flushes under the vector lock. The caller owns that
+   * pairing, so this needs no idempotence of its own.
    *
    * Must disable and cancel manual compactions, and close the numeric consistency gate.
    * Must NOT flush: the caller flushes separately via `flush`, after taking the vector
