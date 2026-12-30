@@ -227,6 +227,42 @@ def testRepliesMatch(env):
     _assertSuite(env)
 
 
+def _hotRows(env):
+    """Rows the shards' query roots answered from the page store so far, summed over the shards."""
+    return sum(run_command_on_all_shards(env, debug_cmd(), 'HOT_BYPASS_ROWS'))
+
+
+def _rowsFromStore(env, *query):
+    """How many rows the page store served while `query` ran to its end."""
+    before = _hotRows(env)
+    env.cmd(*query)
+    return _hotRows(env) - before
+
+
+def testBypassIsTaken(env):
+    """The replies of the other tests are the same on either path, so they cannot tell which one
+    ran. The rows the page store served are counted: an eligible pipeline serves them with the
+    switch on and none with it off, and a pipeline that reads the metadata first serves none."""
+    _createHashIndex(env)
+    _loadHash(env)
+    eligible = [
+        ('FT.SEARCH', 'idx', 'hello', 'NOCONTENT', 'LIMIT', 0, 10),
+        ('FT.SEARCH', 'idx', 'hello', 'NOCONTENT', 'WITHSCORES', 'SCORER', 'TFIDF', 'LIMIT', 0, 10),
+        ('FT.SEARCH', 'idx', 'hello', 'LIMIT', 0, 0),
+    ]
+    ineligible = [
+        ('FT.AGGREGATE', 'idx', 'hello', 'LOAD', 1, '@t', 'SORTBY', 2, '@n', 'ASC', 'MAX', 10),
+        ('FT.AGGREGATE', 'idx', 'hello', 'GROUPBY', 1, '@g', 'REDUCE', 'COUNT', 0, 'AS', 'c'),
+    ]
+    for query in eligible:
+        off, on = _bothWays(env, lambda: _rowsFromStore(env, *query))
+        env.assertEqual(off, 0, message=str(query))
+        env.assertGreater(on, 0, message=str(query))
+    for query in ineligible:
+        off, on = _bothWays(env, lambda: _rowsFromStore(env, *query))
+        env.assertEqual((off, on), (0, 0), message=str(query))
+
+
 def testRepliesMatchResp3():
     """The suite of `testRepliesMatch` in RESP3, whose replies carry typed scores and maps."""
     env = Env(protocol=3)

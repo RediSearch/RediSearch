@@ -99,6 +99,7 @@ class TestDebugCommands(object):
             "DOCIDTOID",
             "DOCINFO",
             "DOC_PAGES_INFO",
+            "HOT_BYPASS_ROWS",
             "DUMP_PHONETIC_HASH",
             "DUMP_SUFFIX_TRIE",
             "DUMP_TERMS",
@@ -179,7 +180,7 @@ class TestDebugCommands(object):
                         'PAUSE_TOPOLOGY_UPDATER', 'RESUME_TOPOLOGY_UPDATER', 'CLEAR_PENDING_TOPOLOGY', 'INFO', 'INDEXES', 'GET_HIDE_USER_DATA_FROM_LOGS',
                         'HASH_SUBKEY_NOTIFICATIONS', 'DISK_LIVE_QUERY_VIEWS', 'DISK_LIVE_SNAPSHOTS',
                         'REGISTER_TEST_SCORERS', 'BG_PENDING_REPLIES',
-                        'IO_RUNTIME_PENDING_REQUESTS']
+                        'IO_RUNTIME_PENDING_REQUESTS', 'HOT_BYPASS_ROWS']
         for cmd in [c for c in help_list if c not in arity_2_cmds]:
             self.env.expect(debug_cmd(), cmd).error().contains(err_msg)
 

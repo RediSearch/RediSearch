@@ -1980,6 +1980,20 @@ DEBUG_COMMAND(DocPagesInfo) {
 }
 
 /**
+ * FT.DEBUG HOT_BYPASS_ROWS
+ * Rows this process's RAM query roots answered from the page store, a running total.
+ */
+DEBUG_COMMAND(HotBypassRows) {
+  if (!debugCommandsEnabled(ctx)) {
+    return RedisModule_ReplyWithError(ctx, NODEBUG_ERR);
+  }
+  if (argc != 2) {
+    return RedisModule_WrongArity(ctx);
+  }
+  return RedisModule_ReplyWithLongLong(ctx, (long long)RPQueryIterator_HotBypassRows());
+}
+
+/**
  * FT.DEBUG DOC_INFO <index> <doc> [OBFUSCATE/REVEAL]
  */
 DEBUG_COMMAND(DocInfo) {
@@ -4310,6 +4324,7 @@ DebugCommandType commands[] = {{"DUMP_INVIDX", DumpInvertedIndex}, // Print all 
                                {"DOCIDTOID", DocIdToId},
                                {"DOCINFO", DocInfo},
                                {"DOC_PAGES_INFO", DocPagesInfo},
+                               {"HOT_BYPASS_ROWS", HotBypassRows},
                                {"DUMP_PHONETIC_HASH", DumpPhoneticHash},
                                {"DUMP_SUFFIX_TRIE", DumpSuffix},
                                {"DUMP_TERMS", DumpTerms},

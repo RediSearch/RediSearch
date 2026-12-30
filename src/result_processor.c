@@ -148,6 +148,10 @@ typedef struct {
   // The page of the last candidate looked up in the page store. A loop-carried shortcut past the
   // store's directory, zeroed whenever the root takes the spec lock.
   DocPagesCurrentPage currentPage;
+  // Rows handed on ID-only so far, and how many of them were already added to the process-wide
+  // `hotBypassRows`. Plain fields: the root is used by one thread at a time.
+  uint64_t idOnlyRows;
+  uint64_t idOnlyRowsReported;
 
   // Async disk I/O state (only used when async disk I/O is enabled)
   IndexResultAsyncReadState async;
@@ -155,6 +159,22 @@ typedef struct {
   bool firstRead;  // Debug only: tracks if this is the first read for sync point testing
 #endif
 } RPQueryIterator;
+
+// Rows every root has handed on ID-only, summed when a root reaches EOF or is freed. Observable
+// through `FT.DEBUG HOT_BYPASS_ROWS`, so tests can tell the page store served a query.
+static _Atomic uint64_t hotBypassRows;
+
+uint64_t RPQueryIterator_HotBypassRows(void) {
+  return atomic_load_explicit(&hotBypassRows, memory_order_relaxed);
+}
+
+static void reportIdOnlyRows(RPQueryIterator *self) {
+  if (self->idOnlyRows != self->idOnlyRowsReported) {
+    atomic_fetch_add_explicit(&hotBypassRows, self->idOnlyRows - self->idOnlyRowsReported,
+                              memory_order_relaxed);
+    self->idOnlyRowsReported = self->idOnlyRows;
+  }
+}
 
 typedef struct {
   RPQueryIterator base;
@@ -465,6 +485,7 @@ static void setIdOnlySearchResult(ResultProcessor *base, SearchResult *res,
   RS_LOG_ASSERT(SearchResult_GetDocumentMetadata(res) == NULL,
                 "SearchResult already has associated document metadata");
   base->parent->totalResults++;
+  ((RPQueryIterator *)base)->idOnlyRows++;
   SearchResult_SetDocId(res, id);
   SearchResult_SetBorrowedIndexResult(res, indexResult);
   SearchResult_SetScore(res, 0);
@@ -675,6 +696,7 @@ static inline __attribute__((always_inline)) int rpQueryItNextImpl(ResultProcess
       IteratorStatus rc = readCandidate(it, withThreshold, base->parent);
       switch (rc) {
         case ITERATOR_EOF:
+          reportIdOnlyRows(self);
           return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_EOF);
         case ITERATOR_STOPPED:
           return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_STOPPED);
@@ -837,6 +859,7 @@ static int rpQueryItNextAsyncDiskWithThresholdProfiled(ResultProcessor *base, Se
 
 static void rpQueryItFree(ResultProcessor *iter) {
   RPQueryIterator *self = (RPQueryIterator *)iter;
+  reportIdOnlyRows(self);
   self->iterator->Free(self->iterator);
   rm_free((void *)self->querySlots);
 

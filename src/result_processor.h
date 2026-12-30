@@ -251,6 +251,13 @@ void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp);
 void RPQueryIterator_SetHotBypass(ResultProcessor *rp, bool enabled);
 
 /**
+ * Rows the RAM roots of this process have handed on ID-only, that is, answered from the page
+ * store, counted when a root reaches the end of its results or is freed. Read by
+ * `FT.DEBUG HOT_BYPASS_ROWS`.
+ */
+uint64_t RPQueryIterator_HotBypassRows(void);
+
+/**
  * For profiled queries only: write accumulated metadata completion-wait time to out_ns in
  * nanoseconds. Return false without writing when the processor has no async read pool.
  */
