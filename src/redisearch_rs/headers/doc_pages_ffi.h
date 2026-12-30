@@ -10,24 +10,21 @@
 #include "rqe_core.h"
 
 /**
- * Where a reader finds a document's expiration.
- */
-typedef enum DocExpiration {
-  /**
-   * The document has no document-level expiration.
-   */
-  DocExpiration_None = 0,
-  /**
-   * The document has a document-level expiration, kept in its metadata. A
-   * reader that respects expiration reads the metadata for this document.
-   */
-  DocExpiration_InMetadata = 1,
-} DocExpiration;
-
-/**
  * The rows of one index. Opaque to C.
  */
 typedef struct DocPageStore DocPageStore;
+
+/**
+ * Where a reader finds a document's expiration: [DocExpiration_None] or
+ * [DocExpiration_InMetadata].
+ *
+ * A plain integer, not an enum, because C passes it by value and a Rust enum
+ * that receives an out-of-range value is undefined behavior. Any other value
+ * is a caller bug: it trips a debug assertion, and in release builds it counts
+ * as [DocExpiration_InMetadata], the value that makes a reader check the
+ * document's metadata.
+ */
+typedef uint32_t DocExpiration;
 
 /**
  * Counts for diagnostics, and the rows' allocation of one requested page.
@@ -111,25 +108,41 @@ typedef struct DocScalars {
    * Whether the document's metadata holds a document-level expiration to
    * check.
    */
-  enum DocExpiration expiration;
+  DocExpiration expiration;
 } DocScalars;
 
 /**
- * IDs per page. A full page of rows is one allocation of this many rows.
+ * IDs per page, [doc_pages::PAGE_IDS]: 256. A full page of rows is one
+ * allocation of this many 16-byte rows, 4 KiB.
  */
 #define DOC_PAGES_PAGE_IDS 256
+
+/**
+ * The [DocExpiration] of a document with a document-level expiration, kept in
+ * its metadata. A reader that respects expiration reads the metadata for this
+ * document.
+ */
+#define DocExpiration_InMetadata 1
+
+/**
+ * The [DocExpiration] of a document with no document-level expiration. Named
+ * like the enum variant it replaces, so C callers keep their spelling.
+ */
+#define DocExpiration_None 0
 
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
 
 /**
- * Set every row's expiration to [DocExpiration::None].
+ * Set every row's expiration to [DocExpiration_None].
  *
  * # Safety
  *
  * 1. `store` is null, or came from [DocPages_New] and has not been freed. A
- *    null `store` has no rows.
+ *    non-null `store` is properly aligned, as [DocPages_New] returns it, and
+ *    valid for reads and writes of a `DocPageStore`. A null `store` has no
+ *    rows.
  * 2. The caller has exclusive access for the call.
  */
 void DocPages_ClearExpirations(struct DocPageStore *store);
@@ -139,7 +152,8 @@ void DocPages_ClearExpirations(struct DocPageStore *store);
  *
  * # Safety
  *
- * 1. `store` is null, or came from [DocPages_New] and has not been freed.
+ * 1. `store` is null, or came from [DocPages_New] and has not been freed. A
+ *    non-null `store` is properly aligned, as [DocPages_New] returns it.
  * 2. The caller has exclusive access, and does not use `store` after this
  *    call.
  */
@@ -152,9 +166,11 @@ void DocPages_Free(struct DocPageStore *store);
  * # Safety
  *
  * 1. `store` is null, or came from [DocPages_New] and has not been freed. A
- *    null `store` has no rows.
+ *    non-null `store` is properly aligned, as [DocPages_New] returns it, and
+ *    valid for reads of a `DocPageStore`. A null `store` has no rows.
  * 2. The caller has shared or exclusive access for the call.
- * 3. `out` is [valid] for writes of a [DocScalars].
+ * 3. `out` is non-null, properly aligned for a [DocScalars] and [valid] for
+ *    writes of one.
  *
  * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
  */
@@ -170,13 +186,17 @@ bool DocPages_Get(const struct DocPageStore *store, t_docId id, struct DocScalar
  * # Safety
  *
  * 1. `store` is null, or came from [DocPages_New] and has not been freed. A
- *    null `store` has no rows.
+ *    non-null `store` is properly aligned, as [DocPages_New] returns it, and
+ *    valid for reads of a `DocPageStore`. A null `store` has no rows.
  * 2. The caller has shared or exclusive access for the call.
- * 3. `current` is [valid] for reads and writes of a [DocPagesCurrentPage],
- *    and holds all-zero bytes or was last written by this function for this
- *    same `store`. After `store` is freed, a `current` it wrote is zeroed
- *    before its next use.
- * 4. `out` is [valid] for writes of a [DocScalars].
+ * 3. `current` is non-null, properly aligned for a [DocPagesCurrentPage] and
+ *    [valid] for reads and writes of one. The caller owns it exclusively for
+ *    the call, because this function writes it: no other thread reads or
+ *    writes it meanwhile. It holds all-zero bytes or was last written by this
+ *    function for this same `store`. After `store` is freed, a `current` it
+ *    wrote is zeroed before its next use.
+ * 4. `out` is non-null, properly aligned for a [DocScalars] and [valid] for
+ *    writes of one.
  *
  * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
  */
@@ -188,7 +208,9 @@ bool DocPages_GetOnPage(const struct DocPageStore *store, struct DocPagesCurrent
  *
  * # Safety
  *
- * 1. `store` came from [DocPages_New] and has not been freed.
+ * 1. `store` is non-null, came from [DocPages_New] and has not been freed. It
+ *    is properly aligned, as [DocPages_New] returns it, and valid for reads
+ *    and writes of a `DocPageStore`.
  * 2. The caller has exclusive access for the call.
  */
 bool DocPages_Insert(struct DocPageStore *store, t_docId id, struct DocScalars scalars);
@@ -199,7 +221,9 @@ bool DocPages_Insert(struct DocPageStore *store, t_docId id, struct DocScalars s
  *
  * # Safety
  *
- * 1. `store` is null, or came from [DocPages_New] and has not been freed.
+ * 1. `store` is null, or came from [DocPages_New] and has not been freed. A
+ *    non-null `store` is properly aligned, as [DocPages_New] returns it, and
+ *    valid for reads of a `DocPageStore`.
  * 2. The caller has shared or exclusive access for the call.
  */
 size_t DocPages_MemoryUsage(const struct DocPageStore *store);
@@ -217,9 +241,12 @@ struct DocPageStore *DocPages_New(void);
  * # Safety
  *
  * 1. `store` is null, or came from [DocPages_New] and has not been freed. A
- *    null `store` has no rows.
+ *    non-null `store` is properly aligned, as [DocPages_New] returns it, and
+ *    valid for reads and writes of a `DocPageStore`. A null `store` has no
+ *    rows.
  * 2. The caller has exclusive access for the call.
- * 3. `out` is null or [valid] for writes of a [DocScalars].
+ * 3. `out` is null, or non-null, properly aligned for a [DocScalars] and
+ *    [valid] for writes of one.
  *
  * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
  */
@@ -238,10 +265,11 @@ bool DocPages_Remove(struct DocPageStore *store, t_docId id, struct DocScalars *
  * # Safety
  *
  * 1. `store` is null, or came from [DocPages_New] and has not been freed. A
- *    null `store` has no rows.
+ *    non-null `store` is properly aligned, as [DocPages_New] returns it, and
+ *    valid for reads of a `DocPageStore`. A null `store` has no rows.
  * 2. The caller has shared or exclusive access for the call.
  */
-bool DocPages_SetExpiration(const struct DocPageStore *store, t_docId id, enum DocExpiration expiration);
+bool DocPages_SetExpiration(const struct DocPageStore *store, t_docId id, DocExpiration expiration);
 
 /**
  * Count the store's leaves, pages, rows and bytes by walking every page, and
@@ -250,7 +278,9 @@ bool DocPages_SetExpiration(const struct DocPageStore *store, t_docId id, enum D
  *
  * # Safety
  *
- * 1. `store` is null, or came from [DocPages_New] and has not been freed.
+ * 1. `store` is null, or came from [DocPages_New] and has not been freed. A
+ *    non-null `store` is properly aligned, as [DocPages_New] returns it, and
+ *    valid for reads of a `DocPageStore`.
  * 2. The caller has shared or exclusive access for the call, and keeps it
  *    while it passes [DocPageStats::page_rows] to the allocator.
  */
@@ -263,7 +293,9 @@ struct DocPageStats DocPages_Stats(const struct DocPageStore *store, t_docId id)
  * # Safety
  *
  * 1. `store` is null, or came from [DocPages_New] and has not been freed. A
- *    null `store` has no rows.
+ *    non-null `store` is properly aligned, as [DocPages_New] returns it, and
+ *    valid for reads and writes of a `DocPageStore`. A null `store` has no
+ *    rows.
  * 2. The caller has exclusive access for the call.
  */
 bool DocPages_Update(struct DocPageStore *store, t_docId id, struct DocScalars scalars);

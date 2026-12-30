@@ -264,15 +264,14 @@ impl<T: Default> Page<T> {
         self.addressing = Addressing::Packed;
     }
 
-    /// Settle a page that no longer receives appends, because an ID in a later
-    /// page arrived: it becomes direct if its live rows need the full width,
-    /// and otherwise gives back the capacity its class does not need.
-    pub(crate) fn seal(&mut self) {
-        if self.direct() {
-            return;
-        }
-        let target = capacity(self.len());
-        if target == PAGE_IDS {
+    /// Turn a packed page into a direct one, with a row for every offset.
+    ///
+    /// A page whose allocation already has room for [PAGE_IDS] rows, which a
+    /// packed page of more than 224 rows always has, is spread out in place:
+    /// the allocation is the same one, so sealing it costs no allocation.
+    fn spread(&mut self) {
+        debug_assert!(!self.direct());
+        if self.capacity() < PAGE_IDS {
             let mut direct = Vec::with_capacity(PAGE_IDS);
             direct.resize_with(PAGE_IDS, T::default);
             let rows = std::mem::take(&mut self.rows);
@@ -282,7 +281,32 @@ impl<T: Default> Page<T> {
                     .expect("a direct page has a row per offset") = row;
             }
             self.rows = direct;
-            self.addressing = Addressing::Direct;
+        } else {
+            self.rows.resize_with(PAGE_IDS, T::default);
+            // Move the live rows to their offsets from the last one down. A
+            // row only moves to a higher index, to a slot that holds a filler
+            // or a row that has already moved, so no live row is overwritten.
+            let mut rank = self.len();
+            for offset in (0..=u8::MAX).rev() {
+                if self.live.contains(offset) {
+                    rank -= 1;
+                    self.rows.swap(rank, usize::from(offset));
+                }
+            }
+        }
+        self.addressing = Addressing::Direct;
+    }
+
+    /// Settle a page that no longer receives appends, because an ID in a later
+    /// page arrived: it becomes direct if its live rows need the full width,
+    /// and otherwise gives back the capacity its class does not need.
+    pub(crate) fn seal(&mut self) {
+        if self.direct() {
+            return;
+        }
+        let target = capacity(self.len());
+        if target == PAGE_IDS {
+            self.spread();
         } else if target < self.capacity() {
             self.shrink(target);
         }

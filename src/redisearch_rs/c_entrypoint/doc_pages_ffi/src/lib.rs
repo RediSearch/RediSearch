@@ -66,21 +66,40 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use doc_pages::{Page, Store};
 use rqe_core::DocId;
 
-/// IDs per page. A full page of rows is one allocation of this many rows.
+/// IDs per page, [doc_pages::PAGE_IDS]: 256. A full page of rows is one
+/// allocation of this many 16-byte rows, 4 KiB.
 #[cheadergen::config(export)]
 pub const DOC_PAGES_PAGE_IDS: usize = doc_pages::PAGE_IDS;
 
-/// Where a reader finds a document's expiration.
-#[cheadergen::config(prefix_with_name)]
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DocExpiration {
-    /// The document has no document-level expiration.
-    None = 0,
-    /// The document has a document-level expiration, kept in its metadata. A
-    /// reader that respects expiration reads the metadata for this document.
-    InMetadata = 1,
-}
+/// Where a reader finds a document's expiration: [DocExpiration_None] or
+/// [DocExpiration_InMetadata].
+///
+/// A plain integer, not an enum, because C passes it by value and a Rust enum
+/// that receives an out-of-range value is undefined behavior. Any other value
+/// is a caller bug: it trips a debug assertion, and in release builds it counts
+/// as [DocExpiration_InMetadata], the value that makes a reader check the
+/// document's metadata.
+#[cheadergen::config(export)]
+pub type DocExpiration = u32;
+
+/// The [DocExpiration] of a document with no document-level expiration. Named
+/// like the enum variant it replaces, so C callers keep their spelling.
+#[cheadergen::config(export)]
+#[expect(
+    non_upper_case_globals,
+    reason = "the C spelling of the former enum variant"
+)]
+pub const DocExpiration_None: DocExpiration = 0;
+
+/// The [DocExpiration] of a document with a document-level expiration, kept in
+/// its metadata. A reader that respects expiration reads the metadata for this
+/// document.
+#[cheadergen::config(export)]
+#[expect(
+    non_upper_case_globals,
+    reason = "the C spelling of the former enum variant"
+)]
+pub const DocExpiration_InMetadata: DocExpiration = 1;
 
 /// The scalars of one document, by value.
 #[repr(C)]
@@ -111,7 +130,8 @@ struct Row {
     flags: AtomicU32,
 }
 
-/// The [Row::flags] bit of [DocExpiration::InMetadata].
+/// The [Row::flags] bit of [DocExpiration_InMetadata]. The other 31 bits are
+/// unused and always zero.
 const TTL: u32 = 1;
 
 /// The page geometry assumes 16-byte rows. See the crate docs' row layout.
@@ -119,7 +139,7 @@ const _: () = assert!(size_of::<Row>() == 16);
 
 impl Row {
     /// A row holding `scalars`.
-    const fn new(scalars: DocScalars) -> Self {
+    fn new(scalars: DocScalars) -> Self {
         Self {
             score: scalars.score,
             doc_len: scalars.doc_len,
@@ -141,10 +161,15 @@ impl Row {
 }
 
 /// The [Row::flags] of `expiration`.
-const fn flags(expiration: DocExpiration) -> u32 {
-    match expiration {
-        DocExpiration::None => 0,
-        DocExpiration::InMetadata => TTL,
+fn flags(expiration: DocExpiration) -> u32 {
+    debug_assert!(
+        expiration == DocExpiration_None || expiration == DocExpiration_InMetadata,
+        "unknown DocExpiration {expiration}"
+    );
+    if expiration == DocExpiration_None {
+        0
+    } else {
+        TTL
     }
 }
 
@@ -152,9 +177,9 @@ const fn flags(expiration: DocExpiration) -> u32 {
 #[inline]
 const fn expiration(flags: u32) -> DocExpiration {
     if flags & TTL != 0 {
-        DocExpiration::InMetadata
+        DocExpiration_InMetadata
     } else {
-        DocExpiration::None
+        DocExpiration_None
     }
 }
 
@@ -200,7 +225,8 @@ pub extern "C" fn DocPages_New() -> *mut DocPageStore {
 ///
 /// # Safety
 ///
-/// 1. `store` is null, or came from [DocPages_New] and has not been freed.
+/// 1. `store` is null, or came from [DocPages_New] and has not been freed. A
+///    non-null `store` is properly aligned, as [DocPages_New] returns it.
 /// 2. The caller has exclusive access, and does not use `store` after this
 ///    call.
 #[unsafe(no_mangle)]
@@ -217,7 +243,9 @@ pub unsafe extern "C" fn DocPages_Free(store: *mut DocPageStore) {
 ///
 /// # Safety
 ///
-/// 1. `store` came from [DocPages_New] and has not been freed.
+/// 1. `store` is non-null, came from [DocPages_New] and has not been freed. It
+///    is properly aligned, as [DocPages_New] returns it, and valid for reads
+///    and writes of a `DocPageStore`.
 /// 2. The caller has exclusive access for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn DocPages_Insert(
@@ -237,7 +265,9 @@ pub unsafe extern "C" fn DocPages_Insert(
 /// # Safety
 ///
 /// 1. `store` is null, or came from [DocPages_New] and has not been freed. A
-///    null `store` has no rows.
+///    non-null `store` is properly aligned, as [DocPages_New] returns it, and
+///    valid for reads and writes of a `DocPageStore`. A null `store` has no
+///    rows.
 /// 2. The caller has exclusive access for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn DocPages_Update(
@@ -264,9 +294,12 @@ pub unsafe extern "C" fn DocPages_Update(
 /// # Safety
 ///
 /// 1. `store` is null, or came from [DocPages_New] and has not been freed. A
-///    null `store` has no rows.
+///    non-null `store` is properly aligned, as [DocPages_New] returns it, and
+///    valid for reads and writes of a `DocPageStore`. A null `store` has no
+///    rows.
 /// 2. The caller has exclusive access for the call.
-/// 3. `out` is null or [valid] for writes of a [DocScalars].
+/// 3. `out` is null, or non-null, properly aligned for a [DocScalars] and
+///    [valid] for writes of one.
 ///
 /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
 #[unsafe(no_mangle)]
@@ -296,9 +329,11 @@ pub unsafe extern "C" fn DocPages_Remove(
 /// # Safety
 ///
 /// 1. `store` is null, or came from [DocPages_New] and has not been freed. A
-///    null `store` has no rows.
+///    non-null `store` is properly aligned, as [DocPages_New] returns it, and
+///    valid for reads of a `DocPageStore`. A null `store` has no rows.
 /// 2. The caller has shared or exclusive access for the call.
-/// 3. `out` is [valid] for writes of a [DocScalars].
+/// 3. `out` is non-null, properly aligned for a [DocScalars] and [valid] for
+///    writes of one.
 ///
 /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
 #[unsafe(no_mangle)]
@@ -347,13 +382,17 @@ pub struct DocPagesCurrentPage {
 /// # Safety
 ///
 /// 1. `store` is null, or came from [DocPages_New] and has not been freed. A
-///    null `store` has no rows.
+///    non-null `store` is properly aligned, as [DocPages_New] returns it, and
+///    valid for reads of a `DocPageStore`. A null `store` has no rows.
 /// 2. The caller has shared or exclusive access for the call.
-/// 3. `current` is [valid] for reads and writes of a [DocPagesCurrentPage],
-///    and holds all-zero bytes or was last written by this function for this
-///    same `store`. After `store` is freed, a `current` it wrote is zeroed
-///    before its next use.
-/// 4. `out` is [valid] for writes of a [DocScalars].
+/// 3. `current` is non-null, properly aligned for a [DocPagesCurrentPage] and
+///    [valid] for reads and writes of one. The caller owns it exclusively for
+///    the call, because this function writes it: no other thread reads or
+///    writes it meanwhile. It holds all-zero bytes or was last written by this
+///    function for this same `store`. After `store` is freed, a `current` it
+///    wrote is zeroed before its next use.
+/// 4. `out` is non-null, properly aligned for a [DocScalars] and [valid] for
+///    writes of one.
 ///
 /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
 #[unsafe(no_mangle)]
@@ -498,7 +537,8 @@ fn walk<'store>(
 /// # Safety
 ///
 /// 1. `store` is null, or came from [DocPages_New] and has not been freed. A
-///    null `store` has no rows.
+///    non-null `store` is properly aligned, as [DocPages_New] returns it, and
+///    valid for reads of a `DocPageStore`. A null `store` has no rows.
 /// 2. The caller has shared or exclusive access for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn DocPages_SetExpiration(
@@ -511,19 +551,22 @@ pub unsafe extern "C" fn DocPages_SetExpiration(
     let Some(row) = unsafe { store.as_ref() }.and_then(|store| store.0.get(id)) else {
         return false;
     };
-    match expiration {
-        DocExpiration::None => row.flags.fetch_and(!TTL, Ordering::Relaxed),
-        DocExpiration::InMetadata => row.flags.fetch_or(TTL, Ordering::Relaxed),
-    };
+    if flags(expiration) == 0 {
+        row.flags.fetch_and(!TTL, Ordering::Relaxed);
+    } else {
+        row.flags.fetch_or(TTL, Ordering::Relaxed);
+    }
     true
 }
 
-/// Set every row's expiration to [DocExpiration::None].
+/// Set every row's expiration to [DocExpiration_None].
 ///
 /// # Safety
 ///
 /// 1. `store` is null, or came from [DocPages_New] and has not been freed. A
-///    null `store` has no rows.
+///    non-null `store` is properly aligned, as [DocPages_New] returns it, and
+///    valid for reads and writes of a `DocPageStore`. A null `store` has no
+///    rows.
 /// 2. The caller has exclusive access for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn DocPages_ClearExpirations(store: *mut DocPageStore) {
@@ -539,7 +582,9 @@ pub unsafe extern "C" fn DocPages_ClearExpirations(store: *mut DocPageStore) {
 ///
 /// # Safety
 ///
-/// 1. `store` is null, or came from [DocPages_New] and has not been freed.
+/// 1. `store` is null, or came from [DocPages_New] and has not been freed. A
+///    non-null `store` is properly aligned, as [DocPages_New] returns it, and
+///    valid for reads of a `DocPageStore`.
 /// 2. The caller has shared or exclusive access for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn DocPages_MemoryUsage(store: *const DocPageStore) -> usize {
@@ -554,7 +599,9 @@ pub unsafe extern "C" fn DocPages_MemoryUsage(store: *const DocPageStore) -> usi
 ///
 /// # Safety
 ///
-/// 1. `store` is null, or came from [DocPages_New] and has not been freed.
+/// 1. `store` is null, or came from [DocPages_New] and has not been freed. A
+///    non-null `store` is properly aligned, as [DocPages_New] returns it, and
+///    valid for reads of a `DocPageStore`.
 /// 2. The caller has shared or exclusive access for the call, and keeps it
 ///    while it passes [DocPageStats::page_rows] to the allocator.
 #[unsafe(no_mangle)]

@@ -7,7 +7,9 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-use doc_pages::Store;
+use doc_pages::{PAGE_IDS, Store};
+
+mod accounting;
 
 /// Seal a full first page and keep the next one partially populated.
 fn sealed() -> Store<u64> {
@@ -55,6 +57,77 @@ fn a_direct_page_stays_direct_until_packing_saves_a_class() {
     }
     assert_eq!(store.page_info(1).unwrap().capacity, 192);
     assert_eq!(store.get(96), Some(&96));
+}
+
+/// Sealing a tail whose allocation already has room for every offset spreads
+/// its rows in place, without a new allocation.
+#[test]
+fn sealing_a_page_with_room_for_every_offset_keeps_its_allocation() {
+    for step in [0_u64, 100, 10] {
+        let mut store = Store::new();
+        for id in 1..=256 {
+            assert!(store.insert(id, id));
+        }
+        let removed = |id: u64| step != 0 && id.is_multiple_of(step);
+        for id in (1..=256).filter(|&id| removed(id)) {
+            assert_eq!(store.remove(id), Some(id));
+        }
+        let live = store.len();
+        let before = store.page_info(1).unwrap();
+        assert_eq!(before.capacity, 256, "step {step}");
+        assert_eq!(store.stats().direct_pages, 0);
+        assert!(store.insert(257, 257));
+        let after = store.page_info(1).unwrap();
+        assert_eq!(after.rows, before.rows, "step {step}: the allocation moved");
+        assert_eq!(store.stats().direct_pages, 1, "step {step}");
+        assert_eq!(store.len(), live + 1);
+        for id in 1..=256 {
+            let expected = (!removed(id)).then_some(id);
+            assert_eq!(store.get(id), expected.as_ref(), "step {step} id {id}");
+        }
+    }
+}
+
+/// A page returns a row only for a live ID, on every kind of page.
+#[test]
+fn a_page_lends_no_row_for_an_id_that_is_not_live() {
+    let mut store = Store::new();
+    // A packed page, which holds only the live rows: 2, 3 and 200.
+    for id in [2, 3, 200] {
+        assert!(store.insert(id, id));
+    }
+    let packed = store.page(2).unwrap();
+    for id in 1..=PAGE_IDS as u64 {
+        let live = [2, 3, 200].contains(&id);
+        assert_eq!(packed.row(id), live.then_some(&id), "packed, id {id}");
+        assert_eq!(packed.full_row(id), None, "packed, id {id}");
+    }
+
+    // A direct page that is not full: a row for every offset, a few dead.
+    let mut store = Store::new();
+    for id in 1..=257 {
+        assert!(store.insert(id, id));
+    }
+    for id in [5, 100, 256] {
+        assert_eq!(store.remove(id), Some(id));
+    }
+    assert_eq!(store.stats().direct_pages, 1);
+    let direct = store.page(1).unwrap();
+    for id in 1..=PAGE_IDS as u64 {
+        let live = ![5, 100, 256].contains(&id);
+        assert_eq!(direct.row(id), live.then_some(&id), "direct, id {id}");
+        assert_eq!(direct.full_row(id), None, "direct, id {id}");
+    }
+
+    // A full page.
+    assert!(store.insert(5, 5));
+    assert!(store.insert(100, 100));
+    assert!(store.insert(256, 256));
+    let full = store.page(1).unwrap();
+    for id in 1..=PAGE_IDS as u64 {
+        assert_eq!(full.row(id), Some(&id), "full, id {id}");
+        assert_eq!(full.full_row(id), Some(&id), "full, id {id}");
+    }
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -181,8 +254,11 @@ fn missing_middle_leaves_and_earlier_builder_inserts_preserve_live_values() {
 #[cfg(not(miri))]
 mod randomized {
     use super::*;
+    use doc_pages::Stats;
     use proptest::prelude::*;
+    use proptest::test_runner::TestRunner;
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// One change to a store and its model.
     #[derive(Debug, Clone)]
@@ -195,6 +271,9 @@ mod randomized {
         Remove(u64),
         /// Add a delta to every live value through [Store::visit].
         AddToAll(u64),
+        /// Insert `len` consecutive IDs from `from`, so that a page fills
+        /// and, once a later ID arrives, is sealed direct.
+        Fill(u64, u16),
     }
 
     /// IDs from a few regions: the first pages, the edge between two leaves,
@@ -214,6 +293,7 @@ mod randomized {
             1 => (id(), any::<u32>()).prop_map(|(id, v)| Op::Update(id, u64::from(v))),
             3 => id().prop_map(Op::Remove),
             1 => (1u64..4).prop_map(Op::AddToAll),
+            1 => (id(), 200u16..520).prop_map(|(from, len)| Op::Fill(from, len)),
         ]
     }
 
@@ -244,35 +324,102 @@ mod randomized {
                 store.visit(|row| *row += delta);
                 model.values_mut().for_each(|row| *row += delta);
             }
+            Op::Fill(from, len) => {
+                for id in from..from + u64::from(len) {
+                    apply(store, model, &Op::Insert(id, id))?;
+                }
+            }
         }
         Ok(())
     }
 
+    /// Check a store against its model: counts, the byte total against a
+    /// recount of every page, and every live value.
+    fn check(store: &Store<u64>, model: &BTreeMap<u64, u64>) -> Result<Stats, TestCaseError> {
+        let stats = store.stats();
+        prop_assert_eq!(stats.records, model.len());
+        prop_assert_eq!(store.len(), model.len());
+        prop_assert_eq!(stats.bytes, store.bytes());
+        for (&id, value) in model {
+            prop_assert_eq!(store.get(id), Some(value));
+        }
+        Ok(stats)
+    }
+
+    /// The running byte count matches a full recount after every change,
+    /// including while direct and full pages exist, and the run does reach
+    /// both kinds of page.
+    #[test]
+    fn random_changes_match_a_map_of_the_live_ids() {
+        let direct = AtomicUsize::new(0);
+        let full = AtomicUsize::new(0);
+        let mut runner = TestRunner::default();
+        runner
+            .run(&prop::collection::vec(op(), 1..250), |ops| {
+                let mut store = Store::new();
+                let mut model = BTreeMap::new();
+                for op in &ops {
+                    apply(&mut store, &mut model, op)?;
+                    let stats = check(&store, &model)?;
+                    direct.fetch_add(stats.direct_pages, Ordering::Relaxed);
+                    full.fetch_add(stats.full_pages, Ordering::Relaxed);
+                }
+                let regions = (0..600)
+                    .chain((1 << 16) - 300..(1 << 16) + 300)
+                    .chain((40 << 16)..(40 << 16) + 520);
+                for id in regions {
+                    prop_assert_eq!(store.contains(id), model.contains_key(&id));
+                    prop_assert_eq!(store.get(id), model.get(&id));
+                }
+                Ok(())
+            })
+            .expect("a random run matches its model");
+        assert!(
+            direct.load(Ordering::Relaxed) > 0,
+            "no direct page was reached"
+        );
+        assert!(full.load(Ordering::Relaxed) > 0, "no full page was reached");
+    }
+
+    /// Apply `op` to the store alone, with no model, so that the allocator's
+    /// count around it is the store's.
+    fn apply_to_store(store: &mut Store<u64>, op: &Op) {
+        match *op {
+            Op::Insert(id, value) => {
+                store.insert(id, value);
+            }
+            Op::Update(id, value) => {
+                if let Some(row) = store.get_mut(id) {
+                    *row = value;
+                }
+            }
+            Op::Remove(id) => {
+                store.remove(id);
+            }
+            Op::AddToAll(delta) => store.visit(|row| *row += delta),
+            Op::Fill(from, len) => {
+                for id in from..from + u64::from(len) {
+                    store.insert(id, id);
+                }
+            }
+        }
+    }
+
     proptest! {
+        /// [Store::bytes] is what the allocator was asked for, after every
+        /// change.
         #[test]
-        fn random_changes_match_a_map_of_the_live_ids(
+        fn bytes_match_the_allocator_after_every_change(
             ops in prop::collection::vec(op(), 1..250),
         ) {
             let mut store = Store::new();
-            let mut model = BTreeMap::new();
+            let mut heap = 0_isize;
             for op in &ops {
-                apply(&mut store, &mut model, op)?;
-                let stats = store.stats();
-                prop_assert_eq!(stats.records, model.len());
-                prop_assert_eq!(store.len(), model.len());
-                // The running byte count agrees with a recount of every allocation.
-                prop_assert_eq!(stats.bytes, store.bytes());
-                for (&id, value) in &model {
-                    prop_assert_eq!(store.get(id), Some(value));
-                }
-            }
-            // Probe every ID of every region, live or not.
-            let regions = (0..600)
-                .chain((1 << 16) - 300..(1 << 16) + 300)
-                .chain((40 << 16)..(40 << 16) + 520);
-            for id in regions {
-                prop_assert_eq!(store.contains(id), model.contains_key(&id));
-                prop_assert_eq!(store.get(id), model.get(&id));
+                let before = accounting::live();
+                apply_to_store(&mut store, op);
+                heap += accounting::live() - before;
+                let heap_bytes = usize::try_from(heap).expect("the store allocated");
+                prop_assert_eq!(store.bytes(), size_of::<Store<u64>>() + heap_bytes);
             }
         }
 

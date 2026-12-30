@@ -89,20 +89,28 @@ mod page;
 
 pub use page::Page;
 
-/// Bits of an ID's offset within its page.
+/// Bits of an ID's offset within its page: the low byte of `id - 1`.
+///
+/// It sets the page size to `1 << 8` = 256 IDs, which with a 16-byte row is
+/// exactly 4 KiB, and lets the offset be read as a `u8` with no masking.
 const PAGE_SHIFT: u32 = 8;
 
-/// Bits of an ID's position within its leaf.
+/// Bits of an ID's position within its leaf, offset and page together: the low
+/// two bytes of `id - 1`. The page number within the leaf is the second byte,
+/// so it fits a `u8`, and the leaf number is the rest of the ID, `(id - 1) >> 16`.
 const LEAF_SHIFT: u32 = 16;
 
-/// IDs per page.
+/// IDs, and so offsets, per page: 256. A page of rows of one type holds at
+/// most this many, and a page that holds this many is full.
 pub const PAGE_IDS: usize = 1 << PAGE_SHIFT;
 
-/// Pages per leaf.
+/// Pages per leaf: 256, so a leaf covers 65,536 consecutive IDs and a page
+/// number within a leaf fits a `u8`.
 pub const LEAF_PAGES: usize = 1 << (LEAF_SHIFT - PAGE_SHIFT);
 
 /// The message of a span that does not fit the address space, which would
-/// need more memory than any process has.
+/// need more memory than any process has: the leaf array costs 32 bytes per
+/// leaf number.
 const SPAN: &str = "the leaf array's span fits in memory";
 
 /// Counts gathered by [Store::stats] from a walk over every page.
@@ -116,6 +124,8 @@ pub struct Stats {
     pub pages: usize,
     /// Nonempty pages that keep a row for every offset.
     pub direct_pages: usize,
+    /// Nonempty pages with a live row for every offset.
+    pub full_pages: usize,
     /// Live rows.
     pub records: usize,
     /// Allocated row bytes.
@@ -135,8 +145,11 @@ pub struct PageInfo<T> {
     pub rows: *const T,
 }
 
-/// The number of the page that covers a nonzero ID, counting from the
-/// page of IDs 1 to [PAGE_IDS]. `None` for ID 0.
+/// The number of the page that covers a nonzero ID, counting from 0 for the
+/// page of IDs 1 to [PAGE_IDS], that is `(id - 1) >> 8`. `None` for ID 0.
+///
+/// Two IDs are on the same page exactly when this is equal; a caller that
+/// remembers a [Page] compares it before using [Page::row].
 #[inline]
 pub fn page_number(id: u64) -> Option<u64> {
     Some(id.checked_sub(1)? >> PAGE_SHIFT)
@@ -519,6 +532,7 @@ impl<T: Default> Store<T> {
             for page in leaf.pages.iter().filter(|page| !page.is_empty()) {
                 stats.pages += 1;
                 stats.direct_pages += usize::from(page.direct());
+                stats.full_pages += usize::from(page.len() == PAGE_IDS);
                 stats.records += page.len();
                 stats.payload_bytes += page.payload_bytes();
             }

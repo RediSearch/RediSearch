@@ -13,10 +13,10 @@
 use std::ptr;
 
 use doc_pages_ffi::{
-    DOC_PAGES_PAGE_IDS, DocExpiration, DocPageStore, DocPages_ClearExpirations, DocPages_Free,
-    DocPages_Get, DocPages_GetOnPage, DocPages_Insert, DocPages_MemoryUsage, DocPages_New,
-    DocPages_Remove, DocPages_SetExpiration, DocPages_Stats, DocPages_Update, DocPagesCurrentPage,
-    DocScalars,
+    DOC_PAGES_PAGE_IDS, DocExpiration, DocExpiration_InMetadata, DocExpiration_None, DocPageStore,
+    DocPages_ClearExpirations, DocPages_Free, DocPages_Get, DocPages_GetOnPage, DocPages_Insert,
+    DocPages_MemoryUsage, DocPages_New, DocPages_Remove, DocPages_SetExpiration, DocPages_Stats,
+    DocPages_Update, DocPagesCurrentPage, DocScalars,
 };
 
 /// Scalars that differ in every field for different `n`.
@@ -33,7 +33,7 @@ fn scalars(n: u32, expiration: DocExpiration) -> DocScalars {
 fn initial(id: u64) -> DocScalars {
     scalars(
         u32::try_from(id).expect("test IDs are small"),
-        DocExpiration::None,
+        DocExpiration_None,
     )
 }
 
@@ -50,7 +50,7 @@ fn filled(count: u64) -> *mut DocPageStore {
 
 /// The scalars of `id`, or `None` if it has no row.
 fn get(store: *const DocPageStore, id: u64) -> Option<DocScalars> {
-    let mut out = scalars(0, DocExpiration::None);
+    let mut out = scalars(0, DocExpiration_None);
     // SAFETY: `store` is null or live, and `out` is a local.
     unsafe { DocPages_Get(store, id, &mut out) }.then_some(out)
 }
@@ -61,7 +61,7 @@ fn get_on_page(
     current: &mut DocPagesCurrentPage,
     id: u64,
 ) -> Option<DocScalars> {
-    let mut out = scalars(0, DocExpiration::None);
+    let mut out = scalars(0, DocExpiration_None);
     // SAFETY: `store` is null or live, `current` was zeroed or written only
     // for `store`, and `out` is a local.
     unsafe { DocPages_GetOnPage(store, current, id, &mut out) }.then_some(out)
@@ -84,7 +84,7 @@ fn inserted_scalars_come_back_unchanged() {
     }
     assert_eq!(get(store, 4), None);
     // SAFETY: `store` is live, and this test owns it.
-    assert!(!unsafe { DocPages_Insert(store, 2, scalars(9, DocExpiration::None)) });
+    assert!(!unsafe { DocPages_Insert(store, 2, scalars(9, DocExpiration_None)) });
     assert_eq!(get(store, 2), Some(initial(2)));
     // SAFETY: as above.
     unsafe { DocPages_Free(store) };
@@ -93,7 +93,7 @@ fn inserted_scalars_come_back_unchanged() {
 #[test]
 fn a_null_store_has_no_rows() {
     let null = ptr::null_mut();
-    let mut out = scalars(7, DocExpiration::None);
+    let mut out = scalars(7, DocExpiration_None);
     let mut current = no_page();
     // SAFETY: each function below accepts a null store, and `out` and
     // `current` are locals.
@@ -101,11 +101,11 @@ fn a_null_store_has_no_rows() {
     // SAFETY: as above.
     assert!(!unsafe { DocPages_GetOnPage(null, &mut current, 1, &mut out) });
     // SAFETY: as above.
-    assert!(!unsafe { DocPages_Update(null, 1, scalars(1, DocExpiration::None)) });
+    assert!(!unsafe { DocPages_Update(null, 1, scalars(1, DocExpiration_None)) });
     // SAFETY: as above.
     assert!(!unsafe { DocPages_Remove(null, 1, &mut out) });
     // SAFETY: as above.
-    assert!(!unsafe { DocPages_SetExpiration(null, 1, DocExpiration::InMetadata) });
+    assert!(!unsafe { DocPages_SetExpiration(null, 1, DocExpiration_InMetadata) });
     // SAFETY: as above.
     unsafe { DocPages_ClearExpirations(null) };
     // SAFETY: as above.
@@ -114,13 +114,13 @@ fn a_null_store_has_no_rows() {
     assert_eq!(unsafe { DocPages_Stats(null, 1) }.records, 0);
     // SAFETY: as above.
     unsafe { DocPages_Free(null) };
-    assert_eq!(out, scalars(7, DocExpiration::None));
+    assert_eq!(out, scalars(7, DocExpiration_None));
 }
 
 #[test]
 fn update_replaces_every_field_of_a_live_row_only() {
     let store = filled(2);
-    let new = scalars(40, DocExpiration::InMetadata);
+    let new = scalars(40, DocExpiration_InMetadata);
     // SAFETY: `store` is live, and this test owns it.
     assert!(unsafe { DocPages_Update(store, 2, new) });
     assert_eq!(get(store, 2), Some(new));
@@ -135,11 +135,11 @@ fn update_replaces_every_field_of_a_live_row_only() {
 fn remove_hands_back_the_last_scalars() {
     let store = filled(2);
     // SAFETY: `store` is live, and this test owns it.
-    assert!(unsafe { DocPages_SetExpiration(store, 1, DocExpiration::InMetadata) });
-    let mut out = scalars(0, DocExpiration::None);
+    assert!(unsafe { DocPages_SetExpiration(store, 1, DocExpiration_InMetadata) });
+    let mut out = scalars(0, DocExpiration_None);
     // SAFETY: as above, and `out` is a local.
     assert!(unsafe { DocPages_Remove(store, 1, &mut out) });
-    assert_eq!(out, scalars(1, DocExpiration::InMetadata));
+    assert_eq!(out, scalars(1, DocExpiration_InMetadata));
     assert_eq!(get(store, 1), None);
     // SAFETY: as above, and a null output is allowed.
     assert!(unsafe { DocPages_Remove(store, 2, ptr::null_mut()) });
@@ -151,7 +151,7 @@ fn remove_hands_back_the_last_scalars() {
 
 #[test]
 fn expiration_flags_are_set_one_by_one_and_cleared_together() {
-    use DocExpiration::{InMetadata, None};
+    use doc_pages_ffi::{DocExpiration_InMetadata as InMetadata, DocExpiration_None as None};
     let store = filled(3);
     for id in [1, 3] {
         // SAFETY: `store` is live, and this test owns it.
@@ -208,7 +208,7 @@ fn a_change_to_the_store_makes_the_current_page_stale() {
         assert!(unsafe { DocPages_Remove(store, id, ptr::null_mut()) });
     }
     assert_eq!(get_on_page(store, &mut current, 2), None);
-    let new = scalars(77, DocExpiration::InMetadata);
+    let new = scalars(77, DocExpiration_InMetadata);
     // SAFETY: as above.
     assert!(unsafe { DocPages_Insert(store, 2, new) });
     assert_eq!(get_on_page(store, &mut current, 2), Some(new));
@@ -226,9 +226,9 @@ fn setting_an_expiration_keeps_the_current_page() {
     assert_eq!(get_on_page(store, &mut current, 1), Some(initial(1)));
     let (page, generation) = (current.page, current.generation);
     // SAFETY: `store` is live, and this test owns it.
-    assert!(unsafe { DocPages_SetExpiration(store, 2, DocExpiration::InMetadata) });
+    assert!(unsafe { DocPages_SetExpiration(store, 2, DocExpiration_InMetadata) });
     let row = get_on_page(store, &mut current, 2).map(|row| row.expiration);
-    assert_eq!(row, Some(DocExpiration::InMetadata));
+    assert_eq!(row, Some(DocExpiration_InMetadata));
     assert_eq!((current.page, current.generation), (page, generation));
     // SAFETY: as above.
     unsafe { DocPages_Free(store) };
@@ -255,7 +255,7 @@ fn expiration_flags_change_under_concurrent_lookups() {
             });
         }
         for id in (1..=ids).step_by(3) {
-            for expiration in [DocExpiration::InMetadata, DocExpiration::None] {
+            for expiration in [DocExpiration_InMetadata, DocExpiration_None] {
                 // SAFETY: `store` is live, and every thread only has shared access.
                 assert!(unsafe { DocPages_SetExpiration(store, id, expiration) });
             }
@@ -285,6 +285,32 @@ fn stats_describe_the_page_that_covers_an_id() {
     assert!(absent.page_rows.is_null());
     assert_eq!(absent.page_records, 0);
     assert_eq!(absent.page_capacity, 0);
+    // SAFETY: as above.
+    unsafe { DocPages_Free(store) };
+}
+
+/// An out-of-range value from C is not undefined behavior: it trips a debug
+/// assertion, and in a release build it counts as an expiration in the
+/// metadata. The debug assertion aborts the process across the C ABI, so only
+/// the release behavior can be tested.
+#[cfg(not(debug_assertions))]
+#[test]
+fn an_unknown_expiration_counts_as_in_metadata_in_release() {
+    let store = filled(2);
+    // SAFETY: `store` is live, and this test owns it.
+    assert!(unsafe { DocPages_SetExpiration(store, 1, 7) });
+    assert_eq!(
+        get(store, 1).map(|row| row.expiration),
+        Some(DocExpiration_InMetadata)
+    );
+    let mut odd = initial(2);
+    odd.expiration = u32::MAX;
+    // SAFETY: as above.
+    assert!(unsafe { DocPages_Update(store, 2, odd) });
+    assert_eq!(
+        get(store, 2).map(|row| row.expiration),
+        Some(DocExpiration_InMetadata)
+    );
     // SAFETY: as above.
     unsafe { DocPages_Free(store) };
 }
