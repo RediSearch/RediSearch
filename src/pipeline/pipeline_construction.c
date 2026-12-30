@@ -736,14 +736,12 @@ static bool exprReadsIndexResult(const RSExpr *expr) {
   return false;
 }
 
-// A direct counter or global COUNT only needs to know which DocIDs are visible.
-// Any intervening processor may still need fields or scoring metadata.
+// Only a counter fed directly by the index can skip building metadata rows.
+// For example, a score filter before the counter needs each document's score.
 static bool canCountWithVisibilityOnly(const Pipeline *pipeline) {
   const ResultProcessor *root = pipeline->qctx.rootProc;
   const ResultProcessor *terminal = pipeline->qctx.endProc;
-  return root && terminal && terminal->upstream == root &&
-         (terminal->type == RP_COUNTER ||
-          (terminal->type == RP_GROUP && AGPLN_IsGlobalCount(&pipeline->ap)));
+  return root && terminal && terminal->type == RP_COUNTER && terminal->upstream == root;
 }
 
 int Pipeline_BuildAggregationPart(Pipeline *pipeline, const AggregationPipelineParams *params, uint32_t *outStateFlags, QueryError *status) {
