@@ -116,6 +116,18 @@ static inline GCForcedRun GCForcedRun_New(long long forkWaitMs, long long retryI
   return forced;
 }
 
+// What a timer waits for.
+typedef enum {
+  GC_TIMER_RUN_INTERVAL = 0,  // the run interval
+  GC_TIMER_RETRY,             // a retry of a fork that failed
+} GCTimerKind;
+
+// The timer a GC wants armed next. The interval is before jitter.
+typedef struct {
+  GCTimerKind kind;
+  long long intervalMs;
+} GCTimerPlan;
+
 typedef struct GCCallbacks {
   // Optional. Called on the main thread before a pass is published to the worker.
   void (*prepareRun)(void* gcCtx);
@@ -129,17 +141,26 @@ typedef struct GCCallbacks {
   void (*onWrite)(void* ctx);
   void (*onUpdate)(void* ctx);
   void (*onTerm)(void* ctx);
-  // Must run on the main thread for disk GC.
-  long long (*getIntervalMs)(void* ctx);
+  // Main thread only, and never while a scheduled run holds RUN_PENDING: called when arming,
+  // so the interval is read where it is set, and a change before the arm is never missed.
+  // Always yields a plan, even once the index is gone: a drop that overtakes a pending re-arm
+  // relies on the timer armed from it to find the drop and free the context.
+  GCTimerPlan (*nextTimer)(void* ctx);
   void (*getStats)(void* gcCtx, InfoGCStats* out);
+  // Optional. Called on the main thread each time a scheduled run is queued, once the run holds
+  // the context and before the GC pool can start it, so the run sees the settings as they were
+  // when it was queued. Not called for forced runs.
+  void (*onQueueRun)(void* gcCtx);
 } GCCallbacks;
 
 typedef struct GCContext {
   void* gcCtx;
   GCCallbacks callbacks;
   RedisModuleTimerID timerID;  // a live timer, or 0. Never a sentinel. Guarded by the GIL
-  // RAM GC publishes its next interval with the worker's re-arm callback.
-  long long pendingIntervalMs;
+  // The plan the live timer was armed with; meaningful only while timerID is set. Kept so an
+  // interval change can tell whether the waiting timer is already armed with the new value.
+  // Guarded by the GIL
+  GCTimerPlan armedPlan;
   // The main thread sets every bit; the GC thread clears only TASK_QUEUED when it picks the run
   // up (and RUN_PENDING in the RS_IsMock fallback, which has no event loop). Each bit is changed
   // by its own atomic read-modify-write, so those writers never lose each other's update. A bit
@@ -183,6 +204,17 @@ bool GCContext_BeginDrop(GCContext* gc);
 // that discovers the drop and frees the context.
 void GCContext_FinishDrop(GCContext* gc);
 bool GCContext_IsEnabled(const GCContext* gc);
+// Main thread only; `gc` may be NULL, for an index without GC. Restarts a waiting run-interval
+// timer from now, with fresh jitter, when the interval the GC would arm with now differs from
+// the one that timer was armed with -- so each change to a different value postpones the run
+// by up to a new period, while repeating the armed value does not. It never queues a run. With
+// no run-interval timer waiting -- a run queued or running, GC stopped, scheduling paused, or a
+// fork retry waiting -- it does nothing, and the next run-interval arm picks up the new
+// interval.
+void GCContext_OnIntervalChanged(GCContext* gc);
+// For tests: the plan the live timer of `gc` was armed with, and the ms left until it queues
+// the run. False, with the outputs untouched, when no timer is live. Main thread only.
+bool GCContext_GetTimerInfo(const GCContext* gc, GCTimerPlan* plan, long long* remainingMs);
 // Whether `gc` has GC_SCHED_TASK_QUEUED set. Safe from any thread.
 bool GCContext_HasQueuedTask(const GCContext* gc);
 #ifdef ENABLE_ASSERT
@@ -190,6 +222,11 @@ bool GCContext_HasQueuedTask(const GCContext* gc);
 // cannot otherwise cause.
 void GC_FailNextSubmitForTests(void);
 #endif
+// The delay of a timer armed for `intervalMs`: the interval plus a jitter of
+// `draw % intervalMs`, so it runs from the interval to almost twice it, or 0 for an interval
+// that is not positive. Capped at RS_MAX_TIMER_DELAY_MS, the longest a module timer can wait.
+// `draw` is a random value; a parameter so tests can pin it.
+long long GC_TimerDelayMs(long long intervalMs, unsigned long draw);
 // On the main thread, a pending pass prevents pausing its storage workers.
 bool GCContext_RunPending(const GCContext* gc);
 // Suspend/resume scheduling for a disk consistency window, leaving `enabled` untouched so a
