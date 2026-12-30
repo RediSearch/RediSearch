@@ -28,7 +28,7 @@ New Flex indexes SHALL default to `RAM_SLIM`. A caller MAY explicitly select `DI
 
 - **WHEN** a caller runs `FT.INFO` on a Flex index
 - **THEN** the final field of `index_definition` is `doc_table_storage_mode` with the effective mode
-- **AND** `column_families.doc_table.resident_doc_metadata_bytes` reports resident heap usage, summed across shards and zero for DISK
+- **AND** `components.doc_table.resident_doc_metadata_bytes` reports resident heap usage, summed across shards and zero for DISK
 
 #### Scenario: Simulated Flex
 

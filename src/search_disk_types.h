@@ -255,17 +255,17 @@ typedef struct PerFieldCfDiskMetrics {
 } PerFieldCfDiskMetrics;
 
 typedef struct TagResourceMetrics {
-  uint64_t memtable_bytes;
+  uint64_t write_buffer_ram_bytes;
   uint64_t storage_bytes;
 } TagResourceMetrics;
 
 typedef struct TextResourceMetrics {
-  uint64_t memtable_bytes;
+  uint64_t write_buffer_ram_bytes;
   uint64_t storage_bytes;
 } TextResourceMetrics;
 
 typedef struct DocTableResourceMetrics {
-  uint64_t memtable_bytes;
+  uint64_t write_buffer_ram_bytes;
   uint64_t storage_bytes;
   uint64_t deleted_ids_count;
   uint64_t resident_doc_metadata_bytes;  // Module heap owned by the resident doc table.
@@ -275,7 +275,7 @@ typedef struct DocTableResourceMetrics {
  * compactions that have returned, failed ones included. They are kept in RAM, so they restart
  * from zero when the index is reopened. */
 typedef struct MissingResourceMetrics {
-  uint64_t memtable_bytes;
+  uint64_t write_buffer_ram_bytes;
   uint64_t storage_bytes;
   uint64_t active_memtable_bytes;
   uint64_t immutable_memtable_count;
@@ -287,17 +287,17 @@ typedef struct MissingResourceMetrics {
 } MissingResourceMetrics;
 
 typedef struct NumericResourceMetrics {
-  uint64_t memtable_bytes;
+  uint64_t write_buffer_ram_bytes;
   uint64_t storage_bytes;
 } NumericResourceMetrics;
 
 typedef struct GeoResourceMetrics {
-  uint64_t memtable_bytes;
+  uint64_t write_buffer_ram_bytes;
   uint64_t storage_bytes;
 } GeoResourceMetrics;
 
 typedef struct VectorResourceMetrics {
-  uint64_t memtable_bytes;
+  uint64_t write_buffer_ram_bytes;
   uint64_t storage_bytes;
 } VectorResourceMetrics;
 
