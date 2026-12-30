@@ -42,6 +42,7 @@ typedef struct RedisSearchCtx {
   // NULL when there is no owning request.
   struct QueryRequestLimits *limits;
   uint8_t apiVersion; // API Version to allow for backward compatibility / alternative functionality
+  bool hasMaxVisibleDocId;
   // Per-query disk read view (NULL until opened, or when the backing index has no disk
   // component). Every disk iterator and disk metadata read built from this context passes
   // it, so they agree on which documents the query can see. Owned by the query setup that
@@ -49,7 +50,6 @@ typedef struct RedisSearchCtx {
   RedisSearchDiskQueryView *diskQueryView;
   // The upper bound can be zero when the index was empty at build time.
   t_docId maxVisibleDocId;
-  bool hasMaxVisibleDocId;
 } RedisSearchCtx;
 
 #define SEARCH_CTX_SORTABLES(ctx) ((ctx && ctx->spec) ? ctx->spec->sortables : NULL)
@@ -70,9 +70,9 @@ static inline RedisSearchCtx SEARCH_CTX_STATIC(RedisModuleCtx *ctx, IndexSpec *s
                           .spec = sp,
                           .currentTime = { 0, 0 },
                           .limits = NULL,
+                          .hasMaxVisibleDocId = false,
                           .diskQueryView = NULL,
-                          .maxVisibleDocId = 0,
-                          .hasMaxVisibleDocId = false,};
+                          .maxVisibleDocId = 0,};
   return sctx;
 }
 
