@@ -3122,7 +3122,7 @@ static void initializeIndexSpec(IndexSpec *sp, const HiddenString *name, IndexFl
   sp->diskSpec = NULL;
   sp->pendingDiskRdbState = NULL;
   sp->diskRegistered = false;
-  sp->resume_bg_indexing = false;
+  sp->sstScanMode = SST_SCAN_NONE;
   sp->monitorDocumentExpiration = RSGlobalConfig.monitorExpiration;
   sp->monitorFieldExpiration = RSGlobalConfig.monitorExpiration &&
                                RedisModule_HashFieldMinExpire != NULL;
@@ -4029,13 +4029,12 @@ void IndexSpec_RdbSave(RedisModuleIO *rdb, IndexSpec *sp, int contextFlags) {
   // assume it was not set in when the RDB will be loaded as well
   if (saveDiskSpec) {
     RedisModule_SaveUnsigned(rdb, sp->specId);
-    // Persist whether the source node was mid background-indexing, so the
-    // loading node (replica / hot-restart) can restart the async scan and
-    // finish a partially populated index. A scan actively in progress or a
-    // previous scan that failed on OOM both leave the index incomplete.
-    // See Indexes_FinishSSTReplication.
-    RedisModule_SaveUnsigned(
-        rdb, (uint64_t)(sp->scan_in_progress || RS_AtomicBoolLoadRelaxed(&sp->scan_failed_OOM)));
+    // A second restart during OOM recovery must still revisit previously indexed keys.
+    SstScanMode mode = sp->scan_in_progress ? SST_SCAN_RESUME : SST_SCAN_NONE;
+    if (RS_AtomicBoolLoadRelaxed(&sp->scan_failed_OOM) || sp->sstScanMode == SST_SCAN_REINDEX) {
+      mode = SST_SCAN_REINDEX;
+    }
+    RedisModule_SaveUnsigned(rdb, mode);
     IndexScoringStats_RdbSave(rdb, &sp->stats.scoring);
     TrieType_GenericSave(rdb, sp->terms, false, true);
     SearchDisk_IndexSpecRdbSave(rdb, sp->diskSpec);
@@ -4229,10 +4228,11 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
                       "num_docs is below the number of matching keys, repeat.",
                       IndexSpec_FormatName(sp, RSGlobalConfig.hideUserDataFromLog), encver);
     }
-    // Symmetric with IndexSpec_RdbSave: whether the source node was mid
-    // background-indexing. Consumed at Indexes_FinishSSTReplication to restart
-    // the async scan and backfill the remaining documents.
-    sp->resume_bg_indexing = (bool)LoadUnsigned_IOError(rdb, goto cleanup);
+    uint64_t mode = LoadUnsigned_IOError(rdb, goto cleanup);
+    if (mode > SST_SCAN_REINDEX) {
+      goto cleanup;
+    }
+    sp->sstScanMode = (SstScanMode)mode;
     IndexScoringStats_RdbLoad(rdb, &sp->stats.scoring, encver);
     if (sp->terms) {
       TrieType_Free(sp->terms);

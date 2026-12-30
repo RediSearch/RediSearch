@@ -242,6 +242,7 @@ void IndexesScanner_Free(IndexesScanner *scanner) {
       if (spec->scanner == scanner) {
         spec->scanner = NULL;
         spec->scan_in_progress = false;
+        spec->sstScanMode = SST_SCAN_NONE;
       }
       StrongRef_Release(tmp);
     }

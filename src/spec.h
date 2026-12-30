@@ -305,6 +305,13 @@ typedef enum {
   IndexDrop_KeepDocs,
 } IndexDropMode;
 
+// Persisted in the SST snapshot. Older readers treat any nonzero value as resume.
+typedef enum {
+  SST_SCAN_NONE = 0,
+  SST_SCAN_RESUME = 1,
+  SST_SCAN_REINDEX = 2,
+} SstScanMode;
+
 // State backing INDEXMISSING fields.
 typedef struct {
   // Field name -> Index_DocIdsOnly inverted index of the documents lacking
@@ -414,13 +421,7 @@ typedef struct IndexSpec {
   RedisSearchDiskRdbState *pendingDiskRdbState;
   bool diskRegistered;
 
-  // True when the SST+RDB stream indicated the source node was still
-  // background-indexing (scan in progress, or a previous scan failed on OOM)
-  // when the snapshot was taken. Set at RDB load (SST path only) and consumed at
-  // Indexes_FinishSSTReplication, which restarts the async scan so the loading
-  // node (replica / hot-restart) finishes the partially populated index.
-  // Idempotent re-indexing (DocIdMeta skip) makes the restart a safe backfill.
-  bool resume_bg_indexing;
+  uint8_t sstScanMode;  // SstScanMode
 
   IndexDropMode dropMode;
 } IndexSpec;

@@ -79,8 +79,7 @@ static RedisModuleAsyncScanDoneReason Indexes_AsyncScanWaitForDone(AsyncReindexD
   return reason;
 }
 
-// Per-key callback. Main thread, GIL held, value pinned. AsyncScan is at-least-once, so a key
-// may arrive more than once; the DocIdMeta guard below skips keys already indexed in this spec.
+// Per-key callback. Main thread, GIL held, value pinned.
 static void Indexes_AsyncScanKeyCB(RedisModuleCtx *ctx, RedisModuleScanCursor *cursor,
                                    RedisModuleKey *key, RedisModuleString *name, void *privdata) {
   REDISMODULE_NOT_USED(cursor);
@@ -112,9 +111,9 @@ static void Indexes_AsyncScanKeyCB(RedisModuleCtx *ctx, RedisModuleScanCursor *c
     // through instead of reopening by name.
     if (SchemaRule_ShouldIndex(sp, name, type, key)) {
       uint64_t docId = 0;
-      if (DocIdMeta_GetWithOpenKey(key, sp->specId, &docId) == REDISMODULE_OK && docId != 0) {
-        // Already indexed in this spec; skip to avoid clobbering a fresher version.
-      } else {
+      // Writes skipped after OOM leave a valid doc ID pointing at outdated content.
+      if (sp->sstScanMode == SST_SCAN_REINDEX ||
+          DocIdMeta_GetWithOpenKey(key, sp->specId, &docId) != REDISMODULE_OK || docId == 0) {
         IndexSpec_UpdateDoc(sp, ctx, name, type, key, NULL, 0);
       }
     }
