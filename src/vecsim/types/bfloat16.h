@@ -8,6 +8,7 @@
  */
 #pragma once
 
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
@@ -31,11 +32,8 @@ static inline bfloat16 float_to_bf16(const float ff) {
 
 template <bool is_little = true>
 inline float bfloat16_to_float32(bfloat16 val) {
-    size_t constexpr bytes_offset = is_little ? 1 : 0;
-    float result = 0;
-    bfloat16 *p_result = (bfloat16 *)&result + bytes_offset;
-    *p_result = val;
-    return result;
+    // BF16 occupies the high bits of FP32 on either byte order.
+    return std::bit_cast<float>(static_cast<uint32_t>(val.val) << 16);
 }
 
 } // namespace vecsim_types

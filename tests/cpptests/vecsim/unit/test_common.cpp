@@ -761,6 +761,25 @@ TEST(CommonAPITest, NormalizeFloat16) {
     ASSERT_NEAR(1.0, norm, 0.001);
 }
 
+TEST(CommonAPITest, NormalizeHalfPrecisionSubnormals) {
+    // In both formats these inputs are 3 and -4 times the smallest subnormal.
+    for (size_t dim : {2, 17, 768}) {
+        std::vector<float16> fp(dim);
+        fp.front() = float16(3);
+        fp.back() = float16(0x8004);
+        VecSim_Normalize(fp.data(), dim, VecSimType_FLOAT16);
+        EXPECT_EQ(fp.front().val, vecsim_types::FP32_to_FP16(0.6f).val);
+        EXPECT_EQ(fp.back().val, vecsim_types::FP32_to_FP16(-0.8f).val);
+
+        std::vector<bfloat16> bf(dim);
+        bf.front() = bfloat16(3);
+        bf.back() = bfloat16(0x8004);
+        VecSim_Normalize(bf.data(), dim, VecSimType_BFLOAT16);
+        EXPECT_EQ(bf.front().val, vecsim_types::float_to_bf16(0.6f).val);
+        EXPECT_EQ(bf.back().val, vecsim_types::float_to_bf16(-0.8f).val);
+    }
+}
+
 TEST(CommonAPITest, NormalizeInt8) {
     size_t dim = 20;
     int8_t v[dim + sizeof(float)];

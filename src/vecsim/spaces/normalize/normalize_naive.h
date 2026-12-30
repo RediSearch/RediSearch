@@ -13,7 +13,6 @@
 #include "compute_norm.h"
 #include <cmath>
 #include <cstring>
-#include <vector>
 
 using bfloat16 = vecsim_types::bfloat16;
 using float16 = vecsim_types::float16;
@@ -40,41 +39,38 @@ template <bool is_little>
 static inline void bfloat16_normalizeVector(void *vec, const size_t dim) {
     bfloat16 *input_vector = (bfloat16 *)vec;
 
-    std::vector<float> f32_tmp(dim);
-
     // Squares of small bfloat16 values underflow in float.
     double sum = 0;
 
     for (size_t i = 0; i < dim; i++) {
         float val = vecsim_types::bfloat16_to_float32<is_little>(input_vector[i]);
-        f32_tmp[i] = val;
         sum += (double)val * (double)val;
     }
 
     double norm = sqrt(sum);
 
     for (size_t i = 0; i < dim; i++) {
-        input_vector[i] = vecsim_types::float_to_bf16((float)(f32_tmp[i] / norm));
+        float val = vecsim_types::bfloat16_to_float32<is_little>(input_vector[i]);
+        input_vector[i] = vecsim_types::float_to_bf16((float)(val / norm));
     }
 }
 
+template <auto to_float>
 static inline void float16_normalizeVector(void *vec, const size_t dim) {
     float16 *input_vector = (float16 *)vec;
-
-    std::vector<float> f32_tmp(dim);
 
     float sum = 0;
 
     for (size_t i = 0; i < dim; i++) {
-        float val = vecsim_types::FP16_to_FP32(input_vector[i]);
-        f32_tmp[i] = val;
+        float val = to_float(input_vector[i]);
         sum += val * val;
     }
 
     float norm = sqrt(sum);
 
     for (size_t i = 0; i < dim; i++) {
-        input_vector[i] = vecsim_types::FP32_to_FP16(f32_tmp[i] / norm);
+        float val = to_float(input_vector[i]);
+        input_vector[i] = vecsim_types::FP32_to_FP16(val / norm);
     }
 }
 

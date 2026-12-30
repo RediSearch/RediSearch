@@ -7,10 +7,15 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 #include "SSE4_F16C.h"
+#include "vecsim/spaces/normalize/normalize_naive.h"
 #include "vecsim/spaces/IP/IP_SSE4_SQ8_FP16.h"
 #include "vecsim/spaces/L2/L2_SSE4_SQ8_FP16.h"
 
 namespace spaces {
+
+void FP16_Normalize_F16C(void *vec, size_t dim) {
+    float16_normalizeVector<[](float16 x) { return _cvtsh_ss(x.val); }>(vec, dim);
+}
 
 #include "implementation_chooser.h"
 

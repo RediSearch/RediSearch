@@ -24,6 +24,7 @@
 #include "vecsim/spaces/functions/AVX2_FMA.h"
 #include "vecsim/spaces/functions/AVX2.h"
 #include "vecsim/spaces/functions/SSE4.h"
+#include "vecsim/spaces/functions/SSE4_F16C.h"
 
 #include <stdexcept>
 namespace spaces {
@@ -329,7 +330,13 @@ normalizeVector_f<vecsim_types::bfloat16> GetNormalizeFunc<vecsim_types::bfloat1
 
 template <>
 normalizeVector_f<vecsim_types::float16> GetNormalizeFunc<vecsim_types::float16>(void) {
-    return float16_normalizeVector;
+#if defined(CPU_FEATURES_ARCH_X86_64) && defined(OPT_F16C) && defined(OPT_SSE4)
+    static const auto features = getCpuOptimizationFeatures();
+    if (features.sse4_1 && features.avx && features.f16c) {
+        return FP16_Normalize_F16C;
+    }
+#endif
+    return float16_normalizeVector<vecsim_types::FP16_to_FP32>;
 }
 
 /** The returned function computes the norm and stores it at the end of the given vector */
