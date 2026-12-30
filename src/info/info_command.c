@@ -473,7 +473,6 @@ int IndexObfuscatedInfo(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
   dictEntry *entry = NULL;
   bool found = false;
   RedisModule_Reply _reply = RedisModule_NewReply(ctx);
-  RedisModule_Reply_Array(&_reply);
   while ((entry = dictNext(iter))) {
     StrongRef ref = dictGetRef(entry);
     IndexSpec *sp = StrongRef_Get(ref);
@@ -481,6 +480,9 @@ int IndexObfuscatedInfo(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
       continue;
     }
     if (everything || !strcasecmp(sp->obfuscatedName, nameOrAll)) {
+      if (!found) {
+        RedisModule_Reply_Array(&_reply);
+      }
       CurrentThread_SetIndexSpec(sp->own_ref);
       RedisSearchCtx sctx = SEARCH_CTX_STATIC(ctx, sp);
       fillReplyWithIndexInfo(&sctx, &_reply, true, true);
@@ -491,11 +493,14 @@ int IndexObfuscatedInfo(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
       break;
     }
   }
-  RedisModule_Reply_ArrayEnd(&_reply);
-  RedisModule_EndReply(&_reply);
   dictReleaseIterator(iter);
   if (!found) {
-    return RedisModule_ReplyWithError(ctx, "Unknown obfuscated index name");
+    if (!everything) {
+      return RedisModule_ReplyWithError(ctx, "Unknown obfuscated index name");
+    }
+    RedisModule_Reply_Array(&_reply);
   }
+  RedisModule_Reply_ArrayEnd(&_reply);
+  RedisModule_EndReply(&_reply);
   return REDISMODULE_OK;
 }
