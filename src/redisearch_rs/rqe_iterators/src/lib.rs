@@ -481,11 +481,11 @@ pub struct TermScoringContext {
 }
 
 impl TermScoringContext {
-    /// The context for an index without score skipping, whose term iterators read only the
-    /// weight, so the scoring inputs are left unset.
-    pub const fn weight_only(weight: f64) -> Self {
+    /// The context for an index without score skipping. Its term iterators read the weight, and
+    /// the scorer to choose the frequency they hand it, so the bound inputs are left unset.
+    pub const fn without_bounds(scorer: Option<BuiltInScorer>, weight: f64) -> Self {
         Self {
-            scorer: None,
+            scorer,
             idf: 0.0,
             weight,
             avg_doc_len: 0.0,
