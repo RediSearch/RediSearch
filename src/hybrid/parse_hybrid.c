@@ -914,6 +914,24 @@ int parseHybridCommand(RedisModuleCtx *ctx, ArgsCursor *ac,
     goto error;
   }
 
+  // Validate aliases before transferring their ownership to the normalization steps.
+  if (hybridParseCtx.vectorOnly) {
+    for (size_t i = 0; i < numArms; ++i) {
+      const char *alias = arms[i]->parsedVectorData->vectorScoreFieldAlias;
+      if (!alias) continue;
+      bool duplicate = mergeSearchopts.scoreAlias && !strcmp(alias, mergeSearchopts.scoreAlias);
+      for (size_t j = 0; j < i && !duplicate; ++j) {
+        const char *previous = arms[j]->parsedVectorData->vectorScoreFieldAlias;
+        duplicate = previous && !strcmp(alias, previous);
+      }
+      if (duplicate) {
+        QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_DUP_FIELD,
+                                      "Duplicate YIELD_SCORE_AS alias", ": %s", alias);
+        goto error;
+      }
+    }
+  }
+
   // No COMBINE clause means the context is the default RRF. Its window never
   // passed through the COMBINE arg parser, so clamp it to the same limit here.
   if (!(hybridParseCtx.specifiedArgs & SPECIFIED_ARG_COMBINE)) {

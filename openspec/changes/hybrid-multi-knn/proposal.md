@@ -14,7 +14,7 @@ FT.HYBRID products 3
   PARAMS 6 title <title-blob> image <image-blob> description <description-blob>
 ```
 
-Each child uses the existing VSIM KNN grammar, including the default KNN when KNN is omitted, its own KNN options, optional FILTER, and optional YIELD_SCORE_AS. PARAMS is shared by the request; each child resolves its own parameter references.
+Each child uses the existing VSIM KNN grammar, including the default KNN when KNN is omitted, its own KNN options, optional FILTER, and optional YIELD_SCORE_AS. Explicit score aliases must be unique across all VSIM clauses and COMBINE in the vector-only form. Each child resolves its own parameter references from the shared PARAMS.
 
 RRF combines ranks across the returned lists. It supports CONSTANT and WINDOW, with equal contributions by default. Following Joan’s proposed WEIGHTS syntax, explicit positional weights can scale each rank contribution. For example, COMBINE RRF 5 WEIGHTS 3 2 1 1 doubles the first list’s contribution. Keep the existing two-input LINEAR ALPHA/BETA form for legacy requests; use WEIGHTS for the vector-only LINEAR form. Preserve each method’s existing WINDOW behavior.
 

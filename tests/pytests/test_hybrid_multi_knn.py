@@ -48,6 +48,20 @@ def test_dense_fusion(env):
     env.expect('FT.HYBRID', 'idx', 2, 'VSIM', '@title', '$q', 'VSIM', '@image', '$q',
                'COMBINE', 'LINEAR', 3, 'WEIGHTS', 1, 1).error().contains('one weight per subquery')
 
+    named = ['VSIM', '@title', '$q', 'YIELD_SCORE_AS', 'similarity']
+    env.expect('FT.HYBRID', 'idx', 3, *named, 'VSIM', '@image', '$q',
+               'VSIM', '@description', '$q', 'YIELD_SCORE_AS', 'similarity',
+               'PARAMS', 2, 'q', zero).error().contains('Duplicate YIELD_SCORE_AS alias')
+    env.expect('FT.HYBRID', 'idx', 2, *named, 'VSIM', '@image', '$q',
+               'COMBINE', 'RRF', 0, 'YIELD_SCORE_AS', 'similarity',
+               'PARAMS', 2, 'q', zero).error().contains('Duplicate YIELD_SCORE_AS alias')
+    distinct = env.cmd('FT.HYBRID', 'idx', 2, *named,
+                       'VSIM', '@title', '$q', 'YIELD_SCORE_AS', 'other',
+                       'PARAMS', 2, 'q', zero)
+    first = get_results_from_hybrid_response(distinct)[0]['doc:0']
+    env.assertEqual(float(first['similarity']), 1.0)
+    env.assertEqual(float(first['other']), 1.0)
+
     # Different blobs and K values make an accidental swap between clauses observable.
     reply = env.cmd('FT.HYBRID', 'idx', 3,
                     'VSIM', '@title', '$two', 'KNN', 2, 'K', 1,
