@@ -1428,6 +1428,37 @@ DEBUG_COMMAND(GCContinueFutureRuns) {
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 
+// FT.DEBUG GC_TIMER_INFO <index>
+// The index's live GC timer as [type, run_interval|retry, interval_ms, <armed interval>,
+// remaining_ms, <time to the run>], or [type, none] when no timer is live, so tests can check
+// a restart without sleeping through the jitter.
+DEBUG_COMMAND(GCTimerInfo) {
+  if (!debugCommandsEnabled(ctx)) {
+    return RedisModule_ReplyWithError(ctx, NODEBUG_ERR);
+  }
+  if (argc != 3) {
+    return RedisModule_WrongArity(ctx);
+  }
+  IndexSpec *sp = debugSpecWithGC(ctx, argv);
+  if (!sp) {
+    return REDISMODULE_OK;
+  }
+  GCTimerPlan plan;
+  long long remainingMs = 0;
+  if (!GCContext_GetTimerInfo(sp->gc, &plan, &remainingMs)) {
+    RedisModule_ReplyWithArray(ctx, 2);
+    RedisModule_ReplyWithSimpleString(ctx, "type");
+    return RedisModule_ReplyWithSimpleString(ctx, "none");
+  }
+  RedisModule_ReplyWithArray(ctx, 6);
+  RedisModule_ReplyWithSimpleString(ctx, "type");
+  RedisModule_ReplyWithSimpleString(ctx, plan.kind == GC_TIMER_RETRY ? "retry" : "run_interval");
+  RedisModule_ReplyWithSimpleString(ctx, "interval_ms");
+  RedisModule_ReplyWithLongLong(ctx, plan.intervalMs);
+  RedisModule_ReplyWithSimpleString(ctx, "remaining_ms");
+  return RedisModule_ReplyWithLongLong(ctx, remainingMs);
+}
+
 // Block the client until the GC pool is idle: no job queued and none running on any GC thread.
 // Callers stop the schedules they wait on first, or the pool may never go idle.
 DEBUG_COMMAND(GCWaitForAllJobs) {
@@ -1501,14 +1532,14 @@ DEBUG_COMMAND(ttl) {
     return RedisModule_ReplyWithError(ctx, "Index is not temporary");
   }
 
-  uint64_t remaining = 0;
-  if (RedisModule_GetTimerInfo(RSDummyContext, sp->timerId, &remaining, NULL) != REDISMODULE_OK) {
+  if (RedisModule_GetTimerInfo(RSDummyContext, sp->timerId, NULL, NULL) != REDISMODULE_OK) {
     // timer was called but free operation is async so its gone be free each moment.
     // lets return 0 timeout.
     return RedisModule_ReplyWithLongLong(ctx, 0);
   }
 
-  return RedisModule_ReplyWithLongLong(ctx, remaining / 1000);  // return the results in seconds
+  // in seconds
+  return RedisModule_ReplyWithLongLong(ctx, (long long)(IndexSpec_TimeoutRemainingMs(sp) / 1000));
 }
 
 DEBUG_COMMAND(ttlPause) {
@@ -3831,6 +3862,9 @@ DEBUG_COMMAND(VecSimMockTimeout) {
  *   RESET                 - undo all of the above; the only way back to the defaults.
  *   STATUS                - [ratio, <r>, at_call, <n>, checkpoint_calls, <n>, read_interval, <n>,
  *                            raw_ratio, <the server's real ratio, or null without the memory API>]
+ *   OOM_THRESHOLD         - [threshold, <t>, ram_limit, <n>, process_mem_limit, <n>]: the cached
+ *                           ratio at which queries stop and the Redis limits it was computed from
+ *                           (0 means not set). Not affected by RATIO.
  * ON_OOM IGNORE still disables the checkpoints and the entry guard.
  */
 DEBUG_COMMAND(MemoryPressure) {
@@ -3841,9 +3875,22 @@ DEBUG_COMMAND(MemoryPressure) {
     return RedisModule_WrongArity(ctx);
   }
   const char *op = RedisModule_StringPtrLen(argv[2], NULL);
-  if (!strcasecmp("RESET", op) || !strcasecmp("STATUS", op)) {
+  if (!strcasecmp("RESET", op) || !strcasecmp("STATUS", op) ||
+      !strcasecmp("OOM_THRESHOLD", op)) {
     if (argc != 3) {
       return RedisModule_WrongArity(ctx);
+    }
+    if (!strcasecmp("OOM_THRESHOLD", op)) {
+      uint64_t ramLimit, processMemLimit;
+      QueryMemory_GetOomLimits(&ramLimit, &processMemLimit);
+      RedisModule_ReplyWithArray(ctx, 6);
+      RedisModule_ReplyWithSimpleString(ctx, "threshold");
+      RedisModule_ReplyWithDouble(ctx, QueryMemory_GetOomThreshold());
+      RedisModule_ReplyWithSimpleString(ctx, "ram_limit");
+      RedisModule_ReplyWithLongLong(ctx, (long long)ramLimit);
+      RedisModule_ReplyWithSimpleString(ctx, "process_mem_limit");
+      RedisModule_ReplyWithLongLong(ctx, (long long)processMemLimit);
+      return REDISMODULE_OK;
     }
     if (!strcasecmp("RESET", op)) {
       QueryMemory_ResetFakePressure();
@@ -4274,6 +4321,7 @@ DebugCommandType commands[] = {{"DUMP_INVIDX", DumpInvertedIndex}, // Print all 
                                {"FORCE_PLAIN_HASH_NOTIFICATIONS", forcePlainHashNotifications},
                                {"YIELDS_COUNTER", YieldCounter},
                                {"GC_TIMER_ARMS", GCTimerArms},
+                               {"GC_TIMER_INFO", GCTimerInfo},
                                {"INDEXER_SLEEP_BEFORE_YIELD_MICROS", IndexerSleepBeforeYieldMicros},
                                {"QUERY_CONTROLLER", queryController},
                                {"DUMP_SCHEMA", DumpSchema},

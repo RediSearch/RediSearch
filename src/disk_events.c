@@ -53,7 +53,8 @@ static void ServerReadyEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t
   RS_ASSERT(SearchDisk_IsEnabled());
   RedisModule_Log(ctx, "notice", "Got Server ready event.");
   bool disk_initialized = SearchDisk_Initialize(ctx);
-  RS_LOG_ASSERT(disk_initialized, "Search Disk is enabled but could not be initialized")
+  // Every later disk path assumes the disk context exists, so stop here in every build.
+  RS_LOG_ASSERT_ALWAYS(disk_initialized, "Search Disk is enabled but could not be initialized");
   if (RSGlobalConfig.numWorkerThreads == 0) {
     RSGlobalConfig.numWorkerThreads = DEFAULT_WORKER_THREADS_FLEX;
     workersThreadPool_SetNumWorkers();

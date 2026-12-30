@@ -61,6 +61,8 @@ typedef enum {
   FLD_VAR_T_BLOB_ARRAY = 0x20,
   FLD_VAR_T_GEOMETRY = 0x40,
   FLD_VAR_T_NULL = 0x80,
+  // A NESTED field's elements, read into `nestedRows`.
+  FLD_VAR_T_NESTED = 0x100,
 } FieldVarType;
 
 typedef struct DocumentField {
@@ -86,10 +88,13 @@ typedef struct DocumentField {
       char **multiVal;
       size_t arrayLen; // for multiVal TODO: use arr.h
     };
+    // Owned; see NestedRows_New.
+    struct NestedRows *nestedRows;
   };
   RSValue *multisv; // sortable value for multi value (pre-calculated during ingestion)
   FieldVarType unionType;
   FieldType indexAs;
+  t_fieldIndex schemaIndex;  // Position of this field in IndexSpec.fields.
 } DocumentField;
 
 typedef struct Document {
@@ -248,6 +253,10 @@ DocumentFieldsProbeResult Document_ProbeFieldsPresent(const IndexSpec *spec, Red
                                                       DocumentType type, t_fieldIndex start,
                                                       t_fieldIndex end);
 
+bool Document_PutSortString(RSSortingVector *sv, const FieldSpec *fs, const char *str,
+                            QueryError *status);
+int Document_ParseGeoHash(const char *str, size_t len, double *hash, QueryError *status);
+
 /**
  * Append a `FieldExpiration` entry for `field` (at position `ii` in
  * `spec->fields`) to `*out` when the hash key has a TTL on that field; no-op
@@ -317,9 +326,6 @@ typedef struct RSAddDocumentCtx {
   struct RSByteOffsetsBuilder *byteOffsets;
   VarintVectorWriter *offsetsWriter;
 
-  // Information about each field in the document. This is read from the spec
-  // and cached, so that we can look it up without holding the GIL
-  FieldSpec *fspecs;
   RSTokenizer *tokenizer;
 
   // New flags to assign to the document
@@ -382,20 +388,12 @@ static inline ChangedFieldInd AddDocumentCtx_FieldChange(const RSAddDocumentCtx 
 bool AddDocumentCtx_ShouldRelabelField(const RSAddDocumentCtx *aCtx, t_fieldIndex f_idx);
 
 /**
- * Creates a new context used for adding documents. Once created, call
- * AddDocumentCtx_Preprocess and then AddDocumentCtx_Submit on it.
- *
- * - client is a blocked client which will be used as the context for this
- *   operation.
- * - sp is the index that this document will be added to
- * - base is the document to be indexed. The context will take ownership of the
- *   document's contents (but not the structure itself). Thus, you should not
- *   call Document_Free on the document after a successful return of this
- *   function.
- *
- * When done, call AddDocumentCtx_Free
+ * Create an indexing context for a document loaded from sp. Its fields must carry their
+ * schema indices in strictly increasing order and their corresponding schema types.
+ * Hold the Redis GIL through preprocessing and submission to keep the schema stable.
+ * Cleanup frees the document contents unless the caller sets ACTX_F_NOFREEDOC.
  */
-RSAddDocumentCtx *NewAddDocumentCtx(IndexSpec *sp, Document *base, QueryError *status);
+RSAddDocumentCtx *NewAddDocumentCtx(IndexSpec *sp, Document *doc);
 
 /**
  * Run each field's preprocessor: tokenize text into the forward index, split tags, parse

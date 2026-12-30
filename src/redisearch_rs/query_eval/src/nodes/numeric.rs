@@ -18,7 +18,12 @@ use rqe_core::RS_INVALID_FIELD_INDEX;
 use rqe_iterators::build_numeric_filter_iterator;
 use search_disk::SearchDiskHandle;
 
-use crate::{Config, Evaluated, QueryEvalContext, QueryNodeRef, index_load};
+use crate::{
+    Config, Evaluated, QueryEvalContext, QueryNodeRef,
+    constant_leaf_bound::ConstantLeaf,
+    disk::{constant_bound_for, with_constant_bound},
+    index_load,
+};
 
 /// `QN_NUMERIC` — a numeric range filter on a numeric field.
 ///
@@ -28,9 +33,9 @@ use crate::{Config, Evaluated, QueryEvalContext, QueryNodeRef, index_load};
 /// sub-ranges. Returns `None` when the field has no numeric index yet,
 /// no sub-range matches, or, with the failure reported via
 /// [`status`](QueryEvalContext::status), when the disk iterator cannot be
-/// created or the node's `$as` alias is rejected.
+/// created or the node's `$yield_value_as` alias is rejected.
 ///
-/// A node with a `$as` alias is otherwise wrapped by
+/// A node with a `$yield_value_as` alias is otherwise wrapped by
 /// [`index_load::wrap_in_value_loader`].
 pub(crate) fn eval<'index>(
     ctx: &'index mut QueryEvalContext,
@@ -76,6 +81,7 @@ pub(crate) fn eval<'index>(
     // (`QueryEvalContext` invariants 1/2). `SearchDiskHandle::new` yields `None`
     // for the null (in-memory) case.
     if let Some(disk) = unsafe { SearchDiskHandle::new(ctx.spec().diskSpec) } {
+        let max_score = constant_bound_for(ctx, config, &disk, ConstantLeaf::Numeric);
         let view = NonNull::new(ctx.sctx().diskQueryView)
             .expect("query.sctx.diskQueryView is null for a disk-backed numeric query");
         // SAFETY: the wrapped disk spec is valid for `'index` (`QueryEvalContext`
@@ -87,7 +93,7 @@ pub(crate) fn eval<'index>(
             Ok(it) => Some(index_load::wrap_in_value_loader(
                 ctx,
                 load,
-                Evaluated::RustLeaf(it),
+                Evaluated::RustLeaf(with_constant_bound(it, max_score)),
             )),
             Err(err) => {
                 // Surface the failure via `status` so the query aborts with an

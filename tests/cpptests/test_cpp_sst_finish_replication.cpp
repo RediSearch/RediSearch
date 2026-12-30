@@ -22,8 +22,6 @@ extern bool isFlex;
 extern size_t in_event;
 }
 
-#include <cstdio>
-#include <cstdlib>
 #include <map>
 #include <string>
 #include <vector>
@@ -104,28 +102,6 @@ class SSTFinishReplicationTestBase : public ::testing::Test {
 
 class SSTFinishReplicationTest : public SSTFinishReplicationTestBase,
                                  public ::testing::WithParamInterface<size_t> {};
-
-TEST_F(SSTFinishReplicationTestBase, FailedOpenAbortsCompletion) {
-  stageSpec("sst_finish_open_failure");
-  api.basic.openIndexSpecWithRdbState =
-      [](RedisModuleCtx *, RedisSearchDisk *, const HiddenString *, const char *, size_t,
-         uint64_t, DocumentType, RedisSearchDiskRdbState *, IndexFlags, const SearchDiskField *, size_t,
-         const SearchDiskCompactionCallbacks *,
-         void *) { return static_cast<RedisSearchDiskIndexSpec *>(nullptr); };
-  Restore<decltype(RedisModule_GetContextFlags)> flags{RedisModule_GetContextFlags};
-  RedisModule_GetContextFlags = [](RedisModuleCtx *) { return 0; };
-  // The mock normally throws; reproduce Redis's terminating assertion for this test.
-  Restore<decltype(RedisModule__Assert)> assertion{RedisModule__Assert};
-  RedisModule__Assert = [](const char *condition, const char *file, int) {
-    std::fprintf(stderr, "%s: %s\n", file, condition);
-    std::abort();
-  };
-  disk = &api;
-  disk_db = reinterpret_cast<RedisSearchDisk *>(&api);
-  isFlex = true;
-
-  EXPECT_DEATH(Indexes_FinishSSTReplication(RSDummyContext), "disk_spec\\.c: ok");
-}
 
 // The registry is often still resizing when the load ends; the walk must still
 // open every staged spec exactly once.

@@ -93,6 +93,7 @@
 #include "extension.h"
 #include "field_spec.h"
 #include "gc/gc.h"
+#include "util/strconv.h"
 #include "hiredis/alloc.h"
 #include "indexes_scanner.h"
 #include "info/index_error.h"
@@ -238,10 +239,10 @@ static inline bool checkEnterpriseACL(RedisModuleCtx *ctx, IndexSpec *sp) {
 static inline bool estimateOOM(void) {
   const float forcedRatio = QueryMemory_GetForcedRatio();
   if (forcedRatio >= 0) {
-    return forcedRatio >= REDIS_MEMORY_OOM_RATIO;
+    return QueryMemory_RatioIsOom(forcedRatio);
   }
   // Queries build their results in RAM, and this is the ratio the in-query checkpoints read.
-  return RedisMemory_GetUsedMemoryRatioEstimate() >= REDIS_MEMORY_OOM_RATIO;
+  return QueryMemory_RatioIsOom(RedisMemory_GetUsedMemoryRatioEstimate());
 }
 
 // OOM guardrail for queries function
@@ -990,6 +991,35 @@ int SynDumpCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   return REDISMODULE_OK;
 }
 
+// FT.ALTER <index> CONFIG SET <name> <value|DEFAULT> ..., with `ac` past CONFIG. Replicated as
+// _FT._ALTERIFNX like SCHEMA ADD; applying it again, or DEFAULT again, leaves the same values,
+// so it needs no IFNX probe.
+static int alterIndexConfig(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, ArgsCursor *ac,
+                            IndexSpec *sp) {
+  if (!AC_AdvanceIfMatch(ac, "SET")) {
+    return RedisModule_ReplyWithError(ctx, "CONFIG must be followed by SET");
+  }
+  if (sp->flags & Index_Temporary) {
+    return RedisModule_ReplyWithError(ctx, "CONFIG SET is not supported on TEMPORARY indexes");
+  }
+  QueryError status = QueryError_Default();
+  bool setsRunInterval = false;
+  if (IndexGCSettings_ParseSet(ac, &sp->gcSettings, &setsRunInterval, &status) != REDISMODULE_OK) {
+    return QueryError_ReplyAndClear(ctx, &status);
+  }
+  // A node started with search-no-gc has no GC context; it keeps the value for when the index
+  // reaches a node that collects.
+  if (setsRunInterval) {
+    GCContext_OnIntervalChanged(sp->gc);
+  }
+
+  RedisModule_Log(ctx, "notice", "Successfully altered the config of index %s",
+                  IndexSpec_FormatName(sp, RSGlobalConfig.hideUserDataFromLog));
+  RedisModule_Replicate(ctx, CMD_FOR_COORDINATOR(RS_ALTER_IF_NX_CMD), "v", argv + 1,
+                        (size_t)argc - 1);
+  return RedisModule_ReplyWithSimpleString(ctx, "OK");
+}
+
 static int AlterIndexInternalCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
                                      bool ifnx) {
   ArgsCursor ac = {0};
@@ -1020,8 +1050,16 @@ static int AlterIndexInternalCommand(RedisModuleCtx *ctx, RedisModuleString **ar
     initialScan = false;
   }
 
+  // Before the IFNX probe below, which reads the next word as a field name.
+  if (AC_AdvanceIfMatch(&ac, "CONFIG")) {
+    if (!initialScan) {
+      return RedisModule_ReplyWithError(ctx, SPEC_SKIPINITIALSCAN_STR " does not apply to CONFIG");
+    }
+    return alterIndexConfig(ctx, argv, argc, &ac, sp);
+  }
+
   if (!AC_AdvanceIfMatch(&ac, "SCHEMA")) {
-    return RedisModule_ReplyWithError(ctx, "ALTER must be followed by SCHEMA");
+    return RedisModule_ReplyWithError(ctx, "ALTER must be followed by SCHEMA or CONFIG");
   }
 
   if (!AC_AdvanceIfMatch(&ac, "ADD")) {
@@ -1628,9 +1666,9 @@ int DisabledCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int ar
   return RedisModule_ReplyWithError(ctx, "Module Disabled in Open Source Redis");
 }
 
-// Enterprise coordinator builds retain their existing runtime guard.
+// Proxy coordinator builds retain their existing runtime guard.
 static RedisModuleCmdFunc SafeCmd(RedisModuleCmdFunc f) {
-#ifdef RS_CLUSTER_ENTERPRISE
+#ifdef RS_PROXY_COORDINATOR
   if (RS_IsEnterpriseServer() && !RS_UsesProxyCoordination()) {
     return DisabledCommandHandler;
   }
@@ -2633,6 +2671,7 @@ int IndexListCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int a
   MRCommand_SetProtocol(&cmd, ctx);
   MRCommand_SetPrefix(&cmd, "_FT");
   struct MRCtx *mrctx = IndexList_CreateRequest(ctx, GetNumShards_UnSafe());
+  MRCtx_AllowPartialFanout(mrctx);
   MR_Fanout(mrctx, IndexListClusterStateReducer, cmd);
   return REDISMODULE_OK;
 }
@@ -2927,10 +2966,23 @@ int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int a
     }
   }
 
+  // Request construction holds and trims argv strings, which can move their storage.
+  idx = RedisModule_StringPtrLen(argv[1], NULL);
+  HiddenString *name = NewHiddenString(idx, strlen(idx), false);
+  IndexSpecCache *definition = Indexes_GetDefinition(name);
+  HiddenString_Free(name, false);
+  if (!definition) {
+    int rc = RedisModule_ReplyWithErrorFormat(
+        ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
+    AREQ_Free(r);
+    return rc;
+  }
+
   DistQueryDispatchCtx *dispatch = rm_new(DistQueryDispatchCtx);
   *dispatch = (DistQueryDispatchCtx){
       .request = &r->base,
       .spec_ref = StrongRef_Demote(spec_ref),
+      .definition = definition,
       .numShards = NumShards,
       .bc = BlockQueryClientWithTimeout(ctx, &r->base, reply_cb, timeout_cb, timeout_ms),
   };
@@ -3286,6 +3338,17 @@ static int prepareCommand(MRCommand *cmd, const searchRequestCtx *req, RedisModu
     char buf[32];
     int bufLen = snprintf(buf, sizeof(buf), "%lld", req->requestedResultsCount);
     MRCommand_ReplaceArg(cmd, limitIndex + 2, buf, bufLen);
+  } else if (!limitIndex && req->requestedResultsCount > req->limit) {
+    // No LIMIT: shards would stop at the default page size, below K (see setKNNSpecialCase).
+    // Capped at MAXSEARCHRESULTS, above which the shards reject the LIMIT.
+    long long num = MIN(req->requestedResultsCount, (long long)RSGlobalConfig.maxSearchResults);
+    if (num > req->limit) {
+      MRCommand_AppendLiteral(cmd, "LIMIT");
+      MRCommand_AppendLiteral(cmd, "0");
+      char buf[32];
+      int bufLen = snprintf(buf, sizeof(buf), "%lld", num);
+      MRCommand_Append(cmd, buf, bufLen);
+    }
   }
 
   /* Replace our own FT command with _FT. command */
@@ -3568,8 +3631,6 @@ int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
   if (useBlockedClientTimeout) {
     MRCtx_SetAbortFlag(mrctx, QueryRequestLimits_GetBlockedClientFlag(&req->base.limits));
   }
-  // FT.SEARCH coordinator should validate connections before sending the command to the cluster
-  MRCtx_SetValidateConnections(mrctx, true);
 
   req->mrctx = mrctx;
   // Block client with the base request available to every search callback.
@@ -3781,6 +3842,7 @@ static int RediSearch_InitModuleConfig(RedisModuleCtx *ctx, RedisModuleString **
     RedisModule_Log(ctx, "warning", "Could not run RedisModule_LoadConfigs(ctx)");
     return REDISMODULE_ERR;
   }
+  QueryMemory_UpdateOomThreshold();
   return REDISMODULE_OK;
 }
 
@@ -3805,13 +3867,12 @@ RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     RSDummyContext = RedisModule_GetDetachedThreadSafeContext(ctx);
   }
 
+  GetRedisVersion(ctx);
+
   // Chain the config into RediSearch's global config and set the default values
   clusterConfig = DEFAULT_CLUSTER_CONFIG;
   RSConfigOptions_AddConfigs(&RSGlobalConfigOptions, GetClusterConfigOptions());
   ClusterConfig_RegisterTriggers();
-
-  // Register the module configuration parameters
-  GetRedisVersion(ctx);
 
   // Disk-based indexes cannot be enabled after server startup
   if (SearchDisk_IsEnabled() &&

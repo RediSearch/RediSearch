@@ -152,6 +152,19 @@ bool QueryIteratorTree_Optimize(struct QueryIteratorTree *tree, QOptimizer *opti
  */
 void QueryIteratorTree_Profile(struct QueryIteratorTree *tree);
 
+/**
+ * Replace `tree`'s iterators with one that matches nothing, via
+ * [`QueryIteratorTree::replace_with_empty`]. The handle stays valid.
+ *
+ * # Safety
+ *
+ * 1. `tree` must be a tree returned by [`QAST_Iterate`] that has not been
+ *    released yet.
+ * 2. `tree` must not be accessed through any other pointer, from this or
+ *    another thread, for the duration of the call.
+ */
+void QueryIteratorTree_ReplaceWithEmpty(struct QueryIteratorTree *tree);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

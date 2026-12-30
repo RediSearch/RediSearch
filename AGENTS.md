@@ -16,6 +16,7 @@ RediSearch is a Redis module for full-text search, secondary indexing, and vecto
 Load the matching `.skills/<name>/SKILL.md` when its task applies; procedures live there, not here:
 
 - Build/prerequisites: `build`; final verification: `verify`; formatting/lint: `lint`.
+- While PR CI is switched off: `local-validation`. A PR is ready to merge only after it has been run on the head commit and its result table is in the PR description.
 - C/C++ tests: `run-c-unit-tests`; behavioral tests: `run-python-tests`; Rust tests: `run-rust-tests`; live standalone/cluster commands: `drive-redisearch`.
 - Review: `code-review` (C), `rust-review` (Rust), `write-flow-tests` (Python flow tests), plus `adversarial-review` for an isolated pass before opening/updating a PR.
 - Rules distilled from past reviews, for writing and reviewing in any language: `invariants-and-errors` (assert, error, or delete a check), `redisearch-runtime-hazards` (threads, config, disk, Redis API, persistence, coordinator), `change-hygiene` (reuse, one source of truth, dead code, hot paths, scope), `test-adequacy` (does the test prove the change), `ci-agent-workflows` (`.github/`, `.install/`, `.skills/`).

@@ -17,8 +17,7 @@ def _queued_reindex_with_key_map(pause_backfill):
     """A reindex before the execution lock must not invalidate INKEYS membership."""
     env = Env(moduleArgs='WORKERS 1 TIMEOUT 0')
     skipIfNoEnableAssert(env)
-    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT', 'n', 'NUMERIC',
-               'SORTABLE', 'NOINDEX').ok()
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT', 'n', 'NUMERIC').ok()
     env.cmd('HSET', 'doc', 't', 'hello', 'n', 1)
     old_id = env.cmd(debug_cmd(), 'DOCIDTOID', 'idx', 'doc')
     if pause_backfill:

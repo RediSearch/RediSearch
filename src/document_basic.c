@@ -6,6 +6,7 @@
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
 */
+#include "compound_field_index_ffi.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -208,7 +209,9 @@ int Document_LoadSchemaFieldHash(Document *doc, RedisSearchCtx *sctx, RedisModul
     }
 
     size_t oix = doc->numFields++;
+    doc->fields[oix].schemaIndex = field->index;
     doc->fields[oix].docFieldName = HiddenString_Duplicate(field->fieldName);
+    doc->fields[oix].indexAs = field->types;
     // on crdt the return value might be the underline value, we must copy it!!!
     doc->fields[oix].text = RedisModule_CreateStringFromString(sctx->redisCtx, v);
     doc->fields[oix].unionType = FLD_VAR_T_RMS;
@@ -298,6 +301,7 @@ int Document_LoadSchemaFieldJson(Document *doc, RedisSearchCtx *sctx, RedisModul
     }
 
     size_t oix = doc->numFields++;
+    doc->fields[oix].schemaIndex = field->index;
     doc->fields[oix].docFieldName = HiddenString_Duplicate(field->fieldName);
     // Set before loading, not left to preprocessing: if the load fails after storing a
     // multi-value array, `ClearOwnedField` only frees it when `indexAs` is set.
@@ -544,6 +548,10 @@ void ClearOwnedField(DocumentField *field) {
       rm_free(field->blobArr);
     field->blobArrLen = 0;
     break;
+    case FLD_VAR_T_NESTED:
+      NestedRows_Free(field->nestedRows);
+      field->nestedRows = NULL;
+      break;
     case FLD_VAR_T_GEO:
     case FLD_VAR_T_NUM:
     case FLD_VAR_T_GEOMETRY:

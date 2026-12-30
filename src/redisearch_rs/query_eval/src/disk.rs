@@ -14,10 +14,18 @@ use std::ptr::NonNull;
 use query_error::QueryErrorCode;
 use query_term::RSQueryTerm;
 use rqe_core::FieldMask;
-use rqe_iterators::TermScoringContext;
+use rqe_iterators::{
+    ConstantBound, TermScoringContext, TypeErasedRQEIterator, c2rust::CRQEIterator,
+    interop::RQEIteratorWrapper,
+};
 use search_disk::SearchDiskHandle;
 
-use crate::{QueryEvalContext, scorers::BuiltInScorer};
+use crate::{
+    Config, EvalResult, QueryEvalContext,
+    constant_leaf_bound::{ConstantLeaf, constant_leaf_bound},
+    effective_scorer,
+    scorers::BuiltInScorer,
+};
 
 /// Build a search-on-disk reader for a single term, resolving the query's disk
 /// view and turning a failure into a query error.
@@ -68,6 +76,72 @@ pub(crate) fn new_term_iterator<'index>(
             None
         }
     }
+}
+
+/// The bound every document of a disk `leaf` gets under the query's scorer, or `None` when
+/// the index keeps no score bounds or the scorer has none for the leaf.
+///
+/// Read once per leaf, when it is built: the index's maximum document score only grows, so
+/// the value stays valid for the whole query.
+pub(crate) fn constant_bound_for(
+    ctx: &QueryEvalContext,
+    config: Config,
+    disk: &SearchDiskHandle,
+    leaf: ConstantLeaf,
+) -> Option<f64> {
+    leaf_bound(
+        ctx.spec().flags,
+        effective_scorer(ctx, config),
+        leaf,
+        || (disk.max_doc_score(), avg_doc_len(ctx.spec())),
+    )
+}
+
+/// The bound of [`constant_bound_for`], from the index's `flags`, the query's `scorer` (`None` for
+/// a custom one) and `stats`, the index's maximum document score and average document length,
+/// read only when the index keeps score bounds and the scorer is built in.
+fn leaf_bound(
+    flags: ffi::IndexFlags,
+    scorer: Option<BuiltInScorer>,
+    leaf: ConstantLeaf,
+    stats: impl FnOnce() -> (f64, f64),
+) -> Option<f64> {
+    if flags & ffi::IndexFlags_Index_DiskScoreSkipping == 0 {
+        return None;
+    }
+    let scorer = scorer?;
+    let (max_doc_score, avg_doc_len) = stats();
+    constant_leaf_bound(scorer, leaf, max_doc_score, avg_doc_len)
+}
+
+/// `leaf`, reporting `max_score` for every document when it is `Some`.
+pub(crate) fn with_constant_bound<'index>(
+    leaf: EvalResult<'index>,
+    max_score: Option<f64>,
+) -> EvalResult<'index> {
+    match max_score {
+        Some(max_score) => TypeErasedRQEIterator::boxed(ConstantBound::new(leaf, max_score)),
+        None => leaf,
+    }
+}
+
+/// [`with_constant_bound`] for a leaf a C constructor built, lowered back to the C ABI.
+///
+/// # Safety
+///
+/// `leaf` must be an owning query iterator with all the callbacks [`CRQEIterator::new`]
+/// requires.
+pub(crate) unsafe fn with_constant_bound_c(
+    leaf: NonNull<ffi::QueryIterator>,
+    max_score: Option<f64>,
+) -> NonNull<ffi::QueryIterator> {
+    let Some(max_score) = max_score else {
+        return leaf;
+    };
+    // SAFETY: guaranteed by the caller.
+    let leaf: EvalResult<'_> = TypeErasedRQEIterator::boxed(unsafe { CRQEIterator::new(leaf) });
+    // Lowered as a boxed trait object, the shape every disk leaf already has on the C side.
+    RQEIteratorWrapper::boxed_new(with_constant_bound(leaf, Some(max_score)))
 }
 
 /// The scoring inputs of a term iterator: the IDF `scorer` reads, the node's weight and the
@@ -138,6 +212,60 @@ mod tests {
         ] {
             let context = scoring_context(&term(), scorer, 1.0, 1.0);
             assert_eq!(context.idf, 2.0, "{scorer:?}");
+        }
+    }
+
+    const SKIPPING: ffi::IndexFlags = ffi::IndexFlags_Index_DiskScoreSkipping;
+
+    fn unread() -> (f64, f64) {
+        panic!("the stats are only read for an index that keeps score bounds and a built-in scorer")
+    }
+
+    #[test]
+    fn a_leaf_has_no_bound_on_an_index_without_score_skipping() {
+        let flags = !SKIPPING;
+        assert_eq!(
+            leaf_bound(flags, Some(BuiltInScorer::TfIdf), ConstantLeaf::Tag, unread),
+            None
+        );
+    }
+
+    #[test]
+    fn a_leaf_has_no_bound_under_a_custom_scorer() {
+        assert_eq!(
+            leaf_bound(SKIPPING, None, ConstantLeaf::Numeric, unread),
+            None
+        );
+    }
+
+    #[test]
+    fn a_leaf_has_no_bound_while_the_maximum_document_score_is_unknown() {
+        let stats = || (f64::INFINITY, 4.0);
+        assert_eq!(
+            leaf_bound(
+                SKIPPING,
+                Some(BuiltInScorer::DocScore),
+                ConstantLeaf::Tag,
+                stats
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_leaf_gets_the_constant_bound_of_its_shape() {
+        for scorer in [
+            BuiltInScorer::TfIdf,
+            BuiltInScorer::Bm25Std,
+            BuiltInScorer::DocScore,
+        ] {
+            for leaf in [ConstantLeaf::Tag, ConstantLeaf::Numeric] {
+                assert_eq!(
+                    leaf_bound(SKIPPING, Some(scorer), leaf, || (2.5, 4.0)),
+                    constant_leaf_bound(scorer, leaf, 2.5, 4.0),
+                    "{scorer:?} {leaf:?}",
+                );
+            }
         }
     }
 

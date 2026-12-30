@@ -11,21 +11,27 @@
 
 // For rdb short read
 
-#define LoadStringBufferAlloc_IOErrors(rdb, ptr, len, exclude_null_delimiter_from_len, cleanup_exp)  \
-do {                                                                \
-  size_t tmp_len;                                                   \
-  size_t *tmp_len_ptr = len ? len : &tmp_len;                       \
-  char *oldbuf = RedisModule_LoadStringBuffer(rdb, tmp_len_ptr);    \
-  if (RedisModule_IsIOError(rdb)) {                                 \
-    cleanup_exp;                                                    \
-  }                                                                 \
-  RS_ASSERT(oldbuf);                                                \
-  RedisModule_Assert(*tmp_len_ptr);                                 \
-  ptr = rm_malloc(*tmp_len_ptr);                                    \
-  memcpy(ptr, oldbuf, *tmp_len_ptr);                                \
-  *tmp_len_ptr -= exclude_null_delimiter_from_len;                  \
-  RedisModule_Free(oldbuf);                                         \
-} while (0)
+// Load a string saved with its terminating NUL into an rm_malloc'd copy, and set *len to its length
+// without that NUL. The bytes come from RDB or RESTORE input, so a value that is empty or does not
+// end in NUL is malformed: it runs cleanup_exp, as a short read does, rather than asserting.
+#define LoadStringBufferAlloc_IOErrors(rdb, ptr, len, cleanup_exp) \
+  do {                                                             \
+    size_t tmp_len;                                                \
+    size_t *tmp_len_ptr = len ? len : &tmp_len;                    \
+    char *oldbuf = RedisModule_LoadStringBuffer(rdb, tmp_len_ptr); \
+    if (RedisModule_IsIOError(rdb)) {                              \
+      cleanup_exp;                                                 \
+    }                                                              \
+    RS_ASSERT(oldbuf);                                             \
+    if (*tmp_len_ptr == 0 || oldbuf[*tmp_len_ptr - 1] != '\0') {   \
+      RedisModule_Free(oldbuf);                                    \
+      cleanup_exp;                                                 \
+    }                                                              \
+    ptr = rm_malloc(*tmp_len_ptr);                                 \
+    memcpy(ptr, oldbuf, *tmp_len_ptr);                             \
+    *tmp_len_ptr -= 1;                                             \
+    RedisModule_Free(oldbuf);                                      \
+  } while (0)
 
 #define LoadStringBuffer_IOError(rdb, len_ptr, cleanup_exp)     \
   ({                                                            \

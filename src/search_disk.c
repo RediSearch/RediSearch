@@ -112,9 +112,9 @@ static bool SearchDisk_HasMemoryForIndexCount(size_t count, bool restoring, Quer
         status, QUERY_ERROR_CODE_DISK_CREATION,
         restoring
             ? "Cannot restore disk index: write-buffer budget exceeds Search disk maximum memory; "
-              "raise search-disk-cache-limit-percentage or reduce the number of indexes"
+              "raise search-disk-buffer-cache-percentage or reduce the number of indexes"
             : "Cannot create disk index: write-buffer budget exceeds Search disk maximum memory; "
-              "raise search-disk-cache-limit-percentage or reduce the number of indexes");
+              "raise search-disk-buffer-cache-percentage or reduce the number of indexes");
     return false;
   }
   return true;
@@ -530,6 +530,11 @@ bool SearchDisk_IndexTerm(RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchH
                                offsets, offsetsLen);
 }
 
+double SearchDisk_GetMaxDocScore(RedisSearchDiskIndexSpec *index) {
+  RS_ASSERT(disk && index);
+  return disk->index.maxDocScore(index);
+}
+
 bool SearchDisk_IndexTags(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchHandle *batch, const char **values, size_t numValues, t_docId docId, t_fieldIndex fieldIndex) {
     RS_ASSERT(disk && index && batch);
     return disk->index.indexTags(ctx, index, batch, values, numValues, docId, fieldIndex);
@@ -745,6 +750,17 @@ bool SearchDisk_SupportsMultiValue(FieldType types) {
 }
 
 // Vector API wrappers
+bool SearchDisk_SupportsVectorQuantization(VecSimQuantType quantType) {
+  if (!disk) {
+    return true;
+  }
+  // An engine without the callback predates TurboQuant.
+  if (!disk->vector.supportsQuantization) {
+    return !VecSim_IsTurboQuant(quantType);
+  }
+  return disk->vector.supportsQuantization(quantType);
+}
+
 void* SearchDisk_CreateVectorIndex(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index, const VecSimParamsDisk *params) {
     RS_ASSERT(disk && ctx && index && params);
     RS_ASSERT(disk->vector.createVectorIndex);
@@ -924,7 +940,7 @@ void SearchDisk_UpdateMemoryLimit(size_t memoryLimitBytes) {
   }
 }
 
-bool SearchDisk_UpdateCacheLimitPercentage(const char **reason) {
+bool SearchDisk_UpdateBufferCachePercentage(const char **reason) {
   RS_ASSERT(disk && disk_db && reason);
   size_t maxCount;
   // A value that the registered indexes do not fit would also fail their restore on the next load.

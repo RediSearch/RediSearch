@@ -9,6 +9,7 @@
 
 #include "gtest/gtest.h"
 #include "spec.h"
+#include <cstring>
 #include <vector>
 
 class CreateOptionsTest : public ::testing::Test {
@@ -33,7 +34,7 @@ class CreateOptionsTest : public ::testing::Test {
 TEST_F(CreateOptionsTest, DefaultsAndSchemaBoundary) {
   for (bool flex : {false, true}) {
     ASSERT_EQ(REDISMODULE_OK, parse({"SCHEMA", "TEMPORARY", "TEXT"}, flex));
-    EXPECT_EQ(INDEX_DEFAULT_FLAGS, options.flags);
+    EXPECT_EQ(INDEX_DEFAULT_FLAGS | (flex ? Index_DiskScoreSkipping : 0), options.flags);
     EXPECT_EQ(-1000, options.timeout);
     EXPECT_FALSE(AC_IsInitialized(&options.prefixes));
     EXPECT_FALSE(AC_IsInitialized(&options.stopwords));
@@ -78,16 +79,28 @@ TEST_F(CreateOptionsTest, DeferredUnknownAndUnsupportedOptions) {
   }
 }
 
+// The TTL is kept in ms as a long long, so larger values used to wrap and drop the index at once.
+TEST_F(CreateOptionsTest, TemporaryMustFitInMilliseconds) {
+  ASSERT_EQ(REDISMODULE_OK, parse({"TEMPORARY", "9223372036854775", "SCHEMA"}));
+  EXPECT_EQ(9223372036854775000LL, options.timeout);
+  ASSERT_EQ(REDISMODULE_OK, parse({"TEMPORARY", "-9223372036854775", "SCHEMA"}));
+  EXPECT_EQ(-9223372036854775000LL, options.timeout);
+  for (const char* tooFar : {"9223372036854776", "9223372036854775806", "-9223372036854776"}) {
+    ASSERT_EQ(REDISMODULE_ERR, parse({"TEMPORARY", tooFar, "SCHEMA"})) << tooFar;
+    EXPECT_NE(nullptr, strstr(QueryError_GetUserError(&error), "TEMPORARY value out of range"))
+        << QueryError_GetUserError(&error);
+  }
+}
+
 TEST_F(CreateOptionsTest, ScoreSkippingIsAFlexOptionTakingYesOrNo) {
   ASSERT_EQ(REDISMODULE_OK, parse({"SCORE_SKIPPING", "YES", "SCHEMA"}, true));
   EXPECT_TRUE(options.flags & Index_DiskScoreSkipping);
   ASSERT_EQ(REDISMODULE_OK, parse({"SCORE_SKIPPING", "yes", "SCHEMA"}, true));
   EXPECT_TRUE(options.flags & Index_DiskScoreSkipping);
-  for (auto input : {std::initializer_list<const char *>{"SCORE_SKIPPING", "NO", "SCHEMA"},
-                     std::initializer_list<const char *>{"SCHEMA"}}) {
-    ASSERT_EQ(REDISMODULE_OK, parse(input, true));
-    EXPECT_FALSE(options.flags & Index_DiskScoreSkipping);
-  }
+  ASSERT_EQ(REDISMODULE_OK, parse({"SCORE_SKIPPING", "NO", "SCHEMA"}, true));
+  EXPECT_FALSE(options.flags & Index_DiskScoreSkipping);
+  ASSERT_EQ(REDISMODULE_OK, parse({"SCHEMA"}, true));
+  EXPECT_TRUE(options.flags & Index_DiskScoreSkipping);
   for (auto input : {std::initializer_list<const char *>{"SCORE_SKIPPING", "MAYBE", "SCHEMA"},
                      std::initializer_list<const char *>{"SCORE_SKIPPING"}}) {
     ASSERT_EQ(REDISMODULE_ERR, parse(input, true));

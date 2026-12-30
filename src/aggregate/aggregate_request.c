@@ -20,6 +20,7 @@
 
 #include "aggregate.h"
 #include "query_eval_ffi.h"
+#include "iterators_ffi.h"
 #include "aggregate_debug.h"
 #include "hybrid/hybrid_request.h"
 #include "search_result_ffi.h"
@@ -709,15 +710,12 @@ static int parseQueryArgs(ArgsCursor *ac, AREQ *req, RSSearchOptions *searchOpts
       }
     } else if (AC_AdvanceIfMatch(ac, "WITHCOUNT")) {
       AREQ_RemoveRequestFlags(req, QEXEC_OPTIMIZE);
-      if (IsAggregate(req)) {
-        AREQ_AddRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
-      }
+      // Set for FT.SEARCH too: score skipping must not drop a match WITHCOUNT asks to count.
+      AREQ_AddRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
       optimization_specified = true;
     } else if (AC_AdvanceIfMatch(ac, "WITHOUTCOUNT")) {
       AREQ_AddRequestFlags(req, QEXEC_OPTIMIZE);
-      if (IsAggregate(req)) {
-        AREQ_RemoveRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
-      }
+      AREQ_RemoveRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
       optimization_specified = true;
     } else {
       ParseAggPlanContext papCtx = makeParseAggPlanContext(req);
@@ -1714,7 +1712,9 @@ int AREQ_ApplyContext(AREQ *req, RedisSearchCtx *sctx, QueryError *status) {
       return REDISMODULE_ERR;
     }
   } else {
-    opts->scorerName = RSGlobalConfig.defaultScorer;
+    rm_free(req->defaultScorerName);
+    req->defaultScorerName = rm_strdup(RSGlobalConfig.defaultScorer);
+    opts->scorerName = req->defaultScorerName;
   }
 
   bool resp3 = req->protocol == 3;
@@ -1802,13 +1802,6 @@ int AREQ_ApplyContext(AREQ *req, RedisSearchCtx *sctx, QueryError *status) {
   // set queryAST configuration parameters
   iteratorsConfig_init(&ast->config);
 
-  if (IsOptimized(req)) {
-    // parse inputs for optimizations
-    QOptimizer_Parse(req);
-    // check possible optimization after creation of QueryNode tree
-    QOptimizer_QueryNodes(req->ast.root, req->optimizer);
-  }
-
   if (QueryError_HasError(status)) {
     return REDISMODULE_ERR;
   }
@@ -1863,6 +1856,7 @@ void AREQ_Free(AREQ *req) {
     ASM_KeySpaceVersionTracker_DecreaseQueryCount(req->keySpaceVersion);
   }
   rm_free((void *)req->querySlots);
+  rm_free(req->defaultScorerName);
 
   // Finally, free the context. Its redisCtx is a cycle-scoped borrow, never
   // owned, so there is nothing to release here.
@@ -1913,7 +1907,6 @@ AggregationPipelineParams AREQ_MakeAggregationPipelineParams(AREQ *req,
     .maxResultsLimit = IsSearch(req) ? req->maxSearchResults : req->maxAggregateResults,
     .groupByLimits = groupByLimits,
     .language = req->searchopts.language,
-    .diskScoreSkippingQuery = req->base.reqConfig.diskScoreSkippingQuery,
   };
 }
 
@@ -1958,6 +1951,19 @@ int AREQ_BuildPipelineWithAggregationParams(AREQ *req,
     }
   }
   return rc;
+}
+
+bool AREQ_EmptyTreeOnBuildTimeout(AREQ *req, QueryError *status) {
+  if (QueryError_GetCode(status) != QUERY_ERROR_CODE_TIMED_OUT) {
+    return false;
+  }
+  if (req->base.limits.timeout.config.timeoutPolicy == TimeoutPolicy_Fail && !IsProfile(req)) {
+    return false;
+  }
+  RS_ASSERT(req->iteratorTree);
+  QueryError_ClearError(status);
+  QueryIteratorTree_ReplaceWithEmpty(req->iteratorTree);
+  return true;
 }
 
 int AREQ_BuildPipeline(AREQ *req, QueryError *status) {
