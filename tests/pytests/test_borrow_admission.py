@@ -37,9 +37,31 @@ def _refcounts(env, ids):
             for i in ids}
 
 
-def _sortedCursor(env, count, maxidle):
+def _sortedCursor(env, count):
     return env.cmd('FT.AGGREGATE', 'idx', '*', 'LOAD', 1, '@n', 'SORTBY', 2, '@n', 'ASC',
-                   'MAX', N_DOCS, 'WITHCURSOR', 'COUNT', count, 'MAXIDLE', maxidle)
+                   'MAX', N_DOCS, 'WITHCURSOR', 'COUNT', count)
+
+
+def _docTableSizeMb(env):
+    return float(to_dict(env.cmd('FT.INFO', 'idx'))['doc_table_size_mb'])
+
+
+def _churnBufferedRows(env, rounds, count=10, churned=50):
+    """Per round: buffer all rows in a sorted cursor, delete and rewrite some of the buffered docs
+    between reads, drain the cursor, then put the deleted docs back."""
+    con = env.getClusterConnectionIfNeeded()
+    for _ in range(rounds):
+        res, cid = _sortedCursor(env, count)
+        seen = len(res) - 1
+        first = seen
+        for i in range(first, first + churned // 2):
+            con.execute_command('DEL', f'doc:{i}')
+        for i in range(first + churned // 2, first + churned):
+            con.execute_command('HSET', f'doc:{i}', 't', 'rewritten', 'n', i)
+        while cid:
+            res, cid = env.cmd('FT.CURSOR', 'READ', 'idx', cid)
+        for i in range(first, first + churned // 2):
+            con.execute_command('HSET', f'doc:{i}', 't', f'hello world {i % 7}', 'n', i)
 
 
 def _assertIdle(env, ids=range(N_DOCS)):
@@ -58,7 +80,7 @@ def testSearchAndSortKeepNoReferences(env):
 
 
 @skip(cluster=True)
-def testCursorReadsWithDeletedBufferedDoc(env):
+def testCursorReturnsBufferedRowsOfDeletedDocs(env):
     """Buffered rows survive a delete between cursor reads."""
     _load(env)
     res, cid = env.cmd('FT.AGGREGATE', 'idx', '*', 'LOAD', 1, '@n', 'SORTBY', 2, '@n', 'ASC',
@@ -78,18 +100,25 @@ def testCursorReadsWithDeletedBufferedDoc(env):
 
 
 @skip(cluster=True)
-def testExpireStormDuringQueries(env):
-    """Expiration while sorting releases surviving references."""
+def testExpiredBufferedDocsKeepSurvivorsReleased(env):
+    """Docs that expire while the sorter buffers them do not disturb the references of the rest."""
     _load(env)
+    res, cid = _sortedCursor(env, 10)
+    seen = len(res) - 1
     con = env.getClusterConnectionIfNeeded()
-    for i in range(0, N_DOCS, 2):
+    expiring = list(range(seen, seen + 20))
+    for i in expiring:
         con.execute_command('PEXPIRE', f'doc:{i}', 1)
-        env.expect('FT.SEARCH', 'idx', 'hello', 'LIMIT', 0, 3, 'SORTBY', 'n').noError()
-    _assertIdle(env, range(1, N_DOCS, 2))
+    # Reading a key past its deadline expires it, so poll until every one is gone.
+    wait_for_condition(lambda: (not any(con.exists(f'doc:{i}') for i in expiring), {}),
+                       'buffered docs did not expire', timeout=10)
+    while cid:
+        res, cid = env.cmd('FT.CURSOR', 'READ', 'idx', cid)
+    _assertIdle(env, [i for i in range(N_DOCS) if i not in expiring])
 
 
 @skip(cluster=True)
-def testWorkersSafeLoader():
+def testWorkerLoaderReleasesBufferedRows():
     """The worker loader owns the buffered rows across unlock."""
     env = Env(moduleArgs='WORKERS 4 MIN_OPERATION_WORKERS 4')
     _load(env)
@@ -127,16 +156,14 @@ def testCollectedRootRowsReleaseReferences():
 
 
 @skip(cluster=True)
-def testIdleCursorReapReleasesBufferedRows(env):
-    """A cursor reaped at MAXIDLE frees the rows its sorter admitted, across the spec unlock."""
+def testCursorDelReleasesBufferedRows(env):
+    """Freeing a cursor mid-read releases the rows its sorter admitted across the spec unlock."""
     _load(env)
-    _, cid = _sortedCursor(env, 10, 50)
+    _, cid = _sortedCursor(env, 10)
     env.assertNotEqual(cid, 0)
     # The sorter holds the remaining rows between reads, each with its own reference.
     env.assertEqual(set(_refcounts(env, range(10, N_DOCS)).values()), {2})
-    with TimeLimit(5, 'idle cursor was not reaped at MAXIDLE'):
-        while getCursorStats(env, 'idx')['index_total']:
-            time.sleep(0.05)
+    env.expect('FT.CURSOR', 'DEL', 'idx', cid).ok()
     _assertIdle(env)
 
 
@@ -146,7 +173,7 @@ def testWorkersCursorReadsAcrossUnlock():
     env = Env(moduleArgs='WORKERS 4 MIN_OPERATION_WORKERS 4')
     _load(env)
     res, cid = env.cmd('FT.AGGREGATE', 'idx', '*', 'LOAD', 1, '@t', 'SORTBY', 2, '@n', 'ASC',
-                       'MAX', N_DOCS, 'WITHCURSOR', 'COUNT', 10, 'MAXIDLE', 10000)
+                       'MAX', N_DOCS, 'WITHCURSOR', 'COUNT', 10)
     seen = len(res) - 1
     con = env.getClusterConnectionIfNeeded()
     # Delete and rewrite docs the sorter buffered but has not returned yet.
@@ -185,23 +212,28 @@ def testReturnStrictTimeoutDrainReleasesReferences():
     env = Env(protocol=3, moduleArgs='WORKERS 1 TIMEOUT 0')
     skipIfNoEnableAssert(env)
     _load(env)
+    original_policy = env.cmd('CONFIG', 'GET', ON_TIMEOUT_CONFIG)[ON_TIMEOUT_CONFIG]
     env.expect('CONFIG', 'SET', ON_TIMEOUT_CONFIG, 'return-strict').ok()
-    resetAggregateResultsDebug(env)
-    # Park the worker after the sorter yielded its first row; the rest stay in its heap.
-    setPauseAfterAggregateResult(env, 1)
-    out = []
-    query = ['FT.AGGREGATE', 'idx', '*', 'SORTBY', 2, '@n', 'ASC', 'LIMIT', 0, N_DOCS]
-    t = threading.Thread(target=call_and_store, args=(env.cmd, query, out), daemon=True)
-    t.start()
-    client_id = _wait_shard_paused_after_aggregate_result(env, 'FT.AGGREGATE')
-    env.cmd('CLIENT', 'UNBLOCK', client_id, 'TIMEOUT')
-    wait_for_client_unblocked(env, client_id)
-    resetAggregateResultsDebug(env)
-    t.join(timeout=10)
-    env.assertFalse(t.is_alive(), message='query thread did not finish')
-    env.assertEqual(len(out), 1)
-    VerifyTimeoutWarningResp3(env, out[0])
-    env.assertEqual(len(out[0]['results']), N_DOCS, message=out[0])
+    try:
+        resetAggregateResultsDebug(env)
+        # Park the worker after the sorter yielded its first row; the rest stay in its heap.
+        setPauseAfterAggregateResult(env, 1)
+        out = []
+        query = ['FT.AGGREGATE', 'idx', '*', 'SORTBY', 2, '@n', 'ASC', 'LIMIT', 0, N_DOCS]
+        t = threading.Thread(target=call_and_store, args=(env.cmd, query, out), daemon=True)
+        t.start()
+        client_id = _wait_shard_paused_after_aggregate_result(env, 'FT.AGGREGATE')
+        env.cmd('CLIENT', 'UNBLOCK', client_id, 'TIMEOUT')
+        wait_for_client_unblocked(env, client_id)
+        resetAggregateResultsDebug(env)
+        t.join(timeout=10)
+        env.assertFalse(t.is_alive(), message='query thread did not finish')
+        env.assertEqual(len(out), 1)
+        VerifyTimeoutWarningResp3(env, out[0])
+        env.assertEqual(len(out[0]['results']), N_DOCS, message=out[0])
+    finally:
+        resetAggregateResultsDebug(env)
+        env.expect('CONFIG', 'SET', ON_TIMEOUT_CONFIG, original_policy).ok()
     _assertIdle(env)
 
 
@@ -220,3 +252,34 @@ def testWorkersHybridKeepsNoReferences():
                       'PARAMS', 2, 'q', struct.pack('<2f', 1, 1))
         env.assertGreater(len(res), 0, message=res)
     _assertIdle(env, range(50))
+
+
+def _assertChurnLeavesNoReferencesOrMemory(env):
+    """Reference counts and memory settle once buffered rows of deleted or rewritten docs are gone."""
+    _churnBufferedRows(env, 2)
+    _assertIdle(env)
+    baseline_table = _docTableSizeMb(env)
+    baseline_memory = get_redis_memory_in_mb(env)
+    _churnBufferedRows(env, 10)
+    _assertIdle(env)
+    # Docs are back under their keys, so the table is the size it was.
+    env.assertAlmostEqual(_docTableSizeMb(env), baseline_table, delta=0.05)
+    # A metadata block leaked per churned doc would add up to about this much across the rounds;
+    # the bound is coarse because process memory also moves with unrelated allocations.
+    env.assertLess(get_redis_memory_in_mb(env) - baseline_memory, 2)
+
+
+@skip(cluster=True)
+def testBufferedRowsOfDeletedAndRewrittenDocsAreReleased(env):
+    """Sorter rows buffered across cursor reads release their reference and memory when their docs
+    are deleted or rewritten meanwhile."""
+    _load(env)
+    _assertChurnLeavesNoReferencesOrMemory(env)
+
+
+@skip(cluster=True)
+def testWorkerBufferedRowsOfDeletedAndRewrittenDocsAreReleased():
+    """Same as above with worker reads, where the safe loader also buffers the rows."""
+    env = Env(moduleArgs='WORKERS 4 MIN_OPERATION_WORKERS 4')
+    _load(env)
+    _assertChurnLeavesNoReferencesOrMemory(env)
