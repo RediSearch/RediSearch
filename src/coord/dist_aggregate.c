@@ -806,7 +806,8 @@ static bool plan_loads_all_before_sort(AGGPlan *plan) {
 }
 
 static int prepareForExecution(AREQ *r, RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
-                               const IndexSpecCache *definition, specialCaseCtx **knnCtx_ptr, size_t numShards,
+                               const IndexSpec *sp, const IndexSpecCache *definition,
+                               specialCaseCtx **knnCtx_ptr, size_t numShards,
                                QueryError *status) {
   AREQ_AddRequestFlags(r, QEXEC_F_IS_AGGREGATE | QEXEC_F_IS_COORDINATOR);
   rs_wall_clock_init(&r->profileClocks.initClock);
@@ -1038,8 +1039,8 @@ static void execDistAggregate(RedisModuleCtx *ctx, RedisModuleString **argv, int
     goto err;
   }
 
-  if (prepareForExecution(r, ctx, argv, argc, dispatch->definition, &knnCtx, numShards, status) !=
-      REDISMODULE_OK) {
+  if (prepareForExecution(r, ctx, argv, argc, sp, dispatch->definition, &knnCtx, numShards,
+                          status) != REDISMODULE_OK) {
     goto err;
   }
 
@@ -1300,8 +1301,8 @@ static void DEBUG_execDistAggregate(RedisModuleCtx *ctx, RedisModuleString **arg
   }
 
   debug_argv_count = debug_params.debug_params_count + 2;  // account for `DEBUG_PARAMS_COUNT` `<count>` strings
-  if (prepareForExecution(r, ctx, argv, argc - debug_argv_count, dispatch->definition, &knnCtx,
-                          numShards, status) != REDISMODULE_OK) {
+  if (prepareForExecution(r, ctx, argv, argc - debug_argv_count, sp, dispatch->definition,
+                          &knnCtx, numShards, status) != REDISMODULE_OK) {
     goto err;
   }
 
