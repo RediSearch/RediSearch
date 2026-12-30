@@ -240,6 +240,25 @@ class DiskSchemaOpenTest : public ::testing::Test {
     return sp;
   }
 
+  // The disk metrics FT.INFO reads, all zero.
+  void stubInfoMetrics() {
+    api.docTable.getMaxDocId = [](RedisSearchDiskIndexSpec *) -> t_docId { return 0; };
+    api.metrics.getNumRecords = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+    api.metrics.getInvertedIndexTotalBlocks = [](RedisSearchDiskIndexSpec *) -> uint64_t {
+      return 0;
+    };
+    api.metrics.getInvertedIndexTotalMemory =
+        [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+    api.metrics.collectIndexMetrics = [](RedisSearchDisk *,
+                                         RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+    api.metrics.collectInfoIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) {
+      return CachedIndexMetrics{};
+    };
+    api.metrics.getCfFieldMetrics = [](const RedisSearchDiskIndexSpec *, t_fieldIndex) {
+      return PerFieldCfDiskMetrics{};
+    };
+  }
+
   static std::vector<const char *> withVector(std::vector<const char *> schema, const char *name) {
     schema.push_back(name);
     schema.insert(schema.end(), std::begin(kVectorF32Dim4), std::end(kVectorF32Dim4));
@@ -1195,6 +1214,108 @@ TEST_F(DiskSchemaOpenTest, IndexInfoReportsTagDictionaryMemoryAndResourceTotals)
   EXPECT_EQ(totals.at("storage_bytes"), 4567);
 }
 
+// Disk GC reads only the search-thread-gc-* run interval and clean threshold and the
+// search-gc-clean-ratio-ppm globals, whatever the policy and the index's values, so those are the
+// effective values a disk index reports.
+TEST_F(DiskSchemaOpenTest, IndexInfoReportsDiskGCSettings) {
+  stubInfoMetrics();
+  QueryError err = QueryError_Default();
+  IndexSpec *sp = create("info_gc_settings", {"tag", "TAG"}, &err);
+  ASSERT_NE(sp, nullptr) << QueryError_GetUserError(&err);
+  ASSERT_NE(sp->diskSpec, nullptr);
+
+  Restore globals{RSGlobalConfig.gcConfigParams.gcSettings};
+  Restore policy{RSGlobalConfig.gcConfigParams.gcPolicy};
+  RSGlobalConfig.gcConfigParams.gcPolicy = GCPolicy_Thread;
+  GCSettings &global = RSGlobalConfig.gcConfigParams.gcSettings;
+  global.forkGcRunIntervalSec = 20;
+  global.forkGcCleanThreshold = 30;
+  global.threadGcRunIntervalSec = 40;
+  global.threadGcCleanThreshold = 50;
+  global.gcCleanRatioPpm = 60;
+  global.forkGcCleanRatioPpm = 70;
+  sp->gcSettings.overrides[INDEX_GC_FORK_RUN_INTERVAL] = IndexGCOverride{true, 5};
+  sp->gcSettings.overrides[INDEX_GC_THREAD_CLEAN_THRESHOLD] = IndexGCOverride{true, 0};
+
+  Restore stringHook{RedisModule_ReplyWithSimpleString};
+  Restore integerHook{RedisModule_ReplyWithLongLong};
+  Restore nullHook{RedisModule_ReplyWithNull};
+  RedisModule_ReplyWithSimpleString = [](RedisModuleCtx *ctx, const char *value) {
+    RMCK_GetReplyLog(ctx).emplace_back("string:" + std::string(value));
+    return REDISMODULE_OK;
+  };
+  RedisModule_ReplyWithLongLong = [](RedisModuleCtx *ctx, long long value) {
+    RMCK_GetReplyLog(ctx).emplace_back("integer:" + std::to_string(value));
+    return REDISMODULE_OK;
+  };
+  RedisModule_ReplyWithNull = [](RedisModuleCtx *ctx) {
+    RMCK_GetReplyLog(ctx).emplace_back("null");
+    return REDISMODULE_OK;
+  };
+
+  const auto gcSection = []() {
+    auto &reply = RMCK_GetReplyLog(RSDummyContext);
+    reply.clear();
+    RMCK::ArgvList args(RSDummyContext, "FT.INFO", "info_gc_settings");
+    EXPECT_EQ(IndexInfoCommand(RSDummyContext, args.data(), args.size()), REDISMODULE_OK);
+    const auto begin = std::find(reply.begin(), reply.end(), "string:gc_settings");
+    const auto end = std::find(begin, reply.end(), "string:cursor_stats");
+    EXPECT_NE(end, reply.end());
+    const std::vector<std::string> section(begin, end);
+    reply.clear();
+    return section;
+  };
+  EXPECT_EQ(gcSection(), (std::vector<std::string>{
+                             "string:gc_settings",
+                             "map:postponed",
+                             "string:search-fork-gc-run-interval",
+                             "map:postponed",
+                             "string:override",
+                             "integer:5",
+                             "string:effective",
+                             "null",
+                             "setmap:2",
+                             "string:search-thread-gc-run-interval",
+                             "map:postponed",
+                             "string:override",
+                             "null",
+                             "string:effective",
+                             "integer:40",
+                             "setmap:2",
+                             "string:search-thread-gc-clean-threshold",
+                             "map:postponed",
+                             "string:override",
+                             "integer:0",
+                             "string:effective",
+                             "integer:50",
+                             "setmap:2",
+                             "string:search-gc-clean-ratio-ppm",
+                             "map:postponed",
+                             "string:override",
+                             "null",
+                             "string:effective",
+                             "integer:60",
+                             "setmap:2",
+                             "setmap:4",
+                         }));
+
+  // The FORK ratio, which disk GC does not read, appears only once the index has a value for it.
+  sp->gcSettings.overrides[INDEX_GC_FORK_CLEAN_RATIO] = IndexGCOverride{true, 8};
+  const std::vector<std::string> section = gcSection();
+  const std::vector<std::string> forkRatio = {
+      "string:search-fork-gc-clean-ratio-ppm",
+      "map:postponed",
+      "string:override",
+      "integer:8",
+      "string:effective",
+      "null",
+      "setmap:2",
+  };
+  EXPECT_NE(std::search(section.begin(), section.end(), forkRatio.begin(), forkRatio.end()),
+            section.end());
+  EXPECT_EQ(section.back(), "setmap:5");
+}
+
 // Distinct values catch replies that read the wrong resource member.
 TEST_F(DiskSchemaOpenTest, IndexInfoReportsMissingResources) {
   api.docTable.getMaxDocId = [](RedisSearchDiskIndexSpec *) -> t_docId { return 0; };
@@ -1237,7 +1358,7 @@ TEST_F(DiskSchemaOpenTest, IndexInfoReportsMissingResources) {
   ASSERT_EQ(IndexInfoCommand(RSDummyContext, args.data(), args.size()), REDISMODULE_OK);
   const std::vector<std::string> expected = {"missing",
                                              "map:postponed",
-                                             "memtable_bytes",
+                                             "write_buffer_ram_bytes",
                                              "41",
                                              "storage_bytes",
                                              "42",

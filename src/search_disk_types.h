@@ -255,38 +255,38 @@ typedef struct PerFieldCfDiskMetrics {
 } PerFieldCfDiskMetrics;
 
 typedef struct TagResourceMetrics {
-  uint64_t memtable_bytes;
+  uint64_t write_buffer_ram_bytes;
   uint64_t storage_bytes;
 } TagResourceMetrics;
 
 typedef struct TextResourceMetrics {
-  uint64_t memtable_bytes;
+  uint64_t write_buffer_ram_bytes;
   uint64_t storage_bytes;
 } TextResourceMetrics;
 
 typedef struct DocTableResourceMetrics {
-  uint64_t memtable_bytes;
+  uint64_t write_buffer_ram_bytes;
   uint64_t storage_bytes;
   uint64_t deleted_ids_count;
 } DocTableResourceMetrics;
 
 typedef struct MissingResourceMetrics {
-  uint64_t memtable_bytes;
+  uint64_t write_buffer_ram_bytes;
   uint64_t storage_bytes;
 } MissingResourceMetrics;
 
 typedef struct NumericResourceMetrics {
-  uint64_t memtable_bytes;
+  uint64_t write_buffer_ram_bytes;
   uint64_t storage_bytes;
 } NumericResourceMetrics;
 
 typedef struct GeoResourceMetrics {
-  uint64_t memtable_bytes;
+  uint64_t write_buffer_ram_bytes;
   uint64_t storage_bytes;
 } GeoResourceMetrics;
 
 typedef struct VectorResourceMetrics {
-  uint64_t memtable_bytes;
+  uint64_t write_buffer_ram_bytes;
   uint64_t storage_bytes;
 } VectorResourceMetrics;
 
