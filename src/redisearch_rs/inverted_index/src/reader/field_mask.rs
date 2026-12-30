@@ -63,6 +63,11 @@ impl<'index, IR: IndexReader<'index>> FilterMaskReader<IR> {
     pub const fn new(mask: FieldMask, inner: IR) -> Self {
         Self { mask, inner }
     }
+
+    /// The reader this one filters.
+    pub const fn inner(&self) -> &IR {
+        &self.inner
+    }
 }
 
 /// `FilterMaskReader<IR>` suspends to `FilterMaskReader<IR::Suspended>`.
