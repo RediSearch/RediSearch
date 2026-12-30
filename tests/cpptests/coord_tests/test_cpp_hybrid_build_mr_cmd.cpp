@@ -953,6 +953,20 @@ TEST_F(HybridBuildMRCommandTest, CopiesDenseClausesAndTracksEachK) {
     EXPECT_STREQ(cmd.strs[i], RedisModule_StringPtrLen(args[i], nullptr));
   }
   MRCommand_Free(&cmd);
+
+  // Limit explicit and implicit K independently. Inserting a KNN clause moves later offsets.
+  params.arms[0].knn = {true, 3};
+  params.arms[1].knn = {true, 4};
+  params.arms[2].knn = {true, 5};
+  HybridRequest_buildMRCommand(args, args.size(), &params, &cmd, nullptr, nullptr, indices);
+  ASSERT_EQ(indices[0], 9);
+  ASSERT_EQ(indices[1], 18);
+  ASSERT_EQ(indices[2], 29);
+  EXPECT_STREQ(cmd.strs[indices[0]], "3");
+  EXPECT_STREQ(cmd.strs[indices[1]], "4");
+  EXPECT_STREQ(cmd.strs[indices[2]], "5");
+  EXPECT_STREQ(cmd.strs[19], "FILTER");
+  MRCommand_Free(&cmd);
 }
 
 // EXPLAINSCORE forwarding to the shard is driven by the parsed top-level
