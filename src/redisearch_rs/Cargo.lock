@@ -1341,6 +1341,7 @@ dependencies = [
 name = "index_spec_cache"
 version = "0.0.1"
 dependencies = [
+ "document",
  "ffi",
  "field_spec",
  "redis-module",

@@ -19,6 +19,7 @@
 #include "sorting_vector.h"
 #include "stopwords.h"
 #include "gc/gc.h"
+#include "gc/index_gc_settings.h"
 #include "synonym_map.h"
 #include "field_spec.h"
 #include "util/dict.h"
@@ -30,6 +31,7 @@
 #include "info/index_error.h"
 #include "obfuscation/hidden.h"
 #include "index_flags.h"
+#include "index_definition.h"
 #include "search_disk_types.h"
 #include "rs_wall_clock.h"
 
@@ -216,8 +218,7 @@ extern bool isFlex;
 #define INDEX_VECTOR_ALPHA_VERSION 33
 #define INDEX_SPARSE_VECTOR_VERSION 32
 #define INDEX_SST_TAG_VALUES_VERSION 31
-// 30 is reserved for per-index GC settings. Keeping it directly above 29 lets a release branch at
-// 29 adopt it without also taking on the formats above it.
+#define INDEX_GC_SETTINGS_VERSION 30
 #define INDEX_SST_SPEC_ID_VERSION 29
 #define INDEX_HNSW_QUANT_VERSION 28
 #define INDEX_VECTOR_RERANK_VERSION 27
@@ -336,9 +337,13 @@ typedef struct IndexSpec {
   StopWordList *stopwords;        // List of stopwords for TEXT fields
 
   GCContext *gc;                  // Garbage collection
+  // Stored whether or not this node runs GC for the index, so a node without GC keeps and
+  // saves what it was told. Operational tuning, not schema: not part of schemaFingerprint.
+  IndexGCSettings gcSettings;
 
   SynonymMap *smap;               // List of synonym
   HiddenString **aliases;         // Aliases to self-remove when the index is deleted
+  HiddenString **restoredAliases; // Owned by the spec until registration publishes them
 
   struct SchemaRule *rule;        // Contains schema rules for follow-the-hash/JSON. It must always be set
   struct IndexesScanner *scanner; // Scans new hash/JSON documents or rescan
@@ -360,6 +365,8 @@ typedef struct IndexSpec {
 
   // cached fields, corresponding to number of fields
   struct IndexSpecCache *spcache;
+  // Borrowed while registered. Access and definition updates require the GIL.
+  IndexDefRegistry *definitionRegistry;
   // For index expiration
   long long timeout;
   // Monotonic ms at which the index expires. Kept apart from the timer, which may fire first: see
@@ -470,29 +477,6 @@ static inline bool IndexSpec_HasIndexMissing(const IndexSpec *sp) {
 }
 
 /**
- * This lightweight object contains a COPY of the actual index spec.
- * This makes it safe for other modules to use for information such as
- * field names, WITHOUT worrying about the index schema changing.
- *
- * If the index schema changes, this object is simply recreated rather
- * than modified, making it immutable.
- *
- * It is freed when its reference count hits 0
- */
-typedef struct IndexSpecCache {
-  FieldSpec *fields;
-  size_t nfields;
-  size_t refcount;
-  // Owned copies of the schema rule's special document-field names (each may
-  // be NULL). Key creation marks keys with these names as hidden, so reply
-  // serialization needs no access to the schema rule (the rule may already be
-  // freed by reply time; this cache is refcounted and outlives the spec).
-  char *lang_field;
-  char *score_field;
-  char *payload_field;
-} IndexSpecCache;
-
-/**
  * Compare redis versions
  */
 int CompareVersions(Version v1, Version v2);
@@ -502,13 +486,6 @@ int CompareVersions(Version v1, Version v2);
  * reference count by 1. Use IndexSpecCache_Decref to free
  */
 IndexSpecCache *IndexSpec_GetSpecCache(const IndexSpec *spec);
-
-/**
- * Decrement the reference count of the spec cache. Should be matched
- * with a previous call of GetSpecCache()
- * Can handle NULL
- */
-void IndexSpecCache_Decref(IndexSpecCache *cache);
 
 /**
  * Replace the spec's cache with a freshly built one, releasing the spec's
@@ -903,6 +880,7 @@ int IndexSpec_RdbLoadOpenDisk(RedisModuleCtx *ctx, IndexSpec *sp, bool useSst, Q
 // Discard a spec returned by IndexSpec_RdbLoad that will not be registered:
 // withdraw it from the global prefix trie and alias table, then release it.
 void IndexSpec_RdbLoadDiscard(StrongRef spec_ref);
+void IndexSpec_PublishRestoredAliases(StrongRef spec_ref);
 void IndexSpec_RdbSave(RedisModuleIO *rdb, IndexSpec *sp, int contextFlags);
 
 // Per-spec callbacks for the IndexSpecType module type. IndexSpec_LegacyRdbLoad
@@ -1043,6 +1021,11 @@ bool IndexSpec_DecrementTrieTermCount(IndexSpec* sp, const char* term, size_t te
  * @param num_terms_removed Number of terms that became empty during compaction
  */
 void IndexSpec_DecrementNumTerms(IndexSpec* sp, uint64_t num_terms_removed);
+
+// Subtracts `delta` from a scoring stat. Removing more than was added is a bookkeeping bug,
+// asserted where assertions are enabled. Elsewhere it is logged and the stat is clamped to 0:
+// a wrapped counter would skew every later score.
+void IndexSpec_SubtractScoringStat(size_t *stat, size_t delta, const char *name);
 
 #ifdef __cplusplus
 }

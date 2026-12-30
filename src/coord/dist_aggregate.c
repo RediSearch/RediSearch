@@ -501,7 +501,7 @@ static bool extractKnnOptimizationContext(specialCaseCtx *knnCtx, ProfileOptions
 
 // Build the distributed MR command for FT.AGGREGATE
 static void buildMRCommand(RedisModuleString **argv, int argc, ProfileOptions profileOptions,
-                           AREQDIST_UpstreamInfo *us, MRCommand *xcmd, IndexSpec *sp,
+                           AREQDIST_UpstreamInfo *us, MRCommand *xcmd, const IndexSpecCache *definition,
                            const RSSearchOptions *searchOpts, QEFlags reqFlags) {
   // We need to prepend the array with the command, index, and query that
   // we want to use. Lengths ride along so binary-capable arguments (the query,
@@ -551,13 +551,12 @@ static void buildMRCommand(RedisModuleString **argv, int argc, ProfileOptions pr
 
   // Add the index prefixes to the command, for validation in the shard
   APPEND_LITERAL("_INDEX_PREFIXES");
-  arrayof(HiddenUnicodeString*) prefixes = sp->rule->prefixes;
   char *n_prefixes;
-  int n_prefixes_len = rm_asprintf(&n_prefixes, "%u", array_len(prefixes));
+  int n_prefixes_len = rm_asprintf(&n_prefixes, "%zu", definition->num_prefixes);
   APPEND_ARG(n_prefixes, (size_t)n_prefixes_len);
-  for (uint32_t i = 0; i < array_len(prefixes); i++) {
+  for (size_t i = 0; i < definition->num_prefixes; i++) {
     size_t prefix_len;
-    const char *prefix = HiddenUnicodeString_GetUnsafe(prefixes[i], &prefix_len);
+    const char *prefix = HiddenUnicodeString_GetUnsafe(definition->prefixes[i], &prefix_len);
     APPEND_ARG(prefix, prefix_len);
   }
 
@@ -807,7 +806,7 @@ static bool plan_loads_all_before_sort(AGGPlan *plan) {
 }
 
 static int prepareForExecution(AREQ *r, RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
-                               IndexSpec *sp, specialCaseCtx **knnCtx_ptr, size_t numShards,
+                               const IndexSpecCache *definition, specialCaseCtx **knnCtx_ptr, size_t numShards,
                                QueryError *status) {
   AREQ_AddRequestFlags(r, QEXEC_F_IS_AGGREGATE | QEXEC_F_IS_COORDINATOR);
   rs_wall_clock_init(&r->profileClocks.initClock);
@@ -887,7 +886,8 @@ static int prepareForExecution(AREQ *r, RedisModuleCtx *ctx, RedisModuleString *
   MRCommand xcmd;
   AggregateKnnContext knnSnapshot;
   bool hasKnnSnapshot = false;
-  buildMRCommand(argv, argc, profileOptions, &us, &xcmd, sp, &r->searchopts, AREQ_RequestFlags(r));
+  buildMRCommand(argv, argc, profileOptions, &us, &xcmd, definition, &r->searchopts,
+                 AREQ_RequestFlags(r));
 
   if (knnCtx) {
     hasKnnSnapshot = extractKnnOptimizationContext(knnCtx, profileOptions, &knnSnapshot);
@@ -1038,7 +1038,7 @@ static void execDistAggregate(RedisModuleCtx *ctx, RedisModuleString **argv, int
     goto err;
   }
 
-  if (prepareForExecution(r, ctx, argv, argc, sp, &knnCtx, numShards, status) !=
+  if (prepareForExecution(r, ctx, argv, argc, dispatch->definition, &knnCtx, numShards, status) !=
       REDISMODULE_OK) {
     goto err;
   }
@@ -1300,8 +1300,8 @@ static void DEBUG_execDistAggregate(RedisModuleCtx *ctx, RedisModuleString **arg
   }
 
   debug_argv_count = debug_params.debug_params_count + 2;  // account for `DEBUG_PARAMS_COUNT` `<count>` strings
-  if (prepareForExecution(r, ctx, argv, argc - debug_argv_count, sp, &knnCtx, numShards,
-                          status) != REDISMODULE_OK) {
+  if (prepareForExecution(r, ctx, argv, argc - debug_argv_count, dispatch->definition, &knnCtx,
+                          numShards, status) != REDISMODULE_OK) {
     goto err;
   }
 

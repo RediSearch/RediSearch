@@ -33,15 +33,21 @@ extern "C" {
 #include "util/dict.h"
 }
 
+#include <cctype>
 #include <climits>
+#include <cstring>
 #include <iterator>
 #include <random>
 #include <unordered_set>
 #include <thread>
 #include <atomic>
 #include <chrono>
+#include <cctype>
 #include <climits>
+#include <cstring>
 #include <vector>
+#include <string>
+#include <cstring>
 
 #ifdef ENABLE_ASSERT
 extern "C" {
@@ -86,6 +92,7 @@ class IndexGCTest : public ::testing::Test {
   RefManager *ism;
   IndexGC *fgc;
   GCPolicy savedPolicy;
+  size_t savedForkThreshold, savedThreadThreshold;
 
   // The policy the spec is created under; most of these tests drive the fork cycle.
   virtual GCPolicy policy() const { return GCPolicy_Fork; }
@@ -95,14 +102,28 @@ class IndexGCTest : public ::testing::Test {
     RSGlobalConfig.gcConfigParams.gcPolicy = policy();
     Initialize_KeyspaceNotifications();
     ism = createSpec(ctx);
-    RSGlobalConfig.gcConfigParams.gcSettings.forkGcCleanThreshold = 0;
+    // Either policy's, so a scheduled cycle runs under whichever policy() picks.
+    GCSettings &global = RSGlobalConfig.gcConfigParams.gcSettings;
+    savedForkThreshold = global.forkGcCleanThreshold;
+    savedThreadThreshold = global.threadGcCleanThreshold;
+    global.forkGcCleanThreshold = 0;
+    global.threadGcCleanThreshold = 0;
     RSGlobalStats.totalStats.logically_deleted = 0;
     fgc = reinterpret_cast<IndexGC *>(get_spec(ism)->gc->gcCtx);
+    copyThresholdAtQueueTime();
   }
 
   void TearDown() override {
     freeSpec(ism);
     RSGlobalConfig.gcConfigParams.gcPolicy = savedPolicy;
+    RSGlobalConfig.gcConfigParams.gcSettings.forkGcCleanThreshold = savedForkThreshold;
+    RSGlobalConfig.gcConfigParams.gcSettings.threadGcCleanThreshold = savedThreadThreshold;
+  }
+
+  // What GCContext_QueueRun does before handing the GC a scheduled run: a scheduled cycle checks
+  // the threshold copied then, not the global one.
+  void copyThresholdAtQueueTime() {
+    get_spec(ism)->gc->callbacks.onQueueRun(fgc);
   }
 
   size_t addDocumentWrapper(const char *docid, const char *field, const char *value) {
@@ -1248,6 +1269,7 @@ TEST_F(IndexGCTest, testThresholdSkipAfterAFailedForkArmsTheRunInterval) {
   EXPECT_EQ(next.intervalMs, GC_IntervalSecToMs(settings->forkGcRetryInterval));
 
   RSGlobalConfig.gcConfigParams.gcSettings.forkGcCleanThreshold = 100;
+  copyThresholdAtQueueTime();
   const bool rescheduled = IndexGC_RunCycle(fgc, nullptr, nullptr);
   RSGlobalConfig.gcConfigParams.gcSettings.forkGcCleanThreshold = 0;
   ASSERT_TRUE(rescheduled);
@@ -1274,6 +1296,611 @@ TEST_F(IndexGCTest, testNextTimerReadsTheCurrentInterval) {
 
   EXPECT_EQ(run.intervalMs, GC_IntervalSecToMs(savedRun + 7));
   EXPECT_EQ(retry.intervalMs, GC_IntervalSecToMs(savedRetry + 3));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Per-index GC settings, and the clean threshold the GC copies when it queues a run.
+
+namespace {
+// Returns once every job queued on the GC pool before this call has finished. The pool has one
+// worker and runs jobs of one priority in order, so a job queued last finishes last.
+void drainGCPool() {
+  std::atomic<bool> done{false};
+  GC_ThreadPoolAddJobForTests([](void *p) { static_cast<std::atomic<bool> *>(p)->store(true); },
+                              &done);
+  while (!done) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
+// Keeps the GC pool paused for the scope, so a queued run stays queued, and lets every queued
+// job finish when the scope ends, however the test exits.
+struct PausedGCPool {
+  PausedGCPool() {
+    GC_ThreadPoolPause();
+  }
+  ~PausedGCPool() {
+    GC_ThreadPoolResume();
+    drainGCPool();
+  }
+};
+}  // namespace
+
+class IndexGCSettingsTest : public IndexGCTestTag {
+ protected:
+  const GCSettings savedGlobals = RSGlobalConfig.gcConfigParams.gcSettings;
+
+  void TearDown() override {
+    IndexGCTestTag::TearDown();
+    RSGlobalConfig.gcConfigParams.gcSettings = savedGlobals;
+  }
+
+  IndexGCSettings &settings() {
+    return get_spec(ism)->gcSettings;
+  }
+  // The index's value of the setting the policy under test reads, and of the other policy's.
+  IndexGCSettingKey key(IndexGCSettingRole role, bool otherPolicy = false) const {
+    const bool thread = threadPolicy() != otherPolicy;
+    if (role == INDEX_GC_ROLE_RUN_INTERVAL) {
+      return thread ? INDEX_GC_THREAD_RUN_INTERVAL : INDEX_GC_FORK_RUN_INTERVAL;
+    }
+    return thread ? INDEX_GC_THREAD_CLEAN_THRESHOLD : INDEX_GC_FORK_CLEAN_THRESHOLD;
+  }
+  IndexGCOverride &threshold() {
+    return settings().overrides[key(INDEX_GC_ROLE_CLEAN_THRESHOLD)];
+  }
+  IndexGCOverride &interval() {
+    return settings().overrides[key(INDEX_GC_ROLE_RUN_INTERVAL)];
+  }
+  // The globals an unset override inherits under the policy the test runs.
+  bool threadPolicy() const {
+    return policy() == GCPolicy_Thread;
+  }
+  size_t &globalThreshold() {
+    GCSettings &global = RSGlobalConfig.gcConfigParams.gcSettings;
+    return threadPolicy() ? global.threadGcCleanThreshold : global.forkGcCleanThreshold;
+  }
+  size_t &globalInterval() {
+    GCSettings &global = RSGlobalConfig.gcConfigParams.gcSettings;
+    return threadPolicy() ? global.threadGcRunIntervalSec : global.forkGcRunIntervalSec;
+  }
+
+  // Runs a scheduled cycle, and returns whether it got past the clean threshold.
+  bool scheduledCycleCollects() {
+    const size_t before = fgc->stats.numCycles;
+    EXPECT_TRUE(IndexGC_RunCycle(fgc, nullptr, nullptr));
+    return fgc->stats.numCycles != before;
+  }
+
+  void addAndDelete(size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+      const std::string key = "deleted" + std::to_string(i);
+      ASSERT_TRUE(RS::addDocument(ctx, ism, key.c_str(), tag_field_name, "hello"));
+      ASSERT_TRUE(RS::deleteDocument(ctx, ism, key.c_str()));
+    }
+  }
+
+  // A second GC for the fixture's spec whose index reference is already dropped, as for a GC
+  // whose run discovers the drop. `createdWith` is the threshold the spec had when it was created.
+  GCContext *createGCForDroppedIndex(size_t createdWith) {
+    threshold() = {true, createdWith};
+    StrongRef strong = StrongRef_New(get_spec(ism), keepObject);
+    GCContext *gc = GCContext_CreateGC(strong, GCPolicy_Fork);
+    StrongRef_Invalidate(strong);
+    StrongRef_Release(strong);
+    return gc;
+  }
+
+  static void keepObject(void *) {
+  }
+};
+
+class IndexGCSettingsPolicyTest : public IndexGCSettingsTest,
+                                  public ::testing::WithParamInterface<GCPolicy> {
+ protected:
+  GCPolicy policy() const override {
+    return GetParam();
+  }
+};
+
+TEST_P(IndexGCSettingsPolicyTest, testScheduledCycleUsesTheIndexThreshold) {
+  globalThreshold() = 0;
+  addAndDelete(2);
+
+  threshold() = {true, 3};
+  copyThresholdAtQueueTime();
+  EXPECT_FALSE(scheduledCycleCollects());
+
+  threshold() = {true, 2};
+  copyThresholdAtQueueTime();
+  EXPECT_TRUE(scheduledCycleCollects());
+  ASSERT_EQ(fgc->deletedOrUpdatedDocsFromLastRun, 0);
+
+  // 0 collects with nothing to collect.
+  threshold() = {true, 0};
+  globalThreshold() = 100;
+  copyThresholdAtQueueTime();
+  EXPECT_TRUE(scheduledCycleCollects());
+}
+
+TEST_P(IndexGCSettingsPolicyTest, testUnsetThresholdFollowsTheGlobal) {
+  globalThreshold() = 5;
+  copyThresholdAtQueueTime();
+  addAndDelete(1);
+  EXPECT_FALSE(scheduledCycleCollects());
+
+  // A change reaches the next queued run, not the one already queued.
+  globalThreshold() = 1;
+  EXPECT_FALSE(scheduledCycleCollects());
+  copyThresholdAtQueueTime();
+  EXPECT_TRUE(scheduledCycleCollects());
+}
+
+// A value for the other policy's name is kept but not read.
+TEST_P(IndexGCSettingsPolicyTest, testTheOtherPolicysSettingsHaveNoEffect) {
+  globalThreshold() = 0;
+  globalInterval() = 30;
+  settings().overrides[key(INDEX_GC_ROLE_CLEAN_THRESHOLD, true)] = {true, 1000};
+  settings().overrides[key(INDEX_GC_ROLE_RUN_INTERVAL, true)] = {true, 5};
+  copyThresholdAtQueueTime();
+  EXPECT_TRUE(scheduledCycleCollects());
+  EXPECT_EQ(IndexGC_RunIntervalSec(fgc), 30);
+}
+
+TEST_P(IndexGCSettingsPolicyTest, testQueuedRunKeepsItsThreshold) {
+  threshold() = {true, 0};
+  copyThresholdAtQueueTime();
+  threshold() = {true, 1000};
+  EXPECT_TRUE(scheduledCycleCollects());
+}
+
+TEST_P(IndexGCSettingsPolicyTest, testForcedCycleIgnoresTheThreshold) {
+  threshold() = {true, 1000};
+  copyThresholdAtQueueTime();
+  const size_t before = fgc->stats.numCycles;
+  runGC();
+  EXPECT_EQ(fgc->stats.numCycles, before + 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(Policies, IndexGCSettingsPolicyTest,
+                         ::testing::Values(GCPolicy_Fork, GCPolicy_Thread),
+                         [](const ::testing::TestParamInfo<GCPolicy> &info) {
+                           return info.param == GCPolicy_Fork ? "Fork" : "Thread";
+                         });
+
+class IndexGCSettingsThreadTest : public IndexGCSettingsTest {
+ protected:
+  GCPolicy policy() const override {
+    return GCPolicy_Thread;
+  }
+};
+
+// The index's threshold replaces only the absolute one: the global ratio still applies on top.
+TEST_F(IndexGCSettingsThreadTest, testTheRatioAppliesOverTheIndexThreshold) {
+  for (int i = 0; i < 4; ++i) {
+    const std::string key = "live" + std::to_string(i);
+    ASSERT_TRUE(RS::addDocument(ctx, ism, key.c_str(), tag_field_name, "hello"));
+  }
+  addAndDelete(2);
+  threshold() = {true, 1};
+  copyThresholdAtQueueTime();
+
+  size_t &ppm = RSGlobalConfig.gcConfigParams.gcSettings.gcCleanRatioPpm;
+  ppm = GC_CLEAN_RATIO_PPM_SCALE;  // wait for as many deletions as there are live documents
+  EXPECT_FALSE(scheduledCycleCollects());
+  ppm = 0;
+  EXPECT_TRUE(scheduledCycleCollects());
+}
+
+TEST_F(IndexGCSettingsTest, testCreatedWithTheIndexThreshold) {
+  threshold() = {true, 42};
+  StrongRef strong = StrongRef_New(get_spec(ism), keepObject);
+  GCContext *gc = GCContext_CreateGC(strong, GCPolicy_Fork);
+  EXPECT_EQ(static_cast<IndexGC *>(gc->gcCtx)->cleanThreshold, 42);
+  GCContext_StopMock(gc);
+  StrongRef_Release(strong);
+}
+
+TEST_F(IndexGCSettingsTest, testQueueRunCopiesTheThreshold) {
+  GCContext *gc = get_spec(ism)->gc;
+  GCContext_StopFutureRuns(gc);  // StartNow requires a stopped GC
+  threshold() = {true, 1000};
+  {
+    PausedGCPool paused;
+    GCContext_StartNow(gc);
+    ASSERT_TRUE(gcSchedFlags(gc) & GC_SCHED_RUN_PENDING);
+    EXPECT_EQ(fgc->cleanThreshold, 1000);
+
+    // While that run holds the context, queueing again changes nothing: the run may already be
+    // reading the copy.
+    threshold() = {true, 7};
+    GCContext_StopFutureRuns(gc);
+    GCContext_StartNow(gc);
+    EXPECT_EQ(fgc->cleanThreshold, 1000);
+  }
+  EXPECT_FALSE(gcSchedFlags(gc) & GC_SCHED_RUN_PENDING);  // the run finished
+}
+
+// GCContext_FinishDrop queues the run that finds the index gone; that run then frees the GC.
+TEST_F(IndexGCSettingsTest, testQueueRunAfterTheDropKeepsTheCopy) {
+  GCContext *gc = createGCForDroppedIndex(42);
+  threshold() = {true, 9};
+  PausedGCPool paused;
+  GCContext_FinishDrop(gc);
+  EXPECT_TRUE(gcSchedFlags(gc) & GC_SCHED_RUN_PENDING);
+  EXPECT_EQ(static_cast<IndexGC *>(gc->gcCtx)->cleanThreshold, 42);
+}
+
+TEST_P(IndexGCSettingsPolicyTest, testRunIntervalHelper) {
+  globalInterval() = 30;
+  EXPECT_EQ(IndexGC_RunIntervalSec(fgc), 30);
+
+  interval() = {true, 5};
+  globalInterval() = 60;
+  EXPECT_EQ(IndexGC_RunIntervalSec(fgc), 5);
+
+  interval() = {false, 0};
+  EXPECT_EQ(IndexGC_RunIntervalSec(fgc), 60);
+}
+
+// The fork GC's own callbacks under the fake timers, so a timer can be armed and fired.
+class IndexGCSettingsTimerTest : public IndexGCSettingsTest {
+ protected:
+  const decltype(RedisModule_CreateTimer) savedCreateTimer = RedisModule_CreateTimer;
+  const decltype(RedisModule_StopTimer) savedStopTimer = RedisModule_StopTimer;
+
+  void SetUp() override {
+    // Created while the mock has no timer API, so the fixture's own GC arms nothing.
+    IndexGCSettingsTest::SetUp();
+    ASSERT_EQ(GC_ThreadPoolJobsInProgress(), (size_t)0);
+    FakeGCTimers::armed.clear();
+    FakeGCTimers::stopped.clear();
+    FakeGCTimers::lastId = 0;
+    RedisModule_CreateTimer = FakeGCTimers::Create;
+    RedisModule_StopTimer = FakeGCTimers::Stop;
+  }
+
+  void TearDown() override {
+    RedisModule_CreateTimer = savedCreateTimer;
+    RedisModule_StopTimer = savedStopTimer;
+    IndexGCSettingsTest::TearDown();
+  }
+};
+
+TEST_F(IndexGCSettingsTimerTest, testTimerFiringAfterTheDropKeepsTheCopy) {
+  interval() = {true, 5};
+  threshold() = {true, 42};
+  StrongRef strong = StrongRef_New(get_spec(ism), keepObject);
+  GCContext *gc = GCContext_CreateGC(strong, GCPolicy_Fork);
+  GCContext_Start(gc);
+  ASSERT_EQ(FakeGCTimers::armed.size(), (size_t)1);
+  EXPECT_EQ(gc->armedPlan.intervalMs, GC_IntervalSecToMs(5));
+
+  StrongRef_Invalidate(strong);  // the drop
+  StrongRef_Release(strong);
+  threshold() = {true, 9};
+  PausedGCPool paused;  // on leaving, the queued run finds the drop and frees `gc`
+  FakeGCTimers::Fire();
+  EXPECT_TRUE(gcSchedFlags(gc) & GC_SCHED_RUN_PENDING);
+  EXPECT_EQ(static_cast<IndexGC *>(gc->gcCtx)->cleanThreshold, 42);
+}
+
+TEST_P(IndexGCSettingsPolicyTest, testRunIntervalTimerArmsWithTheIndexInterval) {
+  globalInterval() = 30;
+  GCTimerPlan next = nextForkGCTimer(ism);
+  EXPECT_EQ(next.kind, GC_TIMER_RUN_INTERVAL);
+  EXPECT_EQ(next.intervalMs, GC_IntervalSecToMs(30));
+
+  interval() = {true, 5};
+  globalInterval() = 60;
+  next = nextForkGCTimer(ism);
+  EXPECT_EQ(next.kind, GC_TIMER_RUN_INTERVAL);
+  EXPECT_EQ(next.intervalMs, GC_IntervalSecToMs(5));
+
+  // A retry after a failed fork keeps the global retry interval.
+  fgc->schedState = INDEX_GC_SCHED_FORK_FAILED;
+  next = nextForkGCTimer(ism);
+  fgc->schedState = INDEX_GC_SCHED_OK;
+  EXPECT_EQ(next.kind, GC_TIMER_RETRY);
+  EXPECT_EQ(next.intervalMs,
+            GC_IntervalSecToMs(RSGlobalConfig.gcConfigParams.gcSettings.forkGcRetryInterval));
+
+  interval() = {false, 0};
+  EXPECT_EQ(nextForkGCTimer(ism).intervalMs, GC_IntervalSecToMs(60));
+}
+
+TEST_P(IndexGCSettingsPolicyTest, testRunIntervalHelperAfterTheDrop) {
+  interval() = {true, 5};
+  globalInterval() = 60;
+  GCContext *gc = createGCForDroppedIndex(0);
+  // An unlinked index still arms, with the global interval.
+  EXPECT_EQ(IndexGC_RunIntervalSec(static_cast<IndexGC *>(gc->gcCtx)), 60);
+  GCContext_StopMock(gc);
+}
+
+TEST(IndexGCSettingsHelpers, testEffectiveValues) {
+  const GCSettings saved = RSGlobalConfig.gcConfigParams.gcSettings;
+  const GCPolicy savedPolicy = RSGlobalConfig.gcConfigParams.gcPolicy;
+  GCSettings &global = RSGlobalConfig.gcConfigParams.gcSettings;
+  global.forkGcRunIntervalSec = 30;
+  global.forkGcCleanThreshold = 100;
+  global.threadGcRunIntervalSec = 7;
+  global.threadGcCleanThreshold = 50;
+
+  IndexGCSettings s;
+  IndexGCSettings_Init(&s);
+  RSGlobalConfig.gcConfigParams.gcPolicy = GCPolicy_Fork;
+  EXPECT_EQ(IndexGCSettings_RunIntervalSec(&s), 30);
+  EXPECT_EQ(IndexGCSettings_CleanThreshold(&s), 100);
+  RSGlobalConfig.gcConfigParams.gcPolicy = GCPolicy_Thread;
+  EXPECT_EQ(IndexGCSettings_RunIntervalSec(&s), 7);
+  EXPECT_EQ(IndexGCSettings_CleanThreshold(&s), 50);
+
+  // Each policy reads only its own names.
+  s.overrides[INDEX_GC_FORK_RUN_INTERVAL] = {true, 1};
+  s.overrides[INDEX_GC_FORK_CLEAN_THRESHOLD] = {true, 0};
+  EXPECT_EQ(IndexGCSettings_RunIntervalSec(&s), 7);
+  EXPECT_EQ(IndexGCSettings_CleanThreshold(&s), 50);
+  RSGlobalConfig.gcConfigParams.gcPolicy = GCPolicy_Fork;
+  EXPECT_EQ(IndexGCSettings_RunIntervalSec(&s), 1);
+  EXPECT_EQ(IndexGCSettings_CleanThreshold(&s), 0);
+
+  s.overrides[INDEX_GC_THREAD_RUN_INTERVAL] = {true, 2};
+  s.overrides[INDEX_GC_THREAD_CLEAN_THRESHOLD] = {true, 3};
+  EXPECT_EQ(IndexGCSettings_RunIntervalSec(&s), 1);
+  RSGlobalConfig.gcConfigParams.gcPolicy = GCPolicy_Thread;
+  EXPECT_EQ(IndexGCSettings_RunIntervalSec(&s), 2);
+  EXPECT_EQ(IndexGCSettings_CleanThreshold(&s), 3);
+
+  // An unset value follows a changed global.
+  s.overrides[INDEX_GC_THREAD_CLEAN_THRESHOLD] = {false, 0};
+  global.threadGcCleanThreshold = 9;
+  EXPECT_EQ(IndexGCSettings_CleanThreshold(&s), 9);
+  EXPECT_EQ(IndexGCSettings_Effective(&s, INDEX_GC_FORK_CLEAN_THRESHOLD), 0);
+  EXPECT_EQ(IndexGCSettings_Effective(&s, INDEX_GC_FORK_RUN_INTERVAL), 1);
+
+  RSGlobalConfig.gcConfigParams.gcPolicy = savedPolicy;
+  RSGlobalConfig.gcConfigParams.gcSettings = saved;
+}
+
+// The allowlist: names, the policy that reads each, and the RDB ids, which are persisted.
+TEST(IndexGCSettingsHelpers, testTheAllowlist) {
+  const struct {
+    IndexGCSettingKey key;
+    const char *name;
+    GCPolicy policy;
+    IndexGCSettingRole role;
+    uint64_t rdbId;
+    const size_t *global;
+  } expected[] = {
+      {INDEX_GC_FORK_RUN_INTERVAL, "search-fork-gc-run-interval", GCPolicy_Fork,
+       INDEX_GC_ROLE_RUN_INTERVAL, 1,
+       &RSGlobalConfig.gcConfigParams.gcSettings.forkGcRunIntervalSec},
+      {INDEX_GC_FORK_CLEAN_THRESHOLD, "search-fork-gc-clean-threshold", GCPolicy_Fork,
+       INDEX_GC_ROLE_CLEAN_THRESHOLD, 2,
+       &RSGlobalConfig.gcConfigParams.gcSettings.forkGcCleanThreshold},
+      {INDEX_GC_THREAD_RUN_INTERVAL, "search-thread-gc-run-interval", GCPolicy_Thread,
+       INDEX_GC_ROLE_RUN_INTERVAL, 3,
+       &RSGlobalConfig.gcConfigParams.gcSettings.threadGcRunIntervalSec},
+      {INDEX_GC_THREAD_CLEAN_THRESHOLD, "search-thread-gc-clean-threshold", GCPolicy_Thread,
+       INDEX_GC_ROLE_CLEAN_THRESHOLD, 4,
+       &RSGlobalConfig.gcConfigParams.gcSettings.threadGcCleanThreshold},
+  };
+  ASSERT_EQ(sizeof(expected) / sizeof(expected[0]), (size_t)INDEX_GC_SETTINGS_COUNT);
+  for (const auto &row : expected) {
+    const IndexGCSettingDef *def = IndexGCSettings_Def(row.key);
+    EXPECT_STREQ(def->name, row.name);
+    EXPECT_EQ(def->policy, row.policy) << row.name;
+    EXPECT_EQ(def->role, row.role) << row.name;
+    EXPECT_EQ(def->rdbId, row.rdbId) << row.name;
+    EXPECT_EQ(def->global, row.global) << row.name;
+
+    IndexGCSettingKey found = INDEX_GC_SETTINGS_COUNT;
+    EXPECT_TRUE(IndexGCSettings_FindByName(row.name, strlen(row.name), &found)) << row.name;
+    EXPECT_EQ(found, row.key);
+    std::string upper(row.name);
+    for (char &c : upper) c = (char)toupper((unsigned char)c);
+    found = INDEX_GC_SETTINGS_COUNT;
+    EXPECT_TRUE(IndexGCSettings_FindByName(upper.c_str(), upper.size(), &found)) << upper;
+    EXPECT_EQ(found, row.key);
+  }
+
+  // Each policy reads exactly the row of its own for each role.
+  const GCPolicy savedPolicy = RSGlobalConfig.gcConfigParams.gcPolicy;
+  RSGlobalConfig.gcConfigParams.gcPolicy = GCPolicy_Fork;
+  EXPECT_EQ(IndexGCSettings_ActiveKey(INDEX_GC_ROLE_RUN_INTERVAL), INDEX_GC_FORK_RUN_INTERVAL);
+  EXPECT_EQ(IndexGCSettings_ActiveKey(INDEX_GC_ROLE_CLEAN_THRESHOLD),
+            INDEX_GC_FORK_CLEAN_THRESHOLD);
+  RSGlobalConfig.gcConfigParams.gcPolicy = GCPolicy_Thread;
+  EXPECT_EQ(IndexGCSettings_ActiveKey(INDEX_GC_ROLE_RUN_INTERVAL), INDEX_GC_THREAD_RUN_INTERVAL);
+  EXPECT_EQ(IndexGCSettings_ActiveKey(INDEX_GC_ROLE_CLEAN_THRESHOLD),
+            INDEX_GC_THREAD_CLEAN_THRESHOLD);
+  RSGlobalConfig.gcConfigParams.gcPolicy = savedPolicy;
+}
+
+TEST(IndexGCSettingsHelpers, testUnknownNames) {
+  IndexGCSettingKey found = INDEX_GC_SETTINGS_COUNT;
+  for (const char *name : {"FORK_GC_RUN_INTERVAL", "FORK_GC_CLEAN_THRESHOLD",
+                           "search-fork-gc-retry-interval", "search-gc-clean-ratio-ppm",
+                           "search-fork-gc-run-interva", "search-fork-gc-run-intervals", ""}) {
+    EXPECT_FALSE(IndexGCSettings_FindByName(name, strlen(name), &found)) << name;
+  }
+  // The length bounds the name, so a prefix of a longer buffer matches only that prefix.
+  const char *longer = "search-fork-gc-run-interval-extra";
+  EXPECT_TRUE(IndexGCSettings_FindByName(longer, strlen("search-fork-gc-run-interval"), &found));
+  EXPECT_EQ(found, INDEX_GC_FORK_RUN_INTERVAL);
+}
+
+// Each range is the one CONFIG SET accepts for the name.
+TEST(IndexGCSettingsHelpers, testValueRanges) {
+  EXPECT_FALSE(IndexGCSettings_IsValid(INDEX_GC_FORK_RUN_INTERVAL, 0));
+  EXPECT_TRUE(IndexGCSettings_IsValid(INDEX_GC_FORK_RUN_INTERVAL, 1));
+  EXPECT_TRUE(IndexGCSettings_IsValid(INDEX_GC_FORK_RUN_INTERVAL, LLONG_MAX));
+  EXPECT_FALSE(IndexGCSettings_IsValid(INDEX_GC_FORK_RUN_INTERVAL, (size_t)LLONG_MAX + 1));
+
+  EXPECT_FALSE(IndexGCSettings_IsValid(INDEX_GC_THREAD_RUN_INTERVAL, 0));
+  EXPECT_TRUE(IndexGCSettings_IsValid(INDEX_GC_THREAD_RUN_INTERVAL, 1));
+  EXPECT_TRUE(IndexGCSettings_IsValid(INDEX_GC_THREAD_RUN_INTERVAL, MAX_THREAD_GC_RUN_INTERVAL));
+  EXPECT_FALSE(
+      IndexGCSettings_IsValid(INDEX_GC_THREAD_RUN_INTERVAL, MAX_THREAD_GC_RUN_INTERVAL + 1));
+
+  for (IndexGCSettingKey key : {INDEX_GC_FORK_CLEAN_THRESHOLD, INDEX_GC_THREAD_CLEAN_THRESHOLD}) {
+    EXPECT_TRUE(IndexGCSettings_IsValid(key, 0));
+    EXPECT_TRUE(IndexGCSettings_IsValid(key, LLONG_MAX));
+    EXPECT_FALSE(IndexGCSettings_IsValid(key, (size_t)LLONG_MAX + 1));
+  }
+}
+
+// Runs `CONFIG SET`'s parser over `args` (the words after SET) on `s`, returning the error text,
+// or "" on success. The words are RedisModuleStrings, as FT.ALTER passes them: a C-string cursor
+// parses numbers differently.
+static std::string parseConfigSet(IndexGCSettings &s, std::vector<const char *> args,
+                                  bool *setsRunInterval = nullptr) {
+  RMCK::Context ctx;
+  std::vector<RedisModuleString *> argv;
+  for (const char *arg : args) {
+    argv.push_back(RedisModule_CreateString(ctx, arg, strlen(arg)));
+  }
+  ArgsCursor ac;
+  ArgsCursor_InitRString(&ac, argv.data(), (int)argv.size());
+  QueryError status = QueryError_Default();
+  bool sets = false;
+  const int rc = IndexGCSettings_ParseSet(&ac, &s, &sets, &status);
+  for (RedisModuleString *arg : argv) {
+    RedisModule_FreeString(ctx, arg);
+  }
+  if (setsRunInterval) {
+    *setsRunInterval = sets;
+  }
+  if (rc == REDISMODULE_OK) {
+    EXPECT_FALSE(QueryError_HasError(&status));
+    return "";
+  }
+  std::string err = QueryError_GetUserError(&status);
+  QueryError_ClearError(&status);
+  EXPECT_FALSE(err.empty());
+  return err;
+}
+
+static const IndexGCOverride &overrideOf(const IndexGCSettings &s, IndexGCSettingKey key) {
+  return s.overrides[key];
+}
+
+TEST(IndexGCSettingsParse, testSetsAndClears) {
+  IndexGCSettings s;
+  IndexGCSettings_Init(&s);
+  bool setsRunInterval = false;
+  EXPECT_EQ(parseConfigSet(
+                s, {"search-fork-gc-clean-threshold", "500", "SEARCH-FORK-GC-RUN-INTERVAL", "100"},
+                &setsRunInterval),
+            "");
+  EXPECT_TRUE(setsRunInterval);
+  EXPECT_TRUE(overrideOf(s, INDEX_GC_FORK_RUN_INTERVAL).isSet);
+  EXPECT_EQ(overrideOf(s, INDEX_GC_FORK_RUN_INTERVAL).value, 100);
+  EXPECT_TRUE(overrideOf(s, INDEX_GC_FORK_CLEAN_THRESHOLD).isSet);
+  EXPECT_EQ(overrideOf(s, INDEX_GC_FORK_CLEAN_THRESHOLD).value, 500);
+  EXPECT_FALSE(overrideOf(s, INDEX_GC_THREAD_RUN_INTERVAL).isSet);
+  EXPECT_FALSE(overrideOf(s, INDEX_GC_THREAD_CLEAN_THRESHOLD).isSet);
+
+  // One name keeps the others, and a threshold alone does not touch the timer.
+  EXPECT_EQ(parseConfigSet(s, {"search-thread-gc-clean-threshold", "0"}, &setsRunInterval), "");
+  EXPECT_FALSE(setsRunInterval);
+  EXPECT_EQ(overrideOf(s, INDEX_GC_FORK_RUN_INTERVAL).value, 100);
+  EXPECT_EQ(overrideOf(s, INDEX_GC_FORK_CLEAN_THRESHOLD).value, 500);
+  EXPECT_TRUE(overrideOf(s, INDEX_GC_THREAD_CLEAN_THRESHOLD).isSet);
+  EXPECT_EQ(overrideOf(s, INDEX_GC_THREAD_CLEAN_THRESHOLD).value, 0);
+
+  // Either policy's run interval counts, whichever policy is active.
+  EXPECT_EQ(parseConfigSet(s, {"search-thread-gc-run-interval", "7"}, &setsRunInterval), "");
+  EXPECT_TRUE(setsRunInterval);
+  EXPECT_EQ(overrideOf(s, INDEX_GC_THREAD_RUN_INTERVAL).value, 7);
+
+  EXPECT_EQ(parseConfigSet(s, {"search-fork-gc-run-interval", "default"}, &setsRunInterval), "");
+  EXPECT_TRUE(setsRunInterval);
+  EXPECT_FALSE(overrideOf(s, INDEX_GC_FORK_RUN_INTERVAL).isSet);
+  EXPECT_TRUE(overrideOf(s, INDEX_GC_FORK_CLEAN_THRESHOLD).isSet);
+  // DEFAULT on an unset value leaves it unset.
+  EXPECT_EQ(
+      parseConfigSet(s, {"search-fork-gc-run-interval", "DEFAULT", "search-fork-gc-clean-threshold",
+                         "DEFAULT", "search-thread-gc-run-interval", "Default",
+                         "search-thread-gc-clean-threshold", "DEFAULT"}),
+      "");
+  IndexGCSettings unset;
+  IndexGCSettings_Init(&unset);
+  EXPECT_EQ(memcmp(&s, &unset, sizeof(s)), 0);
+}
+
+// The parser takes each name's range from its allowlist row.
+TEST(IndexGCSettingsParse, testBounds) {
+  IndexGCSettings s;
+  IndexGCSettings_Init(&s);
+  for (size_t i = 0; i < INDEX_GC_SETTINGS_COUNT; ++i) {
+    const IndexGCSettingKey key = (IndexGCSettingKey)i;
+    const IndexGCSettingDef *def = IndexGCSettings_Def(key);
+    const std::string min = std::to_string(def->min);
+    const std::string max = std::to_string(def->max);
+    const std::string over = std::to_string((unsigned long long)def->max + 1);
+    EXPECT_EQ(parseConfigSet(s, {def->name, min.c_str()}), "") << def->name;
+    EXPECT_EQ(overrideOf(s, key).value, def->min);
+    EXPECT_EQ(parseConfigSet(s, {def->name, max.c_str()}), "") << def->name;
+    EXPECT_EQ(overrideOf(s, key).value, def->max);
+
+    const IndexGCSettings before = s;
+    std::vector<std::string> bad = {over, "-1", "1.5", " 5",
+                                    "5 ", "",   "abc", "99999999999999999999999"};
+    if (def->min > 0) {
+      bad.push_back(std::to_string(def->min - 1));
+    }
+    for (const std::string &value : bad) {
+      EXPECT_NE(parseConfigSet(s, {def->name, value.c_str()}), "") << def->name << " " << value;
+    }
+    EXPECT_EQ(memcmp(&s, &before, sizeof(s)), 0) << def->name;
+  }
+}
+
+// Every pair is checked before any is applied, so a bad command changes nothing.
+TEST(IndexGCSettingsParse, testErrorsChangeNothing) {
+  IndexGCSettings s;
+  IndexGCSettings_Init(&s);
+  ASSERT_EQ(parseConfigSet(
+                s, {"search-fork-gc-run-interval", "30", "search-fork-gc-clean-threshold", "40"}),
+            "");
+  const IndexGCSettings before = s;
+  const char *ri = "search-fork-gc-run-interval";
+  const char *ct = "search-fork-gc-clean-threshold";
+
+  EXPECT_NE(parseConfigSet(s, {}), "");
+  EXPECT_NE(parseConfigSet(s, {ri, "100", ct, "-1"}), "");
+  EXPECT_NE(parseConfigSet(s, {ri, "100", ri, "100"}), "");
+  EXPECT_NE(parseConfigSet(s, {ri, "100", "SEARCH-FORK-GC-RUN-INTERVAL", "DEFAULT"}), "");
+  EXPECT_NE(parseConfigSet(s, {ri, "100", ct}), "");
+  EXPECT_NE(parseConfigSet(s, {ri}), "");
+  EXPECT_NE(parseConfigSet(s, {ri, "100", "search-gc-clean-ratio-ppm", "5"}), "");
+  EXPECT_NE(parseConfigSet(s, {ri, "100", "FORK_GC_RUN_INTERVAL", "5"}), "");
+  EXPECT_NE(parseConfigSet(s, {"DEFAULT", ri, "100"}), "");
+  EXPECT_NE(parseConfigSet(s, {ct, "1", ri, "0"}), "");
+  EXPECT_EQ(memcmp(&s, &before, sizeof(s)), 0);
+}
+
+TEST(IndexGCSettingsParse, testErrorText) {
+  IndexGCSettings s;
+  IndexGCSettings_Init(&s);
+  const std::string range = parseConfigSet(s, {"Search-Thread-GC-Run-Interval", "0"});
+  // The canonical name, not the spelling given, and the row's range.
+  EXPECT_NE(range.find("search-thread-gc-run-interval"), std::string::npos) << range;
+  EXPECT_NE(range.find(std::to_string(MAX_THREAD_GC_RUN_INTERVAL)), std::string::npos) << range;
+  EXPECT_NE(range.find("DEFAULT"), std::string::npos) << range;
+  EXPECT_NE(parseConfigSet(
+                s, {"search-fork-gc-clean-threshold", "1", "search-fork-gc-clean-threshold", "1"})
+                .find("more than once"),
+            std::string::npos);
+  for (const char *name : {"FOO", "FORK_GC_RUN_INTERVAL", "search-gc-clean-ratio-ppm"}) {
+    const std::string err = parseConfigSet(s, {name, "1"});
+    EXPECT_NE(err.find("can't be set per index"), std::string::npos) << err;
+    EXPECT_NE(err.find(name), std::string::npos) << err;
+  }
+  EXPECT_NE(parseConfigSet(s, {"search-fork-gc-clean-threshold"}).find("Missing value"),
+            std::string::npos);
 }
 
 TEST(GCTimerPeriod, OnlyForkAddsJitterToTheSuppliedDelay) {

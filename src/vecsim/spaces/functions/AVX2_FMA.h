@@ -24,4 +24,10 @@ dist_func_t<float> Choose_SQ4_FP32_L2_implementation_AVX2_FMA(size_t dim);
 tq_packed_dot_t Choose_TQ_FP32_IP_implementation_AVX2_FMA(unsigned bits);
 tq_packed_pair_dot_t Choose_TQ_TQ_IP_implementation_AVX2_FMA(unsigned bits);
 
+// FP64 SQ8 storage against FP64 SQ8 storage (SQ8FP64) or an FP64 query (SQ8FP64_FP64).
+dist_func_t<double> Choose_SQ8FP64_IP_implementation_AVX2_FMA(size_t dim);
+dist_func_t<double> Choose_SQ8FP64_L2_implementation_AVX2_FMA(size_t dim);
+dist_func_t<double> Choose_SQ8FP64_FP64_IP_implementation_AVX2_FMA(size_t dim);
+dist_func_t<double> Choose_SQ8FP64_FP64_L2_implementation_AVX2_FMA(size_t dim);
+
 } // namespace spaces

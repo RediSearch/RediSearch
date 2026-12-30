@@ -80,6 +80,7 @@
 // The global index registry by name. Other translation units read it as an
 // extern (declared in indexes.h).
 dict *specDict_g = NULL;
+static IndexDefRegistry *definitionRegistry = NULL;
 
 // Legacy (pre-RDB-event) spec staging dictionaries are defined in spec.c.
 extern dict *legacySpecDict;
@@ -164,6 +165,21 @@ bool Indexes_RegisterSpec(StrongRef spec_ref) {
     dictDelete(specDict_g, sp->specName);
     return false;
   }
+  if (sp->spcache) {
+    if (!definitionRegistry) {
+      definitionRegistry = IndexDefRegistry_New();
+    }
+    // Register aliases already attached by callers that build specs directly.
+    RS_ASSERT_ALWAYS(IndexDefRegistry_Load(definitionRegistry, sp->spcache,
+                                           (const HiddenString *const *)sp->aliases,
+                                           array_len(sp->aliases)));
+    sp->definitionRegistry = definitionRegistry;
+  }
+  // A per-key RDB load can return before the index is registered. Publishing aliases during
+  // decode let IndexAlias_Get resolve an alias while Indexes_GetDefinition returned NULL,
+  // even under the GIL. Publish here under the same GIL as registration so both lookups agree
+  // and a discarded load leaves no alias behind.
+  IndexSpec_PublishRestoredAliases(spec_ref);
   return true;
 }
 
@@ -186,6 +202,14 @@ void Indexes_RemoveSpecFromGlobals(StrongRef spec_ref, bool removeActive) {
   // Remove spec from the global index registry (by name and by specId)
   dictDelete(specDict_g, spec->specName);
   SpecIdRegistry_Remove(spec->specId);
+  if (spec->definitionRegistry) {
+    IndexDefRegistry_Remove(definitionRegistry, spec->specName);
+    spec->definitionRegistry = NULL;
+    if (IndexDefRegistry_IsEmpty(definitionRegistry)) {
+      IndexDefRegistry_Free(definitionRegistry);
+      definitionRegistry = NULL;
+    }
+  }
 
   // Unwind the spec's remaining global state and consume the reference.
   IndexSpec_Unlink(spec_ref, removeActive);
@@ -195,6 +219,15 @@ void Indexes_RemoveSpecFromGlobals(StrongRef spec_ref, bool removeActive) {
   if (ownGCAfterUnlink) {
     GCContext_FinishDrop(gc);
   }
+}
+
+static StrongRef lookupSpecByName(const HiddenString *name, bool allowAlias) {
+  StrongRef ref = {dictFetchValue(specDict_g, name)};
+  return !ref.rm && allowAlias ? IndexAlias_Get(name) : ref;
+}
+
+IndexSpecCache *Indexes_GetDefinition(const HiddenString *name) {
+  return definitionRegistry ? IndexDefRegistry_Get(definitionRegistry, name) : NULL;
 }
 
 // Look up a spec by name (or alias) in the global registry - the specDict_g
@@ -215,14 +248,9 @@ StrongRef Indexes_LoadIndexSpecUnsafeEx(IndexLoadOptions *options) {
   }
 
   HiddenString *specNameOrAlias = NewHiddenString(ixname, ixlen, false);
-  StrongRef spec_ref = {dictFetchValue(specDict_g, specNameOrAlias)};
-  IndexSpec *sp = StrongRef_Get(spec_ref);
-  if (!sp && !(options->flags & INDEXSPEC_LOAD_NOALIAS)) {
-    spec_ref = IndexAlias_Get(specNameOrAlias);
-    sp = StrongRef_Get(spec_ref);
-  }
+  StrongRef spec_ref = lookupSpecByName(specNameOrAlias, !(options->flags & INDEXSPEC_LOAD_NOALIAS));
   HiddenString_Free(specNameOrAlias, false);
-  if (!sp) {
+  if (!StrongRef_Get(spec_ref)) {
     return spec_ref;
   }
 
@@ -338,9 +366,11 @@ int Indexes_RdbLoad(RedisModuleIO *rdb, int encver, int when) {
     if (Indexes_StoreSpecAfterRdbLoad(sp) != REDISMODULE_OK) {
       RedisModule_LogIOError(rdb, "warning", "RDB Load: %s", QueryError_GetDisplayableError(&status, RSGlobalConfig.hideUserDataFromLog));
       QueryError_ClearError(&status);
+      IndexGCSettings_ReportSkipped();
       return REDISMODULE_ERR;
     }
   }
+  IndexGCSettings_ReportSkipped();
 
   if (encver >= INDEX_SPEC_ID_COUNTER_VERSION &&
       !IndexSpec_AdoptSavedNextSpecId(LoadUnsigned_IOError(rdb, return REDISMODULE_ERR))) {
@@ -370,20 +400,15 @@ int Indexes_StoreSpecAfterRdbLoad(IndexSpec *sp) {
   sp->activeCursors = 0;
   sp->activeCoordCursors = 0;
 
-  // setting isDuplicate to true will make sure index will not be removed from aliases container.
-  // It may have already been set.
+  // The disk loader may have already detected the duplicate.
   if (!sp->isDuplicate && dictFetchValue(specDict_g, sp->specName) != NULL) {
     sp->isDuplicate = true;
   }
 
   if (sp->isDuplicate) {
-    // spec already exists, however we need to finish consuming the rdb so redis won't issue an error(expecting an eof but seeing remaining data)
-    // right now this can cause nasty side effects, to avoid them we will set isDuplicate to true
     RedisModule_Log(RSDummyContext, "notice", "Loading an already existing index, will just ignore.");
 
-    // spec already exists lets just free this one
-    // Remove the new spec from the global prefixes dictionary.
-    // This is the only global structure that we added the new spec to at this point
+    // The prefixes dictionary holds the only global reference to the discarded spec.
     SchemaPrefixes_RemoveSpec(spec_ref);
     addPendingIndexDrop();
     StrongRef_Release(spec_ref);
@@ -522,6 +547,7 @@ static void *IndexSpecType_RdbLoad(RedisModuleIO *rdb, int encver) {
   }
   QueryError status = QueryError_Default();
   IndexSpec *sp = Indexes_LoadSpecFromRdb(rdb, encver, useSst, &status);
+  IndexGCSettings_ReportSkipped();
   if (!sp) {
     RedisModule_LogIOError(rdb, "warning", "RDB Load: %s", QueryError_GetDisplayableError(&status, RSGlobalConfig.hideUserDataFromLog));
     QueryError_ClearError(&status);
@@ -611,9 +637,6 @@ size_t Indexes_Count() {
 SpecOpIndexingCtx *Indexes_FindMatchingSchemaRules(RedisModuleCtx *ctx, RedisModuleString *key,
                                                    DocumentType type, bool runFilters,
                                                    RedisModuleString *keyToReadData) {
-  if (!keyToReadData) {
-    keyToReadData = key;
-  }
   SpecOpIndexingCtx *res = rm_malloc(sizeof(*res));
   res->specs = dictCreate(&dictTypeHeapHiddenStrings, NULL);
   res->specsOps = array_new(SpecOpCtx, 10);
@@ -667,10 +690,8 @@ SpecOpIndexingCtx *Indexes_FindMatchingSchemaRules(RedisModuleCtx *ctx, RedisMod
   TrieMapResultBuf_Free(prefixes);
 
   if (runFilters) {
-    // We load the data from the `keyToReadData` key, which is the key the old
-    // key was changed to, since the old key is already deleted.
-    key_p = RedisModule_StringPtrLen(keyToReadData, NULL);
-
+    // RENAME moves the fields to the destination, but @__key must still use the name being matched.
+    RedisModuleKey *openKey = NULL;
     EvalCtx *r = NULL;
     for (size_t i = 0; i < array_len(res->specsOps); ++i) {
       SpecOpCtx *specOp = res->specsOps + i;
@@ -682,11 +703,14 @@ SpecOpIndexingCtx *Indexes_FindMatchingSchemaRules(RedisModuleCtx *ctx, RedisMod
       // load document only if required
       if (!r) {
         r = EvalCtx_Create(EVAL_MODE_INDEX);
+        if (keyToReadData) {
+          openKey = RedisModule_OpenKey(ctx, keyToReadData, DOCUMENT_OPEN_KEY_QUERY_FLAGS);
+        }
       }
 
       RedisSearchCtx sctx = { .redisCtx = ctx };
       QueryError status = QueryError_Default();
-      RLookup_LoadRuleFields(&sctx, &r->lk, &r->row, spec, key_p, NULL, &status);
+      RLookup_LoadRuleFields(&sctx, &r->lk, &r->row, spec, key_p, openKey, &status);
       QueryError_ClearError(&status); // TODO: report errors
 
       if (!SchemaRule_FilterPasses(r, spec->rule->filter_exp)) {
@@ -701,6 +725,7 @@ SpecOpIndexingCtx *Indexes_FindMatchingSchemaRules(RedisModuleCtx *ctx, RedisMod
       RLookupRow_Reset(&r->row);
     }
 
+    if (openKey) RedisModule_CloseKey(openKey);
     if (r) {
       EvalCtx_Destroy(r);
     }
@@ -1327,12 +1352,10 @@ void Indexes_ReplaceMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleStri
   for (size_t i = 0; i < array_len(from_specs->specsOps); ++i) {
     SpecOpCtx *specOp = from_specs->specsOps + i;
     IndexSpec *spec = specOp->spec;
-    if (specOp->op == SpecOp_Del) {
-      // the document is not in the index from the first place
-      continue;
-    }
     dictEntry *entry = dictFind(to_specs->specs, spec->specName);
-    if (entry) {
+    if (entry && to_specs->specsOps[entry->v.u64].op == SpecOp_Add) {
+      // A failed delete can leave a stale docId. Reindex the destination on reentry.
+      if (specOp->op == SpecOp_Del) continue;
       RedisSearchCtx sctx = SEARCH_CTX_STATIC(ctx, spec);
       IndexSpec_LockWrite(sctx.spec);
 
@@ -1351,14 +1374,7 @@ void Indexes_ReplaceMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleStri
 
       IndexSpec_Unlock(sctx.spec);
     } else {
-      // Not indexed by the new key: delete it. After RENAME the metadata lives
-      // on to_key, so look up the docId there, delete by id, and drop the mapping.
-      uint64_t docId;
-      uint32_t docLen;
-      if (DocIdMeta_GetEntry(ctx, to_key, spec->specId, &docId, &docLen) == REDISMODULE_OK) {
-        IndexSpec_DeleteDocById(spec, to_key, (t_docId)docId, docLen);
-        DocIdMeta_Delete(ctx, to_key, spec->specId);
-      }
+      IndexSpec_DeleteDoc(spec, ctx, to_key, NULL);
     }
   }
 

@@ -213,6 +213,10 @@ static void GCContext_QueueRun(GCContext* gc) {
   if (!GCContext_PrepareRun(gc)) {
     return;  // that run's tail re-arms
   }
+  // Only after the claim: a run that already holds the context may be reading what this writes.
+  if (gc->callbacks.onQueueRun) {
+    gc->callbacks.onQueueRun(gc->gcCtx);
+  }
   if (!GCContext_Submit(gc, taskCallback, gc)) {
     // No run is coming to re-arm, so without this the index loses collection for the life of the
     // process.
@@ -397,6 +401,19 @@ void GCContext_OnIntervalChanged(GCContext* gc) {
   }
   GCContext_DisarmTimer(gc);
   GCContext_ArmTimer(gc);
+}
+
+bool GCContext_GetTimerInfo(const GCContext* gc, GCTimerPlan* plan, long long* remainingMs) {
+  if (!gc->timerID) {
+    return false;
+  }
+  uint64_t remaining = 0;
+  if (RedisModule_GetTimerInfo(RSDummyContext, gc->timerID, &remaining, NULL) != REDISMODULE_OK) {
+    return false;
+  }
+  *plan = gc->armedPlan;
+  *remainingMs = (long long)remaining;
+  return true;
 }
 
 void GCContext_PauseScheduling(GCContext* gc) {
