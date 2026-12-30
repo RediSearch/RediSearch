@@ -26,10 +26,56 @@ use rqe_core::DocId;
 use rqe_iterators::{ExpirationChecker, RQEIteratorError};
 use top_k::{BatchStrategy, ScoreSource, ScoredResult};
 use vecsim::{
-    AdhocBfCtx, BatchIterator, IndexRef, QueryError, QueryVector, ReplyOrder, SharedLockGuard,
+    AdhocBfCtx, BatchIterator, IndexRef, QueryError, QueryReply, QueryVector, ReplyOrder,
+    SharedLockGuard,
 };
 
 use crate::score_batch::VecSimScoreBatch;
+
+/// Dispatch once per batch or exact scan so VecSim receives a concrete label test.
+/// Use [`Option::as_deref`] at both call sites. Dispatching on the [`Box`] would
+/// call its inner predicate through the vtable on every probe.
+trait LabelPredicate: Fn(usize) -> bool + Send {
+    /// Fetch the next batch and count each label tested, including rejected labels.
+    ///
+    /// # Safety
+    /// 1. The predicate must satisfy [`BatchIterator::next_filtered`]'s callback contract.
+    unsafe fn next_filtered_batch(
+        &self,
+        iter: &mut BatchIterator<'_, '_>,
+        size: NonZeroUsize,
+        probes: &mut usize,
+    ) -> Result<Option<QueryReply>, QueryError> {
+        // SAFETY: (1) covers the predicate. Only this synchronous callback borrows the counter.
+        unsafe {
+            iter.next_filtered(size, ReplyOrder::ById, |label| {
+                *probes += 1;
+                self(label)
+            })
+        }
+    }
+
+    /// Run one exact scan with this predicate across all eligible tiers.
+    ///
+    /// # Safety
+    /// The caller must uphold conditions 1–4 of [`IndexRef::filtered_knn`] for
+    /// the supplied arguments and this predicate.
+    unsafe fn filtered_knn<'index>(
+        &self,
+        index: IndexRef<'index>,
+        query: &QueryVector<'index>,
+        k: usize,
+        max_doc_id: DocId,
+        stop_ctx: *mut c_void,
+        after_batches: bool,
+    ) -> Result<Option<QueryReply>, QueryError> {
+        // SAFETY: (1–4) The caller covers the same index, query, stop context and
+        // predicate passed unchanged to the synchronous scan.
+        unsafe { index.filtered_knn(query, k, max_doc_id, stop_ctx, after_batches, self) }
+    }
+}
+
+impl<F: Fn(usize) -> bool + Send> LabelPredicate for F {}
 
 /// Adhoc-BF path selection and the scan-scoped state owned by each path.
 ///
@@ -94,7 +140,7 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     /// [`VectorScoreSource::new`] contract guarantees that both outlive this iterator.
     batch_iter: Option<BatchIterator<'index, 'index>>,
     /// Optional complete membership predicate, dropped before the specification unlocks.
-    label_predicate: Option<Box<dyn Fn(usize) -> bool + Send>>,
+    label_predicate: Option<Box<dyn LabelPredicate>>,
     /// Predicate invocations across batches. A migrating label can be tested in both tiers.
     pub(crate) predicate_probes: usize,
     /// Exact scans started, including stopped scans and excluding unsupported requests.
@@ -446,15 +492,11 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         }
 
         let batch_iter = self.batch_iter.as_mut().expect("just initialised above");
-        let reply = if let Some(matches) = &self.label_predicate {
-            let probes = &mut self.predicate_probes;
-            // SAFETY: (1) The installer restricts the predicate to read-only
-            // document access. Only this closure updates the probe counter.
+        let reply = if let Some(predicate) = self.label_predicate.as_deref() {
+            // SAFETY: (1) set_label_predicate requires a read-only, non-reentrant
+            // predicate that cannot unwind or access the stop context.
             unsafe {
-                batch_iter.next_filtered(batch_size, ReplyOrder::ById, |label| {
-                    *probes += 1;
-                    matches(label)
-                })
+                predicate.next_filtered_batch(batch_iter, batch_size, &mut self.predicate_probes)
             }
         } else {
             batch_iter.next(batch_size, ReplyOrder::ById)
@@ -719,7 +761,7 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         &mut self,
         mode: top_k::TopKMode,
     ) -> Result<Option<Self::Batch>, RQEIteratorError> {
-        let Some(matches) = &self.label_predicate else {
+        let Some(predicate) = self.label_predicate.as_deref() else {
             return Ok(None);
         };
         // A caller already in an ad-hoc scope owns the tier guards. Never
@@ -745,13 +787,13 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         // query and request stop context. (4) The installer forbids reentrancy,
         // unwinding and stop-context access during the synchronous predicate.
         let reply = unsafe {
-            self.index.filtered_knn(
+            predicate.filtered_knn(
+                self.index,
                 &self.query_vector,
                 self.k,
                 self.max_doc_id,
                 stop_ctx,
                 after_batches,
-                matches,
             )
         };
         // A stopped scan entered VecSim's exact path. Only a declined scan
