@@ -351,6 +351,7 @@ void HybridRequest_Init(HybridRequest *hybridReq, RedisSearchCtx *sctx, AREQ **r
                       &RSGlobalConfig.timeoutConfigParams, argv, argc);
     hybridReq->requests = requests;
     hybridReq->nrequests = nrequests;
+    atomic_init(&hybridReq->pendingProducers, 0);
     hybridReq->sctx = sctx;
     hybridReq->sctx->limits = &hybridReq->base.limits;
     hybridReq->kArgIndex = -1;

@@ -9,6 +9,8 @@
 
 #include "dist_hybrid.h"
 
+#include <limits.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -33,6 +35,9 @@
 #include "profile/profile.h"
 #include "dist_profile.h"
 #include "config.h"
+#include "coord/config.h"
+#include "hybrid/hybrid_executor.h"
+#include "thpool/thpool.h"
 #include "debug_commands.h"
 #include "result_processor.h"
 #include "concurrent_ctx.h"
@@ -1039,37 +1044,22 @@ static ResultProcessor *findSafeDepleter(const HybridRequest *hreq, size_t i) {
     return rp;
 }
 
-// Schedule each subquery's RPSafeDepleter to the coordinator thread pool, or
-// mark them all timed out when the query's clock has already expired — the
-// launcher owns that decision, and a marked depleter yields TIMEDOUT without
-// a job to wait on.
-//
-// NOTE: FIFO ordering on the pool must guarantees depleters get a worker before
-// the tail hybrid merger job that cv-waits on their completion or this will
-// deadlock (see submitHybridTail).
-static void scheduleDepleters(HybridRequest *hreq) {
-    const bool timedOut = QueryRequestLimits_ShouldStopExact(&hreq->base.limits);
-    for (size_t i = 0; i < hreq->nrequests; i++) {
-        ResultProcessor *depleter = findSafeDepleter(hreq, i);
-        if (timedOut) {
-            RPSafeDepleter_MarkTimedOut(depleter);
-        } else {
-            RPSafeDepleter_StartDepletion(depleter);
-        }
-    }
+static int submitCoordinatorTicket(void *pool, HybridTicket run, void *ticket) {
+  return redisearch_thpool_add_work(pool, run, ticket, THPOOL_PRIORITY_HIGH);
 }
 
-// Block until every depleter scheduled by scheduleDepleters has signaled
-// completion. Required before the tail tears down `hreq`: the merger's
-// cv-wait normally drains depleters during startPipelineHybrid, but
-// early-bailout paths in sendChunk_hybrid (e.g. timeout-already-fired)
-// skip the merger. Without this, a depleter still running on a coord-pool
-// worker would race with HybridRequest_Free → rpnetFree, leading to
-// use-after-free on the RPNet's iterator and cursor mappings.
-static void waitForDepleters(HybridRequest *hreq) {
-    for (size_t i = 0; i < hreq->nrequests; i++) {
-        RPSafeDepleter_WaitForCompletion(findSafeDepleter(hreq, i));
-    }
+static void runCoordinatorChild(void *arg, size_t ordinal) {
+  HybridDispatchCtx *dispatch = arg;
+  CurrentThread_SetIndexSpec(dispatch->indexSpecRef);
+  HybridRequest *hreq = dispatch->hreq;
+#ifdef ENABLE_ASSERT
+  if (ordinal == 1) SyncPoint_Wait("BeforeSecondHybridProducer");
+#endif
+  RPSafeDepleter_RunPreparedJob(findSafeDepleter(hreq, ordinal));
+  if (HybridRequest_RequiresThreadsSyncResults(hreq)) {
+    RS_AtomicUintFetchAndRelaxed(&hreq->pendingProducers, ~(1u << ordinal));
+  }
+  CurrentThread_ClearIndexSpec();
 }
 
 static void HybridDispatchCtx_Tail(void *arg) {
@@ -1078,11 +1068,10 @@ static void HybridDispatchCtx_Tail(void *arg) {
 
     CurrentThread_SetIndexSpec(dispatch->indexSpecRef);
 
-    // If timeout fired between dispatch and tail pickup, the timeout callback
-    // already replied — skip the reply path, but still drain depleters before
-    // teardown (see waitForDepleters).
+#ifdef ENABLE_ASSERT
+    SyncPoint_Wait(SYNC_POINT_AFTER_SCHEDULE_DEPLETERS);
+#endif
     if (QueryRequestLimits_IsBlockedClientTimedOut(&hreq->base.limits)) {
-        waitForDepleters(hreq);
         CurrentThread_ClearIndexSpec();
         HybridDispatchCtx_Free(dispatch);
         return;
@@ -1109,14 +1098,12 @@ static void HybridDispatchCtx_Tail(void *arg) {
     hreq->sctx->redisCtx = NULL;
     RedisModule_FreeThreadSafeContext(replyCtx);
 
-    waitForDepleters(hreq);
-
     CurrentThread_ClearIndexSpec();
     HybridDispatchCtx_Free(dispatch);
 }
 
 // Hand off dispatcher-owned state (hreq, indexSpecRef, BC) to a heap dispatch
-// ctx and submit the tail to the coord pool. Caller must not touch the moved
+// ctx and run the producers before the tail. Caller must not touch the moved
 // resources after this returns.
 //
 // The request owns argv independently of the dispatcher's RedisModuleCtx.
@@ -1146,7 +1133,16 @@ static void scheduleHybridTail(HybridRequest *hreq, StrongRef indexSpecRef,
   // Tail needs the BC for replyCtx; defer unblock to HybridDispatchCtx_Free.
   job->bc = NULL;
 
-  ConcurrentSearch_ThreadPoolRun(HybridDispatchCtx_Tail, dispatch);
+  for (size_t i = 0; i < hreq->nrequests; ++i) {
+    RPSafeDepleter_PrepareJob(findSafeDepleter(hreq, i));
+  }
+  CurrentThread_ClearIndexSpec();
+  if (HybridRequest_RequiresThreadsSyncResults(hreq)) {
+    RS_ASSERT_ALWAYS(hreq->nrequests < sizeof(unsigned) * CHAR_BIT);
+    atomic_store_explicit(&hreq->pendingProducers, (1u << hreq->nrequests) - 1, memory_order_release);
+  }
+  HybridExecutor_Run(hreq->nrequests, clusterConfig.coordinatorPoolSize, submitCoordinatorTicket,
+                     ConcurrentSearch_GetPool(), runCoordinatorChild, HybridDispatchCtx_Tail, dispatch);
 }
 
 static void DistHybridCleanups(RedisModuleCtx *ctx, IndexSpec *sp, StrongRef *strong_ref,
@@ -1225,19 +1221,7 @@ static void execDistHybrid(RedisModuleCtx *ctx, RedisModuleString **argv, int ar
         HybridRequest_LinkReturnStrictSafeLoaderSyncCtx(hreq);
     }
 
-    scheduleDepleters(hreq);
-
-#ifdef ENABLE_ASSERT
-    // Lets a test pause the dispatcher between scheduling the depleters and the tail merger.
-    SyncPoint_Wait(SYNC_POINT_AFTER_SCHEDULE_DEPLETERS);
-#endif
-
     scheduleHybridTail(hreq, strong_ref, dispatch, &status);
-
-    // IndexSpecRef_Promote set the TLS on this (dispatcher) thread.
-    // scheduleHybridTail transferred strong_ref ownership to the tail, so we
-    // only clear the TLS here without releasing the StrongRef.
-    CurrentThread_ClearIndexSpec();
 }
 
 static void DEBUG_execDistHybrid(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
@@ -1310,9 +1294,7 @@ static void DEBUG_execDistHybrid(RedisModuleCtx *ctx, RedisModuleString **argv, 
     HybridRequest_LinkReturnStrictSafeLoaderSyncCtx(hreq);
   }
 
-  scheduleDepleters(hreq);
   scheduleHybridTail(hreq, strong_ref, dispatch, &status);
-  CurrentThread_ClearIndexSpec();
 }
 
 // Record a timed-out blocked hybrid request into the Redis-INFO per-stage
@@ -1361,6 +1343,8 @@ int DistHybridTimeoutReturnStrictCallback(RedisModuleCtx *ctx, RedisModuleString
   RS_ASSERT(request != NULL);
   HybridRequest *hreq = QueryRequest_GetHybrid(request);
 
+  // A producer can return as soon as cancellation is signalled.
+  unsigned pending = atomic_load_explicit(&hreq->pendingProducers, memory_order_acquire);
   // Signal timeout to the background thread
   QueryRequestLimits_MarkTimedOut(&hreq->base.limits);
   HybridRequest_PropagateTimeoutToSubqueries(hreq);
@@ -1376,12 +1360,18 @@ int DistHybridTimeoutReturnStrictCallback(RedisModuleCtx *ctx, RedisModuleString
     // (startPipelineCommon) yet. Reply with empty results. coord_hybrid_query_reply_empty
     // derives isProfile from the command so the profile envelope is preserved for
     // FT.PROFILE ... HYBRID even on this fast path.
-    coord_hybrid_query_reply_empty(ctx, argv, argc, QUERY_ERROR_CODE_TIMED_OUT);
+    const char *suffixes[HYBRID_REQUEST_NUM_SUBQUERIES];
+    size_t count = 0;
+    for (size_t i = 0; pending; ++i, pending >>= 1) {
+      if (pending & 1u) suffixes[count++] = i == 0 ? SEARCH_SUFFIX : VSIM_SUFFIX;
+    }
+    coord_hybrid_query_reply_empty(ctx, argv, argc, QUERY_ERROR_CODE_TIMED_OUT, suffixes, count,
+                                   count && hreq->coordTimeoutCapped);
     return REDISMODULE_OK;
   }
 
   if (HybridRequest_TimeoutPreemptSafeLoaderGIL(hreq)) {
-    coord_hybrid_query_reply_empty(ctx, argv, argc, QUERY_ERROR_CODE_TIMED_OUT);
+    coord_hybrid_query_reply_empty(ctx, argv, argc, QUERY_ERROR_CODE_TIMED_OUT, NULL, 0, false);
     return REDISMODULE_OK;
   }
 

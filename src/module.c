@@ -3069,6 +3069,7 @@ int DistHybridCommandInternal(RedisModuleCtx *ctx, RedisModuleString **argv, int
   // Arm RETURN before dispatch so time spent in the coordinator queue is part of the deadline.
   // initQueryTimeout already resolved the command override and foreground cap.
   hreq->base.limits.timeout.config.queryTimeoutMS = (long long)queryTimeoutMS;
+  hreq->coordTimeoutCapped = timeoutWasCapped;
   if (timeoutWasCapped) {
     hreq->requests[SEARCH_INDEX]->stateflags |= QEXEC_S_MAX_TIMEOUT_CAPPED;
   }
