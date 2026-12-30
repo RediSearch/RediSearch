@@ -114,6 +114,7 @@ typedef RSDocumentMetadata* (*AllocateDMDCallback)(const void* key_data, size_t 
 //   decrementTrieTermCount(update_ctx, ...)    // 0..N times
 //   decrementNumTerms(update_ctx, ...)         // 0 or 1 time
 //   decrementTagValueCount(update_ctx, ...)    // 0..N times
+//   markNestedNumericTerminalDrained(update_ctx, ...) // 0..N times
 //   endUpdate(update_ctx)                      // once after delta apply
 //
 // `beginUpdate` / `endUpdate` bracket just the delta-apply window and are
@@ -137,6 +138,12 @@ typedef struct SearchDiskCompactionCallbacks {
   // Subtract removed postings from a disk TAG value; returns true if it became empty.
   bool (*decrementTagValueCount)(void *update_ctx, t_fieldIndex field_index, const char *tag,
                                  size_t tag_len, size_t count);
+
+  // Reports that the NESTED field's numeric terminal `terminal_id` holds no values after a
+  // compaction, so the garbage collector can try to drop it. The report is a hint: the drop
+  // checks the terminal again, and an id reported twice or for no terminal is harmless.
+  void (*markNestedNumericTerminalDrained)(void *update_ctx, t_fieldIndex field_index,
+                                           uint64_t terminal_id);
 
   // Closes an update session.
   // Implementations may release internal locks here.

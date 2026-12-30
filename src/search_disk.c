@@ -329,6 +329,13 @@ static bool Compaction_DecrementTagValueCount(void *update_ctx, t_fieldIndex fie
   return TagIndex_DecrementValueCount(idx, tag, tag_len, count);
 }
 
+static void Compaction_MarkNestedNumericTerminalDrained(void *update_ctx,
+                                                        t_fieldIndex field_index,
+                                                        uint64_t terminal_id) {
+  // This pin of RediSearch has no NESTED fields, so no disk index holds a terminal to report.
+  RS_ABORT("no NESTED field to report a numeric terminal of");
+}
+
 static void Compaction_EndUpdate(void *update_ctx) {
     IndexSpec *sp = update_ctx;
     RS_ASSERT(sp);
@@ -349,6 +356,7 @@ static SearchDiskCompactionCallbacks SearchDisk_CompactionCallbacks(void) {
       .decrementTrieTermCount = Compaction_DecrementTrieTermCount,
       .decrementNumTerms = Compaction_DecrementNumTerms,
       .decrementTagValueCount = Compaction_DecrementTagValueCount,
+      .markNestedNumericTerminalDrained = Compaction_MarkNestedNumericTerminalDrained,
       .endUpdate = Compaction_EndUpdate,
   };
 }
