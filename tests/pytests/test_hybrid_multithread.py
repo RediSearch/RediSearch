@@ -109,13 +109,13 @@ def hybrid_reply_keys(reply):
 @skip(cluster=True)
 def test_hybrid_empty_index_rejects_first_insert_after_build():
     """The common build watermark can be zero even when the vector index already exists."""
-    env = Env(moduleArgs='WORKERS 1', enableDebugCommand=True)
+    env = Env(moduleArgs='WORKERS 1', enableDebugCommand=True, protocol=3)
     skipIfNoEnableAssert(env)
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'text', 'TEXT', 'v', 'VECTOR', 'FLAT', '6',
                'TYPE', 'FLOAT32', 'DIM', '2', 'DISTANCE_METRIC', 'L2').ok()
     env.cmd(debug_cmd(), 'VECSIM_INFO', 'idx', 'v')
     blob = np.array([1, 2], dtype=np.float32).tobytes()
-    query = ('FT.HYBRID', 'idx', 'SEARCH', 'hello', 'VSIM', '@v', '$blob',
+    query = ('FT.PROFILE', 'idx', 'HYBRID', 'QUERY', 'SEARCH', 'hello', 'VSIM', '@v', '$blob',
              'PARAMS', '2', 'blob', blob, 'TIMEOUT', '0')
     point = 'BeforeHybridDepletion'
     replies = []
@@ -136,8 +136,16 @@ def test_hybrid_empty_index_rejects_first_insert_after_build():
     env.assertFalse(worker.is_alive())
     env.assertEqual(len(replies), 1)
     if replies:
-        env.assertEqual(hybrid_reply_keys(replies[0]), set(), message=replies[0])
-    env.assertEqual(hybrid_reply_keys(env.cmd(*query)), {'first'})
+        env.assertEqual(replies[0]['results'], [], message=replies[0])
+        # The downstream document check would also discard the late hit. Check the iterator itself.
+        def vector_reads(reply):
+            vsim = reply['Profile']['Shards'][0]['VSIM']
+            return vsim['Iterators profile']['Number of reading operations']
+
+        env.assertEqual(vector_reads(replies[0]), 0, message=replies[0])
+        fresh = env.cmd(*query)
+        env.assertEqual(vector_reads(fresh), 1, message=fresh)
+        env.assertEqual([row['__key'] for row in fresh['results']], ['first'])
 
 
 @skip(cluster=True)
