@@ -4009,20 +4009,10 @@ class TestCoordinatorTimeout:
         env.cmd('CONFIG', 'SET', ON_TIMEOUT_CONFIG, prev_on_timeout_policy)
 
     def test_return_strict_timeout_tail_scheduled_late_hybrid(self):
-        """RETURN_STRICT timeout fired after the depleters are scheduled but
-        before the tail merger, so the tail is scheduled into an already-replied
-        request.
+        """Timeout after the last producer completes but before fusion claims the reply.
 
-        Arms the ``AfterScheduleDepleters`` sync point so the coordinator
-        dispatch thread (``RSExecDistHybrid``) parks after ``scheduleDepleters``
-        but before ``scheduleHybridTail``. With the tail not yet scheduled, the
-        main-thread timeout callback wins ``HybridRequest_TryClaimAggregateResults``
-        and replies via ``sendChunk_ReplyOnly_HybridEmptyResults`` with an empty
-        result set and a single TIMEOUT warning. Signalling the sync point then
-        lets the dispatcher schedule the tail into the already-replied,
-        timed-out request: the tail must lose the claim, drain its depleters,
-        and tear ``hreq`` down cleanly without crashing or sending a second
-        reply.
+        The callback replies empty with one warning. Resuming the last worker must
+        release the request without sending another reply.
         """
         env = self.env
         skipIfNoEnableAssert(env)

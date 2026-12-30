@@ -117,7 +117,8 @@ int coord_aggregate_query_reply_empty(RedisModuleCtx *ctx, RedisModuleString **a
     return empty_sendChunk_common(ctx, req);
 }
 
-int common_hybrid_query_reply_empty(RedisModuleCtx *ctx, QueryErrorCode errCode, bool internal, bool isProfile) {
+static int hybridReplyEmpty(RedisModuleCtx *ctx, QueryErrorCode errCode, bool internal,
+                            bool isProfile, const char **suffixes, size_t count) {
 
     QueryError status = QueryError_Default();
     QueryError_SetCode(&status, errCode);
@@ -167,7 +168,7 @@ int common_hybrid_query_reply_empty(RedisModuleCtx *ctx, QueryErrorCode errCode,
         }
     }
 
-    sendChunk_ReplyOnly_HybridEmptyResults(reply, &status);
+    sendChunk_ReplyOnly_HybridEmptyResults(reply, &status, suffixes, count);
 
     if (isProfile) {
         Profile_PrintInFormat(reply, NULL, NULL, NULL, NULL);
@@ -179,14 +180,19 @@ int common_hybrid_query_reply_empty(RedisModuleCtx *ctx, QueryErrorCode errCode,
     return REDISMODULE_OK;
 }
 
-int coord_hybrid_query_reply_empty(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, QueryErrorCode errCode) {
+int coord_hybrid_query_reply_empty(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
+                                   QueryErrorCode errCode, const char **suffixes, size_t count) {
     // Derive the profile flag from the command (argv[0] == "FT.PROFILE"), the
     // same way parseProfileArgs detects it for aggregate. This keeps the empty
     // reply envelope consistent with a successful FT.PROFILE ... HYBRID without
     // the caller having to thread isProfile through, removing a foot-gun where
     // the profile envelope could be dropped on the timeout fast path.
     const bool isProfile = RMUtil_ArgIndex("FT.PROFILE", argv, 1) != -1;
-    return common_hybrid_query_reply_empty(ctx, errCode, false, isProfile);
+    return hybridReplyEmpty(ctx, errCode, false, isProfile, suffixes, count);
+}
+
+int common_hybrid_query_reply_empty(RedisModuleCtx *ctx, QueryErrorCode errCode, bool internal, bool isProfile) {
+    return hybridReplyEmpty(ctx, errCode, internal, isProfile, NULL, 0);
 }
 
 // Single-shard empty reply for both SEARCH and AGGREGATE commands. Currently used during OOM conditions.

@@ -9,6 +9,8 @@
 
 #include "dist_hybrid.h"
 
+#include <limits.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -1049,7 +1051,11 @@ static int submitCoordinatorTicket(void *pool, HybridTicket run, void *ticket) {
 static void runCoordinatorChild(void *arg, size_t ordinal) {
   HybridDispatchCtx *dispatch = arg;
   CurrentThread_SetIndexSpec(dispatch->indexSpecRef);
-  RPSafeDepleter_RunPreparedJob(findSafeDepleter(dispatch->hreq, ordinal));
+  HybridRequest *hreq = dispatch->hreq;
+  RPSafeDepleter_RunPreparedJob(findSafeDepleter(hreq, ordinal));
+  if (HybridRequest_RequiresThreadsSyncResults(hreq)) {
+    RS_AtomicUintFetchAndRelaxed(&hreq->pendingProducers, ~(1u << ordinal));
+  }
   CurrentThread_ClearIndexSpec();
 }
 
@@ -1128,6 +1134,10 @@ static void scheduleHybridTail(HybridRequest *hreq, StrongRef indexSpecRef,
     RPSafeDepleter_PrepareJob(findSafeDepleter(hreq, i));
   }
   CurrentThread_ClearIndexSpec();
+  if (HybridRequest_RequiresThreadsSyncResults(hreq)) {
+    RS_ASSERT_ALWAYS(hreq->nrequests < sizeof(unsigned) * CHAR_BIT);
+    atomic_store_explicit(&hreq->pendingProducers, (1u << hreq->nrequests) - 1, memory_order_release);
+  }
   HybridExecutor_Run(hreq->nrequests, clusterConfig.coordinatorPoolSize, submitCoordinatorTicket,
                      ConcurrentSearch_GetPool(), runCoordinatorChild, HybridDispatchCtx_Tail, dispatch);
 }
@@ -1330,6 +1340,8 @@ int DistHybridTimeoutReturnStrictCallback(RedisModuleCtx *ctx, RedisModuleString
   RS_ASSERT(request != NULL);
   HybridRequest *hreq = QueryRequest_GetHybrid(request);
 
+  // A producer can return as soon as cancellation is signalled.
+  unsigned pending = atomic_load_explicit(&hreq->pendingProducers, memory_order_acquire);
   // Signal timeout to the background thread
   QueryRequestLimits_MarkTimedOut(&hreq->base.limits);
   HybridRequest_PropagateTimeoutToSubqueries(hreq);
@@ -1345,12 +1357,17 @@ int DistHybridTimeoutReturnStrictCallback(RedisModuleCtx *ctx, RedisModuleString
     // (startPipelineCommon) yet. Reply with empty results. coord_hybrid_query_reply_empty
     // derives isProfile from the command so the profile envelope is preserved for
     // FT.PROFILE ... HYBRID even on this fast path.
-    coord_hybrid_query_reply_empty(ctx, argv, argc, QUERY_ERROR_CODE_TIMED_OUT);
+    const char *suffixes[HYBRID_REQUEST_NUM_SUBQUERIES];
+    size_t count = 0;
+    for (size_t i = 0; pending; ++i, pending >>= 1) {
+      if (pending & 1u) suffixes[count++] = i == 0 ? SEARCH_SUFFIX : VSIM_SUFFIX;
+    }
+    coord_hybrid_query_reply_empty(ctx, argv, argc, QUERY_ERROR_CODE_TIMED_OUT, suffixes, count);
     return REDISMODULE_OK;
   }
 
   if (HybridRequest_TimeoutPreemptSafeLoaderGIL(hreq)) {
-    coord_hybrid_query_reply_empty(ctx, argv, argc, QUERY_ERROR_CODE_TIMED_OUT);
+    coord_hybrid_query_reply_empty(ctx, argv, argc, QUERY_ERROR_CODE_TIMED_OUT, NULL, 0);
     return REDISMODULE_OK;
   }
 

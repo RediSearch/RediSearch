@@ -52,7 +52,8 @@ void HybridRequest_Execute(HybridRequest *hreq, RedisModuleCtx *ctx, RedisSearch
 
 void sendChunk_hybrid(HybridRequest *hreq, RedisModule_Reply *reply, size_t limit, cachedVars cv);
 
-void sendChunk_ReplyOnly_HybridEmptyResults(RedisModule_Reply *reply, QueryError *err);
+void sendChunk_ReplyOnly_HybridEmptyResults(RedisModule_Reply *reply, QueryError *err,
+                                            const char **suffixes, size_t count);
 
 /**
  * Store pipeline results for reply_callback path (FAIL policy with workers).

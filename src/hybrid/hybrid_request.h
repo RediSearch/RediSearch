@@ -35,6 +35,8 @@ typedef struct HybridRequest {
 
     arrayof(AREQ*) requests;
     size_t nrequests;
+    // Strict coordinator timeout snapshots unfinished sources before waking their channels.
+    RS_Atomic(unsigned) pendingProducers;
     Pipeline *tailPipeline;
     RPStatus *subqueriesReturnCodes;  // Array to store return codes from each subquery
     RedisSearchCtx *sctx;
