@@ -422,7 +422,9 @@ static void PersistenceEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
     break;
   case REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START: {
     const RedisModulePersistenceInfo *info = data;
-    g_sstHotRestartSave = useSst && (info->flags & REDISMODULE_PERSISTENCE_FLAG_HOT_RESTART);
+    // Some cores fire this event without a RedisModulePersistenceInfo; treat that as no flags.
+    g_sstHotRestartSave =
+        useSst && info && (info->flags & REDISMODULE_PERSISTENCE_FLAG_HOT_RESTART);
     if (!useSst) {
       RedisModule_Log(ctx, "notice", "SAVE start mode=FULL_RDB proc=main sst=false");
       DocIdMeta_SetForgetDocIdMetadata(true);
