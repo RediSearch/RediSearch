@@ -29,6 +29,11 @@ typedef enum NestedTerminalKind {
 typedef struct CompoundFieldIndex CompoundFieldIndex;
 
 /**
+ * The numeric terminals a disk GC is dropping, from [`CompoundFieldIndex_BeginNumericDrop`].
+ */
+typedef struct NestedNumericDrop NestedNumericDrop;
+
+/**
  * The elements of one document, read from JSON before the spec lock is taken.
  *
  * Each element is its keys, pushed in level order, then its terminal value, which ends it.
@@ -92,6 +97,68 @@ extern "C" {
  * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
  */
 void CompoundFieldIndex_ApplyStaged(struct CompoundFieldIndex *index, const struct NestedStagedDocument *staged, struct CompoundIndexOutcome *outcome);
+
+/**
+ * Start dropping the numeric terminals the disk index reported drained. For each of the
+ * [`NestedNumericDrop_Len`] ids, the disk GC calls `dropNestedNumericTerminal` without the spec
+ * lock and reports a drop with [`NestedNumericDrop_MarkDropped`]; then, under the spec write
+ * lock again, [`CompoundFieldIndex_FinishNumericDrop`] removes the dropped terminals from RAM.
+ *
+ * # Safety
+ *
+ * 1. `index` is a [valid] pointer returned by [`CompoundFieldIndex_New`], held exclusively
+ *    (under the spec write lock).
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+struct NestedNumericDrop *CompoundFieldIndex_BeginNumericDrop(struct CompoundFieldIndex *index);
+
+/**
+ * Take `count` postings that compaction removed off the disk tag key of `len` bytes at `key`,
+ * a terminal's routing values and the value, as [`NestedStagedDocument_TagKeys`] laid it out.
+ * A terminal left without values is dropped. Returns whether the value is left without
+ * postings.
+ *
+ * # Safety
+ *
+ * 1. `index` is a [valid] pointer returned by [`CompoundFieldIndex_New`] with `on_disk` and a
+ *    tag terminal, held exclusively (under the spec write lock).
+ * 2. `key` is [valid] for reads of `len` bytes, or `len` is zero.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+bool CompoundFieldIndex_DecrementDiskTag(struct CompoundFieldIndex *index, const char *key, size_t len, size_t count);
+
+/**
+ * Undo what [`CompoundFieldIndex_StageDocument`] changed in RAM, once the disk batch it was
+ * staged into was aborted: the tag terminals it created without values go, and the numeric
+ * terminals it wrote to become candidates for the disk GC to drop. Free `staged` afterwards.
+ *
+ * # Safety
+ *
+ * 1. `index` is the [valid] index `staged` was staged on, held exclusively (under the spec
+ *    write lock held since staging).
+ * 2. `staged` is a [valid] pointer returned by [`CompoundFieldIndex_StageDocument`], not
+ *    applied.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+void CompoundFieldIndex_DiscardStaged(struct CompoundFieldIndex *index, const struct NestedStagedDocument *staged);
+
+/**
+ * End the drop and free it: removes from RAM each terminal marked dropped, unless a document
+ * was staged to it since the drop began. Returns the number removed.
+ *
+ * # Safety
+ *
+ * 1. `index` is the [valid] index the drop began on, held exclusively (under the spec write
+ *    lock).
+ * 2. `drop` was returned by [`CompoundFieldIndex_BeginNumericDrop`] on `index` and not
+ *    finished yet.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+size_t CompoundFieldIndex_FinishNumericDrop(struct CompoundFieldIndex *index, struct NestedNumericDrop *drop);
 
 /**
  * Calls `visit` with every terminal's id and path, in increasing order of id, the order
@@ -299,6 +366,42 @@ bool CompoundFieldIndex_RestoreTerminal(struct CompoundFieldIndex *index, const 
  * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
  */
 struct NestedStagedDocument *CompoundFieldIndex_StageDocument(struct CompoundFieldIndex *index, t_docId doc_id, const struct NestedRows *rows, char *err, size_t err_len);
+
+/**
+ * The id of the `i`-th terminal the drop tries, in increasing order.
+ *
+ * # Safety
+ *
+ * 1. `drop` is a [valid] pointer returned by [`CompoundFieldIndex_BeginNumericDrop`].
+ * 2. `i` is below [`NestedNumericDrop_Len`].
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+uint64_t NestedNumericDrop_Id(const struct NestedNumericDrop *drop, size_t i);
+
+/**
+ * The number of terminals the drop tries.
+ *
+ * # Safety
+ *
+ * 1. `drop` is a [valid] pointer returned by [`CompoundFieldIndex_BeginNumericDrop`].
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+size_t NestedNumericDrop_Len(const struct NestedNumericDrop *drop);
+
+/**
+ * Record that the disk index freed the storage of the `i`-th terminal the drop tries.
+ *
+ * # Safety
+ *
+ * 1. `drop` is a [valid] pointer returned by [`CompoundFieldIndex_BeginNumericDrop`], not
+ *    accessed concurrently.
+ * 2. `i` is below [`NestedNumericDrop_Len`].
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+void NestedNumericDrop_MarkDropped(struct NestedNumericDrop *drop, size_t i);
 
 /**
  * Check every element of `rows` for a NESTED field with `num_levels` routing levels and the given

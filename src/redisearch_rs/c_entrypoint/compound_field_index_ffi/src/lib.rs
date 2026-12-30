@@ -879,6 +879,149 @@ pub unsafe extern "C" fn CompoundFieldIndex_MarkNumericTerminalDrained(
     unsafe { &mut *index }.mark_numeric_terminal_drained(TerminalId::new(id));
 }
 
+/// Undo what [`CompoundFieldIndex_StageDocument`] changed in RAM, once the disk batch it was
+/// staged into was aborted: the tag terminals it created without values go, and the numeric
+/// terminals it wrote to become candidates for the disk GC to drop. Free `staged` afterwards.
+///
+/// # Safety
+///
+/// 1. `index` is the [valid] index `staged` was staged on, held exclusively (under the spec
+///    write lock held since staging).
+/// 2. `staged` is a [valid] pointer returned by [`CompoundFieldIndex_StageDocument`], not
+///    applied.
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CompoundFieldIndex_DiscardStaged(
+    index: *mut CompoundFieldIndex,
+    staged: *const NestedStagedDocument,
+) {
+    // SAFETY: guaranteed by 1.
+    let index = unsafe { &mut *index };
+    // SAFETY: guaranteed by 2.
+    index.discard_staged(&unsafe { &*staged }.staged);
+}
+
+/// Take `count` postings that compaction removed off the disk tag key of `len` bytes at `key`,
+/// a terminal's routing values and the value, as [`NestedStagedDocument_TagKeys`] laid it out.
+/// A terminal left without values is dropped. Returns whether the value is left without
+/// postings.
+///
+/// # Safety
+///
+/// 1. `index` is a [valid] pointer returned by [`CompoundFieldIndex_New`] with `on_disk` and a
+///    tag terminal, held exclusively (under the spec write lock).
+/// 2. `key` is [valid] for reads of `len` bytes, or `len` is zero.
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CompoundFieldIndex_DecrementDiskTag(
+    index: *mut CompoundFieldIndex,
+    key: *const c_char,
+    len: usize,
+    count: usize,
+) -> bool {
+    // SAFETY: guaranteed by 1.
+    let index = unsafe { &mut *index };
+    // SAFETY: guaranteed by 2.
+    index.decrement_disk_tag(unsafe { bytes(key, len) }, count)
+}
+
+/// The numeric terminals a disk GC is dropping, from [`CompoundFieldIndex_BeginNumericDrop`].
+pub struct NestedNumericDrop {
+    ids: Vec<TerminalId>,
+    dropped: Vec<TerminalId>,
+}
+
+/// Start dropping the numeric terminals the disk index reported drained. For each of the
+/// [`NestedNumericDrop_Len`] ids, the disk GC calls `dropNestedNumericTerminal` without the spec
+/// lock and reports a drop with [`NestedNumericDrop_MarkDropped`]; then, under the spec write
+/// lock again, [`CompoundFieldIndex_FinishNumericDrop`] removes the dropped terminals from RAM.
+///
+/// # Safety
+///
+/// 1. `index` is a [valid] pointer returned by [`CompoundFieldIndex_New`], held exclusively
+///    (under the spec write lock).
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CompoundFieldIndex_BeginNumericDrop(
+    index: *mut CompoundFieldIndex,
+) -> *mut NestedNumericDrop {
+    // SAFETY: guaranteed by 1.
+    let ids = unsafe { &mut *index }.begin_numeric_drop();
+    Box::into_raw(Box::new(NestedNumericDrop {
+        ids,
+        dropped: Vec::new(),
+    }))
+}
+
+/// The number of terminals the drop tries.
+///
+/// # Safety
+///
+/// 1. `drop` is a [valid] pointer returned by [`CompoundFieldIndex_BeginNumericDrop`].
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+#[unsafe(no_mangle)]
+pub const unsafe extern "C" fn NestedNumericDrop_Len(drop: *const NestedNumericDrop) -> usize {
+    // SAFETY: guaranteed by 1.
+    unsafe { &*drop }.ids.len()
+}
+
+/// The id of the `i`-th terminal the drop tries, in increasing order.
+///
+/// # Safety
+///
+/// 1. `drop` is a [valid] pointer returned by [`CompoundFieldIndex_BeginNumericDrop`].
+/// 2. `i` is below [`NestedNumericDrop_Len`].
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn NestedNumericDrop_Id(drop: *const NestedNumericDrop, i: usize) -> u64 {
+    // SAFETY: guaranteed by 1.
+    unsafe { &*drop }.ids[i].get()
+}
+
+/// Record that the disk index freed the storage of the `i`-th terminal the drop tries.
+///
+/// # Safety
+///
+/// 1. `drop` is a [valid] pointer returned by [`CompoundFieldIndex_BeginNumericDrop`], not
+///    accessed concurrently.
+/// 2. `i` is below [`NestedNumericDrop_Len`].
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn NestedNumericDrop_MarkDropped(drop: *mut NestedNumericDrop, i: usize) {
+    // SAFETY: guaranteed by 1.
+    let drop = unsafe { &mut *drop };
+    let id = drop.ids[i];
+    drop.dropped.push(id);
+}
+
+/// End the drop and free it: removes from RAM each terminal marked dropped, unless a document
+/// was staged to it since the drop began. Returns the number removed.
+///
+/// # Safety
+///
+/// 1. `index` is the [valid] index the drop began on, held exclusively (under the spec write
+///    lock).
+/// 2. `drop` was returned by [`CompoundFieldIndex_BeginNumericDrop`] on `index` and not
+///    finished yet.
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CompoundFieldIndex_FinishNumericDrop(
+    index: *mut CompoundFieldIndex,
+    drop: *mut NestedNumericDrop,
+) -> usize {
+    // SAFETY: guaranteed by 2.
+    let drop = unsafe { Box::from_raw(drop) };
+    // SAFETY: guaranteed by 1.
+    unsafe { &mut *index }.finish_numeric_drop(&drop.dropped)
+}
+
 /// The bytes at `ptr`, or an empty slice when `len` is zero.
 ///
 /// # Safety

@@ -76,6 +76,10 @@ pub struct CompoundFieldIndex {
     /// The ids of numeric terminals a disk index reported drained and a collector has not
     /// taken yet; see [`CompoundFieldIndex::mark_numeric_terminal_drained`].
     drained: BTreeSet<TerminalId>,
+    /// The ids of numeric terminals a disk GC is dropping from the disk index, between
+    /// [`CompoundFieldIndex::begin_numeric_drop`] and [`CompoundFieldIndex::finish_numeric_drop`].
+    /// Staging a write to one takes it out, so the RAM terminal stays.
+    dropping: BTreeSet<TerminalId>,
 }
 
 /// What [`CompoundFieldIndex::finish_collection`] freed.
@@ -113,6 +117,7 @@ impl CompoundFieldIndex {
             last_doc_id: 0,
             collected: BTreeSet::new(),
             drained: BTreeSet::new(),
+            dropping: BTreeSet::new(),
         })
     }
 
@@ -279,6 +284,11 @@ impl CompoundFieldIndex {
         self.routing
             .get_or_insert_with(path, || Terminal::new(kind, id, self.storage, path));
         self.next_terminal_id = after;
+        // Which terminals the disk index had emptied is not saved, so each is a candidate for
+        // the disk GC to drop; the drop checks the disk index first.
+        if self.storage == Storage::Disk && matches!(kind, TerminalKind::Numeric(_)) {
+            self.drained.insert(id);
+        }
         Ok(())
     }
 
@@ -440,8 +450,8 @@ impl CompoundFieldIndex {
     ///
     /// Everything is checked first, as by [`CompoundFieldIndex::index_document`], and a disk key
     /// joins the routing values with `0x00`, so a routing value holding `0x00` is rejected too.
-    /// On an error nothing changes. On success, the terminals created stay even if the batch
-    /// is then aborted: they hold nothing, and their ids stay used.
+    /// On an error nothing changes. If the batch is then aborted,
+    /// [`CompoundFieldIndex::discard_staged`] undoes the terminals created; their ids stay used.
     ///
     /// # Panics
     ///
@@ -489,6 +499,10 @@ impl CompoundFieldIndex {
             });
             if created {
                 staged.new_terminals += 1;
+            } else {
+                // A write staged while a disk GC drops the terminal re-creates its storage, so
+                // the RAM terminal must stay.
+                self.dropping.remove(&terminal.id());
             }
             match element.value {
                 TerminalValue::Numeric(value) => {
@@ -545,6 +559,103 @@ impl CompoundFieldIndex {
     }
 }
 
+impl CompoundFieldIndex {
+    /// Undoes what [`CompoundFieldIndex::stage_document`] changed in RAM for a document whose
+    /// disk batch was aborted: each tag terminal it created, still without values, is dropped,
+    /// and each numeric terminal it wrote to becomes a candidate for the disk GC to drop, since
+    /// only the disk index knows whether it holds values.
+    pub fn discard_staged(&mut self, staged: &StagedDocument) {
+        for tag in &staged.tags {
+            self.routing
+                .remove_terminal_if(&tag.path, |terminal| terminal.is_empty());
+        }
+        self.drained
+            .extend(staged.numeric.iter().map(|(id, _)| *id));
+    }
+
+    /// Takes `count` postings that compaction removed off the value at the disk tag `key`:
+    /// a terminal's routing values and the value, as [`StagedDocument::tag_keys`] lays them
+    /// out. The records leave [`CompoundFieldIndex::num_records`], and a terminal left without
+    /// values is dropped, revoking its [`Terminal::alive`] token. Returns whether the value is
+    /// left without postings.
+    ///
+    /// A key naming no terminal, or a value without that many postings, means the counts and
+    /// the disk index disagree: that fails a debug build, and a release build, where it runs
+    /// inside the server, logs it and changes nothing.
+    ///
+    /// # Panics
+    ///
+    /// If the index keeps its postings in RAM or its terminals are numeric.
+    pub fn decrement_disk_tag(&mut self, key: &[u8], count: usize) -> bool {
+        assert!(
+            self.storage == Storage::Disk && self.terminal_kind == TerminalKind::Tag,
+            "only a disk index's tag terminals keep counts"
+        );
+        let levels = self.routing.levels().len();
+        let mut path = Vec::with_capacity(levels);
+        let mut rest = key;
+        for _ in 0..levels {
+            let Some(end) = rest.iter().position(|&byte| byte == 0) else {
+                return disagrees(key, "has too few routing values");
+            };
+            path.push(&rest[..end]);
+            rest = &rest[end + 1..];
+        }
+        let value = rest;
+        let Some(terminal) = self.routing.terminal_at_mut(&path) else {
+            return disagrees(key, "names no terminal");
+        };
+        let PostingsMut::TagOnDisk(tags) = terminal.postings_mut() else {
+            unreachable!("a disk index's tag terminals keep counts");
+        };
+        if count == 0 || tags.count(value) < count {
+            return disagrees(key, "removes more postings than the value counts");
+        }
+        let emptied = tags.decrement(value, count);
+        self.forget_records(count);
+        self.routing
+            .remove_terminal_if(&path, |terminal| terminal.is_empty());
+        emptied
+    }
+
+    /// Starts dropping the numeric terminals a disk index reported drained: takes their ids, in
+    /// increasing order, for the caller to drop from the disk index without the spec lock, and
+    /// hand the ones it dropped to [`CompoundFieldIndex::finish_numeric_drop`].
+    pub fn begin_numeric_drop(&mut self) -> Vec<TerminalId> {
+        let ids = self.take_drained_numeric_terminals();
+        self.dropping = ids.iter().copied().collect();
+        ids
+    }
+
+    /// Ends a drop [`CompoundFieldIndex::begin_numeric_drop`] started: removes the terminals of
+    /// `dropped`, whose storage the disk index freed, unless a document was staged to one since,
+    /// which re-created its storage. Each removed terminal revokes its [`Terminal::alive`]
+    /// token. Returns the number removed.
+    pub fn finish_numeric_drop(&mut self, dropped: &[TerminalId]) -> usize {
+        let dropping = std::mem::take(&mut self.dropping);
+        let gone: BTreeSet<TerminalId> = dropped
+            .iter()
+            .copied()
+            .filter(|id| dropping.contains(id))
+            .collect();
+        if gone.is_empty() {
+            return 0;
+        }
+        let paths: Vec<(TerminalId, Vec<Vec<u8>>)> = self
+            .terminals_by_id()
+            .into_iter()
+            .filter(|(id, _)| gone.contains(id))
+            .collect();
+        paths
+            .into_iter()
+            .filter(|(id, path)| {
+                self.routing
+                    .remove_terminal_if(path, |terminal| terminal.id() == *id)
+            })
+            .count()
+    }
+}
+
 /// The disk writes of one document, from [`CompoundFieldIndex::stage_document`].
 #[derive(Debug)]
 pub struct StagedDocument {
@@ -585,6 +696,20 @@ impl StagedDocument {
     pub const fn new_terminals(&self) -> usize {
         self.new_terminals
     }
+}
+
+/// Reports a disk tag key the counts disagree with, for
+/// [`CompoundFieldIndex::decrement_disk_tag`], and returns that no value was emptied.
+///
+/// # Panics
+///
+/// In a debug build.
+fn disagrees(key: &[u8], what: &str) -> bool {
+    if cfg!(debug_assertions) {
+        panic!("a compacted NESTED tag key {what}");
+    }
+    tracing::warn!(key_len = key.len(), "a compacted NESTED tag key {what}");
+    false
 }
 
 /// Takes the next terminal id from `next`.
