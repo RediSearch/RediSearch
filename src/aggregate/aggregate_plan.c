@@ -415,9 +415,11 @@ static void serializeMapFilter(myArgArray_t *arr, const PLN_BaseStep *stp) {
 static void serializeArrange(myArgArray_t *arr, const PLN_BaseStep *stp) {
   const PLN_ArrangeStep *astp = (PLN_ArrangeStep *)stp;
   if (astp->limit || astp->offset) {
+    uint64_t total =
+        astp->offset > UINT64_MAX - astp->limit ? UINT64_MAX : astp->offset + astp->limit;
     append_string(arr, "LIMIT");
     append_uint(arr, 0);
-    append_uint(arr, astp->offset + astp->limit);
+    append_uint(arr, total);
   }
   if (astp->sortKeys) {
     size_t numsort = array_len(astp->sortKeys);

@@ -26,6 +26,7 @@ typedef struct PLN_DistributeStep {
 } PLN_DistributeStep;
 
 int AGGPLN_Distribute(AGGPlan *src, QueryError *status);
+int AGGPLN_DistributeWithMaxResults(AGGPlan *src, size_t maxResults, QueryError *status);
 
 typedef struct {
   // Arguments to upstream FT.AGGREGATE

@@ -950,9 +950,14 @@ def testPaging(env):
     env.assertEqual(res[0], N)
     env.assertEqual(len(res), 1)
 
+    res = env.cmd(
+        'ft.search', 'idx', 'hello', 'nocontent', 'limit', 0, -1)
+    env.assertEqual(res[0], N)
+    env.assertEqual(len(res), N + 1)
+
     with env.assertResponseError():
         env.cmd(
-            'ft.search', 'idx', 'hello', 'nocontent', 'limit', 0, -1)
+            'ft.search', 'idx', 'hello', 'nocontent', 'limit', 0, -2)
     with env.assertResponseError():
         env.cmd(
             'ft.search', 'idx', 'hello', 'nocontent', 'limit', -1, 10)

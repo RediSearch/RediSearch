@@ -116,6 +116,8 @@ typedef struct {
   long long offset;
   long long limit;
   long long requestedResultsCount;
+  bool limitUnlimited;
+  int *limitArgIndices;  // array_*: argv indices of parsed LIMIT keywords in the original command
   rs_wall_clock initClock;
   int withScores;
   int withExplainScores;

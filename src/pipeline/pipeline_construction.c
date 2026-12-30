@@ -309,7 +309,8 @@ static ResultProcessor *getArrangeRP(Pipeline *pipeline, const AggregationPipeli
     astp = &astp_s;
   }
 
-  size_t maxResults = astp->offset + astp->limit;
+  size_t maxResults =
+      astp->offset > SIZE_MAX - astp->limit ? SIZE_MAX : astp->offset + astp->limit;
   if (!maxResults) {
     maxResults = DEFAULT_LIMIT;
   }
@@ -317,6 +318,10 @@ static ResultProcessor *getArrangeRP(Pipeline *pipeline, const AggregationPipeli
   // TODO: unify if when req holds only maxResults according to the query type.
   //(SEARCH / AGGREGATE)
   maxResults = MIN(maxResults, params->maxResultsLimit);
+
+  const size_t pagerLimit =
+      astp->limitUnlimited ? (maxResults > astp->offset ? maxResults - astp->offset : 0)
+                           : astp->limit;
 
   if (IsCount(&params->common) || !maxResults) {
     rp = RPCounter_New();
@@ -397,7 +402,7 @@ static ResultProcessor *getArrangeRP(Pipeline *pipeline, const AggregationPipeli
       RPDepleterAdded = true;
     }
 
-    rp = RPPager_New(astp->offset, astp->limit);
+    rp = RPPager_New(astp->offset, pagerLimit);
     up = pushRP(&pipeline->qctx, rp, up);
     RPPagerAdded = true;
   } else if (IsSearch(&params->common) && IsOptimized(&params->common) && !rp) {
@@ -419,7 +424,7 @@ static ResultProcessor *getArrangeRP(Pipeline *pipeline, const AggregationPipeli
     if (((astp->isLimited && !IsInternal(&params->common)) &&
       ((!HasSortBy(&params->common) || HasSortBy(&params->common) && astp->offset )))) {
       if (!RPPagerAdded) {
-        rp = RPPager_New(astp->offset, astp->limit);
+        rp = RPPager_New(astp->offset, pagerLimit);
         up = pushRP(&pipeline->qctx, rp, up);
         RPPagerAdded = true;
       }

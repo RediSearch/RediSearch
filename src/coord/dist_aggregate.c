@@ -853,7 +853,7 @@ static int prepareForExecution(AREQ *r, RedisModuleCtx *ctx, RedisModuleString *
     }
   }
 
-  rc = AGGPLN_Distribute(AREQ_AGGPlan(r), status);
+  rc = AGGPLN_DistributeWithMaxResults(AREQ_AGGPlan(r), r->maxAggregateResults, status);
   if (rc != REDISMODULE_OK) return REDISMODULE_ERR;
 
   // The coordinator merges shard-local groups, so allow one configured cap per shard.

@@ -102,6 +102,7 @@ typedef struct PLN_ArrangeStep {
   char *ownedSortKey;             // Score alias owned only by the coordinator-local KNN step
   uint64_t sortAscMap;            // Mapping of ascending/descending. Bitwise
   bool isLimited;                 // Flag if `LIMIT` keyword was used.
+  bool limitUnlimited;            // Flag if `LIMIT <offset> -1` sentinel was used.
   bool runLocal;                  // Indicator that this step should run only local (not in shards)
   const char *scoreTieBreakField; // If set, sort-by-score breaks ties by this field, not the doc id
   uint64_t offset;                // Seek results. If 0, then no paging is applied

@@ -74,38 +74,40 @@ void handleLimit(ArgParser *parser, const void *value, void *user_data) {
     }
 
     uint64_t offset = 0;
-    uint64_t num = 0;
+    long long numVal = 0;
     if (AC_GetU64(ac, &offset, AC_F_GE0) != AC_OK) {
         QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "LIMIT offset must be a non-negative integer");
         return;
     }
-    if (AC_GetU64(ac, &num, AC_F_GE0) != AC_OK) {
+    if (AC_GetLongLong(ac, &numVal, 0) != AC_OK || numVal < -1) {
         QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "LIMIT count must be a non-negative integer");
         return;
     }
 
-    if (num == 0 && offset != 0) {
+    const bool limitUnlimited = (numVal == -1);
+    const uint64_t num = limitUnlimited ? *ctx->maxResults : (uint64_t)numVal;
+
+    if (!limitUnlimited && num == 0 && offset != 0) {
         QueryError_SetError(status, QUERY_ERROR_CODE_LIMIT, "The `offset` of the LIMIT must be 0 when `num` is 0");
         return;
     }
 
     if (num == 0) {
-        // LIMIT 0 0 - only count
+        // LIMIT 0 0 (or LIMIT offset -1 when maxResults is 0) - only count
         REQFLAGS_AddFlags(ctx->reqFlags, QEXEC_F_NOROWS);
         REQFLAGS_AddFlags(ctx->reqFlags, QEXEC_F_SEND_NOFIELDS);
-        // TODO: unify if when req holds only maxResults according to the query type.
-        //(SEARCH / AGGREGATE)
     } else if (num > *ctx->maxResults) {
         QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_LIMIT, "LIMIT exceeds maximum of %llu",
-                             *ctx->maxResults);
+                             (unsigned long long)*ctx->maxResults);
         return;
-    } else if (offset > LLONG_MAX - num) {
+    } else if (offset > (uint64_t)LLONG_MAX - num) {
         QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "LIMIT offset + count overflow");
         return;
     }
 
     PLN_ArrangeStep *arng = AGPLN_GetOrCreateArrangeStep(ctx->plan);
     arng->isLimited = 1;
+    arng->limitUnlimited = limitUnlimited;
     arng->offset = offset;
     arng->limit = num;
 }
