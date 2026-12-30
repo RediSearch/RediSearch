@@ -294,15 +294,28 @@ impl RowDocumentMetadata {
         NonNull::new(self.0.map_addr(|addr| addr & !TAG_MASK))
     }
 
-    /// The state of this word. The producing lock protects unowned metadata until admission or
-    /// clear, including any borrow returned here.
-    pub fn state(&self) -> RowDmdState<'_> {
+    /// The state of this word.
+    ///
+    /// # Safety
+    ///
+    /// 1. If the word is unowned, the spec lock under which it was produced (see
+    ///    [`Self::set_unowned`]) must still be held for as long as the returned borrow is used. An
+    ///    unowned or ID-only row must never cross a release of that lock: it is admitted or
+    ///    cleared first.
+    /// 2. Reading the key of the returned metadata, owned or not, needs the spec lock or the GIL:
+    ///    a reference keeps the allocation alive but not `keyPtr`, which a RENAME replaces under
+    ///    both.
+    pub unsafe fn state(&self) -> RowDmdState<'_> {
         match self.0.addr() & TAG_MASK {
             0 => match self.ptr() {
                 None => RowDmdState::None,
                 Some(ptr) => {
                     // SAFETY: an owned word holds a reference to metadata that stays valid until
-                    // this word releases it, and the returned borrow cannot outlive `&self`.
+                    // this word releases it, and the returned borrow cannot outlive `&self`. The
+                    // reference keeps the allocation alive, not the key: `DocTable_SetKeyById`
+                    // frees and replaces `keyPtr` in place under the GIL and the spec write
+                    // lock. The caller's contract (1) therefore also covers owned rows for any
+                    // read of the key: it must hold the spec lock or the GIL.
                     RowDmdState::Owned(unsafe { DocumentMetadata::from_ptr(ptr.as_ptr()) })
                 }
             },
@@ -364,13 +377,17 @@ impl RowDocumentMetadata {
     /// Take a reference to unowned metadata, turning the word into an owned one. Does nothing for
     /// the other states, so it is idempotent.
     ///
-    /// Must run while the lock that made the unowned pointer valid is held, as required by
-    /// [`Self::set_unowned`].
-    pub fn admit(&mut self) {
+    /// # Safety
+    ///
+    /// 1. If the word is unowned, the spec lock under which it was produced (see
+    ///    [`Self::set_unowned`]) must still be held. An unowned or ID-only row must never cross a
+    ///    release of that lock without being admitted or cleared first.
+    pub unsafe fn admit(&mut self) {
         if self.0.addr() & TAG_MASK == TAG_UNOWNED {
             let ptr = self.ptr().expect("an unowned word always holds a pointer");
             // SAFETY: `set_unowned` (2) keeps the pointee alive with a positive count until the
-            // word is admitted or cleared, and admission happens under the producing lock.
+            // word is admitted or cleared, and the caller guarantees (1) that the producing lock
+            // is still held.
             self.0 = unsafe { OwnedDocumentMetadata::retain(ptr) }
                 .into_raw()
                 .as_ptr();

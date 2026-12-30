@@ -60,7 +60,8 @@ pub unsafe extern "C" fn SearchResult_AdmitUnownedDocumentMetadata(res: *mut Sea
     // Safety: ensured by caller (1.)
     let res = unsafe { res.as_mut() }.expect("res must not be NULL");
 
-    res.admit_document_metadata();
+    // SAFETY: ensured by caller (2.)
+    unsafe { res.admit_document_metadata() };
 }
 
 /// Clears the [`SearchResult`] pointed to by `res`, removing all values from its [`RLookupRow`][ffi::RLookupRow].
@@ -112,7 +113,9 @@ pub unsafe extern "C" fn SearchResult_AllocateMove(res: *mut SearchResult) -> *m
     // A row moved to the heap is kept past the current read, and possibly past the spec lock.
     debug_assert!(
         !matches!(
-            res.document_metadata_state(),
+            // SAFETY: a row is moved to the heap under the spec lock that produced it, and the
+            // state is only matched on, never dereferenced.
+            unsafe { res.document_metadata_state() },
             RowDmdState::Unowned(_) | RowDmdState::IdOnly
         ),
         "a row must be admitted before it is moved to the heap"

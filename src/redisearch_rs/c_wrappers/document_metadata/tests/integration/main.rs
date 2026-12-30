@@ -92,7 +92,8 @@ fn row_word_has_the_size_of_a_pointer() {
 #[test]
 fn empty_row_reads_as_none() {
     let row = RowDocumentMetadata::none();
-    assert!(matches!(row.state(), RowDmdState::None));
+    // SAFETY: no lock is involved, the fixture keeps the metadata alive.
+    assert!(matches!(unsafe { row.state() }, RowDmdState::None));
 }
 
 #[test]
@@ -102,10 +103,12 @@ fn unowned_metadata_is_never_released() {
         let mut row = RowDocumentMetadata::none();
         // SAFETY: the fixture retains its reference until transfer to the owner.
         unsafe { row.set_unowned(ptr) };
-        assert!(matches!(row.state(), RowDmdState::Unowned(_)));
+        // SAFETY: no lock is involved, the fixture keeps the metadata alive.
+        assert!(matches!(unsafe { row.state() }, RowDmdState::Unowned(_)));
         assert_eq!(ref_count(ptr), 1);
         row.clear();
-        assert!(matches!(row.state(), RowDmdState::None));
+        // SAFETY: no lock is involved, the fixture keeps the metadata alive.
+        assert!(matches!(unsafe { row.state() }, RowDmdState::None));
         // SAFETY: the fixture retains its reference until transfer to the owner.
         unsafe { row.set_unowned(ptr) };
     }
@@ -123,10 +126,14 @@ fn admission_takes_one_reference_and_is_idempotent() {
     // SAFETY: the fixture retains its reference until transfer to the owner.
     unsafe { row.set_unowned(ptr) };
 
-    row.admit();
-    assert!(matches!(row.state(), RowDmdState::Owned(_)));
+    // SAFETY: no lock is involved, the fixture keeps the metadata alive.
+
+    unsafe { row.admit() };
+    // SAFETY: no lock is involved, the fixture keeps the metadata alive.
+    assert!(matches!(unsafe { row.state() }, RowDmdState::Owned(_)));
     assert_eq!(ref_count(ptr), 2);
-    row.admit();
+    // SAFETY: no lock is involved, the fixture keeps the metadata alive.
+    unsafe { row.admit() };
     assert_eq!(ref_count(ptr), 2);
 
     row.set_owned(None);
@@ -144,7 +151,8 @@ fn owned_metadata_is_released_on_drop() {
         let mut row = RowDocumentMetadata::none();
         // SAFETY: the fixture retains its reference until transfer to the owner.
         row.set_owned(Some(unsafe { OwnedDocumentMetadata::from_raw(ptr) }));
-        assert!(matches!(row.state(), RowDmdState::Owned(_)));
+        // SAFETY: no lock is involved, the fixture keeps the metadata alive.
+        assert!(matches!(unsafe { row.state() }, RowDmdState::Owned(_)));
         assert_eq!(ref_count(ptr), 1);
     }
     assert_eq!(free_calls.get(), 1);
@@ -153,14 +161,20 @@ fn owned_metadata_is_released_on_drop() {
 #[test]
 fn id_only_and_none_admit_to_nothing() {
     let mut row = RowDocumentMetadata::none();
-    row.admit();
-    assert!(matches!(row.state(), RowDmdState::None));
+    // SAFETY: no lock is involved, the fixture keeps the metadata alive.
+    unsafe { row.admit() };
+    // SAFETY: no lock is involved, the fixture keeps the metadata alive.
+    assert!(matches!(unsafe { row.state() }, RowDmdState::None));
     row.set_id_only();
-    assert!(matches!(row.state(), RowDmdState::IdOnly));
-    row.admit();
-    assert!(matches!(row.state(), RowDmdState::IdOnly));
+    // SAFETY: no lock is involved, the fixture keeps the metadata alive.
+    assert!(matches!(unsafe { row.state() }, RowDmdState::IdOnly));
+    // SAFETY: no lock is involved, the fixture keeps the metadata alive.
+    unsafe { row.admit() };
+    // SAFETY: no lock is involved, the fixture keeps the metadata alive.
+    assert!(matches!(unsafe { row.state() }, RowDmdState::IdOnly));
     row.clear();
-    assert!(matches!(row.state(), RowDmdState::None));
+    // SAFETY: no lock is involved, the fixture keeps the metadata alive.
+    assert!(matches!(unsafe { row.state() }, RowDmdState::None));
 }
 
 #[test]

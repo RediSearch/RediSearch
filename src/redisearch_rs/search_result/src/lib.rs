@@ -188,15 +188,29 @@ impl<'index> SearchResult<'index> {
     }
 
     /// Returns the state of the metadata of this search result.
-    pub fn document_metadata_state(&self) -> RowDmdState<'_> {
-        self._document_metadata.state()
+    ///
+    /// # Safety
+    ///
+    /// 1. If the metadata is unowned, the spec lock that produced this row must still be held for
+    ///    as long as the returned value is used. An unowned or ID-only row never crosses a
+    ///    release of that lock: it is admitted or cleared first.
+    pub unsafe fn document_metadata_state(&self) -> RowDmdState<'_> {
+        // SAFETY: ensured by caller (1.)
+        unsafe { self._document_metadata.state() }
     }
 
     /// Returns an immutable reference to the [`DocumentMetadata`] associated with this search
     /// result, whether the row owns it or borrows it. `None` for a row with no metadata and for an
     /// ID-only row.
-    pub fn document_metadata(&self) -> Option<&DocumentMetadata> {
-        match self._document_metadata.state() {
+    ///
+    /// # Safety
+    ///
+    /// 1. If the metadata is unowned, the spec lock that produced this row must still be held for
+    ///    as long as the returned reference is used. An unowned or ID-only row never crosses a
+    ///    release of that lock: it is admitted or cleared first.
+    pub unsafe fn document_metadata(&self) -> Option<&DocumentMetadata> {
+        // SAFETY: ensured by caller (1.)
+        match unsafe { self._document_metadata.state() } {
             RowDmdState::Owned(dmd) | RowDmdState::Unowned(dmd) => Some(dmd),
             RowDmdState::None | RowDmdState::IdOnly => None,
         }
