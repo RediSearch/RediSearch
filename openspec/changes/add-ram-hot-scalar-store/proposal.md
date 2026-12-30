@@ -13,13 +13,15 @@ of reference-count atomics.
 That read is most of the CPU on the workloads where Redis trails OpenSearch:
 BM25 over large result sets (MOD-20708), integer and keyword filters, and the
 count part of numeric range filters (MOD-20504). Locally, on the cloud
-benchmark datasets, OpenSearch is 10.8x ahead on BM25 parity 1M with exact
-totals (47.6x in the ticket's capped-totals mode) and 5.6x ahead on integer
+benchmark datasets, OpenSearch is 13.4x ahead on BM25 parity 1M with exact
+totals (53.1x in the ticket's capped-totals mode) and 6.0x ahead on integer
 filter-only.
 
-A prototype that reads these scalars from a dense store instead roughly doubles
-throughput on those workloads with identical replies. This proposal turns that
-prototype into a reviewable stack.
+Reading these scalars from a dense store instead roughly doubles throughput on
+those workloads with identical replies: on the code stack, 2.1x to 2.5x over
+master on BM25, integer and keyword filters at 32 clients, and 1.3x on range
+filters. This proposal and the three stacked PRs that follow it are that change
+in reviewable pieces.
 
 ## What Changes
 
@@ -28,22 +30,26 @@ prototype into a reviewable stack.
   the store. The DMD keeps all its fields, so nothing that reads it changes.
 - The query root checks liveness in the store and, when the pipeline needs
   nothing else, emits an ID-only row carrying the scalars. The full DMD is read,
-  and referenced, only for rows a later stage keeps (the sorter's heap, loaders,
+  and referenced, only for rows a later stage keeps (the sorter's heap, depleters,
   cursors).
 - Documents with a TTL keep today's path: their deadline stays in the DMD.
-- A hidden config, `_DOC_TABLE_HOT_BYPASS` (`search-_doc-table-hot-bypass`),
-  default on, sends every RAM query back to the metadata path at runtime.
+- A hidden Redis-only config, `search-_doc-table-hot-bypass` (no `FT.CONFIG`
+  name), default on, sends every RAM query created after a change back to the
+  metadata path at runtime.
 
 Who sees what:
 
 - **RAM indexes:** queries with a thousand to hundreds of thousands of scattered
-  matches and a small `LIMIT` get faster, about 2x on BM25, integer and keyword
-  filters. Replies, totals, ordering, errors and `FT.PROFILE` output are
+  matches and a small `LIMIT` get faster: 2.1x to 2.5x on BM25 parity 1M and
+  100K and on integer filters, 2.2x on keyword filters, 1.3x on range filters,
+  at 32 clients. Replies, totals, ordering, errors and `FT.PROFILE` output are
   unchanged.
 - **Memory:** about 16 B more per live document until the scalars leave the DMD,
-  a deferred task in `tasks.md`. `FT.INFO` reports it with the DocTable.
+  a deferred task in `tasks.md`. `FT.INFO` `doc_table_size_mb` includes it. The
+  direction is for the store to hold the DocTable's fixed-size hot scalars and
+  for the DMD to slim down; nothing in this change depends on it.
 - **Scoring extensions:** no change. They keep the metadata path and the same
-  `RSDocumentMetadata`.
+  `RSDocumentMetadata`; only built-in scorers read the store.
 - **Flex (disk) and the coordinator:** no change.
 - **`_FT.DEBUG DOCINFO`:** `ref_count` no longer counts candidates a running
   query is only looking at.
@@ -54,5 +60,6 @@ No new command, option, persistence format or RDB change.
 
 - Slimming the DMD, putting the TTL deadline in the store, per-field columns,
   rewriting the DocTable and porting the per-match loop to Rust.
-- Range filter-only gains. Its cost is the numeric union and decode, not the
-  DMD read.
+- Range filter-only gains beyond what the DMD read accounts for (1.3x). Its
+  cost is mostly the numeric union and decode.
+- A C mirror of the store. The store is Rust only.
