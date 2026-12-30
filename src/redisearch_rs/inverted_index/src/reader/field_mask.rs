@@ -195,6 +195,28 @@ impl<'index, IR: IndexReader<'index>> IndexReader<'index> for FilterMaskReader<I
             }
         }
     }
+
+    // Forwarded so that the inner reader can still pass over the target's block from its bound.
+    #[inline(always)]
+    fn seek_record_with_threshold(
+        &mut self,
+        doc_id: DocId,
+        result: &mut RSIndexResult<'index>,
+        min_competitive_score: MinCompetitiveScore,
+    ) -> std::io::Result<bool> {
+        if !self
+            .inner
+            .seek_record_with_threshold(doc_id, result, min_competitive_score)?
+        {
+            return Ok(false);
+        }
+
+        if result.field_mask & self.mask > 0 {
+            Ok(true)
+        } else {
+            self.next_record_with_threshold(result, min_competitive_score)
+        }
+    }
 }
 
 impl<'index, E: DecodedBy<Decoder = D>, D: Decoder> FilterMaskReader<IndexReaderCore<'index, E>> {
