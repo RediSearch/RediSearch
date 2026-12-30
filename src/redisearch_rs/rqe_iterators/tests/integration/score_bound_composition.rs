@@ -480,8 +480,17 @@ fn a_quick_exit_flat_union_backs_a_document_with_the_child_a_plain_read_picks() 
         "the plain read backs document 5 with the sixth child"
     );
 
+    // The plain read's top document: document 2, backed by the first child at 1.0.
+    let (top_doc, top_score) = plain
+        .iter()
+        .map(|(&doc, &position)| (doc, score_of(position)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("the plain read returns documents");
+    assert_eq!((top_doc, top_score), (2, 1.0));
+
     let mut it = union();
     let mut best = 0.0f64;
+    let mut returned = Vec::new();
     loop {
         let result = if best > 0.0 {
             it.read_with_threshold(min_competitive(best))
@@ -497,6 +506,10 @@ fn a_quick_exit_flat_union_backs_a_document_with_the_child_a_plain_read_picks() 
             "document {} backed by another child under threshold {best}",
             result.doc_id
         );
+        returned.push(result.doc_id);
         best = best.max(score_of(position));
     }
+    // The thresholded read still finds the plain top-1, so the checks above saw real reads.
+    assert!(returned.contains(&top_doc), "{returned:?}");
+    assert_eq!(best, top_score);
 }
