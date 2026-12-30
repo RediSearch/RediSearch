@@ -46,8 +46,6 @@ int RediSearch_Init(RedisModuleCtx *ctx);
 
 int RediSearch_InitModuleInternal(RedisModuleCtx *ctx);
 
-extern redisearch_thpool_t *depleterPool;
-
 int IsMaster();
 bool RS_IsEnterpriseServer(void);
 
