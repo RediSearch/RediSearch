@@ -113,6 +113,18 @@ static int UnlockSpec_and_ReturnRPResult(QueryIterator *it, RedisSearchCtx *sctx
   return result_status;
 }
 
+// A slot check or overlapping trim can still require a complete row for an individual ID.
+typedef enum {
+  READ_COMPLETE_ROW = 0,    // Default. Return metadata and the key together.
+  READ_VISIBILITY_ONLY,     // A direct counter only needs to know which IDs are visible.
+  READ_METADATA_ONLY,       // No downstream stage or reply needs a key.
+  READ_METADATA_DEFER_KEY,  // Keep a key view for the resolver in case a selected ID is deleted.
+} DocumentReadMode;
+
+static inline bool readsKeylessRow(DocumentReadMode mode) {
+  return mode == READ_METADATA_ONLY || mode == READ_METADATA_DEFER_KEY;
+}
+
 typedef struct {
   ResultProcessor base;
   QueryIterator *iterator;
@@ -126,11 +138,9 @@ typedef struct {
   // Whether reads take the pipeline's `minCompetitiveScore`: set when the root reports bounds.
   bool readsScoreThreshold;
 
+  DocumentReadMode readMode;
   // Async disk I/O state (only used when async disk I/O is enabled)
   IndexResultAsyncReadState async;
-  bool residentCount;       // Count visible IDs without building metadata rows.
-  bool residentRows;        // Pass RAM metadata downstream without fetching names up front.
-  bool residentKeyBinding;  // Pin a key view so the resolver can recover names after deletion.
 #ifdef ENABLE_ASSERT
   bool firstRead;  // Debug only: tracks if this is the first read for sync point testing
 #endif
@@ -249,11 +259,11 @@ static inline __attribute__((always_inline)) bool getDocumentMetadata(
       return false;
     }
     bool visible;
-    if (self->residentCount && tryResidentCount(self, docId, &visible)) {
+    if (self->readMode == READ_VISIBILITY_ONLY && tryResidentCount(self, docId, &visible)) {
       *dmd = NULL;
       return visible;
     }
-    if (self->residentRows && tryResidentRow(self, docId, dmd)) {
+    if (readsKeylessRow(self->readMode) && tryResidentRow(self, docId, dmd)) {
       return *dmd != NULL;
     }
     RSDocumentMetadata *diskDmd = (RSDocumentMetadata *)rm_calloc(1, sizeof(RSDocumentMetadata));
@@ -337,9 +347,9 @@ static bool tryResidentRow(const RPQueryIterator *self, t_docId docId,
                            const RSDocumentMetadata **dmd) {
   RSDocumentMetadata row = {.id = docId, .ref_count = 1, .sortVector = RSSortingVector_Empty()};
   bool visible;
+  const bool pinKey = self->readMode == READ_METADATA_DEFER_KEY;
   if (keySlotValidation(self) ||
-      !SearchDisk_GetResidentMetadata(self->sctx, docId, self->residentKeyBinding, &row,
-                                      &visible) ||
+      !SearchDisk_GetResidentMetadata(self->sctx, docId, pinKey, &row, &visible) ||
       keySlotValidation(self)) {
     return false;
   }
@@ -404,7 +414,8 @@ static inline __attribute__((always_inline)) int refillQueueUsingIterator(RPQuer
     }
 
     bool visible;
-    if (resident && self->residentCount && tryResidentCount(self, docId, &visible)) {
+    if (resident && self->readMode == READ_VISIBILITY_ONLY &&
+        tryResidentCount(self, docId, &visible)) {
       if (visible) {
         resident->id = docId;
         break;
@@ -413,7 +424,7 @@ static inline __attribute__((always_inline)) int refillQueueUsingIterator(RPQuer
     }
 
     const RSDocumentMetadata *dmd;
-    if (resident && self->residentRows && tryResidentRow(self, docId, &dmd)) {
+    if (resident && readsKeylessRow(self->readMode) && tryResidentRow(self, docId, &dmd)) {
       if (dmd) {
         *resident = (ResidentRow){ .id = docId, .dmd = dmd };
         break;
@@ -720,7 +731,7 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
     // Step 1: Refill the IndexResult queue if needed (cheap iterator reads)
     ResidentRow resident = {0};
     int refillResult = RS_RESULT_OK;
-    if (!self->residentCount && !self->residentRows) {
+    if (self->readMode == READ_COMPLETE_ROW) {
       // A constant NULL lets the inliner omit resident checks from the candidate loop.
       refillResult = refillQueueUsingIterator(self, withThreshold, isProfiled, NULL);
     } else if (!IndexResultAsyncRead_HasReadyResults(&self->async)) {
@@ -885,8 +896,9 @@ void RPQueryIterator_EnableResidentCount(ResultProcessor *rp) {
   RS_ASSERT(rp->type == RP_INDEX);
   RPQueryIterator *self = (RPQueryIterator *)rp;
   const IndexSpec *spec = self->sctx->spec;
-  self->residentCount = spec->diskSpec &&
-                        IndexFlags_DocTableMode(spec->flags) != DocTableMode_Disk;
+  if (spec->diskSpec && IndexFlags_DocTableMode(spec->flags) != DocTableMode_Disk) {
+    self->readMode = READ_VISIBILITY_ONLY;
+  }
 }
 
 void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp) {
@@ -1179,9 +1191,9 @@ void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearch
     }
   }
 
-  // A keyless pipeline can use metadata alone without pinning a key iterator.
+  RPQueryIterator *root = (RPQueryIterator *)qctx->rootProc;
   if (!keyInput) {
-    ((RPQueryIterator *)qctx->rootProc)->residentRows = true;
+    root->readMode = READ_METADATA_ONLY;
     return;
   }
 
@@ -1207,9 +1219,7 @@ void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearch
   resolver->base.Next = resolveDocumentKeyNext;
   resolver->base.Free = freeDocumentKeyResolver;
   *keyInput = &resolver->base;
-  RPQueryIterator *root = (RPQueryIterator *)qctx->rootProc;
-  root->residentRows = true;
-  root->residentKeyBinding = true;
+  root->readMode = READ_METADATA_DEFER_KEY;
 }
 
 /* Create a new scorer by name. If the name is not found in the scorer registry, we use the default
