@@ -13,8 +13,6 @@
 #include <string.h>
 
 #include "config.h"
-#include "indexes.h"
-#include "obfuscation/hidden.h"
 #include "util/misc.h"
 #include "util/strconv.h"
 #include "hiredis/read.h"
@@ -317,31 +315,6 @@ static bool getCursorCommand(long long cursorId, MRCommand *cmd, MRIteratorCtx *
   }
 
   return true;
-}
-
-IndexSpecCache *Coord_LookupIndexDefinition(const char *indexName) {
-  HiddenString *name = NewHiddenString(indexName, strlen(indexName), false);
-  IndexSpecCache *definition = Indexes_GetDefinition(name);
-  HiddenString_Free(name, false);
-  return definition;
-}
-
-StrongRef Coord_LookupMatchingLocalIndex(const char *indexName, const IndexSpecCache *definition) {
-  IndexLoadOptions options = {
-      .nameC = indexName,
-      .flags = INDEXSPEC_LOAD_NOCOUNTERINC | INDEXSPEC_LOAD_NOTIMERUPDATE,
-  };
-  StrongRef spec_ref = Indexes_LoadIndexSpecUnsafeEx(&options);
-  IndexSpec *local = StrongRef_Get(spec_ref);
-  if (!local || local->spcache != definition) {
-    return INVALID_STRONG_REF;
-  }
-  // Preserve the temporary index's foreground refresh before waiting for fan-out.
-  if (local->flags & Index_Temporary) {
-    options.flags &= ~INDEXSPEC_LOAD_NOTIMERUPDATE;
-    IndexSpec_OnAcquire(spec_ref, &options);
-  }
-  return spec_ref;
 }
 
 const char *Coord_DebugPolicyError(bool isDebug) {

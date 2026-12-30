@@ -158,7 +158,7 @@ int RediSearch_Init(RedisModuleCtx *ctx, SearchRoles roles) {
   // Init extension mechanism
   Extensions_Init();
 
-  if (roles & SearchIndexerRole) {
+  if (roles & IndexShardRole) {
     Indexes_Init(ctx);
     GC_ThreadPoolStart();
     CleanPool_ThreadPoolStart();
@@ -167,12 +167,11 @@ int RediSearch_Init(RedisModuleCtx *ctx, SearchRoles roles) {
     Indexes_SubscribeToFlush(ctx);
   }
 
-  if (roles & SearchIndexerRole) {
-    CursorList_Init(&g_CursorsList, false);
-  }
+  // Init cursors mechanism
+  CursorList_Init(&g_CursorsList, false);
   CursorList_Init(&g_CursorsListCoord, true);
 
-  if (roles & SearchIndexerRole) {
+  if (roles & IndexShardRole) {
     UpgradeDeprecatedMTConfigs();
     if (initLocalWorkers(ctx) != REDISMODULE_OK) {
       return REDISMODULE_ERR;
@@ -215,8 +214,8 @@ int RediSearch_Init(RedisModuleCtx *ctx, SearchRoles roles) {
   }
 
   ASM_StateMachine_Init();
-  Initialize_ServerEventNotifications(ctx, roles & SearchIndexerRole);
-  Initialize_RdbNotifications(ctx, roles & SearchIndexerRole);
+  Initialize_ServerEventNotifications(ctx, roles & IndexShardRole);
+  Initialize_RdbNotifications(ctx, roles & IndexShardRole);
   Initialize_RoleChangeNotifications(ctx);
 
   return REDISMODULE_OK;

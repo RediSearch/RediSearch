@@ -45,9 +45,9 @@ extern "C" {
 
 // Search roles are independent capabilities. Startup currently enables both.
 typedef enum {
-  SearchIndexerRole = 1 << 0,
+  IndexShardRole = 1 << 0,
   SearchCoordinatorRole = 1 << 1,
-  SearchCombinedRoles = SearchIndexerRole | SearchCoordinatorRole,
+  SearchCombinedRoles = IndexShardRole | SearchCoordinatorRole,
 } SearchRoles;
 
 int RediSearch_Init(RedisModuleCtx *ctx, SearchRoles roles);
