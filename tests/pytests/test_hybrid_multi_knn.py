@@ -56,11 +56,11 @@ def test_dense_fusion(env):
                'COMBINE', 'RRF', 0, 'YIELD_SCORE_AS', 'similarity',
                'PARAMS', 2, 'q', zero).error().contains('Duplicate YIELD_SCORE_AS alias')
     distinct = env.cmd('FT.HYBRID', 'idx', 2, *named,
-                       'VSIM', '@title', '$q', 'YIELD_SCORE_AS', 'other',
-                       'PARAMS', 2, 'q', zero)
+                       'VSIM', '@title', '$two', 'YIELD_SCORE_AS', 'other',
+                       'PARAMS', 4, 'q', zero, 'two', struct.pack('f', 2))
     first = get_results_from_hybrid_response(distinct)[0]['doc:0']
     env.assertEqual(float(first['similarity']), 1.0)
-    env.assertEqual(float(first['other']), 1.0)
+    env.assertAlmostEqual(float(first['other']), 0.2, delta=1e-6)
 
     # Different blobs and K values make an accidental swap between clauses observable.
     reply = env.cmd('FT.HYBRID', 'idx', 3,
