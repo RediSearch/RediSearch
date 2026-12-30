@@ -444,8 +444,8 @@ static size_t indexSpecTotalMemUsage(IndexSpec *sp, size_t tags_overhead, size_t
   }
 
   res += sp->docs.memsize;
-  // The page store's copy of the scalars. `doc_table_size_mb` reports the metadata only.
-  res += DocPages_MemoryUsage(sp->docs.pages);
+  // The page store's copy of the scalars, also part of `doc_table_size_mb`.
+  res += DocTable_PagesMemoryUsage(&sp->docs);
   res += DocTable_DeletedDocsMemoryUsage(&sp->docs);
   res += DocTable_KeyMapMemoryUsage(&sp->docs);
   res += sp->docs.sortablesSize;
@@ -3842,7 +3842,7 @@ void IndexSpec_AddToInfo(RedisModuleInfoCtx *ctx, IndexSpec *sp, bool obfuscate,
     sp->docs.memsize;
   if (!isDisk && !skip_unsafe_ops) {
     // A crash can interrupt a change to the deleted set; inspecting it would reenter Rust.
-    doc_table_size += DocTable_DeletedDocsMemoryUsage(&sp->docs);
+    doc_table_size += DocTable_DeletedDocsMemoryUsage(&sp->docs) + DocTable_PagesMemoryUsage(&sp->docs);
   }
 
   RedisModule_InfoBeginDictField(ctx, "index_properties");

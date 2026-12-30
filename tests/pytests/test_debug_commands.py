@@ -98,6 +98,7 @@ class TestDebugCommands(object):
             "IDTODOCID",
             "DOCIDTOID",
             "DOCINFO",
+            "DOC_PAGES_INFO",
             "DUMP_PHONETIC_HASH",
             "DUMP_SUFFIX_TRIE",
             "DUMP_TERMS",

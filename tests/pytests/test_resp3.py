@@ -1506,7 +1506,8 @@ def test_ft_info():
       initial_doc_table_size_mb = 8104 / (1024 * 1024)
       # No map allocation until this index receives an INKEYS query.
       key_table_sz_mb = 0
-      # The doc table's page store holds no rows yet: its header only.
+      # The doc table's page store holds no rows yet: its header only. It is part of the doc
+      # table's size.
       empty_page_store_sz_mb = 128 / (1024 * 1024)
       per_node_index_memory_sz_mb = (initial_doc_table_size_mb + key_table_sz_mb +
                                      empty_page_store_sz_mb)
@@ -1557,7 +1558,7 @@ def test_ft_info():
           'dialect_3': 0,
           'dialect_4': 0
         },
-        'doc_table_size_mb': initial_doc_table_size_mb,
+        'doc_table_size_mb': initial_doc_table_size_mb + empty_page_store_sz_mb,
         'gc_stats': {
           'average_cycle_time_ms': nan,
           'bytes_collected': 0.0,
@@ -1639,7 +1640,7 @@ def test_ft_info():
                           'dialect_2': 0,
                           'dialect_3': 0,
                           'dialect_4': 0},
-        'doc_table_size_mb': nodes * initial_doc_table_size_mb,
+        'doc_table_size_mb': nodes * (initial_doc_table_size_mb + empty_page_store_sz_mb),
         'gc_stats': {
               'average_cycle_time_ms': 0.0,
               'bytes_collected': 0.0,

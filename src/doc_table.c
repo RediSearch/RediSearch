@@ -815,6 +815,10 @@ size_t DocTable_KeyMapMemoryUsage(const DocTable *t) {
   return DocKeyMap_MemoryUsage(t->keyMap);
 }
 
+size_t DocTable_PagesMemoryUsage(const DocTable *t) {
+  return DocPages_MemoryUsage(t->pages);
+}
+
 size_t DocTable_DeletedDocsMemoryUsage(const DocTable *t) {
   return t->deletedDocs ? DeletedDocs_MemoryUsage(t->deletedDocs) : 0;
 }

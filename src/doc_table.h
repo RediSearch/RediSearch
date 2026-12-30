@@ -150,6 +150,9 @@ bool DocTable_KeyEquals(const DocTable *t, t_docId id, const char *key, size_t l
 /* Key-map allocation, including unused capacity; zero when disabled. */
 size_t DocTable_KeyMapMemoryUsage(const DocTable *t);
 
+/* The page store's allocation; the copy of the scalars is part of the table's footprint. */
+size_t DocTable_PagesMemoryUsage(const DocTable *t);
+
 /* An estimate of the `deletedDocs` set's memory; zero when the table tracks no deletions. */
 size_t DocTable_DeletedDocsMemoryUsage(const DocTable *t);
 
