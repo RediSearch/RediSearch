@@ -1878,7 +1878,7 @@ static void coordinatorLoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent event,
 }
 
 int RediSearch_InitModuleInternal(RedisModuleCtx *ctx, SearchRoles roles) {
-  const bool indexerEnabled = roles & SearchIndexShardRole;
+  const bool indexerEnabled = roles & IndexShardRole;
   GetRedisVersion(ctx);
 
   // Prepare thread local storage for storing active queries/cursors
@@ -3920,7 +3920,7 @@ RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   const SearchRoles roles = SearchCombinedRoles;
 
   // Disk-based indexes cannot be enabled after server startup
-  if ((roles & SearchIndexShardRole) && SearchDisk_IsEnabled() &&
+  if ((roles & IndexShardRole) && SearchDisk_IsEnabled() &&
       !(RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_SERVER_STARTUP)) {
     RedisModule_Log(ctx, "warning", "Cannot load module with disk indexes after server startup");
     return REDISMODULE_ERR;
@@ -3930,7 +3930,7 @@ RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   const bool isClusterEnabled = checkClusterEnabled(ctx);
 
   // The legacy UPGRADE_INDEX module argument stores its rules during config parsing.
-  if (roles & SearchIndexShardRole) {
+  if (roles & IndexShardRole) {
     legacySpecRules = dictCreate(&dictTypeHeapHiddenStrings, NULL);
   }
 
@@ -3938,7 +3938,7 @@ RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     return REDISMODULE_ERR;
   }
 
-  if ((roles & SearchIndexShardRole) && !DocIdMeta_Init(ctx)) {
+  if ((roles & IndexShardRole) && !DocIdMeta_Init(ctx)) {
     return REDISMODULE_ERR;
   }
 
