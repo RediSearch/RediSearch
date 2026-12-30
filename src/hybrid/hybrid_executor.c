@@ -11,63 +11,54 @@
 #include "rmalloc.h"
 #include "rmutil/rm_assert.h"
 
-#include <pthread.h>
-#include <stdbool.h>
+#include <stdatomic.h>
 
 typedef struct {
-  pthread_mutex_t lock;
-  size_t next;
+  atomic_size_t next;
   size_t children;
-  size_t remaining;
-  size_t tickets;
+  atomic_size_t remaining;
+  atomic_size_t tickets;
   void (*runChild)(void *, size_t);
   void (*finish)(void *);
   void *ctx;
 } HybridTickets;
 
 static void releaseTickets(HybridTickets *group, size_t count) {
-  pthread_mutex_lock(&group->lock);
-  RS_ASSERT(group->tickets >= count);
-  group->tickets -= count;
-  const bool last = group->tickets == 0;
-  pthread_mutex_unlock(&group->lock);
-  if (last) {
-    pthread_mutex_destroy(&group->lock);
-    rm_free(group);
+  // Each runner releases its last access here. The final release acquires all prior ones
+  // before freeing the group, including when the caller returns rejected tickets in bulk.
+  size_t previous = atomic_fetch_sub_explicit(&group->tickets, count, memory_order_acq_rel);
+  RS_ASSERT(previous >= count);
+  if (previous == count) rm_free(group);
+}
+
+static size_t claimChild(HybridTickets *group) {
+  // Submission publishes the group. This counter only assigns ordinals and stops at children
+  // so late tickets cannot wrap it or touch a request that finish has already freed.
+  size_t child = atomic_load_explicit(&group->next, memory_order_relaxed);
+  while (child < group->children &&
+         !atomic_compare_exchange_weak_explicit(&group->next, &child, child + 1,
+                                                memory_order_relaxed, memory_order_relaxed)) {
+    // A failed exchange refreshes child.
   }
+  return child;
 }
 
 static void runClaimedChild(HybridTickets *group, size_t child) {
-  for (;;) {
+  for (; child < group->children; child = claimChild(group)) {
     group->runChild(group->ctx, child);
 
-    pthread_mutex_lock(&group->lock);
-    if (--group->remaining == 0) {
-      void *ctx = group->ctx;
-      group->ctx = NULL;
-      pthread_mutex_unlock(&group->lock);
-      group->finish(ctx);
+    // Publish each child's results. The last decrement acquires the preceding releases
+    // so finish sees every result and can immediately destroy ctx.
+    if (atomic_fetch_sub_explicit(&group->remaining, 1, memory_order_acq_rel) == 1) {
+      group->finish(group->ctx);
       return;
     }
-    if (group->next == group->children) {
-      pthread_mutex_unlock(&group->lock);
-      return;
-    }
-    child = group->next++;
-    pthread_mutex_unlock(&group->lock);
   }
 }
 
 static void runTicket(void *data) {
   HybridTickets *group = data;
-  pthread_mutex_lock(&group->lock);
-  if (group->next < group->children) {
-    const size_t child = group->next++;
-    pthread_mutex_unlock(&group->lock);
-    runClaimedChild(group, child);
-  } else {
-    pthread_mutex_unlock(&group->lock);
-  }
+  runClaimedChild(group, claimChild(group));
   releaseTickets(group, 1);
 }
 
@@ -83,15 +74,14 @@ void HybridExecutor_Run(size_t children, size_t runners, HybridSubmitTicket subm
 
   // Reserve child zero for the caller so the request survives until submission is over.
   HybridTickets *group = rm_new(HybridTickets);
-  *group = (HybridTickets){.next = 1,
-                           .children = children,
-                           .remaining = children,
-                           .tickets = runners,
-                           .runChild = runChild,
-                           .finish = finish,
-                           .ctx = ctx};
-  int rc = pthread_mutex_init(&group->lock, NULL);
-  RS_ASSERT_ALWAYS(rc == 0);
+  atomic_init(&group->next, 1);
+  atomic_init(&group->remaining, children);
+  atomic_init(&group->tickets, runners);
+  group->children = children;
+  group->runChild = runChild;
+  group->finish = finish;
+  group->ctx = ctx;
+
   // Rejected tickets stay with the caller until its reserved child has finished.
   size_t callerTickets = 1;
   for (size_t i = 1; i < runners; ++i) {
