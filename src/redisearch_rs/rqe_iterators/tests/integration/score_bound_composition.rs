@@ -319,6 +319,9 @@ fn an_overflowing_weighted_sum_keeps_every_document() {
     );
 }
 
+/// How far, relative to it, a summed bound may round below the score.
+const ROUNDING_TOLERANCE: f64 = 1e-12;
+
 /// The composites that sum every child's score for a document all of them match.
 fn summing_composites(
     leaves: impl Fn() -> Vec<Blocked<'static>>,
@@ -346,16 +349,16 @@ fn summing_composites(
 
 /// A summing scorer divides the children's sum by the document's norm once, while each child's
 /// bound is already a quotient. The sum of the quotients rounds below the quotient of the sum,
-/// and the document tying the threshold must still be kept.
+/// by too little to drop a document scoring above the threshold by more than that.
 #[test]
-fn a_weighted_sum_keeps_a_document_its_bound_rounds_below() {
+fn a_weighted_sum_bound_rounds_within_the_tolerance() {
     let score = (1.0 + 7.0) / 10.0;
     let (first, second) = (1.0 / 10.0, 7.0 / 10.0);
     assert!(first + second < score, "the quotients no longer round down");
     let leaves = || vec![reporting(1..=4, first), reporting(1..=4, second)];
     for (name, mut it) in summing_composites(leaves, 1.0) {
         assert_eq!(
-            drain_above(&mut it, min_competitive(score)),
+            drain_above(&mut it, min_competitive(score * (1.0 - ROUNDING_TOLERANCE))),
             vec![1, 2, 3, 4],
             "{name}"
         );
@@ -366,10 +369,11 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(1024))]
 
     /// `TFIDF` scores a composite as `score * (weight * sum) / norm`, and bounds each child by
-    /// `score * term / norm`: whatever the rounding, a document scoring the threshold is kept.
+    /// `score * term / norm`: a document scoring above the threshold by more than
+    /// [`ROUNDING_TOLERANCE`] is kept.
     #[test]
     #[cfg_attr(miri, ignore = "Thousands of iterators: too slow under Miri")]
-    fn a_weighted_sum_keeps_every_document_scoring_the_threshold(
+    fn a_weighted_sum_keeps_every_document_above_the_threshold(
         terms in prop::collection::vec(1u32..10_000, 2..24),
         idf in 0.01f64..20.0,
         document_score in 0.01f64..=1.0,
@@ -387,7 +391,7 @@ proptest! {
         };
         for (name, mut it) in summing_composites(leaves, weight) {
             prop_assert_eq!(
-                drain_above(&mut it, min_competitive(score)),
+                drain_above(&mut it, min_competitive(score * (1.0 - ROUNDING_TOLERANCE))),
                 vec![1, 2, 3, 4],
                 "{}", name
             );

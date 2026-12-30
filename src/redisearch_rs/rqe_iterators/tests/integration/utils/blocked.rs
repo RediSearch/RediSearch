@@ -398,8 +398,8 @@ impl ProfilePrint for Blocked<'_> {
 }
 
 /// Drains `it` under `min_competitive_score`, as the index result processor reads a query root,
-/// checking, as it does, that every document comes back with a bound [`can_drop`] keeps. A NaN
-/// bound fails that check, though [`can_drop`] keeps it.
+/// checking, as it does, that every document comes back with a bound reaching the threshold. A
+/// NaN bound fails that check, though [`can_drop`] keeps it.
 pub(crate) fn drain_above<'index>(
     it: &mut impl RQEIterator<'index>,
     min_competitive_score: MinCompetitiveScore,
@@ -410,9 +410,8 @@ pub(crate) fn drain_above<'index>(
         .expect("read failed")
         .map(|r| r.doc_id)
     {
-        let bound = it.current_max_score();
         assert!(
-            !bound.is_nan() && !can_drop(bound, min_competitive_score),
+            it.current_max_score() >= min_competitive_score.get(),
             "doc {doc} came back with bound {} below {min_competitive_score:?}",
             it.current_max_score(),
         );

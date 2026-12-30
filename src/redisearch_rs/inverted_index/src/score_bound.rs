@@ -56,22 +56,14 @@ impl MinCompetitiveScore {
     }
 }
 
-/// Relative slack [`can_drop`] grants a bound before dropping by it.
-///
-/// A bound is computed apart from the scorer and can round a few ULPs below the score: a
-/// composite sums its children's bounds, each already divided by the document's norm, while a
-/// summing scorer divides the sum once. The error of such a sum grows with its number of
-/// children, so the margin covers a few thousand of them, plus the factors on either side.
-const ROUNDING_MARGIN: f64 = 4096.0 * f64::EPSILON;
-
 /// Whether a document, or a window of them, whose score is at most `bound` cannot reach
 /// `min_competitive_score`.
 ///
-/// A bound within [`ROUNDING_MARGIN`] below the threshold is kept, and so is one equal to it:
-/// a document tying the heap minimum still reaches the sorter's tie-break, whatever the
-/// rounding of its bound.
-#[expect(rustdoc::private_intra_doc_links)]
+/// A plain strict comparison, with no margin: a bound equal to the threshold is kept, so a
+/// document tying the heap minimum still reaches the sorter's tie-break. A bound computed
+/// separately from the scorer can still round a few ULPs below the score: scores that close count
+/// as equal, and such a document may be skipped.
 #[inline(always)]
 pub fn can_drop(bound: f64, min_competitive_score: MinCompetitiveScore) -> bool {
-    bound * (1.0 + ROUNDING_MARGIN) < min_competitive_score.0
+    bound < min_competitive_score.0
 }

@@ -467,7 +467,7 @@ struct EdgeCase {
     skipped: bool,
 }
 
-fn edge_cases() -> [EdgeCase; 3] {
+fn edge_cases() -> [EdgeCase; 2] {
     [
         EdgeCase {
             name: "equal to the threshold",
@@ -475,13 +475,8 @@ fn edge_cases() -> [EdgeCase; 3] {
             skipped: false,
         },
         EdgeCase {
-            name: "one ulp below the threshold, within rounding",
+            name: "one ulp below the threshold",
             window_bound: 4.0_f64.next_down(),
-            skipped: false,
-        },
-        EdgeCase {
-            name: "below the threshold by more than rounding",
-            window_bound: 4.0 * (1.0 - 1e-9),
             skipped: true,
         },
     ]
