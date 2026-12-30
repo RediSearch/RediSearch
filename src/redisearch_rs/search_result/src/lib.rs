@@ -208,6 +208,7 @@ impl<'index> SearchResult<'index> {
     /// 1. If the metadata is unowned, the spec lock that produced this row must still be held for
     ///    as long as the returned reference is used. An unowned or ID-only row never crosses a
     ///    release of that lock: it is admitted or cleared first.
+    /// 2. Reading the key of the returned metadata needs the spec lock or the GIL, owned or not.
     pub unsafe fn document_metadata(&self) -> Option<&DocumentMetadata> {
         // SAFETY: ensured by caller (1.)
         match unsafe { self._document_metadata.state() } {
@@ -223,10 +224,16 @@ impl<'index> SearchResult<'index> {
     }
 
     /// Takes a reference to unowned metadata so the row owns it and may outlive the spec lock; a
-    /// no-op for a row that owns its metadata or has none. Must run under the lock that produced
-    /// the row.
-    pub fn admit_document_metadata(&mut self) {
-        self._document_metadata.admit();
+    /// no-op for a row that owns its metadata or has none.
+    ///
+    /// # Safety
+    ///
+    /// 1. If the metadata is unowned, the spec lock that produced this row must still be held. An
+    ///    unowned or ID-only row never crosses a release of that lock without being admitted or
+    ///    cleared first.
+    pub unsafe fn admit_document_metadata(&mut self) {
+        // SAFETY: ensured by caller (1.)
+        unsafe { self._document_metadata.admit() };
     }
 
     /// Returns an immutable reference to the [`ffi::RSIndexResult`] associated with this search result.
