@@ -226,29 +226,31 @@ static bool ACLUserMayAccessPrefixes(RedisModuleCtx *ctx,
   return ret;
 }
 
-static IndexSpecCache *lookupIndexDefinition(const char *indexName) {
+// Resolve under the GIL. The definition is retained and the local spec reference is borrowed.
+static IndexSpecCache *lookupQueryIndex(const char *indexName, StrongRef *localSpec) {
+  if (specDict_g) {
+    IndexLoadOptions options = {
+        .nameC = indexName,
+        .flags = INDEXSPEC_LOAD_NOCOUNTERINC | INDEXSPEC_LOAD_NOTIMERUPDATE,
+    };
+    *localSpec = Indexes_LoadIndexSpecUnsafeEx(&options);
+    const IndexSpec *spec = StrongRef_Get(*localSpec);
+    return spec && spec->spcache ? IndexSpec_GetSpecCache(spec) : NULL;
+  }
+
+  *localSpec = INVALID_STRONG_REF;
   HiddenString *name = NewHiddenString(indexName, strlen(indexName), false);
   IndexSpecCache *definition = Indexes_GetDefinition(name);
   HiddenString_Free(name, false);
   return definition;
 }
 
-static StrongRef lookupMatchingLocalIndex(const char *indexName, const IndexSpecCache *definition) {
-  IndexLoadOptions options = {
-      .nameC = indexName,
-      .flags = INDEXSPEC_LOAD_NOCOUNTERINC | INDEXSPEC_LOAD_NOTIMERUPDATE,
-  };
-  StrongRef spec_ref = Indexes_LoadIndexSpecUnsafeEx(&options);
-  IndexSpec *local = StrongRef_Get(spec_ref);
-  if (!local || local->spcache != definition) {
-    return INVALID_STRONG_REF;
-  }
-  // Preserve the temporary index's foreground refresh before waiting for fan-out.
-  if (local->flags & Index_Temporary) {
-    options.flags &= ~INDEXSPEC_LOAD_NOTIMERUPDATE;
+static void refreshTemporaryIndex(StrongRef spec_ref) {
+  const IndexSpec *spec = StrongRef_Get(spec_ref);
+  if (spec && (spec->flags & Index_Temporary)) {
+    IndexLoadOptions options = {.flags = INDEXSPEC_LOAD_NOCOUNTERINC};
     IndexSpec_OnAcquire(spec_ref, &options);
   }
-  return spec_ref;
 }
 
 bool ACLUserMayAccessIndex(RedisModuleCtx *ctx, IndexSpec *sp) {
@@ -2875,7 +2877,17 @@ int DistAggregateCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
   return DistAggregateCommandImp(ctx, argv, argc, false);
 }
 
+static int distAggregateCommandWithDefinition(RedisModuleCtx *ctx, RedisModuleString **argv,
+                                          int argc, bool isDebug,
+                                          IndexSpecCache *profileDefinition, StrongRef spec_ref);
+
 int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug) {
+  return distAggregateCommandWithDefinition(ctx, argv, argc, isDebug, NULL, INVALID_STRONG_REF);
+}
+
+static int distAggregateCommandWithDefinition(RedisModuleCtx *ctx, RedisModuleString **argv,
+                                          int argc, bool isDebug,
+                                          IndexSpecCache *profileDefinition, StrongRef spec_ref) {
   // Capture start time for coordinator dispatch time tracking
   rs_wall_clock_ns_t coordInitialTime = rs_wall_clock_now_ns();
 
@@ -2916,26 +2928,24 @@ int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int a
   }
 
   const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
-  IndexSpecCache *definition = lookupIndexDefinition(idx);
+  IndexSpecCache *definition = profileDefinition ? IndexSpecCache_Incref(profileDefinition)
+                                                : lookupQueryIndex(idx, &spec_ref);
   if (!definition) {
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
   }
 
   // FT.PROFILE has already authorized this definition under the same GIL.
-  bool isProfile = RMUtil_ArgIndex("FT.PROFILE", argv, 1) != -1;
-  if (!isProfile && !ACLUserMayAccessDefinition(ctx, definition)) {
+  if (!profileDefinition && !ACLUserMayAccessDefinition(ctx, definition)) {
     IndexSpecCache_Decref(definition);
     return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
   }
 
   // Execution still uses the local spec for drop detection and cursor accounting.
-  IndexLoadOptions lopts = {.nameC = idx, .flags = INDEXSPEC_LOAD_NOCOUNTERINC};
-  StrongRef spec_ref = Indexes_LoadIndexSpecUnsafeEx(&lopts);
-  IndexSpec *sp = StrongRef_Get(spec_ref);
-  if (!sp || sp->spcache != definition) {
+  if (!spec_ref.rm) {
     IndexSpecCache_Decref(definition);
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
   }
+  refreshTemporaryIndex(spec_ref);
 
   if (NumShards == 1) {
     IndexSpecCache_Decref(definition);
@@ -3606,7 +3616,17 @@ static int dispatchDistSearch(RedisModuleCtx *ctx, RedisModuleString **argv, int
   return REDISMODULE_OK;
 }
 
+static int distSearchCommandWithDefinition(RedisModuleCtx *ctx, RedisModuleString **argv,
+                                          int argc, bool isDebug,
+                                          IndexSpecCache *profileDefinition, StrongRef localSpec);
+
 int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug) {
+  return distSearchCommandWithDefinition(ctx, argv, argc, isDebug, NULL, INVALID_STRONG_REF);
+}
+
+static int distSearchCommandWithDefinition(RedisModuleCtx *ctx, RedisModuleString **argv,
+                                          int argc, bool isDebug,
+                                          IndexSpecCache *profileDefinition, StrongRef localSpec) {
   // Capture start time for coordinator dispatch time tracking
   rs_wall_clock_ns_t coordInitialTime = rs_wall_clock_now_ns();
 
@@ -3639,19 +3659,19 @@ int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
   }
 
   const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
-  IndexSpecCache *definition = lookupIndexDefinition(idx);
+  IndexSpecCache *definition = profileDefinition ? IndexSpecCache_Incref(profileDefinition)
+                                                : lookupQueryIndex(idx, &localSpec);
   if (!definition) {
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
   }
 
-  const bool isProfile = RMUtil_ArgIndex("FT.PROFILE", argv, 1) != -1;
   // FT.PROFILE checked ACL before entering the query handler.
-  if (!isProfile && !ACLUserMayAccessDefinition(ctx, definition)) {
+  if (!profileDefinition && !ACLUserMayAccessDefinition(ctx, definition)) {
     IndexSpecCache_Decref(definition);
     return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
   }
 
-  StrongRef localSpec = lookupMatchingLocalIndex(idx, definition);
+  refreshTemporaryIndex(localSpec);
   if (NumShards == 1 && localSpec.rm) {
     IndexSpecCache_Decref(definition);
     return isDebug ? DEBUG_RSSearchCommand(ctx, argv, argc) : RSSearchCommand(ctx, argv, argc);
@@ -3692,22 +3712,24 @@ int ProfileCommandHandlerImp(RedisModuleCtx *ctx, RedisModuleString **argv, int 
   const bool aggregateProfile = RMUtil_ArgExists("AGGREGATE", argv, 3, 2);
   if (searchProfile || aggregateProfile) {
     const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
-    IndexSpecCache *definition = lookupIndexDefinition(idx);
+    StrongRef localSpec;
+    IndexSpecCache *definition = lookupQueryIndex(idx, &localSpec);
     if (!definition) {
       return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
     }
-    bool allowed = ACLUserMayAccessDefinition(ctx, definition);
-    const bool useLocal = allowed && NumShards == 1 && lookupMatchingLocalIndex(idx, definition).rm;
-    IndexSpecCache_Decref(definition);
-    if (!allowed) {
+    if (!ACLUserMayAccessDefinition(ctx, definition)) {
+      IndexSpecCache_Decref(definition);
       return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
     }
-    if (!useLocal) {
-      if (searchProfile) {
-        return DistSearchCommandImp(ctx, argv, argc, isDebug);
-      }
-      return DistAggregateCommandImp(ctx, argv, argc, isDebug);
+    if (NumShards != 1 || !localSpec.rm) {
+      int rc = searchProfile
+                   ? distSearchCommandWithDefinition(ctx, argv, argc, isDebug, definition, localSpec)
+                   : distAggregateCommandWithDefinition(ctx, argv, argc, isDebug, definition, localSpec);
+      IndexSpecCache_Decref(definition);
+      return rc;
     }
+    refreshTemporaryIndex(localSpec);
+    IndexSpecCache_Decref(definition);
   } else {
     VERIFY_ACL(ctx, argv[1])
   }

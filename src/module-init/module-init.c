@@ -167,9 +167,8 @@ int RediSearch_Init(RedisModuleCtx *ctx, SearchRoles roles) {
     Indexes_SubscribeToFlush(ctx);
   }
 
-  if (roles & IndexShardRole) {
-    CursorList_Init(&g_CursorsList, false);
-  }
+  // Init cursors mechanism
+  CursorList_Init(&g_CursorsList, false);
   CursorList_Init(&g_CursorsListCoord, true);
 
   if (roles & IndexShardRole) {
