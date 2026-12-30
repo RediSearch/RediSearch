@@ -997,6 +997,16 @@ where
         &mut self,
         min_competitive_score: crate::score_bound::MinCompetitiveScore,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
+        if QUICK_EXIT {
+            // A quick-exit union keeps the record of the first child on a document in slot order.
+            // A MaxScore or pivot step ends children in another order than a plain read, which
+            // reorders the slots and may back the document with another child: so it reads
+            // plainly.
+            return crate::composite::union_read_plainly_with_threshold(
+                self,
+                min_competitive_score,
+            );
+        }
         crate::composite::union_read_with_threshold(self, min_competitive_score)
     }
 }

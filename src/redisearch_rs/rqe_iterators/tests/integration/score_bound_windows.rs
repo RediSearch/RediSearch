@@ -199,8 +199,8 @@ struct UnionCase {
     /// Whether the union returns on the first child that matches a document rather than
     /// aggregating every one.
     quick_exit: bool,
-    /// Whether a thresholded read skips by bound. A quick-exit heap union reads plainly, keeping
-    /// the record a plain read picks, so it visits every document it drops.
+    /// Whether a thresholded read skips by bound. A quick-exit union reads plainly, keeping the
+    /// record a plain read picks, so it visits every document it drops.
     skips: bool,
     /// Builds the union over the leaves, its score scaled by the weight.
     build_weighted: fn(Vec<Blocked<'static>>, f64) -> DynIterator,
@@ -228,7 +228,7 @@ const UNIONS: &[UnionCase] = &[
     UnionCase {
         name: "quick flat",
         quick_exit: true,
-        skips: true,
+        skips: false,
         build_weighted: |children, weight| weighted(UnionQuickFlat::new(children), weight),
     },
     UnionCase {
@@ -454,8 +454,8 @@ fn full_unions_do_not_pivot_past_the_end_of_an_earlier_block() {
 #[test]
 fn quick_flat_union_never_pivots_past_an_unpositioned_child() {
     // `a` comes first and matches every document, so the quick flat union returns on it each time
-    // and never positions `b`: `b` has no block, and every candidate stays reachable. (The quick
-    // heap union positions every child on its first skip, so it pivots here.)
+    // and never positions `b`: `b` has no block, and every candidate stays reachable. A quick-exit
+    // union reads plainly under a threshold, so it must not pivot past `b` either.
     let case = UNIONS
         .iter()
         .find(|case| case.name == "quick flat")
