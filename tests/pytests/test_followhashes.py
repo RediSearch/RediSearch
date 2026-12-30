@@ -161,6 +161,25 @@ def testSet(env):
     env.expect('ft.search', 'things', 'foo').equal([0])
     env.assertEqual(index_info(env, 'things')['num_docs'], 0)
 
+def testRenameDuringInitialScan(env):
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'existing', 'SCHEMA', 'name', 'TEXT').ok()
+    # SKIPINITIALSCAN lets us choose which side has been indexed before RENAME.
+    conn.execute_command('HSET', 'src:{a}', 'name', 'amber')
+    conn.execute_command('HSET', 'dst:{b}', 'name', 'old')
+    env.expect('FT.CREATE', 'idx', 'SKIPINITIALSCAN', 'SCHEMA', 'name', 'TEXT').ok()
+    conn.execute_command('HSET', 'dst:{a}', 'name', 'stale')
+    conn.execute_command('HSET', 'src:{b}', 'name', 'blue')
+
+    conn.execute_command('RENAME', 'src:{a}', 'dst:{a}')
+    conn.execute_command('RENAME', 'src:{b}', 'dst:{b}')
+
+    for index in ('existing', 'idx'):
+        env.expect('FT.SEARCH', index, 'amber', 'NOCONTENT').equal([1, 'dst:{a}'])
+        env.expect('FT.SEARCH', index, 'blue', 'NOCONTENT').equal([1, 'dst:{b}'])
+        env.expect('FT.SEARCH', index, 'stale|old', 'NOCONTENT').equal([0])
+
+
 @skip(cluster=True)
 def testRename(env):
     conn = getConnectionByEnv(env)
@@ -181,6 +200,31 @@ def testRename(env):
     # Test that renaming a String key (unrelated type) does not crash
     env.cmd('SET foo bar')
     env.cmd('RENAME foo fubu')
+
+@skip(cluster=True)
+def testRenameAcrossOverlappingPrefixes(env):
+    """A rename reaches every index matching the new key name.
+
+    Two of the indexes match both names and one matches only the new name. The order
+    in which the matching indexes are visited is not part of the contract, so every
+    creation order is tried.
+    """
+    conn = getConnectionByEnv(env)
+    prefixes = {
+        'allDocs': ['doc:'],
+        'liveDocs': ['doc:live:'],
+        'both': ['doc:draft:', 'doc:live:'],
+    }
+    for order in itertools.permutations(prefixes):
+        for name in order:
+            env.expect('FT.CREATE', name, 'PREFIX', len(prefixes[name]), *prefixes[name],
+                       'SCHEMA', 't', 'TEXT').ok()
+        conn.execute_command('HSET', 'doc:draft:x', 't', 'amber')
+        conn.execute_command('RENAME', 'doc:draft:x', 'doc:live:x')
+        for name in order:
+            env.assertEqual(env.cmd('FT.SEARCH', name, 'amber', 'NOCONTENT'), [1, 'doc:live:x'],
+                            message=f'index {name}, creation order {order}')
+        env.flush()
 
 @skip(cluster=True)
 def testCopy(env):

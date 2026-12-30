@@ -15,6 +15,7 @@
 
 #include "spec.h"
 #include "indexes.h"
+#include "spec_id_registry_ffi.h"
 #include "rdb.h"
 #include "rmutil/rm_assert.h"
 #include "rmalloc.h"
@@ -81,19 +82,16 @@ static void docIdMetaDictPut(dict *specIdToEntry, uint64_t specId, uint64_t docI
 // SpecId lookup in global spec dictionary
 ///////////////////////////////////////////////////////////////////////////////////////////////
 
-// Find an IndexSpec in specIdDict_g by specId.
-// Uses O(1) dict lookup by specId (unique incarnation ID).
-// Returns the IndexSpec pointer if found, or NULL otherwise.
+// Returns the IndexSpec registered under `specId` (a unique incarnation ID), or NULL.
 static inline IndexSpec *findSpecBySpecId(uint64_t specId) {
-  StrongRef global_ref = dictFetchRef(specIdDict_g, SPECID_TO_KEY(specId));
+  StrongRef global_ref = {SpecIdRegistry_Get(specId)};
   return StrongRef_Get(global_ref);
 }
 
-// Check whether specIdDict_g still contains this specId.
-// Uses O(1) dict lookup by specId (unique incarnation ID).
-// Returns true if the spec is still registered, false otherwise.
+// The RDB callbacks run on server I/O threads when the server persists keys to flash; the
+// spec-id registry is safe to read there.
 static inline bool isSpecValid(uint64_t specId) {
-  return dictFetchValue(specIdDict_g, SPECID_TO_KEY(specId)) != NULL;
+  return SpecIdRegistry_Contains(specId);
 }
 
 // The meta value stored on a key is a `dict*` (specId -> DocIdMetaEntry*) cast to `uint64_t`.
@@ -278,7 +276,7 @@ static int docIdMetaRDBLoad(RedisModuleIO *rdb, uint64_t *meta, int encver) {
     // While persistence is in progress, drain the bytes but do not attach.
     if (forgetDocIDMetadata) continue;
 
-    // Skip entries belonging to indexes that are no longer in specIdDict_g (O(1) lookup).
+    // Skip entries belonging to indexes that are no longer registered.
     // Entries are keyed by the specIds of the process that saved the key. Those match this
     // process's indexes only after an SST load, where each index keeps its saved specId
     // (see IndexSpec_RdbLoad). A key imported by slot migration would carry the source
@@ -320,36 +318,41 @@ static void docIdMetaRDBSave(RedisModuleIO *rdb, void *value, uint64_t *meta) {
 
   dict *specIdToEntry = (dict *)*meta;
 
-  // First pass: count the entries worth saving.
-  size_t validEntries = 0;
+  // Decide which entries are live once, before writing the count: an index dropped between a
+  // counting pass and a writing pass would leave the count promising an entry that never follows.
+  typedef struct {
+    uint64_t specId;
+    DocIdMetaEntry entry;
+  } SavedEntry;
+  SavedEntry stackEntries[8];
+  const size_t capacity = dictSize(specIdToEntry);
+  SavedEntry *live = capacity <= sizeof(stackEntries) / sizeof(stackEntries[0])
+                         ? stackEntries
+                         : rm_malloc(capacity * sizeof(*live));
+  size_t numLive = 0;
   dictIterator *iter = dictGetIterator(specIdToEntry);
   dictEntry *de;
   while ((de = dictNext(iter))) {
     if (!docIdMetaEntryIsStale(de)) {
-      validEntries++;
+      RS_ASSERT(numLive < capacity);
+      live[numLive].specId = KEY_TO_SPECID(dictGetKey(de));
+      live[numLive].entry = *(const DocIdMetaEntry *)dictGetVal(de);
+      numLive++;
     }
   }
   dictReleaseIterator(iter);
 
-  // Save entry count. Version is handled by encver in the KeyMeta API.
-  RedisModule_SaveUnsigned(rdb, validEntries);
-
-  if (validEntries == 0) {
-    return;
+  // Version is handled by encver in the KeyMeta API; this is the layout docIdMetaRDBLoad reads.
+  RedisModule_SaveUnsigned(rdb, numLive);
+  for (size_t i = 0; i < numLive; i++) {
+    RedisModule_SaveUnsigned(rdb, live[i].specId);
+    RedisModule_SaveUnsigned(rdb, live[i].entry.docId);
+    RedisModule_SaveUnsigned(rdb, live[i].entry.docLen);
   }
 
-  // Second pass: save the live entries, in the layout docIdMetaRDBLoad reads for this version.
-  iter = dictGetIterator(specIdToEntry);
-  while ((de = dictNext(iter))) {
-    if (docIdMetaEntryIsStale(de)) {
-      continue;
-    }
-    const DocIdMetaEntry *entry = dictGetVal(de);
-    RedisModule_SaveUnsigned(rdb, KEY_TO_SPECID(dictGetKey(de)));
-    RedisModule_SaveUnsigned(rdb, entry->docId);
-    RedisModule_SaveUnsigned(rdb, entry->docLen);
+  if (live != stackEntries) {
+    rm_free(live);
   }
-  dictReleaseIterator(iter);
 }
 
 bool DocIdMeta_Init(RedisModuleCtx *ctx) {
