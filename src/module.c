@@ -169,6 +169,8 @@ redisearch_thpool_t *depleterPool = NULL;
 // Number of shards in the cluster. Hint we can read and modify from the main thread
 size_t NumShards = 0;
 
+static SearchRoles searchRoles;
+
 // Strings returned by CONFIG GET functions
 RedisModuleString *config_ext_load = NULL;
 RedisModuleString *config_friso_ini = NULL;
@@ -227,8 +229,8 @@ static bool ACLUserMayAccessPrefixes(RedisModuleCtx *ctx,
 }
 
 // Resolve under the GIL. The definition is retained and the local spec reference is borrowed.
-static IndexSpecCache *lookupQueryIndex(const char *indexName, StrongRef *localSpec) {
-  if (specDict_g) {
+static IndexSpecCache *lookupIndexDefinitionAndLocal(const char *indexName, StrongRef *localSpec) {
+  if (searchRoles & IndexShardRole) {
     IndexLoadOptions options = {
         .nameC = indexName,
         .flags = INDEXSPEC_LOAD_NOCOUNTERINC | INDEXSPEC_LOAD_NOTIMERUPDATE,
@@ -1914,6 +1916,7 @@ int RediSearch_InitModuleInternal(RedisModuleCtx *ctx, SearchRoles roles) {
   if (RediSearch_Init(ctx, roles) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
+  searchRoles = roles;
 
   // register trie-dictionary type
   RM_TRY_F(DictRegister, ctx);
@@ -2906,7 +2909,7 @@ static int distAggregateCommandWithDefinition(RedisModuleCtx *ctx, RedisModuleSt
 
   const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
   IndexSpecCache *definition = profileDefinition ? IndexSpecCache_Incref(profileDefinition)
-                                                : lookupQueryIndex(idx, &spec_ref);
+                                                : lookupIndexDefinitionAndLocal(idx, &spec_ref);
   if (!definition) {
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
   }
@@ -3265,90 +3268,99 @@ static searchRequestCtx *prepareDistSearch(RedisModuleString **argv, int argc, b
   return initSearchRequestCtx(argv, argc, parse_argc, *queryTimeoutMS, status);
 }
 
-static int distSearchCommandWithDefinition(RedisModuleCtx *ctx, RedisModuleString **argv,
-                                          int argc, bool isDebug,
-                                          IndexSpecCache *profileDefinition, StrongRef localSpec);
-
-int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug) {
-  return distSearchCommandWithDefinition(ctx, argv, argc, isDebug, NULL, INVALID_STRONG_REF);
-}
-
-static int distSearchCommandWithDefinition(RedisModuleCtx *ctx, RedisModuleString **argv,
-                                          int argc, bool isDebug,
-                                          IndexSpecCache *profileDefinition, StrongRef localSpec) {
-  // Capture start time for coordinator dispatch time tracking
-  rs_wall_clock_ns_t coordInitialTime = rs_wall_clock_now_ns();
-
+// Returns false after replying, with the command's return status in replyStatus.
+static bool checkDistSearchCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
+                                   bool isDebug, int *replyStatus) {
   if (NumShards == 0) {
-    return RedisModule_ReplyWithError(ctx, CLUSTERDOWN_ERR);
+    *replyStatus = RedisModule_ReplyWithError(ctx, CLUSTERDOWN_ERR);
+    return false;
   } else if (argc < 3) {
-    return RedisModule_WrongArity(ctx);
+    *replyStatus = RedisModule_WrongArity(ctx);
+    return false;
   }
 
   // Memory guardrail
   if (QueryMemoryGuard(ctx)) {
     if (RSGlobalConfig.requestConfigParams.oomPolicy == OomPolicy_Fail) {
       QueryErrorsGlobalStats_UpdateError(QUERY_ERROR_CODE_OUT_OF_MEMORY, 1, COORD_ERR_WARN);
-      return QueryMemoryGuardFailure_WithReply(ctx);
-    }
-    // Assuming policy is return, since we didn't ignore the memory guardrail
-    RS_ASSERT(RSGlobalConfig.requestConfigParams.oomPolicy == OomPolicy_Return);
-    if (NumShards > 1) {
-      // Handle OOM policy return in Coord, return empty results
-      return coord_search_query_reply_empty(ctx, argv, argc, QUERY_ERROR_CODE_OUT_OF_MEMORY);
+      *replyStatus = QueryMemoryGuardFailure_WithReply(ctx);
     } else {
-      // Handle OOM policy return in single-shard, return empty results
-      return single_shard_common_query_reply_empty(ctx, argv, argc, 0, QUERY_ERROR_CODE_OUT_OF_MEMORY);
+      // Assuming policy is return, since we didn't ignore the memory guardrail
+      RS_ASSERT(RSGlobalConfig.requestConfigParams.oomPolicy == OomPolicy_Return);
+      if (NumShards > 1) {
+        // Handle OOM policy return in Coord, return empty results
+        *replyStatus = coord_search_query_reply_empty(ctx, argv, argc, QUERY_ERROR_CODE_OUT_OF_MEMORY);
+      } else {
+        // Handle OOM policy return in single-shard, return empty results
+        *replyStatus = single_shard_common_query_reply_empty(ctx, argv, argc, 0, QUERY_ERROR_CODE_OUT_OF_MEMORY);
+      }
     }
+    return false;
   }
 
-  const char *debugPolicyError = Coord_DebugPolicyError(isDebug);
-  if (NumShards > 1 && debugPolicyError) {
-    return RedisModule_ReplyWithError(ctx, debugPolicyError);
+  const char *debugPolicyError = Coord_DebugPolicyError(isDebug && NumShards > 1);
+  if (debugPolicyError) {
+    *replyStatus = RedisModule_ReplyWithError(ctx, debugPolicyError);
+    return false;
   }
+  return true;
+}
 
-  const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
-  IndexSpecCache *definition = profileDefinition ? IndexSpecCache_Incref(profileDefinition)
-                                                : lookupQueryIndex(idx, &localSpec);
-  if (!definition) {
-    return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
-  }
-
-  // FT.PROFILE checked ACL before entering the query handler.
-  if (!profileDefinition && !ACLUserMayAccessDefinition(ctx, definition)) {
-    IndexSpecCache_Decref(definition);
-    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
-  }
-
+// The caller owns the authorized definition until dispatch transfers it to the request.
+static int runDistSearch(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
+                         bool isDebug, rs_wall_clock_ns_t coordInitialTime,
+                         IndexSpecCache **definition, StrongRef localSpec) {
   refreshTemporaryIndex(localSpec);
   if (NumShards == 1 && localSpec.rm) {
-    IndexSpecCache_Decref(definition);
     return isDebug ? DEBUG_RSSearchCommand(ctx, argv, argc) : RSSearchCommand(ctx, argv, argc);
   }
+  const char *debugPolicyError = Coord_DebugPolicyError(isDebug && NumShards == 1);
   if (debugPolicyError) {
-    IndexSpecCache_Decref(definition);
     return RedisModule_ReplyWithError(ctx, debugPolicyError);
   }
   if (cannotBlockCtx(ctx)) {
-    IndexSpecCache_Decref(definition);
     return ReplyBlockDeny(ctx, argv[0]);
   }
-
   size_t queryTimeoutMS;
   QueryError status = QueryError_Default();
   searchRequestCtx *req = prepareDistSearch(argv, argc, isDebug, &queryTimeoutMS, &status);
   if (!req) {
-    IndexSpecCache_Decref(definition);
     QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(&status), 1, COORD_ERR_WARN);
     return QueryError_ReplyAndClear(ctx, &status);
   }
 
-  req->definition = definition;
+  req->definition = *definition;
+  *definition = NULL;
   if (localSpec.rm) {
     req->spec_ref = StrongRef_Demote(localSpec);
   }
   req->coordStartTime = coordInitialTime;
   return Coord_DispatchSearch(ctx, req, isDebug, queryTimeoutMS);
+}
+
+int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug) {
+  // Capture start time for coordinator dispatch time tracking
+  rs_wall_clock_ns_t coordInitialTime = rs_wall_clock_now_ns();
+
+  int rc;
+  if (!checkDistSearchCommand(ctx, argv, argc, isDebug, &rc)) {
+    return rc;
+  }
+
+  const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
+  StrongRef localSpec;
+  IndexSpecCache *definition = lookupIndexDefinitionAndLocal(idx, &localSpec);
+  if (!definition) {
+    return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
+  }
+  if (!ACLUserMayAccessDefinition(ctx, definition)) {
+    IndexSpecCache_Decref(definition);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
+
+  rc = runDistSearch(ctx, argv, argc, isDebug, coordInitialTime, &definition, localSpec);
+  IndexSpecCache_Decref(definition);
+  return rc;
 }
 
 int ProfileCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
@@ -3375,7 +3387,7 @@ int ProfileCommandHandlerImp(RedisModuleCtx *ctx, RedisModuleString **argv, int 
   if (searchProfile || aggregateProfile) {
     const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
     StrongRef localSpec;
-    IndexSpecCache *definition = lookupQueryIndex(idx, &localSpec);
+    IndexSpecCache *definition = lookupIndexDefinitionAndLocal(idx, &localSpec);
     if (!definition) {
       return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
     }
@@ -3384,9 +3396,15 @@ int ProfileCommandHandlerImp(RedisModuleCtx *ctx, RedisModuleString **argv, int 
       return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
     }
     if (numShards != 1 || !localSpec.rm) {
-      int rc = searchProfile
-                   ? distSearchCommandWithDefinition(ctx, argv, argc, isDebug, definition, localSpec)
-                   : distAggregateCommandWithDefinition(ctx, argv, argc, isDebug, definition, localSpec);
+      int rc;
+      if (searchProfile) {
+        rs_wall_clock_ns_t coordInitialTime = rs_wall_clock_now_ns();
+        if (checkDistSearchCommand(ctx, argv, argc, isDebug, &rc)) {
+          rc = runDistSearch(ctx, argv, argc, isDebug, coordInitialTime, &definition, localSpec);
+        }
+      } else {
+        rc = distAggregateCommandWithDefinition(ctx, argv, argc, isDebug, definition, localSpec);
+      }
       IndexSpecCache_Decref(definition);
       return rc;
     }
