@@ -5,6 +5,20 @@ and 13135 (`tasks.md`); this document describes what they build. The earlier
 prototype branches and benchmark logs are local to the author. Evidence marks:
 (M) measured, (S) read from source, (H) estimate.
 
+## What changes and what does not
+
+The DocTable is not replaced and nothing moves out of it. The change adds a
+second, dense copy of three scorer scalars per live document (score, `docLen`,
+`maxTermFreq`) plus a TTL flag, the *hot scalar store*. Every DocTable writer
+keeps the copy in step. The query root reads the copy to check liveness and to
+score a candidate, and goes to the DocTable only for the few rows a later stage
+keeps. The DMD keeps every field, so the store is added memory (about 16 B per
+document). Removing the duplicated fields from the DMD ("slimming" it) is later
+work, task 6.1; it is not part of this change.
+
+Names used in the code: the `doc_pages` and `doc_pages_ffi` crates, the C API
+`DocPages_*`, and the hidden config `search-_doc-table-hot-bypass`.
+
 ## Where the gain comes from
 
 On master the root of a RAM query does this for every candidate id: walk the
