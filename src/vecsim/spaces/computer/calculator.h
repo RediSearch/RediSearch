@@ -154,8 +154,8 @@ template <std::floating_point T>
  *                              where centered_y = y - mean
  *
  * Symmetric (both x and y as quantized blobs):
- *   IP distance:  dist(x,y) = sym_func(x_blob, y_blob) - x_mean_ip - y_mean_ip
- *                              + mean_sum_squares
+ *   IP distance:  dist(x,y) = sym_func(x_blob, y_blob)
+ *                              + ((mean_sum_squares - x_mean_ip) - y_mean_ip)
  *   L2 distance:  dist(x,y) = sym_func(x_blob, y_blob)   (mean terms cancel exactly)
  *
  * Note: IP dist functions return 1 - IP(x',y'), not raw inner product. L2 dist functions
@@ -193,7 +193,9 @@ private:
             const DistType y_mean_ip = load_unaligned<DistType>(
                 static_cast<const uint8_t *>(v2) + StorageType::data_bytes_count(dim) +
                 StorageType::template mean_ip_index<Metric>() * sizeof(DistType));
-            return base - x_mean_ip - y_mean_ip + context->mean_sum_squares;
+            // Combine the mean terms before adding the base: they can be large and nearly
+            // cancel, and applied one at a time they swallow the base or overflow.
+            return base + ((context->mean_sum_squares - x_mean_ip) - y_mean_ip);
         } else { // L2: ||x - y||² = ||x' - y'||² (mean terms cancel exactly)
             return base;
         }

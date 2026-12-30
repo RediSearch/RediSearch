@@ -655,4 +655,69 @@ TEST(SQ8FP64TrainedComponents, TrainingStateKeepsDoubleMean) {
     EXPECT_EQ(mean[1], -4.0);
     EXPECT_EQ(state.calculateMean<float>()[0], 1.0f);
 }
+
+struct TrainedIPDistances {
+    double stored_xy;
+    double stored_yx;
+    double query;
+};
+
+TrainedIPDistances trainedIPDistances(const Vec &mean, const Vec &x, const Vec &y) {
+    const size_t dim = mean.size();
+    const auto allocator = VecSimAllocator::newVecsimAllocator();
+    const auto components =
+        CreateSQ8FP64IndexComponents<VecSimMetric_IP, true>(allocator, dim, mean.data());
+    const std::unique_ptr<IndexCalculatorInterface<double>> calculator(components.indexCalculator);
+    const std::unique_ptr<PreprocessorsContainerAbstract> preprocessors(components.preprocessors);
+    const auto left = preprocessors->preprocess(x.data(), dim * sizeof(double));
+    const auto right = preprocessors->preprocess(y.data(), dim * sizeof(double));
+    return {
+        .stored_xy = calculator->calcDistance(left.getStorageBlob(), right.getStorageBlob(), dim),
+        .stored_yx = calculator->calcDistance(right.getStorageBlob(), left.getStorageBlob(), dim),
+        .query = calculator->calcDistanceForQuery(left.getStorageBlob(), right.getQueryBlob(), dim),
+    };
+}
+
+// The mean terms cancel exactly here, so a correction applied term by term to the base loses
+// the base entirely. The query path applies a single term and is checked as a reference.
+TEST(SQ8FP64TrainedComponents, StoredIPKeepsBaseUnderLargeMeanTerms) {
+    const auto distances = trainedIPDistances({1e8, 0.0}, {1e8, 0.0}, {0.0, 1.0});
+    EXPECT_EQ(distances.stored_xy, 1.0);
+    EXPECT_EQ(distances.stored_yx, 1.0);
+    EXPECT_EQ(distances.query, 1.0);
+}
+
+// Each mean term is finite but two of them added together overflow. The query path applies a
+// single term and is checked as a reference.
+TEST(SQ8FP64TrainedComponents, StoredIPMeanTermsDoNotOverflow) {
+    const double value = 1e154;
+    const double expected = 1.0 - value * value;
+    ASSERT_TRUE(std::isfinite(expected));
+    const auto distances = trainedIPDistances({value}, {value}, {value});
+    EXPECT_EQ(distances.stored_xy, expected);
+    EXPECT_EQ(distances.stored_yx, expected);
+    EXPECT_EQ(distances.query, expected);
+}
+
+// The sum of the samples overflows a double, but their mean does not.
+TEST(SQ8FP64TrainedComponents, TrainingMeanOfLargeSamplesIsFinite) {
+    constexpr size_t dim = 1;
+    const Vec sample = {1e308};
+    const auto allocator = VecSimAllocator::newVecsimAllocator();
+    SQ8TrainingState state(allocator, dim, 2);
+    state.add<double>(sample);
+    state.add<double>(sample);
+    ASSERT_TRUE(state.shouldFinalize());
+    const auto mean = state.calculateMean<double>();
+    ASSERT_EQ(mean[0], sample[0]);
+
+    const auto components =
+        CreateSQ8FP64IndexComponents<VecSimMetric_L2, true>(allocator, dim, mean.data());
+    const std::unique_ptr<IndexCalculatorInterface<double>> calculator(components.indexCalculator);
+    const std::unique_ptr<PreprocessorsContainerAbstract> preprocessors(components.preprocessors);
+    const auto blob = preprocessors->preprocess(sample.data(), dim * sizeof(double));
+    EXPECT_EQ(calculator->calcDistance(blob.getStorageBlob(), blob.getStorageBlob(), dim), 0.0);
+    EXPECT_EQ(calculator->calcDistanceForQuery(blob.getStorageBlob(), blob.getQueryBlob(), dim),
+              0.0);
+}
 } // namespace
