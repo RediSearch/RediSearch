@@ -8,6 +8,7 @@
  */
 #include "vecsim_malloc.h"
 #include <stdlib.h>
+#include <cstddef>
 #include <memory>
 #include <string.h>
 #include <sys/param.h>
