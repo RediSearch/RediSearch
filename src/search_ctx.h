@@ -47,8 +47,9 @@ typedef struct RedisSearchCtx {
   // it, so they agree on which documents the query can see. Owned by the query setup that
   // opened it; iterators borrow it.
   RedisSearchDiskQueryView *diskQueryView;
-  // The index's max doc id at the moment this was set. 0 means unset.
+  // The upper bound can be zero when the index was empty at build time.
   t_docId maxVisibleDocId;
+  bool hasMaxVisibleDocId;
 } RedisSearchCtx;
 
 #define SEARCH_CTX_SORTABLES(ctx) ((ctx && ctx->spec) ? ctx->spec->sortables : NULL)
@@ -70,7 +71,8 @@ static inline RedisSearchCtx SEARCH_CTX_STATIC(RedisModuleCtx *ctx, IndexSpec *s
                           .currentTime = { 0, 0 },
                           .limits = NULL,
                           .diskQueryView = NULL,
-                          .maxVisibleDocId = 0,};
+                          .maxVisibleDocId = 0,
+                          .hasMaxVisibleDocId = false,};
   return sctx;
 }
 
@@ -79,7 +81,7 @@ void SearchCtx_UpdateCurrentTime(RedisSearchCtx *sctx);
 
 // Whether `docId` is within the query's `maxVisibleDocId` bound.
 static inline bool SearchCtx_IsDocVisible(const RedisSearchCtx *sctx, t_docId docId) {
-  return !sctx->maxVisibleDocId || docId <= sctx->maxVisibleDocId;
+  return !sctx->hasMaxVisibleDocId || docId <= sctx->maxVisibleDocId;
 }
 
 typedef struct QueryError QueryError;
