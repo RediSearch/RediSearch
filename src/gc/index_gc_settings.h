@@ -31,6 +31,8 @@ typedef enum {
   INDEX_GC_FORK_CLEAN_THRESHOLD,    // search-fork-gc-clean-threshold
   INDEX_GC_THREAD_RUN_INTERVAL,     // search-thread-gc-run-interval
   INDEX_GC_THREAD_CLEAN_THRESHOLD,  // search-thread-gc-clean-threshold
+  INDEX_GC_THREAD_CLEAN_RATIO,      // search-gc-clean-ratio-ppm
+  INDEX_GC_FORK_CLEAN_RATIO,        // search-fork-gc-clean-ratio-ppm
   INDEX_GC_SETTINGS_COUNT,
 } IndexGCSettingKey;
 
@@ -38,6 +40,7 @@ typedef enum {
 typedef enum {
   INDEX_GC_ROLE_RUN_INTERVAL,
   INDEX_GC_ROLE_CLEAN_THRESHOLD,
+  INDEX_GC_ROLE_CLEAN_RATIO,
 } IndexGCSettingRole;
 
 // One row of the allowlist.
@@ -59,8 +62,8 @@ typedef struct {
 } IndexGCOverride;
 
 // Written only on the main thread under the GIL. The interval is read only there; the threshold
-// reaches the GC thread only through the copy the GC takes when it queues a run, so neither needs
-// a lock.
+// and the ratio reach the GC thread only through the copy the GC takes when it queues a run, so
+// none needs a lock.
 typedef struct {
   IndexGCOverride overrides[INDEX_GC_SETTINGS_COUNT];
 } IndexGCSettings;
@@ -93,8 +96,8 @@ int IndexGCSettings_ParseSet(ArgsCursor *ac, IndexGCSettings *settings, bool *se
 size_t IndexGCSettings_Effective(const IndexGCSettings *settings, IndexGCSettingKey key);
 
 // The setting the active GC policy reads for `role`: search-thread-gc-* under THREAD,
-// search-fork-gc-* otherwise. Under THREAD, search-gc-clean-ratio-ppm applies on top of the
-// clean threshold, whether that is the index's or the global one.
+// search-fork-gc-* otherwise. THREAD's clean ratio is search-gc-clean-ratio-ppm, which predates
+// the per-policy names.
 IndexGCSettingKey IndexGCSettings_ActiveKey(IndexGCSettingRole role);
 
 // The global values the active policy reads, for an index that is gone.
@@ -104,6 +107,7 @@ size_t IndexGCSettings_GlobalCleanThreshold(void);
 // IndexGCSettings_Effective of the active policy's setting.
 size_t IndexGCSettings_RunIntervalSec(const IndexGCSettings *settings);
 size_t IndexGCSettings_CleanThreshold(const IndexGCSettings *settings);
+size_t IndexGCSettings_CleanRatioPpm(const IndexGCSettings *settings);
 
 // The override block: a count, then one (rdbId, value) pair per set override, the value saved as
 // a string buffer of any length. Load skips ids it does not know, whatever their value, so a
