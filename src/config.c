@@ -1376,6 +1376,10 @@ CONFIG_BOOLEAN_GETTER(getFilterCommand, filterCommands, 0)
 
 // UPGRADE_INDEX
 CONFIG_SETTER(setUpgradeIndex) {
+  if (!legacySpecRules) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "UPGRADE_INDEX requires the indexer role");
+    return REDISMODULE_ERR;
+  }
   size_t dummy2;
   const char *rawIndexName;
   SchemaRuleArgs *rule = NULL;
@@ -2359,6 +2363,15 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
       REDISMODULE_CONFIG_UNPREFIXED, 0,
       MAX_GC_CLEAN_RATIO_PPM, get_size_t_numeric_config, set_size_t_numeric_config, NULL,
       (void *)&(RSGlobalConfig.gcConfigParams.gcSettings.gcCleanRatioPpm)
+    )
+  )
+
+  RM_TRY(
+    RedisModule_RegisterNumericConfig (
+      ctx, "search-fork-gc-clean-ratio-ppm", DEFAULT_FORK_GC_CLEAN_RATIO_PPM,
+      REDISMODULE_CONFIG_UNPREFIXED, 0,
+      MAX_GC_CLEAN_RATIO_PPM, get_size_t_numeric_config, set_size_t_numeric_config, NULL,
+      (void *)&(RSGlobalConfig.gcConfigParams.gcSettings.forkGcCleanRatioPpm)
     )
   )
 

@@ -372,8 +372,8 @@ bool DocIdMeta_Init(RedisModuleCtx *ctx) {
   // re-indexing on load, so persisting it would risk staleness. NULL is valid -
   // rdb_save=NULL persists nothing, and REDISMODULE_META_ALLOW_IGNORE (flags
   // below) makes a NULL rdb_load ignore DocIdMeta from a disk-mode RDB rather
-  // than fail the load. IsEnabledForValidation == IsEnabled() outside tests.
-  const bool onDisk = SearchDisk_IsEnabledForValidation();
+  // than fail the load.
+  const bool persistDocIdsOnDisk = SearchDisk_IsEnabled();
   RedisModuleKeyMetaClassConfig docIdKeyMetaClassIdConfig = {
       .version = REDISMODULE_KEY_META_VERSION,
       .reset_value = 0,
@@ -383,8 +383,8 @@ bool DocIdMeta_Init(RedisModuleCtx *ctx) {
       .move = (RedisModuleKeyMetaMoveFunc)docIdMetaMove,
       .unlink = (RedisModuleKeyMetaUnlinkFunc)docIdMetaUnlink,
       .free = (RedisModuleKeyMetaFreeFunc)docIdMetaFree,
-      .rdb_load = onDisk ? (RedisModuleKeyMetaLoadFunc)docIdMetaRDBLoad : NULL,
-      .rdb_save = onDisk ? (RedisModuleKeyMetaSaveFunc)docIdMetaRDBSave : NULL,
+      .rdb_load = persistDocIdsOnDisk ? (RedisModuleKeyMetaLoadFunc)docIdMetaRDBLoad : NULL,
+      .rdb_save = persistDocIdsOnDisk ? (RedisModuleKeyMetaSaveFunc)docIdMetaRDBSave : NULL,
       .aof_rewrite = NULL,
       .defrag = NULL,
       .mem_usage = NULL,

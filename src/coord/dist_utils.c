@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "config.h"
 #include "util/misc.h"
 #include "util/strconv.h"
 #include "hiredis/read.h"
@@ -314,4 +315,11 @@ static bool getCursorCommand(long long cursorId, MRCommand *cmd, MRIteratorCtx *
   }
 
   return true;
+}
+
+const char *Coord_DebugPolicyError(bool isDebug) {
+  if (isDebug && RSGlobalConfig.timeoutConfigParams.timeoutPolicy != TimeoutPolicy_Return) {
+    return "_FT.DEBUG for Coordinator is only supported with ON_TIMEOUT RETURN";
+  }
+  return NULL;
 }

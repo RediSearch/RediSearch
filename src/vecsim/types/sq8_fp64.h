@@ -30,8 +30,12 @@ struct sq8_fp64 : quantized_metadata {
     static constexpr size_t query_metadata_count();
     template <VecSimMetric Metric, bool WithNorm = false>
     static constexpr size_t storage_bytes_count(size_t dim);
-    template <VecSimMetric Metric>
+    template <VecSimMetric Metric, bool WithNorm = false>
     static constexpr size_t query_bytes_count(size_t dim);
+    template <VecSimMetric Metric>
+    static constexpr size_t mean_ip_index() {
+        return storage_metadata_count<Metric>();
+    }
 };
 
 constexpr size_t sq8_fp64::data_bytes_count(size_t dim) { return dim; }
@@ -47,15 +51,13 @@ inline double sq8_fp64::encode(double offset, double prepared) { return offset /
 
 template <VecSimMetric Metric, bool WithNorm>
 constexpr size_t sq8_fp64::storage_metadata_count() {
-    static_assert(!WithNorm, "FP64 quantization does not support mean training");
-    return 2;
+    return 2 + (WithNorm && Metric == VecSimMetric_IP);
 }
 
 template <VecSimMetric Metric, bool WithNorm>
 constexpr size_t sq8_fp64::query_metadata_count() {
-    static_assert(!WithNorm, "FP64 quantization does not support mean training");
     // IP and Cosine queries carry sum(y), so the SIMD kernels need not add min * y per element.
-    return Metric == VecSimMetric_L2 ? 0 : 1;
+    return Metric == VecSimMetric_L2 ? 0 : 1 + (WithNorm && Metric == VecSimMetric_IP);
 }
 
 template <VecSimMetric Metric, bool WithNorm>
@@ -63,9 +65,9 @@ constexpr size_t sq8_fp64::storage_bytes_count(size_t dim) {
     return data_bytes_count(dim) + storage_metadata_count<Metric, WithNorm>() * sizeof(double);
 }
 
-template <VecSimMetric Metric>
+template <VecSimMetric Metric, bool WithNorm>
 constexpr size_t sq8_fp64::query_bytes_count(size_t dim) {
-    return (dim + query_metadata_count<Metric>()) * sizeof(double);
+    return (dim + query_metadata_count<Metric, WithNorm>()) * sizeof(double);
 }
 
 } // namespace vecsim_types
