@@ -18,6 +18,7 @@ mod empty;
 mod format_g;
 mod index_load;
 mod interop;
+mod match_batch;
 mod maybe_empty;
 mod min_heap;
 mod profilable;

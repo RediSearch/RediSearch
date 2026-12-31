@@ -49,6 +49,7 @@ pub mod index_load;
 pub mod interop;
 pub mod intersection;
 pub mod inverted_index;
+mod match_batch;
 pub mod maybe_empty;
 pub mod metric;
 pub mod metric_lazy;
@@ -92,6 +93,7 @@ pub use inverted_index::{
     free_geo_numeric_filters, new_geo_range_iterator, open_numeric_or_geo_index,
     validate_geo_radius,
 };
+pub use match_batch::{BatchEnd, MatchBatch};
 pub use metric::Metric;
 pub use metric_lazy::MetricLazy;
 pub use resume_outcome::ResumeOutcome;
@@ -224,6 +226,17 @@ pub trait RQEIterator<'index>: profile_print::ProfilePrint + 'index {
     /// This function returns Ok with the current result for valid results, or None if the iterator is depleted.
     /// The function will return Err(RQEIteratorError) for any error.
     fn read(&mut self) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError>;
+
+    /// Replace the contents of `output` with the next document IDs in [`read`](Self::read)
+    /// order, preserving duplicates. Inspect both [`MatchBatch::ids`] and the returned
+    /// [`BatchEnd`], even for a short read.
+    ///
+    /// Leave the same position as the corresponding scalar reads, including the
+    /// read that reported EOF or an error. Filling the final slot leaves its result
+    /// [current](Self::current) without probing for another match.
+    fn read_batch(&mut self, output: &mut MatchBatch<'_>) -> BatchEnd {
+        output.fill_with(|| Ok(self.read()?.map(|result| result.doc_id)))
+    }
 
     /// Skip to the next record in the iterator with an ID greater or equal to the given `docId`.
     ///

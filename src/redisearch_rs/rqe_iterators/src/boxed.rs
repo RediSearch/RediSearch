@@ -49,7 +49,8 @@ use index_spec::IndexSpecReadGuard;
 use ref_mode::{Active, Suspended};
 
 use crate::{
-    IteratorType, RQEIterator, RQEIteratorError, ResumeOutcome, SkipToOutcome,
+    BatchEnd, IteratorType, MatchBatch, RQEIterator, RQEIteratorError, ResumeOutcome,
+    SkipToOutcome,
     profile_print::{ProfilePrint, ProfilePrintCtx},
 };
 
@@ -152,6 +153,8 @@ pub trait RQEDynIterator<'index>: ProfilePrint + 'index {
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>>;
     /// Object-safe counterpart of [`RQEIterator::read`].
     fn read(&mut self) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError>;
+    /// Object-safe counterpart of [`RQEIterator::read_batch`].
+    fn read_batch(&mut self, output: &mut MatchBatch<'_>) -> BatchEnd;
     /// Object-safe counterpart of [`RQEIterator::skip_to`].
     fn skip_to(
         &mut self,
@@ -710,6 +713,11 @@ impl<'index, T: RQEIterator<'index> + 'index> RQEDynIterator<'index> for T {
     }
 
     #[inline(always)]
+    fn read_batch(&mut self, output: &mut MatchBatch<'_>) -> BatchEnd {
+        <T as RQEIterator<'index>>::read_batch(self, output)
+    }
+
+    #[inline(always)]
     fn skip_to(
         &mut self,
         doc_id: t_docId,
@@ -833,6 +841,11 @@ impl<'index> RQEIterator<'index> for TypeErasedRQEIterator<'index> {
     #[inline(always)]
     fn read(&mut self) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         self.0.read()
+    }
+
+    #[inline(always)]
+    fn read_batch(&mut self, output: &mut MatchBatch<'_>) -> BatchEnd {
+        self.0.read_batch(output)
     }
 
     #[inline(always)]

@@ -92,6 +92,8 @@ pub(crate) enum MockIteratorError {
     /// Note that this blocks the current thread. This delay is happening
     /// right before the error is returned for the `skip_to` / `read` call.
     TimeoutError(Option<Duration>),
+    /// Fail a read with a specific I/O error.
+    IoError(std::io::ErrorKind),
 }
 
 impl MockIteratorError {
@@ -108,6 +110,7 @@ impl MockIteratorError {
                 }
                 rqe_iterators::RQEIteratorError::Stopped
             }
+            Self::IoError(kind) => std::io::Error::from(kind).into(),
         }
     }
 }

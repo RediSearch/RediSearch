@@ -4,7 +4,7 @@
 
 1. [x] **Design.** Define the read contract, selection rules, ownership,
    stop behavior and migration path.
-2. [ ] **Iterator API.** Add bounded ID reads to Rust iterators, the scalar
+2. [x] **Iterator API.** Add bounded ID reads to Rust iterators, the scalar
    adapter, type-erased forwarding and a native ID list implementation.
    Compare capacities one and many with ordinary reads. Mix reads, seeks,
    rewind, exact-capacity EOF and partial errors.

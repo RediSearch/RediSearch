@@ -17,8 +17,8 @@ use std::cmp::Ordering;
 use std::ptr::NonNull;
 
 use crate::{
-    IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
-    SkipToOutcome,
+    BatchEnd, IteratorType, MatchBatch, RQEIterator, RQEIteratorError, RQESuspendedIterator,
+    ResumeOutcome, SkipToOutcome,
     boxed::{resume_owned_result_in_place, suspend_owned_result_in_place},
     profile_print::{ProfilePrint, ProfilePrintCtx},
     utils::OwnedSlice,
@@ -41,7 +41,7 @@ pub struct RawIdList<'query, Rf: Ref, const SORTED: bool> {
     /// There must be no duplicates. The list must be sorted if `SORTED` is set to `true`.
     ids: OwnedSlice<DocId>,
     /// The current position of the iterator (a.k.a the next document ID to return by [`read`](RQEIterator::read)).
-    /// When `offset` is equal to the length of `ids`, the iterator is at EOF.
+    /// Only an offset beyond the length means EOF. See [`IdList::past_end`].
     offset: usize,
     /// A reusable result object to avoid allocations on each [`read`](RQEIterator::read) call.
     ///
@@ -308,6 +308,21 @@ impl<'index, const SORTED_BY_ID: bool> RQEIterator<'index> for IdList<'index, SO
     #[inline(always)]
     fn read(&mut self) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         Ok(self.read_and_get_offset()?.map(|t| t.0))
+    }
+
+    fn read_batch(&mut self, output: &mut MatchBatch<'_>) -> BatchEnd {
+        output.copy_prefix(self.ids.get(self.offset..).unwrap_or_default());
+        let ids = output.ids();
+        if let Some(&last) = ids.last() {
+            self.result.doc_id = last;
+        }
+        if ids.len() < output.capacity() {
+            self.mark_past_end();
+            BatchEnd::Eof
+        } else {
+            self.offset += ids.len();
+            BatchEnd::More
+        }
     }
 
     #[inline(always)]

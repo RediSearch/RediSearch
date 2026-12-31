@@ -69,6 +69,9 @@ parent is in Rust. Carry the capability through that boundary using a typed
 callback on the wrapper. An absent callback declines the native projection.
 Keep the batch buffers and their lifetimes on the Rust side. The C processor
 requests a synchronous drain and consumes its output under the same lock.
+On a decode failure the native drain sets a query error and returns
+`RS_RESULT_ERROR`, distinct from `RS_RESULT_STOPPED` and `RS_RESULT_EOF`,
+bypassing the scalar `IteratorStatus` FFI because it cannot represent `IoError`.
 
 For a dense run, let each leaf fill a presence mask and frequencies for up to
 1,024 consecutive IDs. The next occupied ID selects the range so a large gap

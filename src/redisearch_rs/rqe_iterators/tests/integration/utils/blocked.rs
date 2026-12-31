@@ -18,9 +18,9 @@ use proptest::prelude::*;
 use rqe_core::{DocId, RS_FIELDMASK_ALL};
 use rqe_iterators::score_bound::BoundComposition;
 use rqe_iterators::{
-    Intersection, IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
-    SkipToOutcome, TypeErasedRQEIterator, UnionFullFlat, UnionFullHeap, UnionQuickFlat,
-    UnionQuickHeap,
+    BatchEnd, Intersection, IteratorType, MatchBatch, RQEIterator, RQEIteratorError,
+    RQESuspendedIterator, ResumeOutcome, SkipToOutcome, TypeErasedRQEIterator, UnionFullFlat,
+    UnionFullHeap, UnionQuickFlat, UnionQuickHeap,
     profile_print::{ProfilePrint, ProfilePrintCtx},
     score_bound::{BlockBound, MinCompetitiveScore, can_drop},
 };
@@ -221,6 +221,17 @@ impl<'index> RQEIterator<'index> for Blocked<'index> {
             return Ok(None);
         }
         Ok(self.land(self.next).map(|_| &mut self.result))
+    }
+
+    /// Yield after one match so a caller can detect a fallback to scalar reads.
+    fn read_batch(&mut self, output: &mut MatchBatch<'_>) -> BatchEnd {
+        let id = self.land(self.next);
+        output.copy_prefix(id.as_slice());
+        if id.is_some() {
+            BatchEnd::More
+        } else {
+            BatchEnd::Eof
+        }
     }
 
     fn skip_to(
