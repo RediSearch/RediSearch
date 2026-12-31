@@ -10,10 +10,10 @@
 from contextlib import contextmanager
 
 from common import (
-    NEVER_DECODE, debug_cmd, env_spec, getConnectionByEnv, getIsAggregateResultsPaused,
+    NEVER_DECODE, debug_cmd, env_spec, forceInvokeGC, getConnectionByEnv, getIsAggregateResultsPaused,
     isEnableAssertEnabled, resetAggregateResultsDebug, run_command_on_all_shards,
     setPauseAfterAggregateResult, skip, skipIfNoEnableAssert, to_dict,
-    verify_command_OK_on_all_shards, wait_for_condition,
+    verify_command_OK_on_all_shards, waitForIndex, wait_for_condition,
 )
 from test_coord_memory_checkpoints import (
     TIMEOUT_WARNING, run_in_thread, sync_point, unblock_search_by_timeout, wait_for_sync_point,
@@ -40,26 +40,32 @@ def _setting(env, name, value):
             env.assertEqual(conn.execute_command('CONFIG', 'SET', name, old), 'OK')
 
 
-def _drains(env):
-    """Count committed text drains, including interrupted ones, across the cluster."""
-    return sum(run_command_on_all_shards(env, debug_cmd(), 'HOT_BYPASS_ROWS', 'TEXT_DRAINS'))
+def _text_counter(env, name):
+    """Read an assertion-build text counter across all shards."""
+    return sum(run_command_on_all_shards(env, debug_cmd(), 'HOT_BYPASS_ROWS', name))
 
 
-def _compare(env, query, *, batch=True, run=None, hot_rows=None):
+def _compare(env, query, *, batch=True, run=None, hot_rows=None, skipped=None):
     """Check exact reply parity in every build and prove each route in assertion builds."""
     check_route = isEnableAssertEnabled(env)
     replies = []
     for bypass in ('no', 'yes'):
         with _setting(env, SWITCH, bypass):
             if check_route:
-                before = _drains(env)
+                before = _text_counter(env, 'TEXT_DRAINS')
+                if skipped is not None:
+                    before_skips = _text_counter(env, 'TEXT_SKIPPED')
             if hot_rows is not None:
                 rows = _hotRows(env)
             # Keep RESP2 scores as their original strings, including the last digit.
             reply = run() if run else env.cmd(*query, **{NEVER_DECODE: []})
             if check_route:
                 expected = int(bypass == 'yes' and batch)
-                env.assertEqual(_drains(env) - before, expected, message=(query, bypass))
+                env.assertEqual(_text_counter(env, 'TEXT_DRAINS') - before, expected,
+                                message=(query, bypass))
+                if skipped is not None:
+                    delta = _text_counter(env, 'TEXT_SKIPPED') - before_skips
+                    env.assertEqual(delta, skipped if bypass == 'yes' else 0, message=(query, bypass))
             if hot_rows is not None:
                 env.assertEqual(_hotRows(env) - rows, hot_rows if bypass == 'yes' else 0,
                                 message=(query, bypass))
@@ -125,6 +131,104 @@ def test_ranked_pages_and_field_masks(env):
     full = _compare(env, query)
     env.assertEqual(set(full[1::2]), {f'doc:{i}'.encode() for i in range(1, 1151) if i % 5})
     env.assertEqual((full[0], len(full)), (920, 1841), message=full)
+
+
+@skip(cluster=True)
+def test_competitive_scoring_waits_for_a_full_heap(env):
+    """The first window's only hit cannot set a score floor for a page of two."""
+    _create(env)
+    with getConnectionByEnv(env).pipeline(transaction=False) as pipe:
+        pipe.execute_command('HSET', 'doc:1', 'segment', 'alpha beta')
+        for i in range(2, 1025):
+            pipe.execute_command('HSET', f'doc:{i}', 'segment', 'outside')
+        # Doc 1025 fills the heap. A premature floor would skip the next word's winner.
+        for i in range(1025, 2049):
+            text = 'alpha alpha alpha' if i == 1089 else 'alpha'
+            pipe.execute_command('HSET', f'doc:{i}', 'segment', text)
+        pipe.execute()
+
+    query = ('FT.SEARCH', 'idx', 'alpha|beta', 'NOCONTENT', 'VERBATIM', 'WITHSCORES',
+             'SCORER', 'BM25STD', 'WITHCOUNT', 'LIMIT', 0, 2, 'DIALECT', 2)
+    reply = _compare(env, query, hot_rows=1025, skipped=0)
+    env.assertEqual((reply[0], reply[1::2]), (1025, [b'doc:1', b'doc:1089']), message=reply)
+    env.assertGreater(float(reply[2]), float(reply[4]), message=reply)
+
+
+@skip(cluster=True)
+def test_competitive_scoring_keeps_exact_count_and_ties(env):
+    """Count common hits even when only rare terms can displace the first window's winners."""
+    _create(env)
+    conn = getConnectionByEnv(env)
+    with conn.pipeline(transaction=False) as pipe:
+        for i in range(1, 2051):
+            text = 'alpha'
+            if i <= 4:
+                text = 'alpha beta extra words'
+            elif i in (1024, 1025, 2048, 2049):
+                text = 'alpha beta'
+            elif i in (2047, 2050):
+                text = 'alpha beta gamma'
+            pipe.execute_command('HSET', f'doc:{i}', 'segment', text)
+        pipe.execute()
+    env.assertEqual(conn.execute_command('DEL', 'doc:2047'), 1)
+
+    query = ('FT.SEARCH', 'idx', 'alpha|beta|gamma', 'NOCONTENT', 'VERBATIM', 'WITHSCORES',
+             'SCORER', 'BM25STD', 'WITHCOUNT', 'LIMIT', 0, 4, 'DIALECT', 2)
+    # The second window has two tied contenders and one deleted match. The final two IDs
+    # add another tie and a stronger winner, which displaces the last tie by document ID.
+    reply = _compare(env, query, hot_rows=2049, skipped=1024 - 3)
+    env.assertEqual((reply[0], reply[1::2]),
+                    (2049, [b'doc:2050', b'doc:1024', b'doc:1025', b'doc:2048']), message=reply)
+    env.assertEqual(reply[4::2], [reply[4]] * 3, message=reply)
+    env.assertGreater(float(reply[2]), float(reply[4]), message=reply)
+    if isEnableAssertEnabled(env):
+        env.expect(debug_cmd(), 'HOT_BYPASS_ROWS', b'TEXT_SKIPPED\x00extra').error().contains(
+            'wrong number of arguments')
+
+
+def _early_winners(env, *, beta_docs):
+    """Fill the heap with rare-term hits before eight common hits in the second window."""
+    _create(env)
+    conn = getConnectionByEnv(env)
+    with conn.pipeline(transaction=False) as pipe:
+        for i in range(1, 1033):
+            text = 'alpha beta' if i <= beta_docs else 'alpha'
+            pipe.execute_command('HSET', f'doc:{i}', 'segment', text)
+        pipe.execute()
+    return conn
+
+
+@skip(cluster=True)
+@env_spec(moduleArgs='GC_POLICY FORK FORK_GC_RUN_INTERVAL 3600 FORK_GC_CLEAN_THRESHOLD 0')
+def test_competitive_scoring_after_fork_gc_and_reload(env):
+    """Read rewritten postings and require unit scores again after restoring the index."""
+    conn = _early_winners(env, beta_docs=11)
+    env.assertEqual(conn.execute_command('DEL', 'doc:6'), 1)
+    conn.execute_command('HSET', 'doc:123', 'segment', 'outside')
+    postings = (debug_cmd(), 'DUMP_INVIDX', 'idx', 'beta')
+    winners = [i for i in range(1, 12) if i != 6]
+    env.expect(*postings).equal(list(range(1, 12)))
+    forceInvokeGC(env)
+    env.expect(*postings).equal(winners)
+
+    query = (*RANKED, 'WITHCOUNT')
+
+    def check_ties(skipped=None):
+        """Reload can reassign IDs, so only compare tie order within each snapshot."""
+        page = _compare(env, query, hot_rows=1030, skipped=skipped)
+        env.assertEqual(page[0], 1030, message=page)
+        env.assertEqual(set(page[1::2]), {f'doc:{i}'.encode() for i in winners}, message=page)
+        env.assertEqual(page[2::2], [page[2]] * len(winners), message=page)
+
+    check_ties(skipped=1032 - 1024)
+    conn.execute_command('HSET', 'doc:1', 'rank', 0.5)
+    env.dumpAndReload()
+    waitForIndex(env)
+    lowered = _compare(env, query, batch=False)
+    env.assertEqual((lowered[0], lowered[-2]), (1030, b'doc:1'), message=lowered)
+    env.assertLess(float(lowered[-1]), float(lowered[2]), message=lowered)
+    getConnectionByEnv(env).execute_command('HSET', 'doc:1', 'rank', 1)
+    check_ties()
 
 
 @skip(cluster=True)
@@ -255,27 +359,29 @@ def _at_first_read(env, query, action):
 @skip(cluster=True)
 @env_spec(moduleArgs='WORKERS 2')
 def test_expiration_after_selection(env):
-    """A TTL introduced under the read lock sends only the affected row to metadata."""
+    """A new TTL disables score skipping but sends only the affected row to metadata."""
     skipIfNoEnableAssert(env)
-    _ties(env)
-    query = (*RANKED, 'TIMEOUT', 0)
+    _early_winners(env, beta_docs=10)
+    query = (*RANKED, 'WITHCOUNT', 'TIMEOUT', 0)
 
     def expire(conn):
         """Leave a deadline past the heap-fill prefix while clearing one inside the prefix."""
         env.assertEqual(conn.execute_command('EXPIRE', 'doc:2', 3600), 1)
         env.assertEqual(conn.execute_command('PERSIST', 'doc:2'), 1)
-        env.assertEqual(conn.execute_command('EXPIRE', 'doc:319', 3600), 1)
+        env.assertEqual(conn.execute_command('EXPIRE', 'doc:1032', 3600), 1)
 
     def run():
         """Start each submission with no deadlines."""
         try:
             return _at_first_read(env, query, expire)
         finally:
-            env.expect('PERSIST', 'doc:319').equal(1)
+            env.expect('PERSIST', 'doc:1032').equal(1)
 
-    expected = env.cmd(*query)
-    env.assertEqual(_compare(env, query, run=run, hot_rows=319), expected)
-    _compare(env, query, hot_rows=320)
+    reply = _compare(env, query, run=run, hot_rows=1031, skipped=0)
+    env.assertEqual((reply[0], reply[1::2]), (1032, [f'doc:{i}' for i in range(1, 11)]),
+                    message=reply)
+    clean = _compare(env, query, run=lambda: env.cmd(*query), hot_rows=1032, skipped=8)
+    env.assertEqual(clean, reply)
 
 
 @skip(cluster=True)

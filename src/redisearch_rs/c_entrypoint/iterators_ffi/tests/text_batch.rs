@@ -72,12 +72,16 @@ type Row = (DocId, Vec<(u8, u32, f64)>);
 struct Collector {
     /// Policy for the two callbacks.
     stop: Stop,
+    /// Scores to return from successive visits. Leave the output untouched once exhausted.
+    floors: Vec<f64>,
     /// Number of times the reader checked for cancellation.
     polls: usize,
     /// Base of each delivered window.
     starts: Vec<DocId>,
     /// All candidates decoded from the view.
     rows: Vec<Row>,
+    /// Candidates selected for scoring by the separate competitive mask.
+    competitive: Vec<DocId>,
 }
 
 /// Check the pointer conditions visible to the test callbacks.
@@ -108,19 +112,32 @@ unsafe extern "C" fn should_stop(ctx: *mut c_void) -> bool {
 /// 1. `ctx` meets [`should_stop`]'s requirements.
 /// 2. `view` and its arrays are [valid], aligned, initialized and shared for this call,
 ///    with lengths and slot indices as specified by [`TextBatchView`].
+/// 3. `next_floor` is aligned and [valid] for an exclusive write of one [`f64`].
 ///
 /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
-unsafe extern "C" fn visit(ctx: *mut c_void, view: *const TextBatchView) -> bool {
+unsafe extern "C" fn visit(
+    ctx: *mut c_void,
+    view: *const TextBatchView,
+    next_floor: *mut f64,
+) -> bool {
     debug_assert_pointer(ctx.cast::<Collector>());
     debug_assert_pointer(view);
     // SAFETY: 1. The caller's collector is exclusively lent to this visit.
     let collector = unsafe { ctx.cast::<Collector>().as_mut() }.unwrap();
     // SAFETY: 2. This shared borrow ends before the next read can reuse the window.
     let view = unsafe { view.as_ref() }.unwrap();
+    if let Some(&floor) = collector.floors.get(collector.starts.len()) {
+        debug_assert_pointer(next_floor);
+        // SAFETY: 3. The drain lends this visit its own exclusive output slot.
+        unsafe { next_floor.write(floor) };
+    }
     collector.starts.push(view.start);
     debug_assert_pointer(view.mask);
     // SAFETY: 2. The union mask spans one complete window.
     let mask = unsafe { slice::from_raw_parts(view.mask, WINDOW_WORDS) };
+    debug_assert_pointer(view.competitive);
+    // SAFETY: 2. The competitive mask spans the same window as the union mask.
+    let competitive = unsafe { slice::from_raw_parts(view.competitive, WINDOW_WORDS) };
     debug_assert_pointer(view.terms);
     // SAFETY: 2. Each descriptor count covers an initialized, contiguous prefix.
     let terms = unsafe { slice::from_raw_parts(view.terms, view.num_terms) };
@@ -134,6 +151,9 @@ unsafe extern "C" fn visit(ctx: *mut c_void, view: *const TextBatchView) -> bool
             bits &= bits - 1;
             let offset = word * u64::BITS as usize + bit as usize;
             let id = view.start + offset as DocId;
+            if competitive[word] & (1 << bit) != 0 {
+                collector.competitive.push(id);
+            }
             let order = orders.iter().find(|order| id <= order.through).unwrap();
             debug_assert_pointer(order.slots);
             // SAFETY: 2. The order owns this initialized prefix for the duration of the visit.
@@ -159,6 +179,16 @@ unsafe extern "C" fn visit(ctx: *mut c_void, view: *const TextBatchView) -> bool
 
 /// Run a real wrapped union with independently chosen stored IDFs.
 fn drain(leaves: &[(&InvertedIndex<Full>, f64)], stop: Stop) -> (TextBatchStatus, Collector) {
+    drain_with_floors(leaves, stop, 2.0, &[])
+}
+
+/// Supply the scorer's saturation and the heap floor to publish at each visit.
+fn drain_with_floors(
+    leaves: &[(&InvertedIndex<Full>, f64)],
+    stop: Stop,
+    saturation: f32,
+    floors: &[f64],
+) -> (TextBatchStatus, Collector) {
     let ctx = MockContext::new(0, 8);
     let children = leaves
         .iter()
@@ -189,15 +219,18 @@ fn drain(leaves: &[(&InvertedIndex<Full>, f64)], stop: Stop) -> (TextBatchStatus
     let root = unsafe { CRQEIterator::new(raw) };
     let mut collector = Collector {
         stop,
+        floors: floors.to_vec(),
         ..Collector::default()
     };
     // SAFETY: 1. The root and children retain the original whole-allocation pointers.
     // 2–3. The single-threaded mock models the uninterrupted lock. The indexes and
     // context outlive the tree, and neither callback touches them or the tree.
-    // 4. Both callbacks operate serially on this separate local, retaining only owned values.
+    // 4. Both callbacks operate serially on this separate local. Only the visitor writes
+    // the floor, and it retains only owned values.
     let status = unsafe {
         QueryIterator_DrainText(
             root.as_raw().as_ptr(),
+            saturation,
             (&raw mut collector).cast(),
             should_stop,
             visit,
@@ -205,6 +238,29 @@ fn drain(leaves: &[(&InvertedIndex<Full>, f64)], stop: Stop) -> (TextBatchStatus
     };
     assert_eq!(root.lastDocId, 0);
     (status, collector)
+}
+
+#[test]
+fn a_published_floor_filters_scoring_for_one_window_without_losing_matches() {
+    let common = index([(1, 1), (WIDTH + 1, 1), (2 * WIDTH + 1, 1)]);
+    let strong = index([(2, 100), (2 * WIDTH, 100)]);
+    // At this saturation only the strong term can reach four. The second visit
+    // leaves its output untouched, so the last window must admit the common term.
+    let (status, collector) =
+        drain_with_floors(&[(&common, 1.0), (&strong, 1.5)], Stop::Never, 3.0, &[4.0]);
+    assert_eq!(status, TextBatchStatus::Eof);
+    let ids: Vec<_> = collector.rows.iter().map(|row| row.0).collect();
+    assert_eq!(ids, [1, 2, WIDTH + 1, 2 * WIDTH, 2 * WIDTH + 1]);
+    assert_eq!(collector.competitive, [1, 2, 2 * WIDTH, 2 * WIDTH + 1]);
+}
+
+#[test]
+fn invalid_saturation_declines_without_polling() {
+    let postings = index([(1, 2)]);
+    let (status, collector) = drain_with_floors(&[(&postings, 1.0); 2], Stop::Never, f32::NAN, &[]);
+    assert_eq!(status, TextBatchStatus::Declined);
+    assert_eq!(collector.polls, 0);
+    assert!(collector.starts.is_empty());
 }
 
 #[test]

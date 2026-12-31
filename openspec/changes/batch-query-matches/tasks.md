@@ -16,7 +16,12 @@
    sorter. Reuse document visibility, admission, stop and yield behavior.
    Prove selection and fallback separately. Compare totals, ordered keys
    and exact scores, including ties, deletes, expiration and memory stops.
-5. [ ] **Competitive scoring.** Add a bounded mask filter. Compare every
-   rejection with exhaustive scoring. Measure the complete stack and its
-   parent with the same release flags, requests and count policy. Include
-   small searches, unsupported shapes and memory as controls.
+5. [x] **Competitive scoring.** Add a bounded mask filter and compare
+   rejections with exhaustive scoring.
+
+## Release comparison
+
+Record results against the exact revision under review in the final pull
+request. Measure the complete stack and its parent with the same release
+flags, requests and count policy. Include small searches, unsupported
+shapes and memory as controls.

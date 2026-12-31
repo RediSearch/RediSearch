@@ -15,13 +15,20 @@
 extern "C" {
 #endif
 
+static const float BM25_STD_K1 = 1.2f;
+
+/** The score bound must start from the same binary32 sum as the numerator. */
+static inline float BM25Std_Saturation(void) {
+  return BM25_STD_K1 + 1;
+}
+
 /** Shared by the regular scorer and the text union collector. The float products
  * and the order of operations affect both the returned score and heap ties. */
 static inline double BM25Std_TermScore(double weight, double idf, double f, int docLen,
                                        double avgDocLen) {
   const float b = 0.75f;
-  const float k1 = 1.2f;
-  return weight * idf * f * (k1 + 1) / (f + k1 * (1.0f - b + b * (float)docLen / avgDocLen));
+  return weight * idf * f * BM25Std_Saturation() /
+         (f + BM25_STD_K1 * (1.0f - b + b * (float)docLen / avgDocLen));
 }
 
 /** Built-in scorer before any separate normalization step. */

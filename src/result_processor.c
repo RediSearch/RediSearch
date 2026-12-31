@@ -169,9 +169,14 @@ static _Atomic uint64_t hotBypassRows;
 
 #ifdef ENABLE_ASSERT
 static _Atomic uint64_t textDrains;
+static _Atomic uint64_t textSkipped;
 
 uint64_t RPQueryIterator_DebugTextDrains(void) {
   return atomic_load_explicit(&textDrains, memory_order_relaxed);
+}
+
+uint64_t RPQueryIterator_DebugTextSkipped(void) {
+  return atomic_load_explicit(&textSkipped, memory_order_relaxed);
 }
 #endif
 
@@ -1513,6 +1518,9 @@ typedef struct {
   RPQueryIterator *root;
   RPSorter *sorter;
   double avgDocLen;
+#ifdef ENABLE_ASSERT
+  uint64_t skipped;
+#endif
 } TextCollector;
 
 // The reader already amortizes polls across physical postings, including field misses.
@@ -1539,7 +1547,7 @@ static inline double textScore(const TextBatchView *batch, const TextBatchOrder 
 
 // Count and score one bounded prefix. Until the heap fills each admission can interrupt the
 // drain. Afterwards a whole word commits together when its live bits establish visibility.
-static bool textVisit(void *ctx, const TextBatchView *batch) {
+static bool textVisit(void *ctx, const TextBatchView *batch, double *nextFloor) {
   TextCollector *collector = ctx;
   RPQueryIterator *root = collector->root;
   RPSorter *sorter = collector->sorter;
@@ -1564,7 +1572,13 @@ static bool textVisit(void *ctx, const TextBatchView *batch) {
       const bool counted = sorter->pq->count == sorter->maxResults &&
                            !slotCheckNeedsMetadata(root) && !DocPages_HasExpirations(pages);
       if (counted) {
-        countIdOnlyRows(root, __builtin_popcountll(bits));
+        // Count every visible hit before applying the previous window's score floor.
+        const uint32_t visible = __builtin_popcountll(bits);
+        countIdOnlyRows(root, visible);
+        bits &= batch->competitive[base / 64];
+#ifdef ENABLE_ASSERT
+        collector->skipped += visible - __builtin_popcountll(bits);
+#endif
       }
       while (bits) {
         if (!counted && textShouldStop(ctx)) {
@@ -1594,7 +1608,7 @@ static bool textVisit(void *ctx, const TextBatchView *batch) {
         }
 
         // The scalar union swaps exhausted children out after their last accepted posting,
-        // even when that posting was invisible. Use the span covering this ID.
+        // even when that posting was invisible or skipped. Use the span covering this ID.
         while (id > order->through) {
           ++order;
           RS_ASSERT(order < batch->orders + batch->num_orders);
@@ -1608,6 +1622,10 @@ static bool textVisit(void *ctx, const TextBatchView *batch) {
         }
       }
     }
+  }
+  // The heap minimum can only rise once full. minScore can lag the last replacement.
+  if (sorter->pq->count == sorter->maxResults) {
+    *nextFloor = SearchResult_GetScore(mmh_peek_min(sorter->pq));
   }
   return true;
 }
@@ -1660,18 +1678,23 @@ static int rpsortFillText(RPSorter *self) {
 
   beforeFirstRead(root);
   const RPScorer *scorer = (const RPScorer *)self->base.upstream;
-  TextCollector collector = {root, self, scorer->scorerCtx.indexStats.avgDocLen};
+  TextCollector collector = {
+      .root = root,
+      .sorter = self,
+      .avgDocLen = scorer->scorerCtx.indexStats.avgDocLen,
+  };
   // The original read lock pins the postings through both callbacks. Other readers may
   // still update spec counters, so Rust borrows only the tree and its leaf data.
   // Neither callback changes the tree, releases the lock or retains a window.
-  const TextBatchStatus status =
-      QueryIterator_DrainText(root->iterator, &collector, textShouldStop, textVisit);
+  const TextBatchStatus status = QueryIterator_DrainText(root->iterator, BM25Std_Saturation(),
+                                                         &collector, textShouldStop, textVisit);
   if (status == TextBatchStatus_Declined) {
     return rpsortFillScalar(self);
   }
 
 #ifdef ENABLE_ASSERT
   atomic_fetch_add_explicit(&textDrains, 1, memory_order_relaxed);
+  atomic_fetch_add_explicit(&textSkipped, collector.skipped, memory_order_relaxed);
 #endif
   return RPSorter_FinishTextDrain(&self->base, status);
 }

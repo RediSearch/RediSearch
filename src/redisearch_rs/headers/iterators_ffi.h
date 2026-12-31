@@ -27,7 +27,7 @@ typedef struct timespec timespec;
  */
 typedef enum TextBatchStatus {
   /**
-   * The tree or its term statistics were ineligible. No read or callback ran.
+   * The tree or scoring inputs were ineligible. No read or callback ran.
    */
   TextBatchStatus_Declined,
   /**
@@ -152,6 +152,11 @@ typedef struct TextBatchView {
    * Union of the term masks, [`TEXT_BATCH_IDS`] bits in low-to-high order within each word.
    */
   const uint64_t *mask;
+  /**
+   * Bits worth scoring in the same layout as [`Self::mask`]. Intersect with visible
+   * matches only after counting them. Without a usable floor every bit is set.
+   */
+  const uint64_t *competitive;
   /**
    * Contributions in stable branch order across every window.
    */
@@ -543,6 +548,10 @@ void Profile_PrintIterators(struct RedisModuleCtx *ctx, const QueryIterator *roo
  * A true `should_stop` or false `visit` ends the drain, even on the last window.
  * Wrappers that change read semantics must clear `ProjectBatch` before binding.
  *
+ * Pass the BM25STD scorer's binary32 `k1 + 1` as `saturation`. The first window
+ * keeps every match. Each visit receives a fresh zero in `next_floor`. Only a
+ * full heap may write its minimum score there for the following window.
+ *
  * # Safety
  *
  * 1. `root` and all C descendants are non-null pointers to [valid], aligned, initialized
@@ -558,11 +567,12 @@ void Profile_PrintIterators(struct RedisModuleCtx *ctx, const QueryIterator *roo
  *    `ctx` throughout. The context is [valid] for each callback's accesses, disjoint
  *    from the borrowed data for writes. Neither callback may reenter the drain,
  *    unwind, mutate a view or retain any borrowed pointers after it returns.
+ *    Only `visit` may access `next_floor`, exclusively during that call.
  *
  * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
  * [ABI-compatible]: https://doc.rust-lang.org/std/primitive.fn.html#abi-compatibility
  */
-enum TextBatchStatus QueryIterator_DrainText(const QueryIterator *root, void *ctx, bool (*should_stop)(void *ctx), bool (*visit)(void *ctx, const struct TextBatchView *window));
+enum TextBatchStatus QueryIterator_DrainText(const QueryIterator *root, float saturation, void *ctx, bool (*should_stop)(void *ctx), bool (*visit)(void *ctx, const struct TextBatchView *window, double *next_floor));
 
 /**
  * Report whether [`RQEIterators_SetMockRevalidateTimeout`] is currently on.

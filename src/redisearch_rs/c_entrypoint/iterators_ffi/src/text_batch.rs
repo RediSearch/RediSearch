@@ -15,16 +15,13 @@ use ffi::QueryIterator;
 use rqe_core::DocId;
 use rqe_iterators::{
     BatchEnd, BatchReader, RQEIteratorError,
+    score_bound::{Bm25Filter, MinCompetitiveScore},
     text_batch::{MAX_TERMS, TextBatch, TextDrain},
 };
 
 /// Number of possible document IDs in each mask and frequency array.
 #[cheadergen::config(export)]
 pub const TEXT_BATCH_IDS: usize = inverted_index::WINDOW_SIZE;
-
-/// The built-in BM25 logarithm on 64-bit counts is at most ln(1 + 2^65).
-/// Leave ample headroom while excluding weights that could overflow scoring.
-const MAX_BM25_IDF: f64 = 256.0;
 
 /// One query branch, including a separate slot for each repeated term.
 #[repr(C)]
@@ -60,6 +57,9 @@ pub struct TextBatchView {
     pub start: DocId,
     /// Union of the term masks, [`TEXT_BATCH_IDS`] bits in low-to-high order within each word.
     pub mask: *const u64,
+    /// Bits worth scoring in the same layout as [`Self::mask`]. Intersect with visible
+    /// matches only after counting them. Without a usable floor every bit is set.
+    pub competitive: *const u64,
     /// Contributions in stable branch order across every window.
     pub terms: *const TextBatchTerm,
     /// Number of entries in [`Self::terms`].
@@ -75,7 +75,7 @@ pub struct TextBatchView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cheadergen::config(export, prefix_with_name)]
 pub enum TextBatchStatus {
-    /// The tree or its term statistics were ineligible. No read or callback ran.
+    /// The tree or scoring inputs were ineligible. No read or callback ran.
     Declined,
     /// All complete windows were delivered.
     Eof,
@@ -88,6 +88,10 @@ pub enum TextBatchStatus {
 /// Drain an evaluated text union without advancing its scalar cursor.
 /// A true `should_stop` or false `visit` ends the drain, even on the last window.
 /// Wrappers that change read semantics must clear `ProjectBatch` before binding.
+///
+/// Pass the BM25STD scorer's binary32 `k1 + 1` as `saturation`. The first window
+/// keeps every match. Each visit receives a fresh zero in `next_floor`. Only a
+/// full heap may write its minimum score there for the following window.
 ///
 /// # Safety
 ///
@@ -104,15 +108,21 @@ pub enum TextBatchStatus {
 ///    `ctx` throughout. The context is [valid] for each callback's accesses, disjoint
 ///    from the borrowed data for writes. Neither callback may reenter the drain,
 ///    unwind, mutate a view or retain any borrowed pointers after it returns.
+///    Only `visit` may access `next_floor`, exclusively during that call.
 ///
 /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
 /// [ABI-compatible]: https://doc.rust-lang.org/std/primitive.fn.html#abi-compatibility
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn QueryIterator_DrainText(
     root: *const QueryIterator,
+    saturation: f32,
     ctx: *mut c_void,
     should_stop: unsafe extern "C" fn(ctx: *mut c_void) -> bool,
-    visit: unsafe extern "C" fn(ctx: *mut c_void, window: *const TextBatchView) -> bool,
+    visit: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        window: *const TextBatchView,
+        next_floor: *mut f64,
+    ) -> bool,
 ) -> TextBatchStatus {
     let root = NonNull::new(root.cast_mut()).expect("the collector has a root iterator");
     let mut poll = || {
@@ -126,13 +136,11 @@ pub unsafe extern "C" fn QueryIterator_DrainText(
     let Some(mut drain) = (unsafe { TextDrain::bind_raw(root, &mut poll) }) else {
         return TextBatchStatus::Declined;
     };
-    if !drain
-        .bm25_idfs()
-        .all(|idf| (f64::MIN_POSITIVE..=MAX_BM25_IDF).contains(&idf))
-    {
+    let Some(mut filter) = Bm25Filter::new(drain.bm25_idfs(), saturation) else {
         return TextBatchStatus::Declined;
-    }
+    };
 
+    let mut floor = 0.0;
     let mut batch = TextBatch::default();
     let mut terms = [TextBatchTerm::default(); MAX_TERMS];
     // Every change of order retires at least one term.
@@ -157,19 +165,24 @@ pub unsafe extern "C" fn QueryIterator_DrainText(
                     len: order.slots().len(),
                 };
             }
+            let competitive = filter.competitive(window.terms(), MinCompetitiveScore::new(floor));
             let view = TextBatchView {
                 start: window.start(),
                 mask: window.mask().as_ptr(),
+                competitive: competitive.as_ptr(),
                 terms: terms.as_ptr(),
                 num_terms: terms.len(),
                 orders: orders.as_ptr(),
                 num_orders: orders.len(),
             };
-            // SAFETY: The descriptors and their window are live until this synchronous
-            // visit returns. No poll overlaps it, and the visitor retains no pointers (4).
-            if !unsafe { visit(ctx, &view) } {
+            let mut next_floor = 0.0;
+            // SAFETY: The descriptors, window and competitive mask outlive the visit.
+            // Only this callback can access the fresh floor, no poll overlaps it and
+            // the visitor retains no pointers (4).
+            if !unsafe { visit(ctx, &view, &raw mut next_floor) } {
                 return TextBatchStatus::Stopped;
             }
+            floor = next_floor;
         }
         match end {
             BatchEnd::More => {}

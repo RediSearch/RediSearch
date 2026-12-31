@@ -1992,6 +1992,9 @@ DEBUG_COMMAND(HotBypassRows) {
   if (argc == 3 && RMUtil_StringEqualsCaseC(argv[2], "TEXT_DRAINS")) {
     return RedisModule_ReplyWithLongLong(ctx, (long long)RPQueryIterator_DebugTextDrains());
   }
+  if (argc == 3 && RMUtil_StringEqualsCaseC(argv[2], "TEXT_SKIPPED")) {
+    return RedisModule_ReplyWithLongLong(ctx, (long long)RPQueryIterator_DebugTextSkipped());
+  }
 #endif
   if (argc != 2) {
     return RedisModule_WrongArity(ctx);

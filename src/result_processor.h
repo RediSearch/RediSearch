@@ -260,6 +260,9 @@ uint64_t RPQueryIterator_HotBypassRows(void);
 #ifdef ENABLE_ASSERT
 /** Number of text union drains this process committed to, including interrupted reads. */
 uint64_t RPQueryIterator_DebugTextDrains(void);
+
+/** Visible hits counted by those drains without scoring because they could not enter the heap. */
+uint64_t RPQueryIterator_DebugTextSkipped(void);
 #endif
 
 /** Select a synchronous drain on an eligible, complete standalone FT.SEARCH pipeline.
