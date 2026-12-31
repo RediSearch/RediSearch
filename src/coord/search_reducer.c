@@ -82,6 +82,7 @@ typedef struct searchReducerCtx {
   QueryProcessingCtx qctx;
   arrayof(SearchResult *) results;
   MRReply **replies;
+  int replyCount;
   bool pipeline;
   bool stoppedBeforeReducing;
 } searchReducerCtx;
@@ -97,8 +98,7 @@ typedef struct {
   double score;
 } scoredSearchResultWrapper;
 
-static int searchResultReducer(searchRequestCtx *req, int count, MRReply **replies,
-                               bool fromTimeout);
+static int searchResultReducer(searchRequestCtx *req, bool fromTimeout);
 
 void CoordSearchReducer_Free(searchRequestCtx *r) {
   searchReducerCtx *rctx = r->rctx;
@@ -715,7 +715,6 @@ static void processSearchReply(MRReply *arr, searchReducerCtx *rCtx) {
 typedef struct {
   ResultProcessor base;
   searchReducerCtx *ctx;
-  uint32_t count;
   uint32_t shard;
   size_t row;
   MRReply *current;
@@ -770,7 +769,7 @@ static inline bool replyMergeShouldStop(searchRequestCtx *req, bool stoppedBefor
 static int searchReplyNext(ResultProcessor *base, SearchResult *row) {
   RPSearchReply *source = (RPSearchReply *)base;
   searchReducerCtx *ctx = source->ctx;
-  while (source->shard < source->count) {
+  while (source->shard < (uint32_t)ctx->replyCount) {
     {
       if (!source->current) {
         if (ctx->searchCtx->profileArgs &&
@@ -841,7 +840,7 @@ static int searchReplyNext(ResultProcessor *base, SearchResult *row) {
     source->current = NULL;
     ++source->shard;
     if (replyMergeShouldStop(ctx->searchCtx, ctx->stoppedBeforeReducing,
-                             source->shard == source->count, source->fromTimeout)) {
+                             source->shard == (uint32_t)ctx->replyCount, source->fromTimeout)) {
       return RS_RESULT_EOF;
     }
   }
@@ -852,10 +851,8 @@ static void searchReplyFree(ResultProcessor *base) {
   rm_free(base);
 }
 
-static void reduceSearchPipeline(searchReducerCtx *ctx, int count, MRReply **replies,
-                                 bool fromTimeout) {
+static void reduceSearchPipeline(searchReducerCtx *ctx, bool fromTimeout) {
   ctx->pipeline = true;
-  ctx->replies = replies;
   ctx->qctx.err = &ctx->searchCtx->base.reply.err;
   ctx->qctx.timeoutPolicy = ctx->searchCtx->base.limits.timeout.config.timeoutPolicy;
   ctx->qctx.resultLimit = UINT32_MAX;
@@ -864,8 +861,6 @@ static void reduceSearchPipeline(searchReducerCtx *ctx, int count, MRReply **rep
   source->base =
       (ResultProcessor){.Next = searchReplyNext, .Free = searchReplyFree, .type = RP_SEARCH_REPLY};
   source->ctx = ctx;
-  RS_LOG_ASSERT(count >= 0, "Shard reply count must be nonnegative");
-  source->count = (uint32_t)count;
   source->fromTimeout = fromTimeout;
   QITR_PushRP(&ctx->qctx, &source->base);
   QITR_PushRP(&ctx->qctx, RPSorter_NewByComparator(ctx->searchCtx->requestedResultsCount,
@@ -963,21 +958,15 @@ static void sendSearchResults(RedisModule_Reply *reply, searchReducerCtx *rCtx) 
   size_t pos = qlen;
   size_t first = rCtx->pipeline ? 0 : req->offset;
 
-  // Load the results from the heap into a sorted array. Free the items in
-  // the heap one-by-one so that we don't have to go through them again
-  searchResult **results = rm_malloc(sizeof(*results) * qlen);
-  if (rCtx->pipeline) {
-    for (size_t i = 0; i < qlen; ++i) {
-      results[i] = rm_calloc(1, sizeof(*results[i]));
-      searchResultView(rCtx, rCtx->results[i], results[i]);
-    }
-  } else {
+  // Only legacy KNN still needs to drain a heap before replying.
+  searchResult **results = NULL;
+  if (!rCtx->pipeline) {
+    results = rm_malloc(sizeof(*results) * qlen);
     while (pos) results[--pos] = heap_poll(rCtx->pq);
     heap_free(rCtx->pq);
     rCtx->pq = NULL;
   }
 
-  //-------------------------------------------------------------------------------------------
   // RESP2 is a flat array: total, then each result's fields in sequence.
   RedisModule_Reply_MapOrArray(reply);
   if (reply->resp3)  // RESP3
@@ -1013,7 +1002,13 @@ static void sendSearchResults(RedisModule_Reply *reply, searchReducerCtx *rCtx) 
         break;
       }
       RedisModule_Reply_MapWithLen(reply, entries);  // >> result
-      searchResult *res = results[i];
+      searchResult view;
+      searchResult *res = &view;
+      if (rCtx->pipeline) {
+        searchResultView(rCtx, rCtx->results[i], &view);
+      } else {
+        res = results[i];
+      }
 
       RedisModule_ReplyKV_StringBuffer(reply, "id", res->id, res->idLen);
 
@@ -1090,7 +1085,13 @@ static void sendSearchResults(RedisModule_Reply *reply, searchReducerCtx *rCtx) 
         req->queryOOM = true;
         break;
       }
-      searchResult *res = results[pos];
+      searchResult view;
+      searchResult *res = &view;
+      if (rCtx->pipeline) {
+        searchResultView(rCtx, rCtx->results[pos], &view);
+      } else {
+        res = results[pos];
+      }
       RedisModule_Reply_StringBuffer(reply, res->id, res->idLen);
       if (req->withScores) {
         if (req->withExplainScores) {
@@ -1123,13 +1124,11 @@ static void sendSearchResults(RedisModule_Reply *reply, searchReducerCtx *rCtx) 
     QueryWarningsGlobalStats_UpdateWarning(QUERY_WARNING_CODE_OUT_OF_MEMORY_COORD, 1,
                                            COORD_ERR_WARN);
   }
-  //-------------------------------------------------------------------------------------------
 
-  // Free the sorted results
-  for (pos = 0; pos < qlen; pos++) {
-    rm_free(results[pos]);
+  if (results) {
+    for (pos = 0; pos < qlen; pos++) rm_free(results[pos]);
+    rm_free(results);
   }
-  rm_free(results);
 }
 
 struct PrintCoordProfile_ctx {
@@ -1235,8 +1234,8 @@ static void serializeSearchReply(RedisModuleCtx *ctx, searchRequestCtx *req) {
     // A fan-out stop that discarded every reply left nothing to merge.
     sendSearchResults_EmptyResults(reply, req);
   } else if (req->profileArgs > 0) {
-    profileSearchReply(reply, rCtx, MRCtx_GetNumReplied(mrctx), MRCtx_GetReplies(mrctx),
-                       &req->profileClock, rs_wall_clock_now_ns());
+    profileSearchReply(reply, rCtx, rCtx->replyCount, rCtx->replies, &req->profileClock,
+                       rs_wall_clock_now_ns());
   } else {
     sendSearchResults(reply, rCtx);
   }
@@ -1259,7 +1258,7 @@ void CoordSearchReducer_ReplyFromBackground(searchRequestCtx *req) {
 static void searchResultReducer_wrapper(void *mc_v) {
   struct MRCtx *mc = mc_v;
   searchRequestCtx *req = MRCtx_GetPrivData(mc);
-  searchResultReducer(req, MRCtx_GetNumReplied(mc), MRCtx_GetReplies(mc), false);
+  searchResultReducer(req, false);
   // The worker owns blocked-client completion even when timeout owns the reply.
   RedisModule_UnblockClient(MRCtx_GetBlockedClient(mc), &req->base);
   MRCtx_DecrRef(mc);
@@ -1285,12 +1284,13 @@ static bool should_return_error(const searchRequestCtx *req, QueryErrorCode errC
   return true;
 }
 
-static int searchResultReducer(searchRequestCtx *req, int count, MRReply **replies,
-                               bool fromTimeout) {
+static int searchResultReducer(searchRequestCtx *req, bool fromTimeout) {
   RedisModuleBlockedClient *bc = NULL;
   searchReducerCtx *rCtx = NULL;
   int profile = 0;
   size_t num = 0;
+  int count = 0;
+  MRReply **replies = NULL;
   MRReply *returnedReply = NULL;
   QueryErrorCode returnedCode = QUERY_ERROR_CODE_OK;
   // A stop requested before reducing (in the fan-out) leaves the replies kept so far to merge.
@@ -1336,6 +1336,12 @@ static int searchResultReducer(searchRequestCtx *req, int count, MRReply **repli
   req->rctx = rCtx;
   // Set searchCtx early so it's available even if we bail out early
   rCtx->searchCtx = req;
+  // Acquire a single prefix for reduction and profiling. A zero count can
+  // precede allocation on the IO thread, so do not read the pointer yet.
+  count = MRCtx_GetNumReplied(req->mrctx);
+  replies = count ? MRCtx_GetReplies(req->mrctx) : NULL;
+  rCtx->replyCount = count;
+  rCtx->replies = replies;
   // The timeout callback's reducer merges what landed; a fan-out stop already kept only the
   // replies to merge.
   rCtx->stoppedBeforeReducing = stoppedBeforeReducing;
@@ -1417,7 +1423,7 @@ static int searchResultReducer(searchRequestCtx *req, int count, MRReply **repli
   if (!rCtx->reduceSpecialCaseCtxKnn) {
     heap_free(rCtx->pq);
     rCtx->pq = NULL;
-    reduceSearchPipeline(rCtx, count, replies, fromTimeout);
+    reduceSearchPipeline(rCtx, fromTimeout);
     if (!fromTimeout && QueryRequestLimits_IsBlockedClientTimedOut(&req->base.limits)) {
       goto cleanup;
     }
@@ -1572,7 +1578,6 @@ int CoordSearchReducer_TimeoutPartial(RedisModuleCtx *ctx, RedisModuleString **a
   }
 
   searchRequestCtx *req = QueryRequest_GetSearch(request);
-  struct MRCtx *mrctx = req->mrctx;
 
   // Signal timeout to stop accepting new replies in searchFanoutCallback
   QueryRequestLimits_MarkTimedOut(&req->base.limits);
@@ -1583,7 +1588,7 @@ int CoordSearchReducer_TimeoutPartial(RedisModuleCtx *ctx, RedisModuleString **a
   // If we don't get it, reducer is already running (or bailout claimed it) - wait for it
   if (QueryRequest_TryClaimResults(&req->base)) {
     // We claimed reducing - run reducer on main thread with current replies
-    searchResultReducer(req, MRCtx_GetNumReplied(mrctx), MRCtx_GetReplies(mrctx), true);
+    searchResultReducer(req, true);
   } else {
     // Reducer already running or bailout claimed it - wait for completion
     QueryRequest_WaitForResultsComplete(&req->base);
@@ -1592,7 +1597,7 @@ int CoordSearchReducer_TimeoutPartial(RedisModuleCtx *ctx, RedisModuleString **a
     // and exited before initializing req->rctx. In that case adopt the
     // timeout-owned reduction path now that the competing reducer has finished.
     if (!QueryError_HasError(&request->reply.err) && req->rctx == NULL) {
-      searchResultReducer(req, MRCtx_GetNumReplied(mrctx), MRCtx_GetReplies(mrctx), true);
+      searchResultReducer(req, true);
     }
   }
 
@@ -1615,8 +1620,8 @@ int CoordSearchReducer_TimeoutPartial(RedisModuleCtx *ctx, RedisModuleString **a
     // A fan-out stop that discarded every reply left nothing to merge.
     sendSearchResults_EmptyResults(reply, req);
   } else if (req->profileArgs > 0) {
-    profileSearchReply(reply, rCtx, MRCtx_GetNumReplied(mrctx), MRCtx_GetReplies(mrctx),
-                       &req->profileClock, rs_wall_clock_now_ns());
+    profileSearchReply(reply, rCtx, rCtx->replyCount, rCtx->replies, &req->profileClock,
+                       rs_wall_clock_now_ns());
   } else {
     sendSearchResults(reply, rCtx);
   }
