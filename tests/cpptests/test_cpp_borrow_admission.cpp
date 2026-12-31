@@ -12,6 +12,7 @@
 // was admitted or never stored costs no reference count, and that a stored one costs exactly one.
 
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -21,6 +22,7 @@
 #include "indexes.h"
 #include "iterator_util.h"
 #include "iterators_ffi.h"
+#include "query_flags.h"
 #include "query_request.h"
 #include "redismock/redismock.h"
 #include "redismock/util.h"
@@ -220,7 +222,18 @@ TEST_F(BorrowAdmissionTest, TextDecodeErrorNeverYieldsOrReplaysTheBufferedPrefix
   SearchResult_Destroy(&res);
 }
 
-TEST_F(BorrowAdmissionTest, FullPageKeepsTextDrainTimeoutWarning) {
+namespace {
+
+// The unconfigured scalar sorter is the control for callers outside standalone FT.SEARCH.
+enum class FillPath { Scalar, Text, Unconfigured };
+enum class StopCause { Clock, Memory, Both };
+
+class FullPageStopTest : public BorrowAdmissionTest,
+                         public ::testing::WithParamInterface<std::tuple<FillPath, StopCause>> {};
+
+}  // namespace
+
+TEST_P(FullPageStopTest, RetainsWarningsWhenThePagerHidesTheStop) {
   putDocs(kDocs);
   MockIterator *mock = pushRoot(kDocs);
   pushScorerAndSorter(7);
@@ -232,14 +245,28 @@ TEST_F(BorrowAdmissionTest, FullPageKeepsTextDrainTimeoutWarning) {
   qctx.resultLimit = UINT32_MAX;
   qctx.timeoutPolicy = TimeoutPolicy_Return;
   qctx.oomPolicy = OomPolicy_Return;
+  const auto [path, cause] = GetParam();
+  if (path != FillPath::Unconfigured) {
+    QITR_ConfigureStandaloneSearch(&qctx, QEXEC_F_IS_SEARCH | QEXEC_F_HAS_WITHCOUNT);
+  }
 
-  // Admit one word of tied hits, then expire the clock with a full heap under the spec lock.
+  // Stop under the spec lock after one word of tied hits has filled the heap.
   scorer->Next = [](ResultProcessor *rp, SearchResult *res) {
     if (rp->parent->totalResults < 64) {
       return rp->upstream->Next(rp->upstream, res);
     }
-    *QueryRequestLimits_GetClockDeadlineForUpdate(rp->parent->limits) = {0, 0};
-    return RPSorter_FinishTextDrain(rp->parent->endProc->upstream, TextBatchStatus_Stopped);
+    const auto [source, stop] = GetParam();
+    if (stop != StopCause::Memory) {
+      *QueryRequestLimits_GetClockDeadlineForUpdate(rp->parent->limits) = {0, 0};
+    }
+    if (stop != StopCause::Clock) {
+      QueryRequestLimits_RequestMemoryStop(rp->parent->limits);
+    }
+    if (source == FillPath::Text) {
+      return RPSorter_FinishTextDrain(rp->parent->endProc->upstream, TextBatchStatus_Stopped);
+    }
+    RP_EndRowSourceOnStop(rp->parent);
+    return rp->upstream->Next(rp->upstream, res);
   };
 
   ResultProcessor *pager = qctx.endProc;
@@ -249,12 +276,63 @@ TEST_F(BorrowAdmissionTest, FullPageKeepsTextDrainTimeoutWarning) {
     EXPECT_EQ(SearchResult_GetDocId(&res), id);
     SearchResult_Clear(&res);
   }
-  // The pager hides the sorter's STOPPED, so the reply relies on the request's error slot.
+  // The pager hides the sorter's STOPPED, so the reply relies on these two signals.
   EXPECT_EQ(pager->Next(pager, &res), RS_RESULT_EOF);
-  EXPECT_EQ(QueryError_GetCode(&err), QUERY_ERROR_CODE_TIMED_OUT);
+  const bool timedOut = path != FillPath::Unconfigured && cause != StopCause::Memory;
+  EXPECT_EQ(QueryError_GetCode(&err), timedOut ? QUERY_ERROR_CODE_TIMED_OUT : QUERY_ERROR_CODE_OK);
+  EXPECT_EQ(qctx.oomCut, cause != StopCause::Clock);
   EXPECT_EQ(mock->readCount, 64u);
   EXPECT_EQ(qctx.totalResults, 64u);
   EXPECT_FALSE(IndexSpec_IsLocked(sctx->spec));
+  SearchResult_Destroy(&res);
+  QueryError_ClearError(&err);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    StopSignals, FullPageStopTest,
+    ::testing::Combine(::testing::Values(FillPath::Scalar, FillPath::Text, FillPath::Unconfigured),
+                       ::testing::Values(StopCause::Clock, StopCause::Memory, StopCause::Both)));
+
+TEST_F(BorrowAdmissionTest, CursorReportsTimeoutOnceAfterBufferedRows) {
+  putDocs(kDocs);
+  MockIterator *mock = pushRoot(kDocs);
+  pushScorerAndSorter(7);
+  QueryError err = QueryError_Default();
+  qctx.err = &err;
+  qctx.limits = &limits;
+  qctx.resultLimit = 2;
+  qctx.timeoutPolicy = TimeoutPolicy_Return;
+  qctx.oomPolicy = OomPolicy_Return;
+  QITR_ConfigureStandaloneSearch(&qctx, QEXEC_F_IS_SEARCH | QEXEC_F_IS_CURSOR);
+
+  ResultProcessor *sorter = qctx.endProc;
+  sorter->upstream->Next = [](ResultProcessor *rp, SearchResult *res) {
+    if (rp->parent->totalResults == 64) {
+      *QueryRequestLimits_GetClockDeadlineForUpdate(rp->parent->limits) = {0, 0};
+      RP_EndRowSourceOnStop(rp->parent);
+    }
+    return rp->upstream->Next(rp->upstream, res);
+  };
+
+  SearchResult res = SearchResult_New();
+  for (t_docId id = 1; id <= 7; ++id) {
+    ASSERT_EQ(sorter->Next(sorter, &res), RS_RESULT_OK);
+    EXPECT_EQ(SearchResult_GetDocId(&res), id);
+    SearchResult_Clear(&res);
+    if (id == 2) {
+      // The first chunk ends before the sorter can surface its stop.
+      EXPECT_TRUE(QueryRequestLimits_IsTimedOutExact(&limits));
+      EXPECT_TRUE(QueryError_IsOk(&err));
+      QueryError_ClearError(&err);
+      QueryRequestLimits_BeginCycle(&limits, QUERY_REQUEST_TIMEOUT_CLOCK_DEADLINE);
+      qctx.resultLimit = 10;
+    }
+  }
+  EXPECT_FALSE(QueryRequestLimits_IsTimedOutExact(&limits));
+  EXPECT_EQ(sorter->Next(sorter, &res), RS_RESULT_STOPPED);
+  EXPECT_EQ(sorter->Next(sorter, &res), RS_RESULT_EOF);
+  EXPECT_TRUE(QueryError_IsOk(&err));
+  EXPECT_EQ(mock->readCount, 64u);
   SearchResult_Destroy(&res);
   QueryError_ClearError(&err);
 }

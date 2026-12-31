@@ -1606,7 +1606,7 @@ static int prepareExecutionPlan(AREQ *req, QueryError *status) {
   if (rc == REDISMODULE_OK && timedOutWhileBuilding) {
     QueryError_SetCode(status, QUERY_ERROR_CODE_TIMED_OUT);
   } else if (rc == REDISMODULE_OK && (req->stateflags & QEXEC_S_STANDALONE_SEARCH)) {
-    QITR_ConfigureTextDrain(AREQ_QueryProcessingCtx(req), AREQ_RequestFlags(req));
+    QITR_ConfigureStandaloneSearch(AREQ_QueryProcessingCtx(req), AREQ_RequestFlags(req));
   }
   return rc;
 }

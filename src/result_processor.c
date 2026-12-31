@@ -1316,7 +1316,9 @@ typedef struct {
   // heap is then ordered by the score, so its minimum is a threshold too.
   const RLookupKey *scoreFieldKey;
 
-  // Whether the stop warning needs to be propagated down the downstream
+  // Streaming standalone searches must retain a timeout even when the pager fills.
+  bool preserveTimeout;
+  // Yield the stop after the last buffered row.
   bool stopped;
 } RPSorter;
 
@@ -1365,6 +1367,11 @@ static int rpsortNext_Stopped(ResultProcessor *rp, SearchResult *r) {
   if (policy == TimeoutPolicy_Return) {
     self->stopped = true;
     RP_HoldStop(rp);
+    // A full pager returns EOF before reading the deferred stop. Check the deadline even
+    // on a memory stop so the reply can report both warnings.
+    if (self->preserveTimeout && QueryRequestLimits_IsTimedOutExact(rp->parent->limits)) {
+      QueryError_SetCode(rp->parent->err, QUERY_ERROR_CODE_TIMED_OUT);
+    }
     return rpsortNext_Yield(rp, r);
   }
   return RS_RESULT_STOPPED;
@@ -1647,12 +1654,6 @@ int RPSorter_FinishTextDrain(ResultProcessor *sorter, TextBatchStatus status) {
   if (status == TextBatchStatus_Eof) {
     rc = RS_RESULT_EOF;
   } else if (status == TextBatchStatus_Stopped) {
-    // A full pager returns EOF before reading the sorter's deferred stop. Streaming RETURN
-    // replies don't recheck the deadline, so carry the timeout in the request's error slot.
-    if (qctx->timeoutPolicy == TimeoutPolicy_Return && qctx->oomPolicy != OomPolicy_Fail &&
-        !QueryRequestLimits_IsMemoryStopped(qctx->limits)) {
-      QueryError_SetCode(qctx->err, QUERY_ERROR_CODE_TIMED_OUT);
-    }
     sorter->Next = rpsortNext_Stopped;
     rc = RS_RESULT_STOPPED;
   } else {
@@ -2536,13 +2537,35 @@ ResultProcessor *RPLoader_New(RedisSearchCtx *sctx, uint32_t reqflags, RLookup *
   }
 }
 
-void QITR_ConfigureTextDrain(QueryProcessingCtx *qctx, uint32_t reqflags) {
+void QITR_ConfigureStandaloneSearch(QueryProcessingCtx *qctx, uint32_t reqflags) {
+  // A later cursor read can consume the deferred stop. Reporting it now would warn twice.
+  if (!(reqflags & QEXEC_F_IS_SEARCH) || (reqflags & QEXEC_F_IS_CURSOR) || qctx->isProfile) {
+    return;
+  }
+
+  // Streaming replies skip the deadline check after aggregation. Both scalar and batched
+  // score sorters can fill a page from a partial heap.
+  ResultProcessor *rp = qctx->endProc;
+  while (rp && rp->type != RP_SORTER) {
+    rp = rp->upstream;
+  }
+  if (!rp || rp->Free != rpsortFree || rp->Next != rpsortNext_Accum) {
+    return;
+  }
+  RPSorter *sorter = (RPSorter *)rp;
+  if (sorter->cmp != cmpByScore) {
+    return;
+  }
+  sorter->preserveTimeout =
+      qctx->timeoutPolicy == TimeoutPolicy_Return && qctx->oomPolicy != OomPolicy_Fail;
+
   // Plain WITHSCORES needs only the numeric score. All other rich-result consumers keep the
   // ordinary chain, including any processor that reads the hit tree after scoring.
   const uint32_t supported = QEXEC_F_IS_SEARCH | QEXEC_F_SEND_SCORES | QEXEC_F_SEND_NOFIELDS |
                              QEXEC_F_RUN_IN_BACKGROUND | QEXEC_F_HAS_WITHCOUNT | QEXEC_OPTIMIZE |
                              QEXEC_FORMAT_DEFAULT | QEXEC_FORMAT_EXPAND;
-  if (!(reqflags & QEXEC_F_IS_SEARCH) || (reqflags & ~supported) || qctx->isProfile) {
+  if ((reqflags & ~supported) || sorter->scoreTieBreakKey || !sorter->maxResults ||
+      sorter->maxResults > SORTER_HEAP_INITIAL_CAPACITY) {
     return;
   }
   // RP_INDEX has value zero. Verify the actual constructor and read callback before casting.
@@ -2561,7 +2584,7 @@ void QITR_ConfigureTextDrain(QueryProcessingCtx *qctx, uint32_t reqflags) {
 
   // Leave the final loader and pager in place. The only input to the score sorter must be the
   // built-in scorer directly above the root, excluding normalizers and yielded-value loaders.
-  ResultProcessor *rp = qctx->endProc;
+  rp = qctx->endProc;
   if (rp && ((rp->type == RP_LOADER && rp->Free == rploaderFree && rp->Next == rploaderNext) ||
              (rp->type == RP_SAFE_LOADER && rp->Free == rpSafeLoaderFree &&
               rp->Next == rpSafeLoaderNext_Accumulate))) {
@@ -2571,12 +2594,7 @@ void QITR_ConfigureTextDrain(QueryProcessingCtx *qctx, uint32_t reqflags) {
       rp->Next == rppagerNext_Skip) {
     rp = rp->upstream;
   }
-  if (!rp || rp->type != RP_SORTER || rp->Free != rpsortFree || rp->Next != rpsortNext_Accum) {
-    return;
-  }
-  RPSorter *sorter = (RPSorter *)rp;
-  if (sorter->cmp != cmpByScore || sorter->scoreTieBreakKey || !sorter->maxResults ||
-      sorter->maxResults > SORTER_HEAP_INITIAL_CAPACITY) {
+  if (rp != &sorter->base) {
     return;
   }
   rp = rp->upstream;

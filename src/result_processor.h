@@ -265,9 +265,9 @@ uint64_t RPQueryIterator_DebugTextDrains(void);
 uint64_t RPQueryIterator_DebugTextSkipped(void);
 #endif
 
-/** Select a synchronous drain on an eligible, complete standalone FT.SEARCH pipeline.
+/** Configure score-sorter timeout reporting and eligible text drains for standalone FT.SEARCH.
  * Called under the original spec read lock before any processor reads. */
-void QITR_ConfigureTextDrain(QueryProcessingCtx *qctx, uint32_t reqflags);
+void QITR_ConfigureStandaloneSearch(QueryProcessingCtx *qctx, uint32_t reqflags);
 
 /**
  * For profiled queries only: write accumulated metadata completion-wait time to out_ns in
