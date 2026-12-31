@@ -627,9 +627,6 @@ dist_func_t<float> L2_SQ8_SQ8_GetDistFunc(size_t dim, unsigned char *alignment,
 
     dist_func_t<float> ret_dist_func = SQ8_SQ8_L2Sqr;
 
-    // Every SQ8_SQ8 SIMD kernel holds the code dot in a 32-bit total, as the uint8 kernels do, so
-    // it shares their bound; no uint8 chooser sees these calls. The scalar fallback
-    // accumulates in float: imprecise past 2^24, but well defined, unlike a wrapped signed reduce.
     if (dim > spaces::UINT8_MAX_EXACT_SIMD_DIM) {
         return ret_dist_func;
     }
@@ -669,16 +666,7 @@ dist_func_t<float> L2_SQ8_SQ8_GetDistFunc(size_t dim, unsigned char *alignment,
         return Choose_SQ8_SQ8_L2_implementation_AVX512F_BW_VL_VNNI(dim);
     }
 #endif
-#ifdef OPT_AVX2
-    if (dim >= 32 && features.avx2) {
-        return Choose_SQ8_SQ8_L2_implementation_AVX2(dim);
-    }
-#endif
-#ifdef OPT_SSE4
-    if (dim >= 16 && features.sse4_1) {
-        return Choose_SQ8_SQ8_L2_implementation_SSE4(dim);
-    }
-#endif
+    return ChooseSQ8Fallback(VecSimMetric_L2, dim, features, ret_dist_func);
 #endif // __x86_64__
     return ret_dist_func;
 }

@@ -71,18 +71,16 @@ static inline int64_t SQ8FP64_INT_ReduceAdd64_AVX2(__m256i v) {
     return _mm_cvtsi128_si64(s);
 }
 
-template <SQ8FP64Kernel Kernel, unsigned char residual> // 0..31
-double SQ8FP64_INT_DistanceImp_AVX2(const void *pVect1v, const void *pVect2v, size_t dimension) {
-    assert(dimension >= SQ8FP64_INT_MIN_DIM_AVX2 && dimension <= UINT8_MAX_EXACT_SIMD_DIM);
-    const SQ8FP64Operands op = SQ8FP64_GetOperands<Kernel>(pVect1v, pVect2v, dimension);
-    const uint8_t *pVect1 = op.a;
-    const uint8_t *pVect2 = op.b;
+// Inlining lets the FP32 caller keep only the code dot and the FP64 caller fold the residual.
+template <SQ8FP64Kernel Kernel>
+__attribute__((always_inline)) static inline SQ8FP64CodeSums
+SQ8CodeSums_AVX2(const uint8_t *pVect1, const uint8_t *pVect2, size_t dimension, size_t residual) {
     const uint8_t *pEnd1 = pVect1 + dimension;
     SQ8FP64IntAcc_AVX2 acc;
 
     // Loads a full block from element 0, which dimension >= SQ8FP64_INT_MIN_DIM_AVX2 makes safe,
     // and zeroes the codes past the residual; zero codes add nothing to any sum.
-    if constexpr (residual) {
+    if (residual) {
         static_assert(SQ8FP64_INT_MIN_DIM_AVX2 >= 32);
         const __m256i iota =
             _mm256_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
@@ -108,6 +106,14 @@ double SQ8FP64_INT_DistanceImp_AVX2(const void *pVect1v, const void *pVect2v, si
     s.ab = SQ8FP64_INT_ReduceAdd32_AVX2(_mm256_add_epi32(acc.ab0, acc.ab1));
     s.aa = SQ8FP64_INT_ReduceAdd32_AVX2(acc.aa);
     s.dd = SQ8FP64_INT_ReduceAdd32_AVX2(acc.dd);
+    return s;
+}
+
+template <SQ8FP64Kernel Kernel, unsigned char residual> // 0..31
+double SQ8FP64_INT_DistanceImp_AVX2(const void *pVect1v, const void *pVect2v, size_t dimension) {
+    assert(dimension >= SQ8FP64_INT_MIN_DIM_AVX2 && dimension <= UINT8_MAX_EXACT_SIMD_DIM);
+    const SQ8FP64Operands op = SQ8FP64_GetOperands<Kernel>(pVect1v, pVect2v, dimension);
+    const auto s = SQ8CodeSums_AVX2<Kernel>(op.a, op.b, dimension, residual);
     return SQ8FP64_CombineCodeSums<Kernel>(op, dimension, s);
 }
 

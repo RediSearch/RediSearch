@@ -104,4 +104,8 @@ static inline auto getCpuOptimizationFeatures(const void *arch_opt = nullptr) {
     return arch_opt ? *static_cast<const FeaturesType *>(arch_opt) : getFeatures().features;
 }
 
+dist_func_t<float> ChooseSQ8Fallback(VecSimMetric metric, size_t dim,
+                                     const decltype(getCpuOptimizationFeatures()) &features,
+                                     dist_func_t<float> scalar);
+
 } // namespace spaces
