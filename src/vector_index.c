@@ -519,7 +519,8 @@ static int VecSimIndex_validate_Rdb_parameters(RedisModuleIO *rdb, VecSimParams 
 }
 
 static bool isSupportedHnswQuantDataType(VecSimType type) {
-  return type == VecSimType_FLOAT32 || type == VecSimType_FLOAT16;
+  return type == VecSimType_FLOAT32 || type == VecSimType_FLOAT16 ||
+         (type == VecSimType_FLOAT64 && SearchDisk_IsEnabledForValidation());
 }
 
 static bool isSupportedHnswQuantMetric(VecSimMetric metric) {

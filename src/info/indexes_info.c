@@ -27,6 +27,9 @@
 // Assuming the GIL is held by the caller
 TotalIndexesInfo IndexesInfo_TotalInfo() {
   TotalIndexesInfo info = {0};
+  if (!specDict_g) {
+    return info;
+  }
   info.min_mem = -1;  // Initialize to max value
   // Since we are holding the GIL, we know the BG indexer is not currently running, but it might
   // have been running before we acquired the GIL.

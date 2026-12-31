@@ -17,10 +17,8 @@ These record where the implementation refined the plan below:
   consumes pre-resolved docIds. The Rust `eval_ids` key-lookup path and its C
   `DocTable_GetId` FFI binding were removed. This was the one key→docId site that
   was *not* already main-thread/GIL, so pre-resolving closes that gap.
-- **`DocIdMeta_Init` gates on `SearchDisk_IsEnabledForValidation()`** (not
-  `IsEnabled()`) so unit tests that set `RSGlobalConfig.simulateInFlex` register
-  the rdb_save/rdb_load callbacks. In production `simulateInFlex` is false, so
-  this equals `IsEnabled()`.
+- **`DocIdMeta_Init` uses `SearchDisk_IsEnabled()`** so it registers RDB callbacks
+  only in actual disk mode. The unit tests enable disk mode during callback registration.
 - **`IndexSpec_DeleteDoc_Unsafe` is the logical de-index path** (key still
   exists but should no longer be indexed: field change, filter no longer
   matches, REPLACE cleanup). It is unified across modes: resolve docId via
@@ -275,10 +273,9 @@ Split registration so RAM and disk register different persistence callbacks:
 | `rdb_load` | **NULL** | ✅ | same |
 | `aof_rewrite`/`defrag`/`mem_usage`/`free_effort` | NULL | NULL | unchanged |
 
-Implementation: `DocIdMeta_Init(ctx)` builds the `RedisModuleKeyMetaClassConfig`
-with `rdb_save`/`rdb_load` set only when
-`SearchDisk_IsEnabledForValidation()`. Call it unconditionally in `src/module.c`
-(remove the `if (SearchDisk_IsEnabled())` guard at `:4881`).
+Module startup calls `DocIdMeta_Init(ctx)` for the indexer role in both RAM and
+disk modes. It installs `rdb_save` and `rdb_load` in
+`RedisModuleKeyMetaClassConfig` only in disk mode.
 `ForgetDocIdMetadata` and its `notifications.c` toggles remain disk-only
 concerns (they only matter when `rdb_save`/`rdb_load` are registered).
 

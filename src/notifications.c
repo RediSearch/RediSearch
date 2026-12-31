@@ -780,13 +780,13 @@ void Initialize_KeyspaceNotifications() {
   }
 }
 
-void Initialize_ServerEventNotifications(RedisModuleCtx *ctx) {
+void Initialize_ServerEventNotifications(RedisModuleCtx *ctx, bool indexerEnabled) {
   // RedisModule_SubscribeToServerEvent should exist since redis 6.0
   // We can assume it is always present
 
   // we do not need to scan after rdb load, i.e, there is not danger of losing results
   // after resharding, its safe to filter keys which are not in our slot range.
-  if (RedisModule_ShardingGetKeySlot) {
+  if (indexerEnabled && RedisModule_ShardingGetKeySlot) {
     // we have server events support, lets subscribe to relevant events.
     RedisModule_Log(ctx, "notice", "Subscribe to sharding events");
     RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Sharding, ShardingEvent);
@@ -806,9 +806,11 @@ void Initialize_ServerEventNotifications(RedisModuleCtx *ctx) {
   __atomic_store_n(&RSGlobalConfig.hideUserDataFromLog, getHideUserDataFromLogs(),
                    __ATOMIC_RELAXED);
 
-  RedisModule_Log(ctx, "notice", "Subscribe to cluster slot migration events");
-  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_ClusterSlotMigration, ClusterSlotMigrationEvent);
-  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_ClusterSlotMigrationTrim, ClusterSlotMigrationTrimEvent);
+  if (indexerEnabled) {
+    RedisModule_Log(ctx, "notice", "Subscribe to cluster slot migration events");
+    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_ClusterSlotMigration, ClusterSlotMigrationEvent);
+    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_ClusterSlotMigrationTrim, ClusterSlotMigrationTrimEvent);
+  }
 
   // Proxy coordination receives topology through SEARCH.CLUSTERSET.
   if (!RS_UsesProxyCoordination()) {
@@ -820,13 +822,18 @@ void Initialize_ServerEventNotifications(RedisModuleCtx *ctx) {
   }
 
   // A no-op unless Flex is enabled. Must come after the generic shutdown handler is decided.
-  DiskEvents_Register(ctx, shutdownEventHandled);
+  if (indexerEnabled) {
+    DiskEvents_Register(ctx, shutdownEventHandled);
+  }
 }
 
 
 
-void Initialize_RdbNotifications(RedisModuleCtx *ctx) {
-  int optionsFlags = REDISMODULE_OPTIONS_HANDLE_IO_ERRORS | DiskEvents_ModuleOptions();
+void Initialize_RdbNotifications(RedisModuleCtx *ctx, bool indexerEnabled) {
+  int optionsFlags = REDISMODULE_OPTIONS_HANDLE_IO_ERRORS;
+  if (indexerEnabled) {
+    optionsFlags |= DiskEvents_ModuleOptions();
+  }
   RedisModule_SetModuleOptions(ctx, optionsFlags);
 }
 
