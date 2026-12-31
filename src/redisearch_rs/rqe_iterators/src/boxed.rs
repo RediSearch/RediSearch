@@ -184,6 +184,7 @@ pub trait RQEDynIterator<'index>: ProfilePrint + 'index {
         &mut self,
         min_competitive_score: crate::score_bound::MinCompetitiveScore,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError>;
+
     /// Object-safe counterpart of [`RQEIterator::skip_to_with_threshold`].
     fn skip_to_with_threshold(
         &mut self,
