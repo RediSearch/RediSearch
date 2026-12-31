@@ -699,12 +699,12 @@ int SpellCheckCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int 
 }
 
 int DistAggregateCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
-  return DistAggregateCommandImpl(ctx, argv, argc, false, NULL, INVALID_STRONG_REF);
+  return DistAggregateCommandImpl(ctx, argv, argc, false, NULL, INVALID_STRONG_REF, NULL);
 }
 
-int DistAggregateCommandImpl(RedisModuleCtx *ctx, RedisModuleString **argv,
-                             int argc, bool isDebug,
-                             IndexSpecCache *profileDefinition, StrongRef spec_ref) {
+int DistAggregateCommandImpl(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug,
+                             IndexSpecCache *profileDefinition, StrongRef spec_ref,
+                             IndexDefEntry *definitionEntry) {
   // Capture start time for coordinator dispatch time tracking
   rs_wall_clock_ns_t coordInitialTime = rs_wall_clock_now_ns();
 
@@ -715,6 +715,7 @@ int DistAggregateCommandImpl(RedisModuleCtx *ctx, RedisModuleString **argv,
     return RedisModule_WrongArity(ctx);
   }
 
+  const bool localSingleShard = numShards == 1 && (searchRoles & IndexShardRole);
   // Memory guardrail
   if (QueryMemoryGuard(ctx)) {
     // If we are in a single shard cluster, we should fail the query if we are out of memory
@@ -724,7 +725,7 @@ int DistAggregateCommandImpl(RedisModuleCtx *ctx, RedisModuleString **argv,
     }
     // Assuming OOM policy is return since we didn't ignore the memory guardrail
     RS_ASSERT(RSGlobalConfig.requestConfigParams.oomPolicy == OomPolicy_Return);
-    if (numShards > 1) {
+    if (!localSingleShard) {
       // Handle OOM policy return in Coord, return empty results
       return coord_aggregate_query_reply_empty(ctx, argv, argc, QUERY_ERROR_CODE_OUT_OF_MEMORY);
     } else {
@@ -733,15 +734,16 @@ int DistAggregateCommandImpl(RedisModuleCtx *ctx, RedisModuleString **argv,
     }
   }
 
-  const char *debugPolicyError = Coord_DebugPolicyError(isDebug && numShards > 1);
+  const char *debugPolicyError = Coord_DebugPolicyError(isDebug && !localSingleShard);
   if (debugPolicyError) {
     return RedisModule_ReplyWithError(ctx, debugPolicyError);
   }
 
   const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
   IndexSpecCache *definition =
-      profileDefinition ? IndexSpecCache_Incref(profileDefinition)
-                        : lookupIndexDefinitionAndLocal(idx, searchRoles, &spec_ref, NULL);
+      profileDefinition
+          ? IndexSpecCache_Incref(profileDefinition)
+          : lookupIndexDefinitionAndLocal(idx, searchRoles, &spec_ref, &definitionEntry);
   if (!definition) {
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
   }
@@ -752,14 +754,9 @@ int DistAggregateCommandImpl(RedisModuleCtx *ctx, RedisModuleString **argv,
     return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
   }
 
-  // Execution still uses the local spec for drop detection and cursor accounting.
-  if (!spec_ref.rm) {
-    IndexSpecCache_Decref(definition);
-    return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
-  }
   refreshTemporaryIndex(spec_ref);
 
-  if (numShards == 1) {
+  if (localSingleShard) {
     IndexSpecCache_Decref(definition);
     // There is only one shard in the cluster. We can handle the command locally.
     if (isDebug) {
@@ -802,8 +799,8 @@ int DistAggregateCommandImpl(RedisModuleCtx *ctx, RedisModuleString **argv,
   // BG parsing borrows the arguments held by the request.
 
   r->profileClocks.coordStartTime = coordInitialTime;
-  return Coord_DispatchAggregate(ctx, r, spec_ref, definition, isDebug, queryTimeoutMS,
-                                 timeoutWasCapped);
+  return Coord_DispatchAggregate(ctx, r, spec_ref, definition, definitionEntry, isDebug,
+                                 queryTimeoutMS, timeoutWasCapped);
 }
 
 int DistHybridCommandInternal(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
@@ -1031,7 +1028,8 @@ int ProfileCommandHandlerImp(RedisModuleCtx *ctx, RedisModuleString **argv, int 
                              definitionEntry);
         }
       } else {
-        rc = DistAggregateCommandImpl(ctx, argv, argc, isDebug, definition, localSpec);
+        rc = DistAggregateCommandImpl(ctx, argv, argc, isDebug, definition, localSpec,
+                                      definitionEntry);
       }
       IndexSpecCache_Decref(definition);
       return rc;

@@ -191,9 +191,9 @@ void processResultFormat(uint32_t *flags, MRReply *map);
 int SpellCheckCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 int DistAggregateCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 // A supplied definition must already be authorized under the GIL.
-int DistAggregateCommandImpl(RedisModuleCtx *ctx, RedisModuleString **argv,
-                             int argc, bool isDebug,
-                             IndexSpecCache *profileDefinition, StrongRef spec_ref);
+int DistAggregateCommandImpl(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug,
+                             IndexSpecCache *profileDefinition, StrongRef spec_ref,
+                             IndexDefEntry *definitionEntry);
 int DistSearchCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug);
 int DistHybridCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
