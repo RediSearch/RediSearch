@@ -102,6 +102,11 @@ typedef enum {
  *
  * Score is the original user score as inserted to the index
  */
+/* The largest `maxTermFreq` and `docLen` a document's metadata holds: larger values saturate
+ * here rather than wrap. `TFIDF` and `TFIDF.DOCNORM` read term frequencies capped at the same
+ * value, so a frequency over its norm stays at most 1, as score bounds assume. */
+#define RS_DOC_NORM_MAX ((1U << 24) - 1)
+
 typedef struct RSDocumentMetadata_s {
   t_docId id;
 
@@ -111,13 +116,15 @@ typedef struct RSDocumentMetadata_s {
   /* The a-priory document score as given by the user on insertion */
   float score;
 
-  /* The maximum frequency of any single term in this document, used to normalize frequencies */
+  /* The maximum frequency of any single term in this document, used to normalize frequencies.
+   * Saturated at `RS_DOC_NORM_MAX`. */
   uint32_t maxTermFreq : 24;
 
   /* Document flags  */
   RSDocumentFlags flags : 8;
 
-  /* The sum of all of the frequencies of all of the terms in the document */
+  /* The sum of all of the frequencies of all of the terms in the document. Saturated at
+   * `RS_DOC_NORM_MAX`. */
   uint32_t docLen : 24;
 
   // Type of source document. Hash or JSON.

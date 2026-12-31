@@ -17,7 +17,9 @@ use query_term::RSQueryTerm;
 
 use crate::constant_leaf_bound::{DefaultScorers, MAX_24_BIT, at_or_below_max};
 
-const BOUNDED: [BuiltInScorer; 3] = [
+const BOUNDED: [BuiltInScorer; 5] = [
+    BuiltInScorer::TfIdf,
+    BuiltInScorer::TfIdfDocNorm,
     BuiltInScorer::Bm25,
     BuiltInScorer::Bm25Std,
     BuiltInScorer::DocScore,
@@ -32,10 +34,24 @@ struct TermResult {
     bm25_idf: f64,
 }
 
+/// A document's scoring fields, as the doc table stores them: norms saturated at 24 bits.
 #[derive(Debug, Clone, Copy)]
 struct Doc {
     score: f32,
+    max_term_freq: u32,
     doc_len: u32,
+}
+
+impl Doc {
+    /// The document holding a term of frequency `freq`, with norms of at least `freq` before
+    /// they saturate, as every indexed document has.
+    fn holding(freq: u32, score: f32, max_term_freq: u32, doc_len: u32) -> Self {
+        Self {
+            score,
+            max_term_freq: max_term_freq.max(freq).min(MAX_24_BIT),
+            doc_len: doc_len.max(freq).min(MAX_24_BIT),
+        }
+    }
 }
 
 /// The score the registered C scorer gives `doc` when `r` is the whole result.
@@ -55,7 +71,7 @@ fn c_score(scorer: BuiltInScorer, r: TermResult, doc: Doc, avg_doc_len: f64) -> 
     // of.
     let mut dmd: ffi::RSDocumentMetadata = unsafe { std::mem::zeroed() };
     dmd.score = doc.score;
-    dmd.set_maxTermFreq(1);
+    dmd.set_maxTermFreq(doc.max_term_freq);
     dmd.set_docLen(doc.doc_len);
     // SAFETY: as above.
     let mut args: ffi::ScoringFunctionArgs = unsafe { std::mem::zeroed() };
@@ -93,9 +109,9 @@ fn freq() -> impl Strategy<Value = u32> {
     prop_oneof![0u32..=4, any::<u32>(), Just(u32::MAX)]
 }
 
-/// Any length the 24-bit `docLen` holds, mostly small: the bounds are approached at 0.
-fn doc_len() -> impl Strategy<Value = u32> {
-    prop_oneof![0u32..=4, 0..=MAX_24_BIT]
+/// Any norm a document counts, mostly small: the bounds are approached at 0.
+fn norm() -> impl Strategy<Value = u32> {
+    prop_oneof![0u32..=4, 0..=MAX_24_BIT, any::<u32>()]
 }
 
 proptest! {
@@ -108,16 +124,23 @@ proptest! {
         idf in 0.0f64..1e3,
         bm25_idf in 0.0f64..1e3,
         (score, max_doc_score) in at_or_below_max(),
-        doc_len in doc_len(),
+        max_term_freq in norm(),
+        doc_len in norm(),
         avg_doc_len in prop_oneof![0.0f64..4.0, 0.0f64..1e9],
     ) {
         let r = TermResult { freq, weight, idf, bm25_idf };
         let bound = term_list_bound(scorer, scorer_idf(scorer, r), weight, f64::from(max_doc_score))
             .expect("a bounded scorer");
-        let doc = Doc { score, doc_len };
+        let doc = Doc::holding(freq, score, max_term_freq, doc_len);
         let score = c_score(scorer, r, doc, avg_doc_len);
-        // A NaN score, from a zero length over a zero average, never reaches a threshold.
-        prop_assert!(!(score > bound), "{scorer:?} {r:?} {doc:?} avg {avg_doc_len}: {score} > {bound}");
+        // A NaN score, from a zero length over a zero average, never reaches a threshold. Under
+        // `TFIDF` the bound may round a few ulps below the C score, which divides the frequency
+        // by an equal norm where the bound takes their ratio as 1; that gap is accepted.
+        let slack = bound.abs() * 4.0 * f64::EPSILON;
+        prop_assert!(
+            score.is_nan() || score <= bound + slack,
+            "{scorer:?} {r:?} {doc:?} avg {avg_doc_len}: {score} > {bound}"
+        );
     }
 }
 
@@ -131,8 +154,10 @@ fn bm25std_bound_is_approached_by_the_largest_frequency() {
         idf: 0.5,
         bm25_idf: 2.0,
     };
+    // A zero length brings `BM25STD`'s `k` closest to its floor; `BM25STD` reads no other norm.
     let doc = Doc {
         score: 1.0,
+        max_term_freq: 1,
         doc_len: 0,
     };
     let bound = term_list_bound(BuiltInScorer::Bm25Std, 2.0, 1.0, 1.0).expect("a bounded scorer");
@@ -149,10 +174,15 @@ fn docscore_bound_is_the_maximum_document_score() {
     );
 }
 
+/// `TFIDF`'s frequency over its norm is at most 1, so its bound is `S · w · idf`.
 #[test]
-fn no_bound_under_scorers_that_divide_by_an_in_memory_norm() {
+fn tfidf_bound_is_the_weighted_idf() {
     for scorer in [BuiltInScorer::TfIdf, BuiltInScorer::TfIdfDocNorm] {
-        assert_eq!(term_list_bound(scorer, 2.0, 1.0, 1.0), None, "{scorer:?}");
+        assert_eq!(
+            term_list_bound(scorer, 2.0, 1.5, 0.5),
+            Some(1.5),
+            "{scorer:?}"
+        );
     }
 }
 

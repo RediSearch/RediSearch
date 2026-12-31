@@ -16,7 +16,7 @@
 //! the scorers whose frequency factor saturates ([`term_list_bound`]). Both scale the
 //! index-wide maximum document score.
 
-use term_score_bound::{BM25_B, BM25_K1, FreqVsNorms, list_bound};
+use term_score_bound::{BM25_B, BM25_K1, list_bound};
 
 use crate::scorers::BuiltInScorer;
 
@@ -90,12 +90,9 @@ pub fn constant_leaf_bound(
 /// `idf` is the IDF `scorer` reads ([`BuiltInScorer::uses_bm25_idf`]), `weight` the weight of
 /// the term's results and `max_doc_score` at least every indexed document's score.
 ///
-/// The bound is [`list_bound`]'s, under [`FreqVsNorms::Unrelated`]: `TFIDF` and `TFIDF.DOCNORM`
-/// divide by a norm that an in-memory index does not keep at least
-/// the term's frequency: `docLen` counts only raw tokens, and both norms are stored in 24 bits.
-/// They get `None`, as do the scorers [`constant_leaf_bound`] does not support. So does a
-/// negative or NaN `idf` or `weight`: composites add their children's bounds, so a bound below a
-/// child's real share would let the sum fall below the real score.
+/// The bound is [`list_bound`]'s, which supports the scorers [`constant_leaf_bound`] does. A
+/// negative or NaN `idf` or `weight` gets `None`: composites add their children's bounds, so a
+/// bound below a child's real share would let the sum fall below the real score.
 pub fn term_list_bound(
     scorer: BuiltInScorer,
     idf: f64,
@@ -106,13 +103,5 @@ pub fn term_list_bound(
     if !(usable(idf) && usable(weight) && max_doc_score.is_finite()) {
         return None;
     }
-    let bound = list_bound(
-        scorer,
-        idf,
-        weight,
-        max_doc_score.max(0.0),
-        FreqVsNorms::Unrelated,
-    )?;
-    // `TFIDF` and `TFIDF.DOCNORM` have no bound on an in-memory index.
-    bound.is_finite().then_some(bound)
+    list_bound(scorer, idf, weight, max_doc_score.max(0.0))
 }

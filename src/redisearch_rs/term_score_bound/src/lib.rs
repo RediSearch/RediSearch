@@ -17,6 +17,11 @@
 //! bound on the last two give an upper bound on the score ([`TermBound::bound`]).
 //! [`list_bound`] bounds every posting of a term from the formula alone.
 //!
+//! `TFIDF` and `TFIDF.DOCNORM` divide the frequency by a norm, and their bounds assume
+//! `freq / norm` is at most 1. Every reader keeps it so: a document's `maxTermFreq` and length
+//! are both at least the frequency of any of its terms, the doc table stores both saturated at
+//! [`MAX_NORM`], and the scorers read the frequency capped at the same value ([`freq_cap`]).
+//!
 //! Supported: `TFIDF`, `TFIDF.DOCNORM`, `BM25`, `BM25STD` and `DOCSCORE`. Unsupported:
 //! custom scorers, `DISMAX`, the normalized `BM25STD` variants, `HAMMING` and the
 //! sparse-vector scorer.
@@ -36,32 +41,17 @@ pub const BM25STD_K1: f32 = 1.2;
 /// and larger values saturate here.
 pub const MAX_NORM: u32 = (1 << 24) - 1;
 
-/// The largest term frequency a disk term reader hands `scorer`, the query's scorer:
-/// [`MAX_NORM`] under `TFIDF` and `TFIDF.DOCNORM`, else no cap.
+/// The largest term frequency `scorer`, the query's scorer, reads: [`MAX_NORM`] under `TFIDF`
+/// and `TFIDF.DOCNORM`, else no cap.
 ///
 /// Those two divide the frequency by a norm that saturates at [`MAX_NORM`], so capping the
-/// frequency there too keeps `freq / norm` at most 1, as it is for norms that fit. A reader
-/// that applies this cap reports [`FreqVsNorms::AtMost`]. It applies the same cap with or
-/// without score skipping, so the setting never changes a score.
+/// frequency there too keeps `freq / norm` at most 1, as it is for norms that fit. The cap
+/// applies with or without score skipping, so the setting never changes a score.
 pub const fn freq_cap(scorer: Option<BuiltInScorer>) -> u32 {
     match scorer {
         Some(BuiltInScorer::TfIdf | BuiltInScorer::TfIdfDocNorm) => MAX_NORM,
         _ => u32::MAX,
     }
-}
-
-/// How a posting's frequency, as its reader hands it to the scorer, relates to its
-/// document's `maxTermFreq` and length, as the scorer reads them.
-///
-/// Only `TFIDF` and `TFIDF.DOCNORM` depend on it: they divide the frequency by one of the two.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FreqVsNorms {
-    /// The frequency is at most both, so `freq / norm` is at most 1: a disk reader, which
-    /// caps the frequency at [`freq_cap`].
-    AtMost,
-    /// Nothing relates them: an in-memory reader, whose document length counts only raw
-    /// tokens and whose frequency is not capped at the norms' saturation.
-    Unrelated,
 }
 
 /// The scorers a term posting can be bounded under.
@@ -113,23 +103,13 @@ impl Scorer {
 ///   `k ≥ k1 · (1 − b) > 0`.
 /// - Legacy `BM25`: `S · w · idf`, since its `k` depends only on the average document length.
 /// - `DOCSCORE`: `S`.
-/// - `TFIDF` and `TFIDF.DOCNORM`: `S · w · idf` under [`FreqVsNorms::AtMost`], else
-///   [`f64::INFINITY`], since nothing bounds `freq / norm`.
+/// - `TFIDF` and `TFIDF.DOCNORM`: `S · w · idf`, since `freq / norm` is at most 1.
 ///
 /// A NaN result, from an unknown score times a weight or IDF of 0, is [`f64::INFINITY`].
-pub fn list_bound(
-    scorer: BuiltInScorer,
-    idf: f64,
-    weight: f64,
-    max_doc_score: f64,
-    freq_vs_norms: FreqVsNorms,
-) -> Option<f64> {
+pub fn list_bound(scorer: BuiltInScorer, idf: f64, weight: f64, max_doc_score: f64) -> Option<f64> {
     let score = max_doc_score;
     let bound = match Scorer::new(scorer)? {
         Scorer::Bm25Std => score * (weight * idf * f64::from(BM25STD_K1 + 1.0)),
-        Scorer::TfIdf | Scorer::TfIdfDocNorm if freq_vs_norms == FreqVsNorms::Unrelated => {
-            f64::INFINITY
-        }
         Scorer::TfIdf | Scorer::TfIdfDocNorm | Scorer::Bm25 => score * (weight * idf),
         Scorer::DocScore => score,
     };
@@ -160,7 +140,6 @@ pub struct TermBound {
     avg_doc_len: f64,
     /// Legacy `BM25`'s `k`, which depends only on the query's average document length.
     bm25_k: f64,
-    freq_vs_norms: FreqVsNorms,
 }
 
 impl TermBound {
@@ -168,13 +147,7 @@ impl TermBound {
     /// and the index's `avg_doc_len`, as the scorer reads them. `None` when `scorer` cannot be
     /// bounded, or when a negative input would make the formulas decrease where they are
     /// assumed to grow.
-    pub fn new(
-        scorer: BuiltInScorer,
-        idf: f64,
-        weight: f64,
-        avg_doc_len: f64,
-        freq_vs_norms: FreqVsNorms,
-    ) -> Option<Self> {
+    pub fn new(scorer: BuiltInScorer, idf: f64, weight: f64, avg_doc_len: f64) -> Option<Self> {
         let scorer = Scorer::new(scorer)?;
         let usable = |value: f64| value >= 0.0;
         (usable(idf) && usable(weight) && usable(avg_doc_len)).then(|| Self {
@@ -184,18 +157,12 @@ impl TermBound {
             avg_doc_len,
             bm25_k: f64::from(BM25_K1)
                 * (f64::from(1.0f32 - BM25_B) + f64::from(BM25_B) * avg_doc_len),
-            freq_vs_norms,
         })
     }
 
     /// The scorer this computer bounds.
     pub const fn scorer(&self) -> BuiltInScorer {
         self.scorer.built_in()
-    }
-
-    /// How the reader's frequencies relate to the norms, as [`new`](Self::new) was told.
-    pub const fn freq_vs_norms(&self) -> FreqVsNorms {
-        self.freq_vs_norms
     }
 
     /// [`freq_cap`] under this computer's scorer.
@@ -206,14 +173,8 @@ impl TermBound {
     /// [`list_bound`] for this computer's term, with `max_doc_score` at least every
     /// document's score.
     pub fn list_bound(&self, max_doc_score: f64) -> f64 {
-        list_bound(
-            self.scorer.built_in(),
-            self.idf,
-            self.weight,
-            max_doc_score,
-            self.freq_vs_norms,
-        )
-        .expect("a computer is only built for a bounded scorer")
+        list_bound(self.scorer.built_in(), self.idf, self.weight, max_doc_score)
+            .expect("a computer is only built for a bounded scorer")
     }
 
     /// Upper bound on the score of every posting whose inputs lie within `e`.
@@ -238,21 +199,16 @@ impl TermBound {
         if bound.is_nan() { f64::INFINITY } else { bound }
     }
 
-    /// `score · weight · freq · idf / norm`, as `tfIdfInternal` computes it.
-    ///
-    /// Under [`FreqVsNorms::AtMost`], `freq / norm` is capped at 1 when `max_freq` exceeds
-    /// `min_norm`: the scorer sees the frequency and the norm saturated at [`MAX_NORM`], and a
-    /// document's norm is at least the frequency of any of its terms. Under
-    /// [`FreqVsNorms::Unrelated`] the ratio of the extremes is the bound.
+    /// `score · weight · freq · idf / norm`, as `tfIdfInternal` computes it, with `freq / norm`
+    /// capped at 1 when `max_freq` exceeds `min_norm`. The scorer sees the frequency and the
+    /// norm saturated at [`MAX_NORM`], and a document's norm is at least the frequency of any of
+    /// its terms, so `freq / norm` is at most 1.
     fn tfidf(&self, score: f64, max_freq: u32, min_norm: u32) -> f64 {
-        let max_freq = match self.freq_vs_norms {
-            FreqVsNorms::AtMost => max_freq.min(MAX_NORM),
-            FreqVsNorms::Unrelated => max_freq,
-        };
+        let max_freq = max_freq.min(MAX_NORM);
         if max_freq == 0 {
             return 0.0;
         }
-        if max_freq <= min_norm || self.freq_vs_norms == FreqVsNorms::Unrelated {
+        if max_freq <= min_norm {
             score * (self.weight * f64::from(max_freq) * self.idf) / f64::from(min_norm)
         } else {
             score * (self.weight * self.idf)

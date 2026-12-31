@@ -87,12 +87,14 @@ def test_withcount_counts_every_match(env):
 
 
 @skip(cluster=True)
-def test_scorers_that_divide_by_a_norm_do_not_skip(env):
-    # An in-memory index does not keep TFIDF's norms at least a term's frequency.
+def test_scorers_that_divide_by_a_norm_skip(env):
+    # A term's frequency over its document's norm is at most 1, which bounds both scorers.
     create_indexes(env)
-    for scorer in ('TFIDF', 'TFIDF.DOCNORM'):
-        skip_total, ref_total = assert_same_top(env, 'rare|common', 'SCORER', scorer)
-        env.assertEqual(skip_total, ref_total, message=scorer)
+    skip_total, ref_total = assert_same_top(env, 'rare|common', 'SCORER', 'TFIDF')
+    env.assertLess(skip_total, ref_total)
+    # Its documents are two tokens long, so no frequency reaches its length and the bound, which
+    # takes the ratio as 1, stays above the threshold: nothing is skipped, and nothing differs.
+    assert_same_top(env, 'rare|common', 'SCORER', 'TFIDF.DOCNORM')
 
 
 @skip(cluster=True)
@@ -111,3 +113,20 @@ def test_info_reports_whether_an_index_skips(env):
     env.expect('FT.CREATE', 'off', 'SCORE_SKIPPING', 'NO', 'SCHEMA', 'body', 'TEXT').ok()
     env.assertEqual(int(index_info(env, 'on')['score_skipping']), 1)
     env.assertEqual(int(index_info(env, 'off')['score_skipping']), 0)
+
+
+@skip(cluster=True)
+def test_a_frequency_past_the_norms_limit_scores_as_one_within_its_norm(env):
+    # A field weight above 2^24 gives one token a frequency, and its document norms, past the
+    # 24 bits the norms are stored in. They saturate there, and TFIDF reads the frequency capped
+    # the same way, so the term scores as it does at weight 1: its frequency over its norm is 1.
+    env.expect('FT.CREATE', 'heavy', 'PREFIX', 1, 'h:', 'SCHEMA', 'body', 'TEXT',
+               'WEIGHT', 20000000).ok()
+    env.expect('FT.CREATE', 'light', 'PREFIX', 1, 'l:', 'SCHEMA', 'body', 'TEXT').ok()
+    conn = getConnectionByEnv(env)
+    conn.execute_command('HSET', 'h:1', 'body', 'word')
+    conn.execute_command('HSET', 'l:1', 'body', 'word')
+    for scorer in ('TFIDF', 'TFIDF.DOCNORM'):
+        heavy = env.cmd('FT.SEARCH', 'heavy', 'word', 'WITHSCORES', 'NOCONTENT', 'SCORER', scorer)
+        light = env.cmd('FT.SEARCH', 'light', 'word', 'WITHSCORES', 'NOCONTENT', 'SCORER', scorer)
+        env.assertEqual(float(heavy[2]), float(light[2]), message=scorer)

@@ -7,15 +7,14 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-//! [`TermBound::bound`], over the extremes of a few postings as an in-memory reader yields
-//! them ([`FreqVsNorms::Unrelated`]), is at least what the registered `ext/default.c` scorers
-//! give each of those postings.
+//! [`TermBound::bound`], over the extremes of a few postings, is at least what the registered
+//! `ext/default.c` scorers give each of those postings.
 
 use index_result::{RSIndexResult, RSOffsetSlice};
 use proptest::prelude::*;
 use query_eval::scorers::BuiltInScorer;
 use query_term::RSQueryTerm;
-use term_score_bound::{Extremes, FreqVsNorms, TermBound};
+use term_score_bound::{Extremes, TermBound};
 
 use crate::constant_leaf_bound::{DefaultScorers, MAX_24_BIT};
 
@@ -27,7 +26,8 @@ const BOUNDED: [BuiltInScorer; 5] = [
     BuiltInScorer::DocScore,
 ];
 
-/// A posting and its document, as the scorer reads them.
+/// A posting and its document, as the doc table stores them: norms of at least the posting's
+/// frequency, saturated at 24 bits.
 #[derive(Debug, Clone, Copy)]
 struct Posting {
     freq: u32,
@@ -104,9 +104,9 @@ fn extremes(postings: &[Posting]) -> Extremes {
     }
 }
 
-/// Small values, where the formulas move most, and anything a field holds.
+/// Small values, where the formulas move most, and anything a document counts.
 fn norm() -> impl Strategy<Value = u32> {
-    prop_oneof![0u32..=4, 0..=MAX_24_BIT, Just(MAX_24_BIT)]
+    prop_oneof![0u32..=4, 0..=MAX_24_BIT, Just(MAX_24_BIT), any::<u32>()]
 }
 
 fn posting() -> impl Strategy<Value = Posting> {
@@ -118,8 +118,8 @@ fn posting() -> impl Strategy<Value = Posting> {
     )
         .prop_map(|(freq, max_term_freq, doc_len, score)| Posting {
             freq,
-            max_term_freq,
-            doc_len,
+            max_term_freq: max_term_freq.max(freq).min(MAX_24_BIT),
+            doc_len: doc_len.max(freq).min(MAX_24_BIT),
             score,
         })
 }
@@ -147,7 +147,7 @@ proptest! {
         q in query(),
         postings in proptest::collection::vec(posting(), 1..5),
     ) {
-        let bound = TermBound::new(scorer, q.idf(scorer), q.weight, q.avg_doc_len, FreqVsNorms::Unrelated)
+        let bound = TermBound::new(scorer, q.idf(scorer), q.weight, q.avg_doc_len)
             .expect("a bounded scorer")
             .bound(extremes(&postings));
         let scorers = DefaultScorers::register();
@@ -180,15 +180,9 @@ fn a_single_posting_is_bounded_by_its_own_score() {
     };
     let scorers = DefaultScorers::register();
     for scorer in BOUNDED {
-        let bound = TermBound::new(
-            scorer,
-            q.idf(scorer),
-            q.weight,
-            q.avg_doc_len,
-            FreqVsNorms::Unrelated,
-        )
-        .expect("a bounded scorer")
-        .bound(extremes(&[p]));
+        let bound = TermBound::new(scorer, q.idf(scorer), q.weight, q.avg_doc_len)
+            .expect("a bounded scorer")
+            .bound(extremes(&[p]));
         let score = c_score(&scorers, scorer, q, p);
         assert!(
             (bound - score).abs() <= bound * 1e-12,
