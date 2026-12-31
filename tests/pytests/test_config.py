@@ -1801,6 +1801,7 @@ configOnlyNumericConfigs = [
     ('search-min-maintenance-workers', 1, 0, MAX_WORKER_THREADS, 'MIN_MAINTENANCE_WORKERS'),
     ('search-gc-threads', 1, 1, 64, '_GC_THREADS'),
     ('search-gc-clean-ratio-ppm', 1000, 0, 1_000_000, 'GC_CLEAN_RATIO_PPM'),
+    ('search-fork-gc-clean-ratio-ppm', 0, 0, 1_000_000, 'FORK_GC_CLEAN_RATIO_PPM'),
     ('search-_query-oom-headroom-pct', 50, 0, 1000, '_QUERY_OOM_HEADROOM_PCT'),
     ('search-_query-oom-process-mem-pct', 100, 1, 100, '_QUERY_OOM_PROCESS_MEM_PCT'),
     ('search-thread-gc-run-interval', 7, 1, LLONG_MAX // 4 // 1000 // 1000, 'THREAD_GC_RUN_INTERVAL'),
