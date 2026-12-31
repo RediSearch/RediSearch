@@ -94,7 +94,26 @@ static inline const char* RS_GetExtraVersion() {
 int RS_Initialized = 0;
 RedisModuleCtx *RSDummyContext = NULL;
 
-int RediSearch_Init(RedisModuleCtx *ctx) {
+static int initLocalWorkers(RedisModuleCtx *ctx) {
+  VecSim_SetStopCallbackFunction(RS_VecSimShouldStop);
+  VecSim_SetLogCallbackFunction(VecSimLogCallback);
+
+  if (workersThreadPool_CreatePool() == REDISMODULE_ERR) {
+    return REDISMODULE_ERR;
+  }
+  if (ctx) {
+    RedisModule_Log(ctx, "verbose",
+                    "threadpool has %lu high-priority bias that always prefer running queries "
+                    "when possible", RSGlobalConfig.highPriorityBiasNum);
+  }
+
+  depleterPool = redisearch_thpool_create(DEPLETER_POOL_SIZE, DEFAULT_HIGH_PRIORITY_BIAS_THRESHOLD,
+                                         LogCallback, "depleter");
+
+  return REDISMODULE_OK;
+}
+
+int RediSearch_Init(RedisModuleCtx *ctx, SearchRoles roles) {
 #define DO_LOG(...)                        \
   do {                                     \
     if (ctx) {                             \
@@ -129,33 +148,26 @@ int RediSearch_Init(RedisModuleCtx *ctx) {
   // Init extension mechanism
   Extensions_Init();
 
-  Indexes_Init(ctx);
-
-  GC_ThreadPoolStart();
-
-  CleanPool_ThreadPoolStart();
-  DO_LOG("notice", "Initialized thread pools!");
+  if (roles & IndexShardRole) {
+    Indexes_Init(ctx);
+    GC_ThreadPoolStart();
+    CleanPool_ThreadPoolStart();
+    DO_LOG("notice", "Initialized thread pools!");
+  } else {
+    Indexes_SubscribeToFlush(ctx);
+  }
 
   // Init cursors mechanism
   CursorList_Init(&g_CursorsList, false);
   CursorList_Init(&g_CursorsListCoord, true);
 
-  // Handle deprecated MT configurations
-  UpgradeDeprecatedMTConfigs();
-
-  VecSim_SetStopCallbackFunction(RS_VecSimShouldStop);
-  VecSim_SetLogCallbackFunction(VecSimLogCallback);
-
-  // Init threadpool.
-  if (workersThreadPool_CreatePool() == REDISMODULE_ERR) {
-    return REDISMODULE_ERR;
+  if (roles & IndexShardRole) {
+    UpgradeDeprecatedMTConfigs();
+    if (initLocalWorkers(ctx) != REDISMODULE_OK) {
+      return REDISMODULE_ERR;
+    }
+    IndexAlias_InitGlobal();
   }
-  DO_LOG("verbose", "threadpool has %lu high-priority bias that always prefer running queries "
-                    "when possible", RSGlobalConfig.highPriorityBiasNum);
-
-  depleterPool = redisearch_thpool_create(DEPLETER_POOL_SIZE, DEFAULT_HIGH_PRIORITY_BIAS_THRESHOLD, LogCallback, "depleter");
-
-  IndexAlias_InitGlobal();
 
   // Register aggregation functions
   RegisterAllFunctions();
@@ -192,8 +204,8 @@ int RediSearch_Init(RedisModuleCtx *ctx) {
   }
 
   ASM_StateMachine_Init();
-  Initialize_ServerEventNotifications(ctx);
-  Initialize_RdbNotifications(ctx);
+  Initialize_ServerEventNotifications(ctx, roles & IndexShardRole);
+  Initialize_RdbNotifications(ctx, roles & IndexShardRole);
   Initialize_RoleChangeNotifications(ctx);
 
   return REDISMODULE_OK;

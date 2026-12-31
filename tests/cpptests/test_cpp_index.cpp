@@ -16,6 +16,7 @@ extern "C" {
 #include "forward_index.h"
 #include "index_result.h"
 #include "indexes_scan.h"
+#include "alias.h"
 #include "query_parser/tokenizer.h"
 #include "spec.h"
 #include "tokenize.h"
@@ -51,6 +52,7 @@ extern RedisSearchDiskAPI *disk;
 #include <algorithm>
 #include <array>
 #include <iterator>  // std::size
+#include <memory>
 #include <functional>
 #include <vector>
 #include <cstdint>
@@ -1415,6 +1417,168 @@ struct SpecCleanupGuard {
     }
   }
 };
+
+TEST_F(IndexTest, testMetadataRegistryLoadsDefinitionsWithoutIndexStorage) {
+  auto freeName = [](HiddenString *name) { HiddenString_Free(name, true); };
+  std::unique_ptr<HiddenString, decltype(freeName)> name(NewHiddenString("products", 8, true), freeName);
+  std::unique_ptr<HiddenString, decltype(freeName)> alias(NewHiddenString("catalog", 7, true), freeName);
+  std::unique_ptr<HiddenString, decltype(freeName)> other(NewHiddenString("other", 5, true), freeName);
+  HiddenUnicodeString *prefixes[] = {NewHiddenUnicodeString("second:"),
+                                     NewHiddenUnicodeStringWithLen("first\0:", 7)};
+  FieldSpec field{};
+  field.fieldName = field.fieldPath = NewHiddenString("price", 5, true);
+  field.types = INDEXFLD_T_NUMERIC;
+  field.options = FieldSpec_Sortable;
+  field.sortIdx = 0;
+
+  IndexDefinitionParams params{};
+  params.name = name.get();
+  params.generation = 37;
+  params.schema_version = 2;
+  params.document_type = DocumentType_Hash;
+  params.fields = &field;
+  params.nfields = 1;
+  params.prefixes = prefixes;
+  params.num_prefixes = std::size(prefixes);
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> definition(
+      IndexDefinition_New(&params), IndexSpecCache_Decref);
+  HiddenString_Free(field.fieldName, true);
+  field.fieldName = field.fieldPath = nullptr;
+  params.name = other.get();
+  params.nfields = 0;
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> collision(
+      IndexDefinition_New(&params), IndexSpecCache_Decref);
+  for (auto *prefix : prefixes) {
+    HiddenUnicodeString_Free(prefix);
+  }
+
+  std::unique_ptr<IndexDefRegistry, decltype(&IndexDefRegistry_Free)> registry(
+      IndexDefRegistry_New(), IndexDefRegistry_Free);
+  const HiddenString *aliases[] = {alias.get()};
+  ASSERT_TRUE(IndexDefRegistry_Load(registry.get(), definition.get(), aliases, std::size(aliases)));
+  EXPECT_FALSE(IndexDefRegistry_Load(registry.get(), collision.get(), aliases, std::size(aliases)));
+  EXPECT_EQ(IndexDefRegistry_Get(registry.get(), other.get()), nullptr);
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> byName(
+      IndexDefRegistry_Get(registry.get(), name.get()), IndexSpecCache_Decref);
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> byAlias(
+      IndexDefRegistry_Get(registry.get(), alias.get()), IndexSpecCache_Decref);
+  EXPECT_EQ(byName.get(), definition.get());
+  ASSERT_EQ(byAlias.get(), definition.get());
+  registry.reset();
+  definition.reset();
+
+  EXPECT_EQ(byAlias->generation, 37u);
+  EXPECT_EQ(byAlias->schema_version, 2u);
+  ASSERT_EQ(byAlias->nfields, 1u);
+  EXPECT_EQ(byAlias->fields[0].sortIdx, 0);
+  EXPECT_STREQ(HiddenString_GetUnsafe(byAlias->fields[0].fieldName, nullptr), "price");
+  ASSERT_EQ(byAlias->num_prefixes, 2u);
+  size_t len;
+  const char *first = HiddenUnicodeString_GetUnsafe(byAlias->prefixes[0], &len);
+  EXPECT_EQ(std::string(first, len), "second:");
+  const char *second = HiddenUnicodeString_GetUnsafe(byAlias->prefixes[1], &len);
+  EXPECT_EQ(std::string(second, len), std::string("first\0:", 7));
+}
+
+TEST_F(IndexTest, testCoordinatorResolvesDefinitionWithoutLocalSpec) {
+  const std::string canonical = "metadata_only_index";
+  const std::string alias = "metadata_only_alias";
+  auto freeName = [](HiddenString *name) { HiddenString_Free(name, true); };
+  std::unique_ptr<HiddenString, decltype(freeName)> name(
+      NewHiddenString(canonical.data(), canonical.size(), true), freeName);
+  std::unique_ptr<HiddenString, decltype(freeName)> aliasName(
+      NewHiddenString(alias.data(), alias.size(), true), freeName);
+
+  IndexDefinitionParams params{};
+  params.name = name.get();
+  params.generation = 19;
+  params.document_type = DocumentType_Hash;
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> definition(
+      IndexDefinition_New(&params), IndexSpecCache_Decref);
+  const HiddenString *aliases[] = {aliasName.get()};
+  ASSERT_TRUE(Indexes_RegisterDefinition(definition.get(), aliases, std::size(aliases)));
+  // Remove the registry entry even when an expectation below fails.
+  auto removeDefinition = [](const HiddenString *name) { Indexes_RemoveDefinition(name); };
+  std::unique_ptr<const HiddenString, decltype(removeDefinition)> registered(
+      name.get(), removeDefinition);
+
+  dict *localSpecs = specDict_g;
+  specDict_g = nullptr;
+  const auto localLookup = Indexes_LoadIndexSpecUnsafe(canonical.c_str());
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> byAlias(
+      Indexes_GetDefinition(aliasName.get()), IndexSpecCache_Decref);
+  specDict_g = localSpecs;
+  EXPECT_EQ(localLookup.rm, nullptr);
+  EXPECT_EQ(Indexes_LoadIndexSpecUnsafe(alias.c_str()).rm, nullptr);
+  EXPECT_EQ(byAlias.get(), definition.get());
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> byName(
+      Indexes_GetDefinition(name.get()), IndexSpecCache_Decref);
+  EXPECT_EQ(byName.get(), definition.get());
+}
+
+TEST_F(IndexTest, testCombinedIndexSharesDefinitionAndPublishesAlter) {
+  std::array args{"ON", "HASH", "PREFIX", "1", "test-metadata:", "SCHEMA", "price", "NUMERIC"};
+  QueryError error = QueryError_Default();
+  const StrongRef ref =
+      IndexSpec_ParseC(nullptr, "shared_metadata", args.data(), args.size(), &error);
+  SpecCleanupGuard cleanup(ref);
+  auto *sp = static_cast<IndexSpec *>(StrongRef_Get(ref));
+  ASSERT_NE(sp, nullptr);
+  Spec_AddToDict(ref.rm);
+  auto freeName = [](HiddenString *name) { HiddenString_Free(name, true); };
+  std::unique_ptr<HiddenString, decltype(freeName)> alias(
+      NewHiddenString("shared_metadata_alias", 21, true), freeName);
+  ASSERT_EQ(IndexAlias_Add(alias.get(), ref, 0, &error), REDISMODULE_OK);
+
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> original(
+      Indexes_GetDefinition(alias.get()), IndexSpecCache_Decref);
+  ASSERT_EQ(original.get(), sp->spcache);
+  EXPECT_EQ(original->generation, sp->specId);
+  EXPECT_EQ(original->schema_version, 1u);
+
+  // A canonical name can shadow an alias until the canonical index is dropped.
+  {
+    const StrongRef shadowRef = IndexSpec_ParseC(
+        nullptr, HiddenString_GetUnsafe(alias.get(), nullptr), args.data(), args.size(), &error);
+    SpecCleanupGuard shadowCleanup(shadowRef);
+    auto *shadow = static_cast<IndexSpec *>(StrongRef_Get(shadowRef));
+    ASSERT_NE(shadow, nullptr);
+    Spec_AddToDict(shadowRef.rm);
+    std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> byName(
+        Indexes_GetDefinition(alias.get()), IndexSpecCache_Decref);
+    EXPECT_EQ(byName.get(), shadow->spcache);
+  }
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> byAlias(
+      Indexes_GetDefinition(alias.get()), IndexSpecCache_Decref);
+  EXPECT_EQ(byAlias.get(), original.get());
+
+  std::array fields{"rating", "NUMERIC", "SORTABLE"};
+  ArgsCursor cursor;
+  ArgsCursor_InitCString(&cursor, fields.data(), fields.size());
+  IndexSpec_LockWrite(sp);
+  IndexSpec_InitializeSynonym(sp);
+  int added = IndexSpec_AddFields(ref, sp, RSDummyContext, &cursor, &error);
+  IndexSpec_Unlock(sp);
+  ASSERT_EQ(added, 1);
+
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> updated(
+      Indexes_GetDefinition(alias.get()), IndexSpecCache_Decref);
+  ASSERT_EQ(updated.get(), sp->spcache);
+  EXPECT_NE(original.get(), updated.get());
+  EXPECT_EQ(updated->generation, original->generation);
+  EXPECT_EQ(updated->schema_version, original->schema_version + 1);
+  EXPECT_NE(sp->flags & Index_HasSmap, 0);
+  EXPECT_EQ(updated->flags, sp->flags & ~Index_HasSmap);
+  EXPECT_EQ(original->nfields, 1u);
+  ASSERT_EQ(updated->nfields, 2u);
+  EXPECT_TRUE(FieldSpec_IsSortable(&updated->fields[1]));
+
+  ASSERT_EQ(IndexAlias_Del(alias.get(), ref, 0, &error), REDISMODULE_OK);
+  EXPECT_EQ(Indexes_GetDefinition(alias.get()), nullptr);
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> canonical(
+      Indexes_GetDefinition(sp->specName), IndexSpecCache_Decref);
+  EXPECT_EQ(canonical.get(), updated.get());
+}
 
 // MOD-15148: disk HNSW validation accepts FLOAT16, FLOAT32 and FLOAT64, and keeps
 // rejecting every other element type. All schemas carry ON HASH SKIPINITIALSCAN

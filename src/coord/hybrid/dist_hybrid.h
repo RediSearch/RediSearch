@@ -18,6 +18,7 @@ extern "C" {
 #include "rmr/command.h"
 #include "profile/options.h"
 #include "vector_index.h"
+#include "util/references.h"
 #include "hybrid/hybrid_scoring.h"
 
 // Resolved COMBINE parameters captured on the coordinator, used to reconstruct
@@ -46,12 +47,11 @@ typedef struct AREQ AREQ;
 // Resolve the KNN K forwarding params for a parsed vector subquery.
 HybridKnnWireParams HybridKnnWireParams_Resolve(const AREQ *vectorRequest);
 
-void RSExecDistHybrid(void *arg);
-void DEBUG_RSExecDistHybrid(void *arg);
+typedef struct HybridRequest HybridRequest;
 
-int DistHybridTimeoutFailCallback(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
-int DistHybridTimeoutReturnStrictCallback(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
-int DistHybridReplyCallback(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
+// Transfers the prepared request to the blocked-client cycle.
+int Coord_DispatchHybrid(RedisModuleCtx *ctx, HybridRequest *hreq, StrongRef spec_ref,
+                         bool isDebug, size_t queryTimeoutMS, bool timeoutWasCapped);
 
 struct dict;  // forward decl (see util/dict/dict.h): the resolved PARAMS dict
 

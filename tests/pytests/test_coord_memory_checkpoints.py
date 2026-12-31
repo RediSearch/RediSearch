@@ -121,7 +121,7 @@ def stopped_at_first_reply(env, coord, query):
     try:
         thread, result = run_in_thread(coord, query)
         wait_for_sync_point(coord, 'BeforeCoordFanout')
-        coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RATIO', 1)
+        coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RATIO', 2)
         sync_point(coord, 'SIGNAL', 'BeforeCoordFanout')
         thread.join(timeout=30)
         env.assertFalse(thread.is_alive())
@@ -142,7 +142,7 @@ def stopped_at_reducer_pause(env, coord, query, pause_at, interval=None):
         thread, result = run_in_thread(coord, query)
         wait_for_condition(lambda: (getIsCoordReducePaused(env) == 1, {}),
                            'Timeout waiting for the reducer to pause')
-        coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RATIO', 1)
+        coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RATIO', 2)
         setCoordReduceResume(env)
         thread.join(timeout=30)
         env.assertFalse(thread.is_alive())
@@ -348,7 +348,7 @@ def _test_entry_guard_counts_the_oom_warning_once(env):
     create_index(env)
     coord = env.getConnection(1)
     errors, warnings = coord_oom_counters(coord)
-    coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RATIO', 1)
+    coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RATIO', 2)
     try:
         res = coord.execute_command(*SEARCH)
     finally:
@@ -590,7 +590,7 @@ def _test_search_merge_stop_shapes(env):
                 try:
                     thread, result = run_in_thread(coord, query)
                     wait_for_sync_point(coord, 'BeforeCoordReducerClaim')
-                    coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RATIO', 1)
+                    coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RATIO', 2)
                     sync_point(coord, 'SIGNAL', 'BeforeCoordReducerClaim')
                     thread.join(timeout=30)
                     env.assertFalse(thread.is_alive(), message=case)
@@ -663,7 +663,7 @@ def test_search_fanout_stop_then_timeout():
             try:
                 thread, result = run_in_thread(coord, query)
                 wait_for_sync_point(coord, 'BeforeCoordFanout')
-                coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RATIO', 1)
+                coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RATIO', 2)
                 sync_point(coord, 'SIGNAL', 'BeforeCoordFanout')
                 for shard in remote_shards:
                     wait_for_sync_point(shard, 'BeforeFirstRead')
@@ -719,7 +719,7 @@ def stopped_at_first_read(env, coord, query, read_interval=None):
         wait_for_sync_point(coord, 'BeforeRPNetNext')
         if read_interval is not None:
             coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'READ_INTERVAL', read_interval)
-        coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RATIO', 1)
+        coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RATIO', 2)
         sync_point(coord, 'SIGNAL', 'BeforeRPNetNext')
         thread.join(timeout=30)
         env.assertFalse(thread.is_alive())
@@ -837,7 +837,7 @@ def test_aggregate_stream_io_thread_stops_resending():
         thread, result = run_in_thread(coord, query)
         wait_for_sync_point(coord, 'BeforeRPNetNext')
         wait_for_sync_point(coord, 'BeforeCursorResendCheckpoint')
-        coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RATIO', 1)
+        coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RATIO', 2)
         sync_point(coord, 'SIGNAL', 'BeforeCursorResendCheckpoint')
         # Resending would instead read every chunk into the channel before the cursors end.
         wait_for_condition(lambda: (cursor_count(env, 'big') == 0, {}),
@@ -913,7 +913,7 @@ def _test_aggregate_withcount_zero_row_pager_io_thread_stop(env, oom_policy):
     try:
         thread, result = run_in_thread(coord, query)
         wait_for_sync_point(coord, 'BeforeCursorResendCheckpoint')
-        coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RATIO', 1)
+        coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RATIO', 2)
         sync_point(coord, 'SIGNAL', 'BeforeCursorResendCheckpoint')
         thread.join(timeout=30)
         env.assertFalse(thread.is_alive())
@@ -1642,7 +1642,7 @@ def test_high_cardinality_groupby_stops_for_memory():
                     # No per-row read reaches the interval: only the exact read before the next
                     # fetch can stop the pipeline.
                     coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'READ_INTERVAL', 1 << 30)
-                    coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RATIO', 1)
+                    coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RATIO', 2)
                     sync_point(coord, 'SIGNAL', point)
                     thread.join(timeout=30)
                     env.assertFalse(thread.is_alive(), message=case)

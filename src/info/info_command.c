@@ -423,6 +423,13 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     RedisModule_Reply_MapEnd(reply);
   }
 
+  // Without sp->gc as well: a search-no-gc node keeps the overrides for a node that collects.
+  // A TEMPORARY index takes none, so it has nothing to report.
+  if (!(sp->flags & Index_Temporary)) {
+    RedisModule_Reply_SimpleString(reply, "gc_settings");
+    IndexGCSettings_RenderInfo(reply, &sp->gcSettings, isDisk);
+  }
+
   Cursors_RenderStats(&g_CursorsList, &g_CursorsListCoord, sp, reply);
 
   CachedIndexMetrics resources = {0};
@@ -474,46 +481,41 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
                 sparse_stats.memory / (float)0x100000);
   }
   if (isDisk) {
+    REPLY_KVINT("ram_usage_bytes",
+                resources.ram_usage_bytes + text_overhead + tags_overhead + vector_stats.memory);
+    REPLY_KVINT("storage_bytes", resources.disk_usage);
     TextResourceMetrics text = resources.text;
-    REPLY_KVMAP("column_families");
+    REPLY_KVMAP("components");
     REPLY_KVMAP("text");
-    REPLY_KVINT("memtable_bytes", text.memtable_bytes);
+    REPLY_KVINT("write_buffer_ram_bytes", text.write_buffer_ram_bytes);
     REPLY_KVINT("storage_bytes", text.storage_bytes);
     REPLY_MAP_END;
     REPLY_KVMAP("doc_table");
-    REPLY_KVINT("memtable_bytes", resources.doc_table.memtable_bytes);
+    REPLY_KVINT("write_buffer_ram_bytes", resources.doc_table.write_buffer_ram_bytes);
     REPLY_KVINT("storage_bytes", resources.doc_table.storage_bytes);
     REPLY_KVINT("deleted_ids_count", resources.doc_table.deleted_ids_count);
     REPLY_MAP_END;
     REPLY_KVMAP("missing");
-    REPLY_KVINT("memtable_bytes", resources.missing.memtable_bytes);
+    REPLY_KVINT("write_buffer_ram_bytes", resources.missing.write_buffer_ram_bytes);
     REPLY_KVINT("storage_bytes", resources.missing.storage_bytes);
-    REPLY_KVINT("active_memtable_bytes", resources.missing.active_memtable_bytes);
-    REPLY_KVINT("immutable_memtable_count", resources.missing.immutable_memtable_count);
-    REPLY_KVINT("immutable_memtable_entry_count", resources.missing.immutable_memtable_entry_count);
-    REPLY_KVINT("flush_pending_column_family_count",
-                resources.missing.flush_pending_column_family_count);
-    REPLY_KVINT("live_version_count", resources.missing.live_version_count);
-    REPLY_KVINT("compaction_cycles_total", resources.missing.compaction_cycles_total);
-    REPLY_KVINT("compaction_duration_ms_total", resources.missing.compaction_duration_ms_total);
     REPLY_MAP_END;
     REPLY_KVMAP("tag");
-    REPLY_KVINT("memtable_bytes", resources.tag.memtable_bytes);
+    REPLY_KVINT("write_buffer_ram_bytes", resources.tag.write_buffer_ram_bytes);
     REPLY_KVINT("storage_bytes", resources.tag.storage_bytes);
     REPLY_MAP_END;
     REPLY_KVMAP("numeric");
-    REPLY_KVINT("memtable_bytes", resources.numeric.memtable_bytes);
+    REPLY_KVINT("write_buffer_ram_bytes", resources.numeric.write_buffer_ram_bytes);
     REPLY_KVINT("storage_bytes", resources.numeric.storage_bytes);
     REPLY_MAP_END;
     REPLY_KVMAP("geo");
-    REPLY_KVINT("memtable_bytes", resources.geo.memtable_bytes);
+    REPLY_KVINT("write_buffer_ram_bytes", resources.geo.write_buffer_ram_bytes);
     REPLY_KVINT("storage_bytes", resources.geo.storage_bytes);
     REPLY_MAP_END;
     REPLY_KVMAP("vector");
     REPLY_KVINT("frontend_ram_bytes", vector_stats.ram.frontend_ram_bytes);
     REPLY_KVINT("backend_ram_bytes", vector_stats.ram.backend_ram_bytes);
     REPLY_KVINT("management_ram_bytes", vector_stats.ram.management_ram_bytes);
-    REPLY_KVINT("memtable_bytes", resources.vector.memtable_bytes);
+    REPLY_KVINT("write_buffer_ram_bytes", resources.vector.write_buffer_ram_bytes);
     REPLY_KVINT("storage_bytes", resources.vector.storage_bytes);
     REPLY_MAP_END;
     REPLY_MAP_END;
