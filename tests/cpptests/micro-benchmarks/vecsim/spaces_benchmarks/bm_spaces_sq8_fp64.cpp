@@ -104,12 +104,12 @@ cpu_features::Aarch64Features opt = cpu_features::GetAarch64Info().features;
 #ifdef OPT_SVE2
 bool sve2_supported = opt.sve2;
 INITIALIZE_SQ8FP64_BENCHMARKS(SVE2, sve2_supported);
-INITIALIZE_SQ8FP64_INT_BENCHMARKS(SVE2, 32, sve2_supported);
+INITIALIZE_SQ8FP64_INT_BENCHMARKS(SVE2, 16, sve2_supported);
 #endif
 #ifdef OPT_SVE
 bool sve_supported = opt.sve;
 INITIALIZE_SQ8FP64_BENCHMARKS(SVE, sve_supported);
-INITIALIZE_SQ8FP64_INT_BENCHMARKS(SVE, 32, sve_supported);
+INITIALIZE_SQ8FP64_INT_BENCHMARKS(SVE, 16, sve_supported);
 #endif
 #ifdef OPT_NEON
 bool neon_supported = opt.asimd;

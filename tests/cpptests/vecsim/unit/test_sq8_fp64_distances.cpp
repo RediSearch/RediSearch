@@ -585,6 +585,9 @@ TEST(SQ8FP64Dispatch, EveryTierMatchesScalarWhenTheSIMDCombinationIsNotADistance
         UnalignedBlob right;
         // Unset: any positive value.
         std::optional<double> expected;
+        // Whether the scalar residual is fused is the compiler's choice (GCC fuses it by default on
+        // aarch64), so the scalar kernel may give this value or infinity.
+        bool fused_scalar_overflows = false;
     };
     std::vector<uint8_t> huge_codes(8, 0);
     huge_codes.back() = 255;
@@ -601,7 +604,7 @@ TEST(SQ8FP64Dispatch, EveryTierMatchesScalarWhenTheSIMDCombinationIsNotADistance
     // A fused residual keeps the rounding error of delta * 255, about 2^544, and its square
     // overflows.
     cases.push_back({"L2Query of a vector against itself", "L2Query", 8,
-                     storedBlob(huge_codes, 0.0, 0x1p600 / 255), queryBlob(huge), 0.0});
+                     storedBlob(huge_codes, 0.0, 0x1p600 / 255), queryBlob(huge), 0.0, true});
     // Every lane sums products of one sign and overflows; the scalar sum cancels pairwise.
     cases.push_back({"IP of +-1 against 2^1023", "IP", 16,
                      storedBlob(std::vector<uint8_t>(16, 0), 0x1p1023, 1.0),
@@ -618,7 +621,9 @@ TEST(SQ8FP64Dispatch, EveryTierMatchesScalarWhenTheSIMDCombinationIsNotADistance
         });
         ASSERT_NE(kernel, kernels.end()) << c.name;
         const double expected = kernel->scalar(c.left.data(), c.right.data(), c.dim);
-        if (c.expected) {
+        if (c.fused_scalar_overflows && std::isinf(expected)) {
+            EXPECT_GT(expected, 0.0) << c.name;
+        } else if (c.expected) {
             EXPECT_EQ(expected, *c.expected) << c.name;
         } else {
             EXPECT_GT(expected, 0.0) << c.name;
