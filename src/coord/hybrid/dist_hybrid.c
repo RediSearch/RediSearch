@@ -82,6 +82,12 @@
 //   %d     (literal)  "8"                          1  COMBINE argument count
 #define HYBRID_NUM_BUF_SIZE 25
 
+// Matches a keyword the way the parser does (AC_AdvanceIfMatch): as a C string, so
+// a token with an embedded NUL is the keyword it starts with.
+static bool isKeyword(RedisModuleString *arg, const char *keyword) {
+  return strcasecmp(RedisModule_StringPtrLen(arg, NULL), keyword) == 0;
+}
+
 /**
  * Appends all SEARCH-related arguments to MR command.
  * This includes SEARCH keyword, query, and optional SCORER and YIELD_SCORE_AS parameters
@@ -91,8 +97,10 @@
  * @param argv - source command arguments array
  * @param argc - total argument count
  * @param searchOffset - offset where SEARCH keyword appears
+ * @return offset of the first token after the SEARCH section (the VSIM keyword)
  */
-static void MRCommand_appendSearch(MRCommand *xcmd, RedisModuleString **argv, int argc, int searchOffset) {
+static int MRCommand_appendSearch(MRCommand *xcmd, RedisModuleString **argv, int argc,
+                                  int searchOffset) {
   // Add SEARCH keyword and query
   MRCommand_AppendRstr(xcmd, argv[searchOffset]);     // SEARCH
   MRCommand_AppendRstr(xcmd, argv[searchOffset + 1]); // query
@@ -102,14 +110,12 @@ static void MRCommand_appendSearch(MRCommand *xcmd, RedisModuleString **argv, in
 
   // Process SCORER and YIELD_SCORE_AS in any order, but they must be sequential
   while (currentOffset < argc) {
-    const char *argStr = RedisModule_StringPtrLen(argv[currentOffset], NULL);
-
-    if (strcmp(argStr, "SCORER") == 0 && currentOffset < argc - 1) {
+    if (isKeyword(argv[currentOffset], "SCORER") && currentOffset < argc - 1) {
       // Found SCORER - append it and its argument
       MRCommand_AppendRstr(xcmd, argv[currentOffset]);     // SCORER
       MRCommand_AppendRstr(xcmd, argv[currentOffset + 1]); // scorer name
       currentOffset += 2;
-    } else if (strcmp(argStr, "YIELD_SCORE_AS") == 0 && currentOffset < argc - 1) {
+    } else if (isKeyword(argv[currentOffset], "YIELD_SCORE_AS") && currentOffset < argc - 1) {
       // Found YIELD_SCORE_AS - append it and its argument
       MRCommand_AppendRstr(xcmd, argv[currentOffset]);     // YIELD_SCORE_AS
       MRCommand_AppendRstr(xcmd, argv[currentOffset + 1]); // score alias
@@ -119,6 +125,7 @@ static void MRCommand_appendSearch(MRCommand *xcmd, RedisModuleString **argv, in
       break;
     }
   }
+  return currentOffset;
 }
 
 /**
@@ -171,6 +178,10 @@ static int MRCommand_appendVsimFilter(MRCommand *xcmd, RedisModuleString **argv,
  * This includes VSIM keyword, field, vector, KNN/RANGE method, and VSIM FILTER
  * if present.
  *
+ * Clauses are recognized only at the positions the parser accepted them from.
+ * Never search argv for a keyword: a PARAMS name, a query or an alias can spell
+ * any of them.
+ *
  * SHARD_K_RATIO is only valid for KNN queries, but this is validated during
  * parsing - no validation is done here.
  *
@@ -217,47 +228,43 @@ static void MRCommand_appendVsim(MRCommand *xcmd, RedisModuleString **argv,
   long long methodNargs = 0;
   int vectorMethodOffset = -1;
 
-  int argOffset = RMUtil_ArgIndex("KNN", argv + vsimOffset, argc - vsimOffset);
-  if (argOffset == -1) {
-    argOffset = RMUtil_ArgIndex("RANGE", argv + vsimOffset, argc - vsimOffset);
-  }
+  int offset = vsimOffset + 3;  // VSIM + field + vector
 
-  if (argOffset != -1) {
-    vectorMethodOffset = argOffset + vsimOffset;
-    if (vectorMethodOffset < argc - 2) {
-      RedisModule_StringToLongLong(argv[vectorMethodOffset + 1], &methodNargs);
+  if (offset < argc - 2 && (isKeyword(argv[offset], "KNN") || isKeyword(argv[offset], "RANGE"))) {
+    vectorMethodOffset = offset;
+    RedisModule_StringToLongLong(argv[vectorMethodOffset + 1], &methodNargs);
 
-      // Append method name (KNN/RANGE) and argument count
-      MRCommand_AppendRstr(xcmd, argv[vectorMethodOffset]);     // KNN or RANGE
-      MRCommand_AppendRstr(xcmd, argv[vectorMethodOffset + 1]); // argument count
+    // Append method name (KNN/RANGE) and argument count
+    MRCommand_AppendRstr(xcmd, argv[vectorMethodOffset]);      // KNN or RANGE
+    MRCommand_AppendRstr(xcmd, argv[vectorMethodOffset + 1]);  // argument count
 
-      // Append method arguments
-      // Format for KNN: KNN <count> K <value> [EF_RUNTIME <value>]...
-      for (int i = 2; i < methodNargs + 2; ++i) {
-        size_t argLen;
-        const char *argStr = RedisModule_StringPtrLen(argv[vectorMethodOffset + i], &argLen);
-        bool kFound = (argLen == 1 && strncasecmp(argStr, "K", 1) == 0);
+    // Append method arguments
+    // Format for KNN: KNN <count> K <value> [EF_RUNTIME <value>]...
+    int i = 2;
+    for (; i < methodNargs + 2 && vectorMethodOffset + i < argc; ++i) {
+      bool kFound = isKeyword(argv[vectorMethodOffset + i], "K");
 
-        if (*kArgIndex == -1 && kFound && i + 1 < methodNargs + 2) {
-          // Found K keyword - append it and record position of the K value
-          MRCommand_AppendRstr(xcmd, argv[vectorMethodOffset + i]);  // K keyword
-          ++i;  // Move to K value
-          *kArgIndex = xcmd->num;  // Record position where K value will be appended
-          if (forwardResolvedKnnK) {
-            // Forward the resolved (capped) K, not the client's raw token,
-            // so an old shard can't exceed the fusion window.
-            char kBuf[32];
-            size_t kLen = snprintf(kBuf, sizeof(kBuf), "%zu", resolvedKnnK);
-            MRCommand_Append(xcmd, kBuf, kLen);
-          } else {
-            MRCommand_AppendRstr(xcmd, argv[vectorMethodOffset + i]);  // K value
-          }
+      if (*kArgIndex == -1 && kFound && i + 1 < methodNargs + 2 &&
+          vectorMethodOffset + i + 1 < argc) {
+        // Found K keyword - append it and record position of the K value
+        MRCommand_AppendRstr(xcmd, argv[vectorMethodOffset + i]);  // K keyword
+        ++i;                                                       // Move to K value
+        *kArgIndex = xcmd->num;  // Record position where K value will be appended
+        if (forwardResolvedKnnK) {
+          // Forward the resolved (capped) K, not the client's raw token,
+          // so an old shard can't exceed the fusion window.
+          char kBuf[32];
+          size_t kLen = snprintf(kBuf, sizeof(kBuf), "%zu", resolvedKnnK);
+          MRCommand_Append(xcmd, kBuf, kLen);
         } else {
-          // Regular argument - append as-is
-          MRCommand_AppendRstr(xcmd, argv[vectorMethodOffset + i]);
+          MRCommand_AppendRstr(xcmd, argv[vectorMethodOffset + i]);  // K value
         }
+      } else {
+        // Regular argument - append as-is
+        MRCommand_AppendRstr(xcmd, argv[vectorMethodOffset + i]);
       }
     }
+    offset = vectorMethodOffset + i;
   }
 
   // Bare VSIM (no KNN/RANGE clause) defaults to KNN; synthesize a minimal
@@ -275,33 +282,15 @@ static void MRCommand_appendVsim(MRCommand *xcmd, RedisModuleString **argv,
 
   // Add VSIM FILTER if present at expected position
   // Format: VSIM <field> <vector> [KNN/RANGE <count> <args...>] [FILTER <expression> [[POLICY ADHOC/BATCHES] [BATCH_SIZE <value>]]]
-  int expectedFilterOffset = vsimOffset + 3; // VSIM + field + vector
-  if (vectorMethodOffset != -1) {
-    expectedFilterOffset += 2 + methodNargs; // method + count + args
-  }
-
-  int actualFilterOffset = RMUtil_ArgIndex("FILTER", argv + vsimOffset, argc - vsimOffset);
-  actualFilterOffset = actualFilterOffset != -1 ? actualFilterOffset + vsimOffset : -1;
-  int tokensAppended = 0;
-
-  if (actualFilterOffset == expectedFilterOffset && actualFilterOffset < argc - 1) {
-    tokensAppended = MRCommand_appendVsimFilter(xcmd, argv, argc, actualFilterOffset);
+  if (offset < argc - 1 && isKeyword(argv[offset], "FILTER")) {
+    offset += MRCommand_appendVsimFilter(xcmd, argv, argc, offset);
   }
 
   // Add YIELD_SCORE_AS if present
   // Format: ... [FILTER count <expression> [[POLICY ADHOC/BATCHES] [BATCH_SIZE <value>]]] YIELD_SCORE_AS <alias>
-  int yieldScoreOffset = RMUtil_ArgIndex("YIELD_SCORE_AS", argv + vsimOffset, argc - vsimOffset);
-  yieldScoreOffset = yieldScoreOffset != -1 ? yieldScoreOffset + vsimOffset : -1;
-
-  // Calculate expected position: base it on actualFilterOffset (zero-based from FILTER) if present, otherwise expectedFilterOffset
-  int expectedYieldScoreOffset = (actualFilterOffset == expectedFilterOffset)
-                                  ? actualFilterOffset + tokensAppended
-                                  : expectedFilterOffset;
-
-  if (yieldScoreOffset == expectedYieldScoreOffset && yieldScoreOffset < argc - 1) {
-    // This is a VSIM YIELD_SCORE_AS - append it to the command
-    MRCommand_AppendRstr(xcmd, argv[yieldScoreOffset]);     // YIELD_SCORE_AS keyword
-    MRCommand_AppendRstr(xcmd, argv[yieldScoreOffset + 1]); // score alias
+  if (offset < argc - 1 && isKeyword(argv[offset], "YIELD_SCORE_AS")) {
+    MRCommand_AppendRstr(xcmd, argv[offset]);      // YIELD_SCORE_AS keyword
+    MRCommand_AppendRstr(xcmd, argv[offset + 1]);  // score alias
   }
 }
 
@@ -434,15 +423,23 @@ void HybridRequest_buildMRCommand(RedisModuleString **argv, int argc,
   }
   *xcmd = MR_NewCommandArgvLen(cmdArgCount, cmdArgs, cmdLens);
 
+  // Locate SEARCH by position, mirroring the parser: it follows the index name, or
+  // FT.PROFILE <index> HYBRID [LIMITED] QUERY, and an optional subqueries count.
+  int searchOffset = 2;
+  if (shardWireParams->profileOptions != EXEC_NO_FLAGS) {
+    searchOffset = (shardWireParams->profileOptions & EXEC_WITH_PROFILE_LIMITED) ? 5 : 4;
+  }
+  if (!isKeyword(argv[searchOffset], "SEARCH")) {
+    searchOffset++;
+  }
+
   // Add all SEARCH-related arguments (SEARCH, query, optional SCORER, YIELD_SCORE_AS)
-  int searchOffset = RMUtil_ArgIndex("SEARCH", argv, argc);
-  MRCommand_appendSearch(xcmd, argv, argc, searchOffset);
+  int vsimOffset = MRCommand_appendSearch(xcmd, argv, argc, searchOffset);
 
   // Add all VSIM-related arguments (VSIM, field, vector, methods, filter).
   // K here is shardWireParams->knn's capped value (see HybridKnnWireParams), not a
   // verbatim argv copy. SHARD_K_RATIO further shrinks it later, via
   // HybridKnnCommandModifier on the IO thread once topology/numShards is known.
-  int vsimOffset = RMUtil_ArgIndex("VSIM", argv, argc);
   MRCommand_appendVsim(xcmd, argv, argc, vsimOffset, &shardWireParams->knn, outKArgIndex);
 
   // Always reconstruct and forward the coordinator's resolved COMBINE clause

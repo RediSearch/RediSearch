@@ -1436,3 +1436,87 @@ TEST_F(HybridBuildMRCommandTest, testCombineLinearZeroWindowWithAliasOmitsWindow
         "BETA", fmtWireDouble(0.7), "YIELD_SCORE_AS", "s"};
     EXPECT_EQ(clause, expected);
 }
+
+// Clauses are recognized by position: text elsewhere in the command does not
+// change the shard command.
+TEST_F(HybridBuildMRCommandTest, testKeywordTextOutsideItsPositionIsNotAClause) {
+    const std::vector<std::vector<std::string>> heads = {
+        {"FT.HYBRID", "test_idx", "SEARCH", "hello", "VSIM", "@vector_field", "$BLOB"},
+        {"FT.HYBRID", "search", "SEARCH", "vsim", "VSIM", "@vector_field", "$BLOB"},
+        {"FT.HYBRID", "test_idx", "2", "SEARCH", "hello", "scorer", "TFIDF", "VSIM",
+         "@vector_field", "$BLOB"},
+    };
+    for (const auto &head : heads) {
+        for (const char *name : {"KNN", "RANGE", "FILTER", "YIELD_SCORE_AS"}) {
+            std::vector<std::string> input = head;
+            for (const char *tok : {"PARAMS", "4", name, "0", "BLOB", "x"}) {
+                input.emplace_back(tok);
+            }
+            RMCK::ArgvList args(ctx, input);
+
+            HybridShardWireParams shardWireParams = {};
+            MRCommand xcmd;
+            int kArgIndex = -1;
+            HybridRequest_buildMRCommand(args, args.size(), &shardWireParams, &xcmd, nullptr,
+                                         nullptr, &kArgIndex);
+
+            std::vector<std::string> expected = head;
+            expected[0] = "_FT.HYBRID";
+            // The subqueries count is not forwarded.
+            if (expected[2] == "2") expected.erase(expected.begin() + 2);
+            std::vector<std::string> toks = toTokens(&xcmd);
+            ASSERT_GT(toks.size(), expected.size());
+            EXPECT_EQ(toks[expected.size()], "WITHCURSOR") << name;
+            toks.resize(expected.size());
+            EXPECT_EQ(toks, expected) << name;
+            MRCommand_Free(&xcmd);
+        }
+    }
+}
+
+// The parser matches keywords as C strings, so a keyword with a trailing NUL is
+// still that clause and must reach the shards at its position.
+TEST_F(HybridBuildMRCommandTest, testKeywordWithEmbeddedNulIsStillAClause) {
+    auto nul = [](const char *kw) { return std::string(kw) + '\0'; };
+    const std::vector<std::string> input = {
+        "FT.HYBRID", "test_idx", nul("SEARCH"), "hello",          nul("VSIM"),
+        "@vector_field", "$BLOB", nul("RANGE"), "2",              "RADIUS",
+        "1",             nul("FILTER"), "@title:hello", nul("YIELD_SCORE_AS"), "d"};
+    RMCK::ArgvList args(ctx, input);
+
+    HybridShardWireParams shardWireParams = {};
+    MRCommand xcmd;
+    int kArgIndex = -1;
+    HybridRequest_buildMRCommand(args, args.size(), &shardWireParams, &xcmd, nullptr, nullptr,
+                                 &kArgIndex);
+
+    std::vector<std::string> expected = input;
+    expected[0] = "_FT.HYBRID";
+    std::vector<std::string> toks = toTokens(&xcmd);
+    ASSERT_GT(toks.size(), expected.size());
+    toks.resize(expected.size());
+    EXPECT_EQ(toks, expected);
+    MRCommand_Free(&xcmd);
+}
+
+// The parser takes "K" with a trailing NUL as K, so the builder must record its
+// value's position for SHARD_K_RATIO to apply.
+TEST_F(HybridBuildMRCommandTest, testKnnKWithEmbeddedNulRecordsItsValue) {
+    const std::vector<std::string> input = {
+        "FT.HYBRID", "test_idx", "SEARCH", "hello",  "VSIM", "@vector_field",
+        "$BLOB",     "KNN",      "4",      std::string("K\0", 2), "100",
+        "SHARD_K_RATIO", "0.5"};
+    RMCK::ArgvList args(ctx, input);
+
+    HybridShardWireParams shardWireParams = {};
+    MRCommand xcmd;
+    int kArgIndex = -1;
+    HybridRequest_buildMRCommand(args, args.size(), &shardWireParams, &xcmd, nullptr, nullptr,
+                                 &kArgIndex);
+
+    std::vector<std::string> toks = toTokens(&xcmd);
+    ASSERT_GT(kArgIndex, 0);
+    ASSERT_LT(kArgIndex, (int)toks.size());
+    EXPECT_EQ(toks[kArgIndex], "100");
+    MRCommand_Free(&xcmd);
+}

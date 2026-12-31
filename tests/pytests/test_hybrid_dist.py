@@ -168,3 +168,32 @@ def test_dist_hybrid_rrf_score_tie_order_is_stable(env):
     for i, shard in enumerate(env.getOSSMasterNodesConnectionList()):
         got = _hybrid_score_groups(shard.execute_command(*query))
         env.assertEqual(got, expected, message=f'shard {i} returned different scores/docs', depth=1)
+
+
+@skip(cluster=False)
+def test_dist_hybrid_clauses_are_read_by_position(env):
+    """The coordinator forwards the clauses the parser read, whatever the
+    PARAMS names are."""
+    conn, query_vec, doc_vec = _setup_hybrid_index(env)
+    for i in range(3):
+        conn.execute_command('HSET', f'doc{i}', 'name', 'hello', 'embedding', doc_vec)
+    # Only VSIM can reach this document, and both RANGE and FILTER leave it out.
+    far_vec = np.array([10.0, 10.0], dtype=np.float32).tobytes()
+    conn.execute_command('HSET', 'far', 'name', 'other', 'embedding', far_vec)
+
+    def run(vsim_clauses, name):
+        res = env.cmd('FT.HYBRID', 'idx', 'SEARCH', 'hello',
+                      'VSIM', '@embedding', '$BLOB', *vsim_clauses,
+                      'PARAMS', '4', name, '0', 'BLOB', query_vec)
+        res = to_dict(res)
+        return res['total_results'], res['results']
+
+    bare = []
+    range_clause = ['RANGE', '2', 'RADIUS', '10']
+    filtered = ['FILTER', '@name:absent']
+    for vsim_clauses, total in ((bare, 4), (range_clause, 3), (filtered, 3)):
+        expected = run(vsim_clauses, 'unused')
+        env.assertEqual(expected[0], total, message=f'{vsim_clauses}')
+        for name in ('KNN', 'RANGE', 'FILTER', 'YIELD_SCORE_AS'):
+            env.assertEqual(run(vsim_clauses, name), expected,
+                            message=f'{vsim_clauses} {name}')
