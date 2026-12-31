@@ -8,6 +8,8 @@
  */
 
 #include "search_reducer.h"
+#include "result_processor.h"
+#include "search_result_ffi.h"
 #include "aggregate/aggregate.h"
 #include "aggregate/aggregate_debug.h"
 #include "aggregate/aggregate_exec_common.h"
@@ -77,6 +79,11 @@ typedef struct searchReducerCtx {
 
   // Whether merging checks memory per row (mergeRowShouldStop).
   bool rowStopChecks;
+  QueryProcessingCtx qctx;
+  arrayof(SearchResult *) results;
+  MRReply **replies;
+  bool pipeline;
+  bool stoppedBeforeReducing;
 } searchReducerCtx;
 
 // Per merged row, so one large shard reply cannot run far past the limit before the reducer's
@@ -101,6 +108,14 @@ void CoordSearchReducer_Free(searchRequestCtx *r) {
     }
     if (rctx->reduceSpecialCaseCtxKnn && rctx->reduceSpecialCaseCtxKnn->knn.pq) {
       heap_destroy(rctx->reduceSpecialCaseCtxKnn->knn.pq);
+    }
+    QITR_FreeChain(&rctx->qctx);
+    if (rctx->results) {
+      for (size_t i = 0; i < array_len(rctx->results); ++i) {
+        SearchResult_Destroy(rctx->results[i]);
+        rm_free(rctx->results[i]);
+      }
+      array_free(rctx->results);
     }
     rm_free(rctx);
   }
@@ -164,7 +179,7 @@ static int cmp_results(const void *p1, const void *p2, const void *udata) {
   }
 }
 
-searchResult *newResult_resp2(searchResult *cached, MRReply *arr, int j,
+searchResult *newResult_resp2(searchResult *cached, MRReply *arr, size_t j,
                               searchReplyOffsets *offsets, int explainScores) {
   int scoreOffset = offsets->score;
   int fieldsOffset = offsets->firstField;
@@ -220,7 +235,7 @@ searchResult *newResult_resp2(searchResult *cached, MRReply *arr, int j,
   return res;
 }
 
-searchResult *newResult_resp3(searchResult *cached, MRReply *results, int j,
+searchResult *newResult_resp3(searchResult *cached, MRReply *results, size_t j,
                               searchReplyOffsets *offsets, bool explainScores,
                               specialCaseCtx *reduceSpecialCaseCtxSortBy) {
   searchResult *res = cached ? cached : rm_malloc(sizeof *res);
@@ -237,7 +252,7 @@ searchResult *newResult_resp3(searchResult *cached, MRReply *results, int j,
   if (!result_id || MRReply_Type(result_id) != MR_REPLY_STRING) {
     // We crash in development env, and return NULL (such that an error is raised)
     // in production.
-    RS_LOG_ASSERT_FMT(false, "Expected id %d to exist, and be a string", j);
+    RS_LOG_ASSERT_FMT(false, "Expected id %zu to exist, and be a string", j);
     res->id = NULL;
     return res;
   }
@@ -693,6 +708,188 @@ static void processSearchReply(MRReply *arr, searchReducerCtx *rCtx) {
   }
 }
 
+/* MRCtx owns the immutable reply backing until request cleanup. A coordinator
+ * docId is a (reply index, row ordinal) locator, never a local document-table id.
+ * This keeps payloads, explanations and nested RESP values lossless without
+ * copying every candidate's output fields into a second representation. */
+typedef struct {
+  ResultProcessor base;
+  searchReducerCtx *ctx;
+  uint32_t count;
+  uint32_t shard;
+  size_t row;
+  MRReply *current;
+  bool fromTimeout;
+} RPSearchReply;
+
+static MRReply *searchReplyBody(const searchRequestCtx *req, MRReply *reply) {
+  if (!reply || MRReply_Type(reply) == MR_REPLY_ERROR || !req->profileArgs) return reply;
+  return MRCtx_GetCommandProtocol(req->mrctx) == 3 ? MRReply_MapElement(reply, "Results")
+                                                   : MRReply_ArrayElement(reply, 0);
+}
+
+static void searchResultView(searchReducerCtx *ctx, const SearchResult *row, searchResult *view) {
+  uint64_t locator = SearchResult_GetDocId(row);
+  MRReply *body = searchReplyBody(ctx->searchCtx, ctx->replies[locator >> 32]);
+  uint32_t offset = (uint32_t)locator;
+  *view = (searchResult){0};
+  if (MRReply_Type(body) == MR_REPLY_MAP) {
+    newResult_resp3(view, MRReply_MapElement(body, "results"), offset, &ctx->offsets,
+                    ctx->searchCtx->withExplainScores, ctx->reduceSpecialCaseCtxSortby);
+  } else {
+    newResult_resp2(view, body, 1 + (size_t)offset * ctx->offsets.step, &ctx->offsets,
+                    ctx->searchCtx->withExplainScores);
+  }
+}
+
+static int compareSearchRows(const void *a, const void *b, const void *context) {
+  searchReducerCtx *ctx = (searchReducerCtx *)context;
+  searchResult left, right;
+  searchResultView(ctx, a, &left);
+  searchResultView(ctx, b, &right);
+  return -cmp_results(&left, &right, ctx->searchCtx);
+}
+
+// Whether merging replies should end, on a blocked-client timeout or on memory, read once per
+// reply merged but the last: after it serializeSearchReply reads for ON_OOM FAIL, and under RETURN
+// the reply loops cut by their own reads. A stop requested before reducing (by the fan-out)
+// already discarded the replies that landed after it, so the ones kept are merged. The timeout
+// callback owns the reply, so a fired blocked-client timeout does not stop its own merge and
+// memory is not read again, but a memory stop requested meanwhile still does: it must not leave
+// the main thread merging every queued shard reply.
+static inline bool replyMergeShouldStop(searchRequestCtx *req, bool stoppedBeforeReducing,
+                                        bool lastReply, bool fromTimeout) {
+  QueryRequestLimits *limits = &req->base.limits;
+  if (fromTimeout) {
+    return !stoppedBeforeReducing && QueryRequestLimits_IsMemoryStopped(limits);
+  }
+  return QueryRequestLimits_IsBlockedClientTimedOut(limits) ||
+         (!stoppedBeforeReducing && !lastReply && QueryMemory_CheckpointExact(limits));
+}
+
+static int searchReplyNext(ResultProcessor *base, SearchResult *row) {
+  RPSearchReply *source = (RPSearchReply *)base;
+  searchReducerCtx *ctx = source->ctx;
+  while (source->shard < source->count) {
+    {
+      if (!source->current) {
+        if (ctx->searchCtx->profileArgs &&
+            MRReply_Type(ctx->replies[source->shard]) == MR_REPLY_ERROR) {
+          ++source->shard;
+          continue;
+        }
+        MRReply *body = searchReplyBody(ctx->searchCtx, ctx->replies[source->shard]);
+        if (!body || MRReply_Type(body) == MR_REPLY_ERROR ||
+            (MRReply_Type(body) != MR_REPLY_MAP &&
+             (MRReply_Type(body) != MR_REPLY_ARRAY || !MRReply_Length(body)))) {
+          goto next_shard;
+        }
+        source->current = body;
+        if (MRReply_Type(body) == MR_REPLY_MAP) {
+          MRReply *warning = MRReply_MapElement(body, "warning");
+          RS_LOG_ASSERT(warning && MRReply_Type(warning) == MR_REPLY_ARRAY,
+                        "invalid warning record");
+          collectShardWarnings(ctx, warning);
+          MRReply *total = MRReply_MapElement(body, "total_results");
+          if (!total || !MRReply_MapElement(body, "results")) {
+            ctx->errorOccurred = true;
+            goto next_shard;
+          }
+          ctx->totalReplies += MRReply_Integer(total);
+          source->row = 0;
+        } else {
+          ctx->totalReplies += MRReply_Integer(MRReply_ArrayElement(body, 0));
+          source->row = 0;
+        }
+      }
+      MRReply *body = source->current;
+      bool resp3 = MRReply_Type(body) == MR_REPLY_MAP;
+      MRReply *rows = resp3 ? MRReply_MapElement(body, "results") : body;
+      size_t len = MRReply_Length(rows);
+      size_t step = resp3 ? 1 : ctx->offsets.step;
+      size_t offset = resp3 ? source->row : 1 + source->row * step;
+      if (offset < len) {
+        if (mergeRowShouldStop(ctx)) return RS_RESULT_EOF;
+        // Shard row counts are bounded by MAX_SEARCH_REQUEST_RESULTS.
+        if (source->row > UINT32_MAX) {
+          ctx->errorOccurred = true;
+          goto next_shard;
+        }
+        if (step > len - offset) {
+          ctx->errorOccurred = true;
+          goto next_shard;
+        }
+        SearchResult_SetDocId(row, ((uint64_t)source->shard << 32) | source->row++);
+        searchResult view;
+        searchResultView(ctx, row, &view);
+#ifdef ENABLE_ASSERT
+        debugCheckAndPauseBeforeReduce(ctx);
+#endif
+        if (!view.id) {
+          ctx->errorOccurred = true;
+          continue;
+        }
+        SearchResult_SetScore(row, view.score);
+#ifdef ENABLE_ASSERT
+        CoordReduceDebugCtx_IncrementReduceCount();
+#endif
+        return RS_RESULT_OK;
+      }
+      if (resp3) processResultFormat(&ctx->searchCtx->format, body);
+    }
+  next_shard:
+    source->current = NULL;
+    ++source->shard;
+    if (replyMergeShouldStop(ctx->searchCtx, ctx->stoppedBeforeReducing,
+                             source->shard == source->count, source->fromTimeout)) {
+      return RS_RESULT_EOF;
+    }
+  }
+  return RS_RESULT_EOF;
+}
+
+static void searchReplyFree(ResultProcessor *base) {
+  rm_free(base);
+}
+
+static void reduceSearchPipeline(searchReducerCtx *ctx, int count, MRReply **replies,
+                                 bool fromTimeout) {
+  ctx->pipeline = true;
+  ctx->replies = replies;
+  ctx->qctx.err = &ctx->searchCtx->base.reply.err;
+  ctx->qctx.timeoutPolicy = ctx->searchCtx->base.limits.timeout.config.timeoutPolicy;
+  ctx->qctx.resultLimit = UINT32_MAX;
+  ctx->qctx.skipIndexResultDeepCopy = true;
+  RPSearchReply *source = rm_calloc(1, sizeof(*source));
+  source->base =
+      (ResultProcessor){.Next = searchReplyNext, .Free = searchReplyFree, .type = RP_SEARCH_REPLY};
+  source->ctx = ctx;
+  RS_LOG_ASSERT(count >= 0, "Shard reply count must be nonnegative");
+  source->count = (uint32_t)count;
+  source->fromTimeout = fromTimeout;
+  QITR_PushRP(&ctx->qctx, &source->base);
+  QITR_PushRP(&ctx->qctx, RPSorter_NewByComparator(ctx->searchCtx->requestedResultsCount,
+                                                   compareSearchRows, ctx));
+  if (ctx->searchCtx->limit != 0) {
+    QITR_PushRP(&ctx->qctx, RPPager_New(ctx->searchCtx->offset, ctx->searchCtx->limit));
+  }
+  QueryRequest_SetEndProcRef(&ctx->searchCtx->base, &ctx->qctx.endProc);
+  ctx->results = array_new(SearchResult *, 8);
+  SearchResult row = SearchResult_New();
+  // A count-only request still consumes envelopes but has no candidates to sort.
+  ResultProcessor *end = ctx->qctx.endProc;
+  if (ctx->searchCtx->limit == 0) end = ctx->qctx.rootProc;
+  while (end->Next(end, &row) == RS_RESULT_OK) {
+    if (ctx->searchCtx->limit != 0) {
+      array_append(ctx->results, SearchResult_AllocateMove(&row));
+      row = SearchResult_New();
+    } else {
+      SearchResult_Clear(&row);
+    }
+  }
+  SearchResult_Destroy(&row);
+}
+
 /************************ Result post processing callbacks ********************/
 
 static void noOpPostProcess(searchReducerCtx *rCtx) {
@@ -762,17 +959,23 @@ static void sendSearchResults(RedisModule_Reply *reply, searchReducerCtx *rCtx) 
   req->queryOOM |= QueryRequestLimits_IsMemoryStopped(&req->base.limits) &&
                    req->base.reqConfig.oomPolicy != OomPolicy_Fail;
 
-  size_t qlen = heap_count(rCtx->pq);
+  size_t qlen = rCtx->pipeline ? array_len(rCtx->results) : heap_count(rCtx->pq);
   size_t pos = qlen;
+  size_t first = rCtx->pipeline ? 0 : req->offset;
 
   // Load the results from the heap into a sorted array. Free the items in
   // the heap one-by-one so that we don't have to go through them again
   searchResult **results = rm_malloc(sizeof(*results) * qlen);
-  while (pos) {
-    results[--pos] = heap_poll(rCtx->pq);
+  if (rCtx->pipeline) {
+    for (size_t i = 0; i < qlen; ++i) {
+      results[i] = rm_calloc(1, sizeof(*results[i]));
+      searchResultView(rCtx, rCtx->results[i], results[i]);
+    }
+  } else {
+    while (pos) results[--pos] = heap_poll(rCtx->pq);
+    heap_free(rCtx->pq);
+    rCtx->pq = NULL;
   }
-  heap_free(rCtx->pq);
-  rCtx->pq = NULL;
 
   //-------------------------------------------------------------------------------------------
   // RESP2 is a flat array: total, then each result's fields in sequence.
@@ -803,7 +1006,7 @@ static void sendSearchResults(RedisModule_Reply *reply, searchReducerCtx *rCtx) 
     // id, the optional sections below, and the trailing "values" placeholder.
     const size_t entries = 2 + req->withScores + req->withPayload +
                            (req->withSortingKeys && req->withSortby) + !req->noContent;
-    for (size_t i = rCtx->searchCtx->offset; i < qlen && i < num; ++i) {
+    for (size_t i = first; i < qlen && i < num; ++i) {
       if (StoredResults_ShouldStop(&req->base.limits, req->base.reqConfig.oomPolicy,
                                    &req->base.reply.err)) {
         req->queryOOM = true;
@@ -881,7 +1084,7 @@ static void sendSearchResults(RedisModule_Reply *reply, searchReducerCtx *rCtx) 
     if (!req->serializeInReplyCallback) SyncPoint_Wait("CoordSearchReplyStarted");
 #endif
 
-    for (pos = rCtx->searchCtx->offset; pos < qlen && pos < num; pos++) {
+    for (pos = first; pos < qlen && pos < num; pos++) {
       if (StoredResults_ShouldStop(&req->base.limits, req->base.reqConfig.oomPolicy,
                                    &req->base.reply.err)) {
         req->queryOOM = true;
@@ -1028,7 +1231,7 @@ static void serializeSearchReply(RedisModuleCtx *ctx, searchRequestCtx *req) {
   // A worker context opened after the client left reports RESP2 whatever the command used,
   // while the shard replies and the blocked client's reply buffer keep the dispatch protocol.
   reply->resp3 = MRCtx_GetCommandProtocol(mrctx) == 3;
-  if (!rCtx->pq) {
+  if (!rCtx->pipeline && !rCtx->pq) {
     // A fan-out stop that discarded every reply left nothing to merge.
     sendSearchResults_EmptyResults(reply, req);
   } else if (req->profileArgs > 0) {
@@ -1080,23 +1283,6 @@ static bool should_return_error(const searchRequestCtx *req, QueryErrorCode errC
 
   // For any other error, return it
   return true;
-}
-
-// Whether merging replies should end, on a blocked-client timeout or on memory, read once per
-// reply merged but the last: after it serializeSearchReply reads for ON_OOM FAIL, and under RETURN
-// the reply loops cut by their own reads. A stop requested before reducing (by the fan-out)
-// already discarded the replies that landed after it, so the ones kept are merged. The timeout
-// callback owns the reply, so a fired blocked-client timeout does not stop its own merge and
-// memory is not read again, but a memory stop requested meanwhile still does: it must not leave
-// the main thread merging every queued shard reply.
-static inline bool replyMergeShouldStop(searchRequestCtx *req, bool stoppedBeforeReducing,
-                                        bool lastReply, bool fromTimeout) {
-  QueryRequestLimits *limits = &req->base.limits;
-  if (fromTimeout) {
-    return !stoppedBeforeReducing && QueryRequestLimits_IsMemoryStopped(limits);
-  }
-  return QueryRequestLimits_IsBlockedClientTimedOut(limits) ||
-         (!stoppedBeforeReducing && !lastReply && QueryMemory_CheckpointExact(limits));
 }
 
 static int searchResultReducer(searchRequestCtx *req, int count, MRReply **replies,
@@ -1152,6 +1338,7 @@ static int searchResultReducer(searchRequestCtx *req, int count, MRReply **repli
   rCtx->searchCtx = req;
   // The timeout callback's reducer merges what landed; a fan-out stop already kept only the
   // replies to merge.
+  rCtx->stoppedBeforeReducing = stoppedBeforeReducing;
   rCtx->rowStopChecks = !fromTimeout && !stoppedBeforeReducing;
 
   profile = req->profileArgs > 0;
@@ -1227,7 +1414,14 @@ static int searchResultReducer(searchRequestCtx *req, int count, MRReply **repli
     }
   }
 
-  if (!profile) {
+  if (!rCtx->reduceSpecialCaseCtxKnn) {
+    heap_free(rCtx->pq);
+    rCtx->pq = NULL;
+    reduceSearchPipeline(rCtx, count, replies, fromTimeout);
+    if (!fromTimeout && QueryRequestLimits_IsBlockedClientTimedOut(&req->base.limits)) {
+      goto cleanup;
+    }
+  } else if (!profile) {
     for (int i = 0; i < count; ++i) {
       rCtx->processReply(replies[i], rCtx);
       if (replyMergeShouldStop(req, stoppedBeforeReducing, i == count - 1, fromTimeout)) {
@@ -1417,7 +1611,7 @@ int CoordSearchReducer_TimeoutPartial(RedisModuleCtx *ctx, RedisModuleString **a
   req->timedOut = true;
 
   RedisModule_Reply _reply = RedisModule_NewReply(ctx), *reply = &_reply;
-  if (!rCtx->pq) {
+  if (!rCtx->pipeline && !rCtx->pq) {
     // A fan-out stop that discarded every reply left nothing to merge.
     sendSearchResults_EmptyResults(reply, req);
   } else if (req->profileArgs > 0) {
