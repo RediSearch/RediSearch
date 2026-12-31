@@ -172,6 +172,10 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for ConstantBound<I> {
         })
     }
 
+    fn max_score(&self) -> f64 {
+        self.max_score
+    }
+
     fn read_with_threshold(
         &mut self,
         min_competitive_score: MinCompetitiveScore,

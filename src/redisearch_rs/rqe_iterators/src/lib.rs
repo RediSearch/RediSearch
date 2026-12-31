@@ -355,6 +355,22 @@ pub trait RQEIterator<'index>: profile_print::ProfilePrint + 'index {
         None
     }
 
+    /// Upper bound on the final score, under the query's scorer, of the document the iterator
+    /// stands on and of every one it can still yield, or [`f64::INFINITY`] when unknown.
+    ///
+    /// Unlike [`current_max_score`](Self::current_max_score) and
+    /// [`current_block_bound`](Self::current_block_bound), it holds whether or not the iterator
+    /// is positioned, and never rises until the iterator is rewound or resumed. It must not cost
+    /// I/O.
+    ///
+    /// Composites build theirs from their children's as their
+    /// [`BoundComposition`](score_bound::BoundComposition) combines them: [`Intersection`] from
+    /// all of them, [`Union`] from those live when it last refolded the bound, a superset of those
+    /// that can still yield.
+    fn max_score(&self) -> f64 {
+        f64::INFINITY
+    }
+
     /// [`read`](Self::read), except that the iterator may move past documents whose
     /// [`current_max_score`](Self::current_max_score) is below `min_competitive_score` without
     /// yielding them. It never moves past a document that could reach `min_competitive_score`,
@@ -401,11 +417,11 @@ pub struct TermScoringContext {
 }
 
 impl TermScoringContext {
-    /// The context for an index without score skipping, whose term iterators read only the
-    /// weight, so the scoring inputs are left unset.
-    pub const fn weight_only(weight: f64) -> Self {
+    /// The context for an index without score skipping. Its term iterators read the weight, and
+    /// the scorer to choose the frequency they hand it, so the bound inputs are left unset.
+    pub const fn without_bounds(scorer: Option<BuiltInScorer>, weight: f64) -> Self {
         Self {
-            scorer: None,
+            scorer,
             idf: 0.0,
             weight,
             avg_doc_len: 0.0,
