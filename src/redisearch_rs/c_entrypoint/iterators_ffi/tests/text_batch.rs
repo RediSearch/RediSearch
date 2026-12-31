@@ -231,6 +231,19 @@ fn the_final_window_preserves_contributors_after_a_mid_window_retirement() {
 }
 
 #[test]
+fn field_filtered_postings_reach_eof_without_visiting_a_window() {
+    let mut postings = index([]);
+    // Both leaves select field mask 1, but the posting belongs only to mask 2.
+    postings
+        .add_record(&TestTermRecord::new(1, 2, 3, &[]).record)
+        .unwrap();
+    let (status, collector) = drain(&[(&postings, 1.0); 2], Stop::Never);
+    assert_eq!(status, TextBatchStatus::Eof);
+    assert!(collector.polls > 0);
+    assert!(collector.starts.is_empty());
+}
+
+#[test]
 fn a_single_surviving_term_declines_without_polling() {
     let postings = index([(1, 2)]);
     let (status, collector) = drain(&[(&postings, 1.0)], Stop::Never);
