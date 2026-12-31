@@ -18,6 +18,7 @@
 #include "rmutil/rm_assert.h"
 #include "shard_window_ratio.h"
 #include "coord/special_case_ctx.h"
+#include "index_definition.h"
 #include "rs_wall_clock.h"
 #include "thpool/thpool.h"
 #include "profile/options.h"
@@ -42,9 +43,16 @@ extern "C" {
 // docs and code.
 #define CMD_INTERNAL "internal"
 
-int RediSearch_Init(RedisModuleCtx *ctx);
+// Search roles are independent capabilities. Startup currently enables both.
+typedef enum {
+  IndexShardRole = 1 << 0,
+  SearchCoordinatorRole = 1 << 1,
+  SearchCombinedRoles = IndexShardRole | SearchCoordinatorRole,
+} SearchRoles;
 
-int RediSearch_InitModuleInternal(RedisModuleCtx *ctx);
+int RediSearch_Init(RedisModuleCtx *ctx, SearchRoles roles);
+
+int RediSearch_InitModuleInternal(RedisModuleCtx *ctx, SearchRoles roles);
 
 extern redisearch_thpool_t *depleterPool;
 
@@ -108,9 +116,8 @@ typedef struct {
   /* Owns the initial reference to the shared context. Dispatch, fanout and reducer retain it
    * separately because request cleanup after UnblockClient can precede their final release. */
   struct MRCtx *mrctx;
-  /* Owns a weak reference so queued dispatch can promote the original index for prefix
-   * preparation without keeping a dropped index alive. */
-  WeakRef spec_ref;
+  IndexSpecCache *definition;  // Retained for prefix forwarding.
+  WeakRef spec_ref;  // Local index lifetime, when the coordinator also owns the index.
   rs_wall_clock_ns_t coordStartTime;
 
   long long offset;
@@ -180,10 +187,20 @@ void SpecialCaseCtx_Free(specialCaseCtx* ctx);
 
 void processResultFormat(uint32_t *flags, MRReply *map);
 
-int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug);
+int SpellCheckCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
+int DistAggregateCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
+// A supplied definition must already be authorized under the GIL.
+int DistAggregateCommandImpl(RedisModuleCtx *ctx, RedisModuleString **argv,
+                             int argc, bool isDebug,
+                             IndexSpecCache *profileDefinition, StrongRef spec_ref);
+int DistSearchCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug);
+int DistHybridCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 int DistHybridCommandInternal(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug, bool isProfile);
+int RSSearchCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
+int RSClientHybridCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 int RSProfileCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug);
+int ProfileCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 int ProfileCommandHandlerImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug);
 
 bool QueryMemoryGuard(RedisModuleCtx *ctx);
@@ -193,6 +210,9 @@ int QueryMemoryGuardFailure_WithReply(RedisModuleCtx *ctx);
 void sendSearchResults_EmptyResults(RedisModule_Reply *reply, searchRequestCtx *req);
 
 int rscParseProfile(searchRequestCtx *req, RedisModuleString **argv);
+
+int RSExecuteAggregateOrSearch(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
+                              CommandType type, ProfileOptions profileOptions);
 
 typedef int (*execCommandCommonHandler)(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
                              CommandType type, ProfileOptions profileOptions);

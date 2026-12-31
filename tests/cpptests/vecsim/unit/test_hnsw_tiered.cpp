@@ -6210,7 +6210,7 @@ protected:
         return idx->sqAccumulationState.has_value();
     }
 
-    const vecsim_stl::vector<double> &getRunningSumVec(TieredHNSWIndex<data_t, dist_t> *idx) {
+    vecsim_stl::vector<double> getRunningSumVec(TieredHNSWIndex<data_t, dist_t> *idx) {
         return idx->sqAccumulationState->getRunningSum();
     }
 
@@ -6699,8 +6699,8 @@ TYPED_TEST(HNSWTieredIndexTestSQ8, DeleteVectorDuringAccumulation) {
     VecSimIndex_AddVector(tiered_index, vec2, 2);
 
     // Record sum before deletion.
-    std::vector<float> sum_before(this->getRunningSumVec(tiered_index).begin(),
-                                  this->getRunningSumVec(tiered_index).end());
+    const auto sum_before_double = this->getRunningSumVec(tiered_index);
+    std::vector<float> sum_before(sum_before_double.begin(), sum_before_double.end());
 
     // Delete label 1.
     VecSimIndex_DeleteVector(tiered_index, 1);
@@ -6736,8 +6736,8 @@ TYPED_TEST(HNSWTieredIndexTestSQ8Single, OverwriteDuringAccumulation) {
     this->GenerateVectorData(vec1, dim, 1.0f);
     VecSimIndex_AddVector(tiered_index, vec1, 1);
 
-    std::vector<float> sum_after_first(this->getRunningSumVec(tiered_index).begin(),
-                                       this->getRunningSumVec(tiered_index).end());
+    const auto sum_after_first_double = this->getRunningSumVec(tiered_index);
+    std::vector<float> sum_after_first(sum_after_first_double.begin(), sum_after_first_double.end());
 
     // Overwrite with different vector.
     TEST_DATA_T vec2[dim];
@@ -7203,8 +7203,8 @@ TYPED_TEST(HNSWTieredIndexTestSQ8Multi, DeleteMultiLabelDuringAccumulation) {
     VecSimIndex_AddVector(tiered_index, vec2, 10); // Same label
     VecSimIndex_AddVector(tiered_index, vec3, 20); // Different label
 
-    std::vector<float> sum_before(this->getRunningSumVec(tiered_index).begin(),
-                                  this->getRunningSumVec(tiered_index).end());
+    const auto sum_before_double = this->getRunningSumVec(tiered_index);
+    std::vector<float> sum_before(sum_before_double.begin(), sum_before_double.end());
 
     // Delete label 10 (should remove both vectors).
     VecSimIndex_DeleteVector(tiered_index, 10);
@@ -7840,8 +7840,8 @@ TYPED_TEST(HNSWTieredIndexTestSQ8Single, CosineOverwriteDuringAccumulation) {
     VecSimIndex_AddVector(tiered_index, vec1, 1);
 
     // Record running sum after first insert.
-    std::vector<float> sum_after_first(this->getRunningSumVec(tiered_index).begin(),
-                                       this->getRunningSumVec(tiered_index).end());
+    const auto sum_after_first_double = this->getRunningSumVec(tiered_index);
+    std::vector<float> sum_after_first(sum_after_first_double.begin(), sum_after_first_double.end());
 
     // Overwrite label 1 with a completely different vector (different direction).
     TEST_DATA_T vec2[dim];
@@ -7896,8 +7896,8 @@ TYPED_TEST(HNSWTieredIndexTestSQ8, CosineDeleteDuringAccumulation) {
     VecSimIndex_AddVector(tiered_index, vec2, 2);
 
     // Record sum with both vectors.
-    std::vector<float> sum_with_both(this->getRunningSumVec(tiered_index).begin(),
-                                     this->getRunningSumVec(tiered_index).end());
+    const auto sum_with_both_double = this->getRunningSumVec(tiered_index);
+    std::vector<float> sum_with_both(sum_with_both_double.begin(), sum_with_both_double.end());
 
     // Delete label 1.
     VecSimIndex_DeleteVector(tiered_index, 1);

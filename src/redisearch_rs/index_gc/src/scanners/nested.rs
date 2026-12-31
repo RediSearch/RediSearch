@@ -483,27 +483,37 @@ pub fn apply_nested_terminal_with(
     delta: NestedTerminalDelta,
     live: Option<&dyn DocLiveness>,
 ) -> Result<TerminalApplied, GcError> {
-    let index = compound_field_index_mut(guard, field_index)?;
     let path: Vec<Vec<u8>> = delta.path.into_iter().map(ByteBuf::into_vec).collect();
+    apply_nested_work_with(guard, field_index, &path, delta.work, live)
+}
+
+/// [`apply_nested_terminal_with`] for work whose terminal path is already decoded, so a caller
+/// applying one terminal's work in pieces decodes the path once.
+fn apply_nested_work_with(
+    guard: &mut IndexSpecWriteGuard<'_>,
+    field_index: FieldIndex,
+    path: &[Vec<u8>],
+    work: TerminalWork,
+    live: Option<&dyn DocLiveness>,
+) -> Result<TerminalApplied, GcError> {
+    let index = compound_field_index_mut(guard, field_index)?;
     let track = live.is_some();
-    let applied = index.collect_terminal(&path, |terminal| {
-        let applied = apply_work(terminal, delta.work, live);
+    let applied = index.collect_terminal(path, |terminal| {
+        let mut applied = apply_work(terminal, work, live);
+        if track
+            && let Ok(applied) = &mut applied
+            && applied.stats.blocks_denied > 0
+        {
+            applied.uncollected = terminal_ranges(terminal);
+        }
         let removed = applied
             .as_ref()
             .map_or(0, |applied| applied.stats.records_removed);
         (applied, removed)
     });
-    let mut applied = applied.ok_or(GcError::TargetGone(
+    applied.ok_or(GcError::TargetGone(
         "the terminal was dropped since the scan",
-    ))??;
-    if track && applied.stats.blocks_denied > 0 {
-        let terminal = index
-            .routing()
-            .terminal_at(&path)
-            .expect("the terminal was just collected");
-        applied.uncollected = terminal_ranges(terminal);
-    }
-    Ok(applied)
+    ))?
 }
 
 fn apply_work(
@@ -659,10 +669,9 @@ pub fn collect_nested(
 /// Nodes or tag values the fork parent applies per write hold.
 pub const WORK_PER_APPLY: usize = 64;
 
-/// `delta`'s work, cut into pieces of at most `max` nodes or values, each for the same terminal.
-fn split_work(delta: NestedTerminalDelta, max: usize) -> Vec<NestedTerminalDelta> {
-    let NestedTerminalDelta { path, work } = delta;
-    let pieces: Vec<TerminalWork> = match work {
+/// `work`, cut into pieces of at most `max` nodes or values, all for the same terminal.
+fn split_work(work: TerminalWork, max: usize) -> Vec<TerminalWork> {
+    match work {
         TerminalWork::Numeric { unique_id, nodes } => chunked(nodes, max)
             .into_iter()
             .map(|nodes| TerminalWork::Numeric { unique_id, nodes })
@@ -671,14 +680,7 @@ fn split_work(delta: NestedTerminalDelta, max: usize) -> Vec<NestedTerminalDelta
             .into_iter()
             .map(TerminalWork::Tag)
             .collect(),
-    };
-    pieces
-        .into_iter()
-        .map(|work| NestedTerminalDelta {
-            path: path.clone(),
-            work,
-        })
-        .collect()
+    }
 }
 
 fn chunked<T>(items: Vec<T>, max: usize) -> Vec<Vec<T>> {
@@ -713,9 +715,11 @@ pub fn handle_nested_with(
         // values, one write hold each, as a large terminal's would otherwise hold the lock long.
         // A reshape needs no care here: this policy finds gone documents in the doc table, so
         // the next cycle meets what a split copied.
-        for piece in split_work(delta, WORK_PER_APPLY) {
+        let NestedTerminalDelta { path, work } = delta;
+        let path: Vec<Vec<u8>> = path.into_iter().map(ByteBuf::into_vec).collect();
+        for piece in split_work(work, WORK_PER_APPLY) {
             let result = spec
-                .with_write(|guard| apply_nested_terminal_with(guard, field_index, piece, None));
+                .with_write(|guard| apply_nested_work_with(guard, field_index, &path, piece, None));
             match result {
                 Ok(applied) => stats.record(applied.stats),
                 // The rest of the field's stream must still be read off the pipe.

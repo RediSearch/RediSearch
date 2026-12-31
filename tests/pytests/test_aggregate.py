@@ -1864,7 +1864,7 @@ def testAggregateBadLoadArgs(env):
             .contains("Alias for LOAD cannot be `AS`")
 
 @skip(cluster=False, min_shards=2)
-def testAggregateForwardsBinaryPrefixesThroughAlias(env):
+def testQueryForwardsBinaryPrefixesThroughAlias(env):
     """An alias query detects a shard prefix mismatch after an embedded NUL."""
     prefix = 'tenant:\x00:active:'
     env.expect('FT.CREATE', 'idx', 'PREFIX', 2, prefix, 'public:',
@@ -1876,8 +1876,12 @@ def testAggregateForwardsBinaryPrefixesThroughAlias(env):
     conn.execute_command('HSET', 'public:one', 'title', 'public')
     conn.execute_command('HSET', 'tenant:other', 'title', 'excluded')
 
-    query = ('FT.AGGREGATE', 'catalog', '*', 'LOAD', 1, '@title', 'SORTBY', 2, '@title', 'ASC')
-    env.expect(*query).equal([2, ['title', 'private'], ['title', 'public']])
+    aggregate = ('FT.AGGREGATE', 'catalog', '*', 'LOAD', 1, '@title', 'SORTBY', 2, '@title', 'ASC')
+    search = ('FT.SEARCH', 'catalog', '*', 'NOCONTENT')
+    env.expect(*aggregate).equal([2, ['title', 'private'], ['title', 'public']])
+    results = env.cmd(*search)
+    env.assertEqual(results[0], 2)
+    env.assertEqual(sorted(results[1:]), ['public:one', prefix + 'one'])
 
     # The default connection sends the query to shard 1. Change only shard 2.
     shard = env.getConnection(shardId=2)
@@ -1888,7 +1892,8 @@ def testAggregateForwardsBinaryPrefixesThroughAlias(env):
         'SCHEMA', 'title', 'TEXT'), 'OK')
     env.assertEqual(shard.execute_command('_FT.ALIASADD', 'catalog', 'idx'), 'OK')
 
-    env.expect(*query).error().contains('Index mismatch: Shard index is different than queried index')
+    for query in (search, aggregate):
+        env.expect(*query).error().contains('Index mismatch: Shard index is different than queried index')
 
 
 def testAggregateLoadAliasWithASPrefix(env):

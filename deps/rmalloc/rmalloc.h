@@ -9,12 +9,14 @@
 #ifndef __REDISEARCH_ALLOC__
 #define __REDISEARCH_ALLOC__
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
-#include "redismodule.h"
 
 #ifdef REDIS_MODULE_TARGET /* Set this when compiling your code as a module */
+/* Unoptimized builds keep its static functions, which need the module API at link time. */
+#include "redismodule.h"
 
 static inline void *rm_malloc(size_t n) {
   return RedisModule_Alloc(n);

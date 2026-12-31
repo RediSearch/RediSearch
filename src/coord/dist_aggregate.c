@@ -7,6 +7,8 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
+#include "dist_aggregate.h"
+
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -32,6 +34,7 @@
 #include "rpnet.h"
 #include "coord/dist_utils.h"
 #include "info/global_stats.h"
+#include "info/info_redis/block_client.h"
 #include "search_disk.h"
 #include "search_disk_utils.h"
 #include "debug_commands.h"
@@ -41,7 +44,6 @@
 #include "vecsim/vec_sim_common.h"
 #include "aggregate/aggregate_plan.h"
 #include "concurrent_ctx.h"
-#include "obfuscation/hidden_unicode.h"
 #include "pipeline/pipeline.h"
 #include "profile/options.h"
 #include "query_error.h"
@@ -549,19 +551,7 @@ static void buildMRCommand(RedisModuleString **argv, int argc, ProfileOptions pr
     APPEND_LITERAL("WITHOUTCOUNT");
   }
 
-  // Add the index prefixes to the command, for validation in the shard
-  APPEND_LITERAL("_INDEX_PREFIXES");
-  char *n_prefixes;
-  int n_prefixes_len = rm_asprintf(&n_prefixes, "%zu", definition->num_prefixes);
-  APPEND_ARG(n_prefixes, (size_t)n_prefixes_len);
-  for (size_t i = 0; i < definition->num_prefixes; i++) {
-    size_t prefix_len;
-    const char *prefix = HiddenUnicodeString_GetUnsafe(definition->prefixes[i], &prefix_len);
-    APPEND_ARG(prefix, prefix_len);
-  }
-
-  // Slots info will be added here
-  uint32_t slotsInfoPos = array_len(tmparr);
+  uint32_t indexPrefixesPos = array_len(tmparr);
 
   argOffset = RMUtil_ArgIndex("DIALECT", argv + 3 + profileArgs, argc - 3 - profileArgs);
   if (argOffset != -1 && argOffset + 3 + 1 + profileArgs < argc) {
@@ -615,6 +605,10 @@ static void buildMRCommand(RedisModuleString **argv, int argc, ProfileOptions pr
 
   *xcmd = MR_NewCommandArgvLen(array_len(tmparr), tmparr, tmplens);
 
+  size_t count;
+  HiddenUnicodeString *const *prefixes = IndexDefinition_GetPrefixes(definition, &count);
+  uint32_t slotsInfoPos = MRCommand_InsertIndexPrefixes(xcmd, indexPrefixesPos, prefixes, count);
+
   // Prepare command for slot info (Cluster mode)
   MRCommand_PrepareForSlotInfo(xcmd, slotsInfoPos);
 
@@ -650,7 +644,6 @@ static void buildMRCommand(RedisModuleString **argv, int argc, ProfileOptions pr
 
   MRCommand_SetPrefix(xcmd, "_FT");
 
-  rm_free(n_prefixes);
   rm_free(slop);
   array_free(tmparr);
   array_free(tmplens);
@@ -1125,7 +1118,7 @@ static void drainPartialResultsAfterTimeout(AREQ *req) {
 
 // Timeout callback for Coordinator AREQ execution
 // Called on the main thread when the blocking client times out (RETURN-STRICT policy only).
-int DistAggregateTimeoutReturnStrictCallback(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+static int DistAggregateTimeoutReturnStrictCallback(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
 
   QueryRequest *request = RedisModule_GetBlockedClientPrivateData(ctx);
   // Installed by BeginCycle on the main thread before the command returned,
@@ -1362,10 +1355,58 @@ static void runDistAggregate(DistQueryDispatchCtx *dispatch, bool isDebug) {
   DistQueryDispatchCtx_Finish(dispatch, ctx);
 }
 
-void RSExecDistAggregate(void *arg) {
+static void RSExecDistAggregate(void *arg) {
   runDistAggregate(arg, false);
 }
 
-void DEBUG_RSExecDistAggregate(void *arg) {
+static void DEBUG_RSExecDistAggregate(void *arg) {
   runDistAggregate(arg, true);
+}
+
+int Coord_DispatchAggregate(RedisModuleCtx *ctx, AREQ *r, StrongRef spec_ref,
+                            IndexSpecCache *definition, bool isDebug, size_t queryTimeoutMS,
+                            bool timeoutWasCapped) {
+  // Coord callback
+  void (*dist_callback)(void *) = RSExecDistAggregate;
+
+  if (isDebug) {
+    dist_callback = DEBUG_RSExecDistAggregate;
+  }
+
+  // Arm RETURN before dispatch so time spent in the coordinator queue is part of the deadline.
+  // initQueryTimeout already resolved the command override and foreground cap.
+  r->base.limits.timeout.config.queryTimeoutMS = (long long)queryTimeoutMS;
+  if (timeoutWasCapped) {
+    r->stateflags |= QEXEC_S_MAX_TIMEOUT_CAPPED;
+  }
+  if (r->base.limits.timeout.config.timeoutPolicy == TimeoutPolicy_Return) {
+    QueryRequestLimits_BeginCycle(&r->base.limits,
+                                   QUERY_REQUEST_TIMEOUT_CLOCK_DEADLINE);
+  }
+
+  RedisModuleCmdFunc reply_cb = NULL, timeout_cb = NULL;
+  rs_wall_clock_ms_t timeout_ms = 0;
+
+  RSTimeoutPolicy policy = r->base.limits.timeout.config.timeoutPolicy;
+  if (policy == TimeoutPolicy_Fail || policy == TimeoutPolicy_ReturnStrict) {
+    r->encodeReplyInBackground = policy == TimeoutPolicy_Fail;
+    reply_cb = policy == TimeoutPolicy_ReturnStrict ? DistAggregateReplyCallback : NULL;
+    timeout_cb = (policy == TimeoutPolicy_Fail) ? DistAggregateTimeoutFailCallback
+                                                : DistAggregateTimeoutReturnStrictCallback;
+    timeout_ms = queryTimeoutMS;
+    if (policy == TimeoutPolicy_ReturnStrict) {
+      r->base.async.requiresAggregateResultsSync = true;
+    }
+  }
+
+  DistQueryDispatchCtx *dispatch = rm_new(DistQueryDispatchCtx);
+  *dispatch = (DistQueryDispatchCtx){
+      .request = &r->base,
+      .spec_ref = StrongRef_Demote(spec_ref),
+      .definition = definition,
+      .numShards = GetNumShards_UnSafe(),
+      .bc = BlockQueryClientWithTimeout(ctx, &r->base, reply_cb, timeout_cb, timeout_ms),
+  };
+  ConcurrentSearch_ThreadPoolRun(dist_callback, dispatch);
+  return REDISMODULE_OK;
 }

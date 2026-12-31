@@ -142,7 +142,10 @@ impl SlotsTracker {
     /// Sets the local responsibility slot ranges.
     ///
     /// This function replaces the `local` set with the provided ranges.
-    /// It also removes the given slots from `fully_available` and `partially_available`.
+    /// It also removes the given slots from `fully_available` and `partially_available`, and
+    /// leaves the other slots of those sets as they are: a slot still being imported or trimmed
+    /// stays partially available until its import or trim ends, even if the local slots change
+    /// meanwhile, as they do on a replica's first topology refresh after it joins mid-import.
     /// If the new ranges are identical to the current local slots, no change occurs and version
     /// is not incremented.
     ///
@@ -155,10 +158,10 @@ impl SlotsTracker {
             return;
         }
 
-        // Update local slots and remove from other sets
+        // Update local slots and remove them from the other sets
         self.local = SlotSet::from_ranges(ranges);
-        self.fully_available = SlotSet::new();
-        self.partially_available = SlotSet::new();
+        self.fully_available.remove_ranges(ranges);
+        self.partially_available.remove_ranges(ranges);
         self.increment_version();
     }
 
@@ -397,6 +400,67 @@ mod tests {
 
         tracker.set_local_slots(&[SlotRange { start: 0, end: 100 }]); // no change
         assert_eq!(tracker, ([(0, 100)], [], [], Some(v1)));
+    }
+
+    /// A replica that joins during an import gets `IMPORT_STARTED` while it loads the full sync,
+    /// before its first topology refresh, so that refresh changes its local slots mid-import.
+    #[test]
+    fn test_set_local_slots_keeps_an_import_in_progress() {
+        let mut tracker = SlotsTracker::new();
+        // IMPORT_STARTED: slots 0-49 are being imported.
+        tracker.mark_partially_available_slots(&[SlotRange { start: 0, end: 49 }]);
+        // The first topology refresh: the shard owns 8192-16383, and none of the imported slots.
+        tracker.set_local_slots(&[SlotRange {
+            start: 8192,
+            end: 16383,
+        }]);
+        assert_eq!(tracker, ([(8192, 16383)], [], [(0, 49)], None));
+        assert_eq!(
+            tracker.check_availability(&[SlotRange {
+                start: 8192,
+                end: 16383
+            }]),
+            Some(Version::Unstable),
+            "the shard's documents stay filtered by slot while the import runs"
+        );
+
+        // IMPORT_COMPLETED.
+        tracker.promote_to_local_slots(&[SlotRange { start: 0, end: 49 }]);
+        assert_eq!(tracker, ([(0, 49), (8192, 16383)], [], [], None));
+    }
+
+    /// A completed migration's slots stay fully available until their trim starts, even if the
+    /// local slots change meanwhile; the slots that become local leave both other sets.
+    #[test]
+    fn test_set_local_slots_removes_only_the_new_local_slots_from_the_other_sets() {
+        let mut tracker = SlotsTracker::new();
+        tracker.set_local_slots(&[SlotRange { start: 0, end: 100 }]);
+        tracker.mark_fully_available_slots(&[SlotRange {
+            start: 51,
+            end: 100,
+        }]);
+        tracker.mark_partially_available_slots(&[SlotRange {
+            start: 200,
+            end: 300,
+        }]);
+        let before = tracker.get_version();
+
+        tracker.set_local_slots(&[
+            SlotRange { start: 0, end: 50 },
+            SlotRange {
+                start: 250,
+                end: 260,
+            },
+        ]);
+        assert_eq!(
+            tracker,
+            (
+                [(0, 50), (250, 260)],
+                [(51, 100)],
+                [(200, 249), (261, 300)],
+                Some(before.increment())
+            )
+        );
     }
 
     #[test]
@@ -671,13 +735,14 @@ mod tests {
             )
         );
 
+        // Slot 5 becomes local again and leaves the fully available set; the others keep theirs.
         tracker.set_local_slots(&[SlotRange { start: 0, end: 5 }]);
         assert_eq!(
             tracker,
             (
                 [(0, 5)],
-                [],
-                [],
+                [(6, 6)],
+                [(20, 30)],
                 Some(initial_version.increment().increment().increment())
             )
         );

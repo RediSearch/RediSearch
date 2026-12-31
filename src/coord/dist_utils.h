@@ -33,6 +33,8 @@ static inline bool isRespSchemaReply(const MRReply *rows) {
          !memcmp(value, INTERNAL_RESP_SCHEMA_TAG, len);
 }
 
+const char *Coord_DebugPolicyError(bool isDebug);
+
 // Cursor callback for network responses: re-dispatches cursor reads, handles
 // errors, and pushes replies onto the iterator channel.
 void netCursorCallback(MRIteratorCallbackCtx *ctx, MRReply *rep);

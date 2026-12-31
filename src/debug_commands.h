@@ -20,9 +20,11 @@
 typedef struct DebugCommandType {
   char *name;
   int (*callback)(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
+  bool availableWithoutIndexer;
 } DebugCommandType;
 
 int RegisterDebugCommands(RedisModuleCommand *debugCommand);
+int RegisterDebugCommandsForCoordinator(RedisModuleCommand *debugCommand);
 
 // Struct used for debugging background indexing
 typedef struct BgIndexingDebugCtx {

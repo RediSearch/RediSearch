@@ -81,7 +81,7 @@ class ServerEventHooks {
   decltype(RedisModule_GetContextFlags) flags = RedisModule_GetContextFlags;
 
  public:
-  ServerEventHooks() {
+  explicit ServerEventHooks(bool indexerEnabled = true) {
     RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_SST_RDB; };
     RedisModule_SubscribeToServerEvent = [](RedisModuleCtx *, RedisModuleEvent event,
                                             RedisModuleEventCallback callback) {
@@ -90,7 +90,7 @@ class ServerEventHooks {
       if (event.id == RedisModuleEvent_SSTReplication.id) state.sstEvent = callback;
       return REDISMODULE_OK;
     };
-    Initialize_ServerEventNotifications(RSDummyContext);
+    Initialize_ServerEventNotifications(RSDummyContext, indexerEnabled);
     RedisModule_SubscribeToServerEvent = subscribe;
   }
 
@@ -1189,6 +1189,14 @@ TEST_F(DiskSlotTrimTest, AutomaticCleanupRequeuesBehindOtherCleanPoolWork) {
   EXPECT_EQ(state.applyCalls, 2u);
   EXPECT_EQ(spec->stats.scoring.numDocuments, 2u);
   EXPECT_FALSE(pendingTrim());
+}
+
+TEST_F(DiskSlotTrimTest, CoordinatorSkipsDiskEvents) {
+  ASSERT_TRUE(SearchDisk_IsEnabled());
+  ServerEventHooks hooks(false);
+  EXPECT_EQ(state.cronEvent, nullptr);
+  EXPECT_EQ(state.persistenceEvent, nullptr);
+  EXPECT_EQ(state.sstEvent, nullptr);
 }
 
 #ifdef ENABLE_ASSERT

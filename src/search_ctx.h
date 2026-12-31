@@ -47,6 +47,12 @@ typedef struct RedisSearchCtx {
   // it, so they agree on which documents the query can see. Owned by the query setup that
   // opened it; iterators borrow it.
   RedisSearchDiskQueryView *diskQueryView;
+  // The execution cycle's async read pool, opened by the query iterator on first use.
+  // Freeing a pool waits for its reads, so a worker job takes it with
+  // `SearchCtx_TakeAsyncPool` before handing the request back and frees it afterwards.
+  RedisSearchDiskAsyncReadPool asyncPool;
+  // Completion wait of the pools already taken (profile only).
+  uint64_t asyncWaitNs;
   // The index's max doc id at the moment this was set. 0 means unset.
   t_docId maxVisibleDocId;
 } RedisSearchCtx;
@@ -70,6 +76,8 @@ static inline RedisSearchCtx SEARCH_CTX_STATIC(RedisModuleCtx *ctx, IndexSpec *s
                           .currentTime = { 0, 0 },
                           .limits = NULL,
                           .diskQueryView = NULL,
+                          .asyncPool = NULL,
+                          .asyncWaitNs = 0,
                           .maxVisibleDocId = 0,};
   return sctx;
 }
@@ -101,6 +109,10 @@ int SearchCtx_OpenDiskQueryView(RedisSearchCtx *sctx, QueryError *status);
 // Context destruction never releases a spec lock: a cursor sweep can destroy
 // an idle request while the same thread holds a different request's lock.
 void SearchCtx_CleanUp(RedisSearchCtx * sctx);
+
+// Take the cycle's async read pool out of `sctx`, or NULL. The caller frees it with
+// `IndexResultAsyncRead_DrainAndFreePool` while it still holds the index open.
+RedisSearchDiskAsyncReadPool SearchCtx_TakeAsyncPool(RedisSearchCtx *sctx);
 
 void SearchCtx_Free(RedisSearchCtx *sctx);
 

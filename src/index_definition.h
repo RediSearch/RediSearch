@@ -34,6 +34,7 @@ typedef struct IndexSpecCache {
   DocumentType document_type;
   HiddenUnicodeString **prefixes;
   size_t num_prefixes;
+  bool owns_nested_defs;
 } IndexSpecCache;
 
 typedef struct {
@@ -54,6 +55,12 @@ typedef struct {
 // Copy parsed metadata into a definition with one owning reference. Prefix order and byte
 // lengths are preserved. The caller retains ownership of all inputs.
 IndexSpecCache *IndexDefinition_New(const IndexDefinitionParams *params);
+
+// Returns a read-only view of the ordered prefixes and writes their count. The array and its
+// entries are borrowed from the retained definition.
+HiddenUnicodeString *const *IndexDefinition_GetPrefixes(const IndexSpecCache *definition,
+                                                        size_t *count);
+
 IndexSpecCache *IndexSpecCache_Incref(IndexSpecCache *cache);
 void IndexSpecCache_Decref(IndexSpecCache *cache);
 
