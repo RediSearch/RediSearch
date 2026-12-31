@@ -1003,9 +1003,12 @@ static bool searchResultsUseDroppedDefinition(const searchRequestCtx *req) {
 }
 
 static void normalizeDroppedIndexError(searchRequestCtx *req) {
+  if (!IndexDefEntry_IsDropped(req->definitionEntry)) {
+    return;
+  }
   QueryError *err = &req->base.reply.err;
-  if (QueryError_GetCode(err) == QUERY_ERROR_CODE_NO_INDEX &&
-      IndexDefEntry_IsDropped(req->definitionEntry)) {
+  const char *prefix = QueryError_StrerrorPrefix(QUERY_ERROR_CODE_NO_INDEX);
+  if (strncmp(QueryError_GetUserError(err), prefix, strlen(prefix)) == 0) {
     // A shard may have looked up the index after the coordinator's registration was dropped.
     QueryError_ClearError(err);
     QueryError_SetCode(err, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
