@@ -100,7 +100,8 @@ extern RedisModuleCtx *RSDummyContext;
   X(json_arrtrim,   "json.arrtrim")           \
   X(json_toggle,    "json.toggle")            \
   X(json_clear,     "json.clear")             \
-  X(json_numpowby,  "json.numpowby")
+  X(json_numpowby,  "json.numpowby")          \
+  X(json_copy,      "json.copy")
 
 // Define an enum value for each event.
 #define DECLARE_EVENT_ENUM(E) E##_cmd,
@@ -353,6 +354,7 @@ int HandleKeyspaceNotification(RedisModuleCtx *ctx, enum RedisCmd redisCommand,
     case json_arrtrim_cmd:
     case json_toggle_cmd:
     case json_clear_cmd:
+    case json_copy_cmd:
       Indexes_UpdateMatchingWithSchemaRules(ctx, key, DocumentType_Json, changedFields, numChangedFields);
       break;
 
