@@ -893,6 +893,14 @@ TEST_F(DiskSlotAsyncVisibilityTest, ResidentCountsDeliverPendingReadsExactlyOnce
   EXPECT_EQ(query.candidateCounts(), (std::pair<uint64_t, uint64_t>{1, 5}));
 }
 
+TEST_F(DiskSlotAsyncVisibilityTest, FullTopKNeedsNeitherAsyncPoolNorKeyResolver) {
+  // Async reads are supported and enabled by this fixture. FULL already has each name.
+  IndexFlags_SetDocTableMode(&spec->flags, DocTableMode_RamFull);
+  BufferedDiskQuery query(ctx, spec, view());
+  EXPECT_EQ(query.sortAndResolveKeys(2), RP_SORTER);
+  EXPECT_EQ(pool.creates, 0);
+}
+
 TEST_F(DiskSlotAsyncVisibilityTest, ResidentTopKResolvesOnlyReturnedKeys) {
   spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
   static std::vector<t_docId> admitted;
