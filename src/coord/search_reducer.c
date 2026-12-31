@@ -188,6 +188,7 @@ searchResult *newResult_resp3(searchResult *cached, MRReply *results, size_t j,
   // parse score
   MRReply *score = MRReply_MapElement(result_j, "score");
   if (explainScores) {
+    RS_ASSERT(score && MRReply_Length(score) == SCORE_WITH_EXPLAIN_REPLY_LEN);
     if (MRReply_Type(score) != MR_REPLY_ARRAY) {
       res->id = NULL;
       return res;
@@ -420,6 +421,7 @@ static bool searchRowDistance(searchReducerCtx *ctx, const SearchResult *row,
     value =
         MRReply_ArrayElement(body, 1 + (size_t)(uint32_t)locator * ctx->offsets.step + knn->offset);
   }
+  RS_ASSERT(value && MRReply_Type(value) == MR_REPLY_STRING);
   *distance = parseNumeric(MRReply_String(value, NULL));
   return true;
 }
@@ -480,6 +482,7 @@ static int searchReplyNext(ResultProcessor *base, SearchResult *row) {
       MRReply *body = source->current;
       bool resp3 = MRReply_Type(body) == MR_REPLY_MAP;
       MRReply *rows = resp3 ? MRReply_MapElement(body, "results") : body;
+      RS_ASSERT(MRReply_Type(rows) == MR_REPLY_ARRAY);
       size_t len = MRReply_Length(rows);
       size_t step = resp3 ? 1 : ctx->offsets.step;
       size_t offset = resp3 ? source->row : 1 + source->row * step;
