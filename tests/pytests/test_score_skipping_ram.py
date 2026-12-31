@@ -196,6 +196,16 @@ def test_a_score_raised_in_place_in_a_skipped_block_is_returned(env):
         assert_same_top(env, 'alpha', 'SCORER', scorer)
 
 
+@skip(cluster=True)
+def test_an_index_without_skipping_keeps_no_block_stats(env):
+    # Both indexes hold the same postings; the blocks' score stats sit in a side array that only
+    # an index which skips writes, and so allocates.
+    create_hot_then_cold(env)
+    skip_size = float(index_info(env, 'skip')['inverted_sz_mb'])
+    ref_size = float(index_info(env, 'ref')['inverted_sz_mb'])
+    env.assertLess(ref_size, skip_size)
+
+
 def check_gc_keeps_the_top_results(env):
     """After a GC cycle collects deleted documents and then packs the blocks it left under-filled,
     the top results still match an index without skipping."""

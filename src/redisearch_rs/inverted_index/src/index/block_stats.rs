@@ -94,7 +94,7 @@ impl BlockStats {
     /// The extremes to bound the block's scores from, with the doc scores raised to at least
     /// `raised_score`: a score raised in place, after the block took its entries, is missing
     /// from [`Self::max_doc_score`].
-    pub fn extremes(&self, raised_score: f32) -> Extremes {
+    pub const fn extremes(&self, raised_score: f32) -> Extremes {
         Extremes {
             max_freq: self.max_freq,
             min_max_term_freq: self.min_max_term_freq,
@@ -125,7 +125,7 @@ pub(crate) struct BlockExtras {
 
 impl BlockExtras {
     /// The extras of a block with `expiration` and nothing known about its scores.
-    pub(crate) fn with_expiration(expiration: ExpirationBits) -> Self {
+    pub(crate) const fn with_expiration(expiration: ExpirationBits) -> Self {
         Self {
             expiration,
             stats: BlockStats::UNKNOWN,

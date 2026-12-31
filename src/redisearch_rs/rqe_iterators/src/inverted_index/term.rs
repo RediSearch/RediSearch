@@ -295,7 +295,7 @@ impl<'index, E> Term<'index, TermIndexReader<'index>, E> {
     /// Bound the scores of each block of the term's postings with `scoring`, so the iterator
     /// reports score bounds and its thresholded reads pass over whole blocks. Before it
     /// first reads.
-    pub fn set_block_scoring(&mut self, scoring: TermBlockScoring) {
+    pub const fn set_block_scoring(&mut self, scoring: TermBlockScoring) {
         self.it.reader.set_block_scoring(scoring);
     }
 }
@@ -490,7 +490,7 @@ impl<'index> IndexReader<'index> for TermIndexReader<'index> {
 impl<'index> TermIndexReader<'index> {
     /// Bound the scores of each block of the postings with `scoring`; see
     /// [`RawIndexReaderCore::set_block_scoring`]. Before the reader first reads.
-    pub fn set_block_scoring(&mut self, scoring: TermBlockScoring) {
+    pub const fn set_block_scoring(&mut self, scoring: TermBlockScoring) {
         term_ir_dispatch!(self, set_block_scoring, scoring)
     }
 }

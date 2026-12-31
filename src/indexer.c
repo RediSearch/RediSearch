@@ -128,7 +128,10 @@ static void indexText(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx) {
   // from the doc table because `assignDocId` moved `doc->fieldExpirations` there.
   const t_fieldMask expiringTextFields = docExpiringTextFieldMask(spec, aCtx->doc->docId);
   size_t prevNumTerms = spec->stats.scoring.numTerms;
+  // Only an index that skips reads its blocks' score stats, so only one writes them: the others
+  // keep no per-block side array for them.
   const DocStats docStats = docStatsOf(aCtx);
+  const DocStats *termStats = (spec->flags & Index_ScoreSkipping) ? &docStats : NULL;
   ForwardIndexIterator it = ForwardIndex_Iterate(aCtx->fwIdx);
   for (ForwardIndexEntry *entry = ForwardIndexIterator_Next(&it); entry;
        entry = ForwardIndexIterator_Next(&it)) {
@@ -138,7 +141,7 @@ static void indexText(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx) {
       entry->docId = aCtx->doc->docId;
       RS_LOG_ASSERT(entry->docId, "docId should not be 0");
       writeIndexEntry(spec, invidx, entry, (entry->fieldMask & expiringTextFields) != 0,
-                      &docStats);
+                      termStats);
     }
     if (isNew && strlen(entry->term) != 0) {
       IndexSpec_AddTerm(spec, entry->term, entry->len);
