@@ -206,4 +206,6 @@ Profile allocation and key hashing before revisiting scheduling. A [separate exp
 
 [MOD-22491](https://redislabs.atlassian.net/browse/MOD-22491) tracks integration with [reply buffers](https://github.com/RediSearch/RediSearch/pull/11365), [local producer ownership and recovery](https://github.com/RediSearch/RediSearch/pull/11745) and [coordinator recovery](https://github.com/RediSearch/RediSearch/pull/11746). The [archived prototype](https://github.com/RediSearch/RediSearch/tree/07bfed38b3) preserves the combined implementation. The temporary integration base is outside the merge chain.
 
-Publish a recoverable tail before the first claim while retaining normal fusion on last completion. Recover each eligible producer independently without waiting for work parked on the GIL, a spec lock or transport. Resume from the committed reply prefix within the original limit. Test exactly one reply, valid RESP framing, warnings, profiles, cursor rollback and cleanup after a parked worker resumes.
+Publish the recoverable tail **before dispatch** so a strict timeout can access it even while the initial job is still queued. Normal fusion still starts only after the last child finishes.
+
+Recover each eligible producer independently without waiting for work parked on the GIL, a spec lock or transport. Resume from the committed reply prefix within the original limit. Test exactly one reply, valid RESP framing, warnings, profiles, cursor rollback and cleanup after a parked worker resumes.
