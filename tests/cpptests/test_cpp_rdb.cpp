@@ -44,6 +44,7 @@ extern "C" {
 #include "search_disk_api.h"
 #include "stopwords.h"
 #include "doc_table.h"
+#include "doc_id_meta.h"
 #include "sorting_vector_ffi.h"
 #include "value_ffi.h"
 
@@ -705,14 +706,23 @@ TEST_F(RdbMockTest, testFailedDiskOpenUnpublishesSpec) {
     ExpectFailedLoadUnpublishes();
 }
 
-template <RedisModuleAsyncScanResult result>
+template <RedisModuleAsyncScanResult result, const char *keyName = nullptr>
 static void runDiskScan(StrongRef ref) {
     auto create = RedisModule_ScanCursorCreateWithName;
     auto start = RedisModule_AsyncScanStart;
     RedisModule_ScanCursorCreateWithName = [](const char *) {
         return RedisModule_ScanCursorCreate();
     };
-    RedisModule_AsyncScanStart = [](auto...) { return result; };
+    RedisModule_AsyncScanStart = [](auto ctx, auto cursor, auto, auto, auto, auto visit, auto,
+                                    auto, auto data) {
+        if constexpr (keyName != nullptr) {
+            RMCK::RString name(keyName);
+            auto *key = RedisModule_OpenKey(ctx, name, REDISMODULE_READ | REDISMODULE_WRITE);
+            visit(ctx, cursor, key, name, data);
+            RedisModule_CloseKey(key);
+        }
+        return result;
+    };
     Indexes_AsyncScanAndReindexTask(IndexesScanner_New(ref));
     RedisModule_AsyncScanStart = start;
     RedisModule_ScanCursorCreateWithName = create;
@@ -759,6 +769,35 @@ protected:
         return std::unique_ptr<IndexSpec, decltype(discard)>(loaded, discard);
     }
 };
+
+TEST_F(ScanRecoveryTest, ExistingDocumentIsSkippedOnResumeAndReplacedOnReindex) {
+    // Use the real in-memory index as the write target of the async scan callback.
+    isFlex = false;
+    static constexpr char key[] = "doc:recovery";
+    auto *spec = static_cast<IndexSpec *>(StrongRef_Get(ref));
+    RMCK::RString name(key);
+    RMCK::hset(ctx, key, "title", "original");
+    ASSERT_EQ(IndexSpec_UpdateDoc(spec, ctx, name, DocumentType_Hash, nullptr, nullptr, 0),
+              REDISMODULE_OK);
+    uint64_t original = 0;
+    ASSERT_EQ(DocIdMeta_Get(ctx, name, spec->specId, &original), REDISMODULE_OK);
+    ASSERT_NE(original, 0u);
+
+    RMCK::hset(ctx, key, "title", "updated title");
+    spec->recoveryMode = SCAN_RESUME;
+    runDiskScan<REDISMODULE_ASYNCSCAN_EXHAUSTED, key>(ref);
+    uint64_t current = 0;
+    ASSERT_EQ(DocIdMeta_Get(ctx, name, spec->specId, &current), REDISMODULE_OK);
+    EXPECT_EQ(current, original);
+    EXPECT_EQ(spec->stats.scoring.totalDocsLen, 1u);
+
+    spec->recoveryMode = SCAN_REINDEX;
+    runDiskScan<REDISMODULE_ASYNCSCAN_EXHAUSTED, key>(ref);
+    ASSERT_EQ(DocIdMeta_Get(ctx, name, spec->specId, &current), REDISMODULE_OK);
+    EXPECT_GT(current, original);
+    EXPECT_EQ(spec->stats.scoring.totalDocsLen, 2u);
+    RMCK::flushdb(ctx);
+}
 
 TEST_F(ScanRecoveryTest, OomRecoverySurvivesIoErrorUntilScanCompletes) {
     runDiskScan<REDISMODULE_ASYNCSCAN_OUT_OF_MEMORY>(ref);
