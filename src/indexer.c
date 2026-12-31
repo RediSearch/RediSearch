@@ -366,8 +366,8 @@ static void assignDocId(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx) {
       return;
     }
 
-    md->maxTermFreq = aCtx->fwIdx->maxTermFreq;
-    md->docLen = aCtx->fwIdx->totalFreq;
+    md->maxTermFreq = MIN(aCtx->fwIdx->maxTermFreq, RS_DOC_NORM_MAX);
+    md->docLen = MIN(aCtx->fwIdx->totalFreq, RS_DOC_NORM_MAX);
     Indexer_AddNewDocStats(spec, md->docLen);
 
     if (RSSortingVector_Length(&aCtx->sv)) {

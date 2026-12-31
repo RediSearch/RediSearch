@@ -698,6 +698,7 @@ def test_info():
       'total_index_memory_sz_mb': ANY,
       'max_doc_id': ANY,
       'num_docs': 3,
+      'score_skipping': 1,
       'num_records': 3,
       'num_terms': ANY,
       'number_of_uses': ANY,
@@ -1512,8 +1513,8 @@ def test_ft_info():
          nodes = float(res['cluster_known_nodes'])
 
       # Initial size = sizeof(DocTable) + (INITIAL_DOC_TABLE_SIZE * sizeof(DMDChain *))
-      #              = 96 + (1000 * 8) = 8096 bytes
-      initial_doc_table_size_mb = 8096 / (1024 * 1024)
+      #              = 104 + (1000 * 8) = 8104 bytes
+      initial_doc_table_size_mb = 8104 / (1024 * 1024)
       # No map allocation until this index receives an INKEYS query.
       key_table_sz_mb = 0
       per_node_index_memory_sz_mb = initial_doc_table_size_mb + key_table_sz_mb
@@ -1592,6 +1593,7 @@ def test_ft_info():
         'total_index_memory_sz_mb': total_index_memory_sz_mb,
         'max_doc_id': 0.0,
         'num_docs': 0.0,
+        'score_skipping': 1,
         'num_records': 0.0,
         'num_terms': 0.0,
         'number_of_uses': 0,
@@ -1678,6 +1680,7 @@ def test_ft_info():
         'total_index_memory_sz_mb': nodes * per_node_index_memory_sz_mb + global_vector_mem_mb,
         'max_doc_id': 0,
         'num_docs': 0,
+        'score_skipping': 1,
         'num_records': 0,
         'num_terms': 0,
         'number_of_uses': 0,

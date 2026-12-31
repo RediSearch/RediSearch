@@ -34,7 +34,7 @@ class CreateOptionsTest : public ::testing::Test {
 TEST_F(CreateOptionsTest, DefaultsAndSchemaBoundary) {
   for (bool flex : {false, true}) {
     ASSERT_EQ(REDISMODULE_OK, parse({"SCHEMA", "TEMPORARY", "TEXT"}, flex));
-    EXPECT_EQ(INDEX_DEFAULT_FLAGS | (flex ? Index_DiskScoreSkipping : 0), options.flags);
+    EXPECT_EQ(INDEX_DEFAULT_FLAGS | Index_ScoreSkipping, options.flags);
     EXPECT_EQ(-1000, options.timeout);
     EXPECT_FALSE(AC_IsInitialized(&options.prefixes));
     EXPECT_FALSE(AC_IsInitialized(&options.stopwords));
@@ -92,23 +92,20 @@ TEST_F(CreateOptionsTest, TemporaryMustFitInMilliseconds) {
   }
 }
 
-TEST_F(CreateOptionsTest, ScoreSkippingIsAFlexOptionTakingYesOrNo) {
-  ASSERT_EQ(REDISMODULE_OK, parse({"SCORE_SKIPPING", "YES", "SCHEMA"}, true));
-  EXPECT_TRUE(options.flags & Index_DiskScoreSkipping);
-  ASSERT_EQ(REDISMODULE_OK, parse({"SCORE_SKIPPING", "yes", "SCHEMA"}, true));
-  EXPECT_TRUE(options.flags & Index_DiskScoreSkipping);
-  ASSERT_EQ(REDISMODULE_OK, parse({"SCORE_SKIPPING", "NO", "SCHEMA"}, true));
-  EXPECT_FALSE(options.flags & Index_DiskScoreSkipping);
-  ASSERT_EQ(REDISMODULE_OK, parse({"SCHEMA"}, true));
-  EXPECT_TRUE(options.flags & Index_DiskScoreSkipping);
-  for (auto input : {std::initializer_list<const char *>{"SCORE_SKIPPING", "MAYBE", "SCHEMA"},
-                     std::initializer_list<const char *>{"SCORE_SKIPPING"}}) {
-    ASSERT_EQ(REDISMODULE_ERR, parse(input, true));
-    EXPECT_TRUE(QueryError_HasError(&error));
+TEST_F(CreateOptionsTest, ScoreSkippingTakesYesOrNoOnDiskAndRamIndexes) {
+  for (bool flex : {true, false}) {
+    ASSERT_EQ(REDISMODULE_OK, parse({"SCORE_SKIPPING", "YES", "SCHEMA"}, flex));
+    EXPECT_TRUE(options.flags & Index_ScoreSkipping);
+    ASSERT_EQ(REDISMODULE_OK, parse({"SCORE_SKIPPING", "yes", "SCHEMA"}, flex));
+    EXPECT_TRUE(options.flags & Index_ScoreSkipping);
+    ASSERT_EQ(REDISMODULE_OK, parse({"SCORE_SKIPPING", "NO", "SCHEMA"}, flex));
+    EXPECT_FALSE(options.flags & Index_ScoreSkipping);
+    ASSERT_EQ(REDISMODULE_OK, parse({"SCHEMA"}, flex));
+    EXPECT_TRUE(options.flags & Index_ScoreSkipping) << "flex=" << flex;
+    for (auto input : {std::initializer_list<const char *>{"SCORE_SKIPPING", "MAYBE", "SCHEMA"},
+                       std::initializer_list<const char *>{"SCORE_SKIPPING"}}) {
+      ASSERT_EQ(REDISMODULE_ERR, parse(input, flex));
+      EXPECT_TRUE(QueryError_HasError(&error));
+    }
   }
-  // A RAM index does not know it: parsing stops on it, and the caller reports it unknown.
-  ASSERT_EQ(REDISMODULE_OK, parse({"SCORE_SKIPPING", "YES", "SCHEMA"}));
-  EXPECT_FALSE(options.flags & Index_DiskScoreSkipping);
-  EXPECT_FALSE(options.unsupportedOption);
-  EXPECT_STREQ("SCORE_SKIPPING", AC_GetStringNC(&cursor, nullptr));
 }

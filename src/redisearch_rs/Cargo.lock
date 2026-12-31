@@ -2236,6 +2236,7 @@ dependencies = [
  "field",
  "geo",
  "hidden_string",
+ "idf",
  "index_result",
  "inverted_index",
  "inverted_index_ffi",
@@ -2261,6 +2262,7 @@ dependencies = [
  "sparse_vector_index",
  "string_utils",
  "tag_index",
+ "term_score_bound",
  "thiserror",
  "trie_rs",
  "vector_score_source",
@@ -2889,15 +2891,19 @@ dependencies = [
  "bindgen",
  "build_utils",
  "criterion",
+ "document",
  "ffi",
  "field",
+ "idf",
  "index_result",
  "index_spec",
  "inverted_index",
  "inverted_index_ffi",
  "iterators_ffi",
  "itertools 0.15.0",
+ "query_eval",
  "query_term",
+ "query_types",
  "rand 0.10.1",
  "redis-module",
  "redis_mock",
@@ -3745,6 +3751,14 @@ dependencies = [
  "redisearch_rs",
  "term_dictionary",
  "term_dictionary_ffi",
+ "workspace_hack",
+]
+
+[[package]]
+name = "term_score_bound"
+version = "0.0.1"
+dependencies = [
+ "query_types",
  "workspace_hack",
 ]
 

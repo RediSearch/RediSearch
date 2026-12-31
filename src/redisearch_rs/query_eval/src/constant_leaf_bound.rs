@@ -7,29 +7,31 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-//! Score bounds for the disk leaves whose results do not depend on the document's text.
+//! Score bounds that hold for every document a leaf yields, which
+//! [`ConstantBound`](rqe_iterators::ConstantBound) reports.
 //!
 //! A tag, numeric or geo leaf yields results with a fixed frequency and weight, so the most
 //! it adds to a document's score under `ext/default.c` is a fixed fraction of the document's
-//! score. With the index-wide maximum document score that gives one bound for every document
-//! the leaf yields, which [`ConstantBound`](rqe_iterators::ConstantBound) reports.
+//! score ([`constant_leaf_bound`]). A term's share has a maximum over all its documents under
+//! the scorers whose frequency factor saturates ([`term_list_bound`]). Both scale the
+//! index-wide maximum document score.
+
+use term_score_bound::{BM25_B, BM25_K1, list_bound};
 
 use crate::scorers::BuiltInScorer;
 
-/// A disk leaf that [`constant_leaf_bound`] can bound, by the results it yields.
+/// A leaf that [`constant_leaf_bound`] can bound, by the results it yields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstantLeaf {
-    /// A tag value: `Virtual` results of frequency 0, which every text scorer scores 0.
+    /// A disk tag value: `Virtual` results of frequency 0, which every text scorer scores 0.
+    /// An in-memory tag value yields term results of frequency 1 instead, bounded per value as
+    /// a term.
     Tag,
     /// A numeric range or geo radius: `Numeric` results of frequency 1 and weight 1, alone
     /// or under a union. A union of them carries weight 0, so the bound for a single one
     /// covers it too.
     Numeric,
 }
-
-/// The legacy `BM25` constants of `bm25Recursive`, with their `float` type.
-const BM25_B: f32 = 0.5;
-const BM25_K1: f32 = 1.2;
 
 /// At least what a [`ConstantLeaf`] adds to the score of any document it yields, under
 /// `scorer`, or `None` when that cannot be bounded.
@@ -82,4 +84,26 @@ pub fn constant_leaf_bound(
         ) => return None,
     };
     Some(bound)
+}
+
+/// At least the score any one document gets from a term under `scorer`, from the formula alone,
+/// or `None` when that cannot be bounded.
+///
+/// `idf` is the IDF `scorer` reads ([`BuiltInScorer::uses_bm25_idf`]), `weight` the weight of
+/// the term's results and `max_doc_score` at least every indexed document's score.
+///
+/// The bound is [`list_bound`]'s, which supports the scorers [`constant_leaf_bound`] does. A
+/// negative or NaN `idf` or `weight` gets `None`: composites add their children's bounds, so a
+/// bound below a child's real share would let the sum fall below the real score.
+pub fn term_list_bound(
+    scorer: BuiltInScorer,
+    idf: f64,
+    weight: f64,
+    max_doc_score: f64,
+) -> Option<f64> {
+    let usable = |value: f64| value >= 0.0 && value.is_finite();
+    if !(usable(idf) && usable(weight) && max_doc_score.is_finite()) {
+        return None;
+    }
+    list_bound(scorer, idf, weight, max_doc_score.max(0.0))
 }

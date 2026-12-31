@@ -170,7 +170,7 @@ fn leaf_result() -> impl Strategy<Value = (ConstantLeaf, LeafResult)> {
 }
 
 /// A finite document score, negative ones included, and a maximum at least as large.
-fn score_and_max() -> impl Strategy<Value = (f32, f32)> {
+pub(crate) fn score_and_max() -> impl Strategy<Value = (f32, f32)> {
     (-1e6f32..1e6, 0.0f32..1e6).prop_map(|(score, headroom)| (score, score.max(0.0) + headroom))
 }
 
@@ -194,10 +194,10 @@ proptest! {
 }
 
 /// The largest `maxTermFreq` and `docLen` an `RSDocumentMetadata` holds: both are 24-bit fields.
-const MAX_24_BIT: u32 = (1 << 24) - 1;
+pub(crate) const MAX_24_BIT: u32 = (1 << 24) - 1;
 
 /// A C scorer from `ext/default.c`.
-type ScoringFunction = unsafe extern "C" fn(
+pub(crate) type ScoringFunction = unsafe extern "C" fn(
     *const ffi::ScoringFunctionArgs,
     *const ffi::RSIndexResult,
     *const ffi::RSDocumentMetadata,
@@ -206,10 +206,12 @@ type ScoringFunction = unsafe extern "C" fn(
 
 /// The default scorers, registered in the process-wide extension registry for as long as this
 /// lives, and freed with it so no registration outlives the test.
-struct DefaultScorers(#[expect(dead_code, reason = "held for its lock")] MutexGuard<'static, ()>);
+pub(crate) struct DefaultScorers(
+    #[expect(dead_code, reason = "held for its lock")] MutexGuard<'static, ()>,
+);
 
 impl DefaultScorers {
-    fn register() -> Self {
+    pub(crate) fn register() -> Self {
         // The registry is a C global: one registration at a time across the test threads.
         static REGISTRY: Mutex<()> = Mutex::new(());
         let guard = REGISTRY.lock().unwrap_or_else(PoisonError::into_inner);
@@ -223,7 +225,7 @@ impl DefaultScorers {
     }
 
     /// The scorer `ext/default.c` registers for `scorer`, valid while `self` lives.
-    fn get(&self, scorer: BuiltInScorer) -> ScoringFunction {
+    pub(crate) fn get(&self, scorer: BuiltInScorer) -> ScoringFunction {
         let name = std::ffi::CString::new(scorer.name()).unwrap();
         // SAFETY: all-zero is a valid `ScoringFunctionArgs`: null pointers and no callback.
         let mut args: ffi::ScoringFunctionArgs = unsafe { std::mem::zeroed() };
@@ -293,7 +295,7 @@ fn norm() -> impl Strategy<Value = u32> {
 
 /// A document score and a maximum at least as large, often equal: the bounds are reached at the
 /// maximum.
-fn at_or_below_max() -> impl Strategy<Value = (f32, f32)> {
+pub(crate) fn at_or_below_max() -> impl Strategy<Value = (f32, f32)> {
     prop_oneof![
         score_and_max(),
         (0.0f32..1e6).prop_map(|score| (score, score)),

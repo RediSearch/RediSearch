@@ -105,6 +105,11 @@ where
     pub const fn reader(&self) -> &R {
         &self.it.reader
     }
+
+    /// The query term this iterator yields, carrying the IDFs [`Term::new`] derived for it.
+    pub fn query_term(&self) -> Option<&RSQueryTerm> {
+        self.it.result.as_term()?.query_term()
+    }
 }
 
 impl<'query, Rf: Ref, R, E, RA> RawTerm<'query, Rf, R, E, RA>

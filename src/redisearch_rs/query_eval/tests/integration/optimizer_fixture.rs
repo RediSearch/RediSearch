@@ -16,7 +16,7 @@ use inverted_index::NumericFilter;
 use query::mock::MockQueryNode;
 use query_eval::{
     Config, IteratorOptimization, NumericSortBy, OptimizeError, QueryEvalContext,
-    QueryIteratorTree, QueryNodeMut, QueryNodeRef, Strategy,
+    QueryIteratorTree, QueryNodeMut, QueryNodeRef, Strategy, scorers::BuiltInScorer,
 };
 use query_types::QueryNodeType;
 use rqe_core::DocId;
@@ -39,6 +39,8 @@ struct OptimizerFixture {
     // hold raw pointers into them.
     _config: Box<IteratorsConfig>,
     filters: Vec<Box<NumericFilter>>,
+    /// The query-evaluation config the tree is built under.
+    config: Config,
 }
 
 impl OptimizerFixture {
@@ -109,7 +111,17 @@ impl OptimizerFixture {
             children: Vec::new(),
             _config: config,
             filters: Vec::new(),
+            config: Config::default(),
         }
+    }
+
+    /// Turn score skipping on for the index and rank under the default built-in scorer, so
+    /// that the tree's leaves report their score bounds.
+    fn with_score_skipping(mut self) -> Self {
+        // SAFETY: the test context owns a live spec that nothing else accesses meanwhile.
+        unsafe { (*self.context.spec).flags |= ffi::IndexFlags_Index_ScoreSkipping };
+        self.config.default_scorer = Some(BuiltInScorer::default());
+        self
     }
 
     /// The inclusive range `[min, max]` of the numeric field.
@@ -131,7 +143,7 @@ impl OptimizerFixture {
         // point to while the tree is built. 4. to 6. The fixture's nodes are
         // numeric, phrase or wildcard nodes: none has a token or keys.
         let node = unsafe { QueryNodeMut::new(self.node.as_non_null()) };
-        QueryIteratorTree::new(&mut self.ctx, node, Config::default())
+        QueryIteratorTree::new(&mut self.ctx, node, self.config)
     }
 
     /// Optimize a fresh iterator tree for `strategy` and a `LIMIT` of 10, and

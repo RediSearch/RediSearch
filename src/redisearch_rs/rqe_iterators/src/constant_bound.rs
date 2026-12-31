@@ -16,10 +16,14 @@ use rqe_core::DocId;
 
 use index_spec::IndexSpecReadGuard;
 
+use ffi::QueryIterator;
+
 use crate::{
     IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
     SkipToOutcome,
     boxed::{ResumeSlotOutcome, resume_child_slot_in_place, suspend_child_slot_in_place},
+    c2rust::CRQEIterator,
+    interop::{ProfileChildren, RQEIteratorWrapper, rust_profile_children},
     profile_print::{ProfilePrint, ProfilePrintCtx},
     score_bound::{BlockBound, MinCompetitiveScore, can_drop},
 };
@@ -210,6 +214,27 @@ impl<I: ProfilePrint> ProfilePrint for ConstantBound<I> {
     fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
         self.inner.print_profile(map, ctx);
     }
+}
+
+impl<'index> ProfileChildren<'index> for ConstantBound<CRQEIterator> {
+    fn profile_children(self) -> Self {
+        Self {
+            inner: self.inner.profile_children(),
+            max_score: self.max_score,
+            dropped_rest: self.dropped_rest,
+        }
+    }
+}
+
+/// Lower `bound` to the C ABI, with the `ProfileChildren` callback that profiles what it
+/// wraps, so that a profile reaches the children of a composite `inner`.
+pub fn boxed_new(bound: ConstantBound<CRQEIterator>) -> NonNull<QueryIterator> {
+    // Not `boxed_new_compound`, which asserts a compound type: the wrapper reports its
+    // child's, which may be a leaf's.
+    RQEIteratorWrapper::boxed_new_inner(
+        bound,
+        Some(rust_profile_children::<ConstantBound<CRQEIterator>>),
+    )
 }
 
 impl<'query, S: RQESuspendedIterator<'query>> RQESuspendedIterator<'query> for ConstantBound<S> {

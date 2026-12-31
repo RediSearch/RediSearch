@@ -22,7 +22,9 @@ ffi.workspace = true
 field.workspace = true
 hidden_string.workspace = true
 index_result.workspace = true
+idf.workspace = true
 inverted_index.workspace = true
+inverted_index_ffi = { path = "../c_entrypoint/inverted_index_ffi" }
 lending-iterator.workspace = true
 compound_field_index.workspace = true
 numeric_range_tree.workspace = true
@@ -41,6 +43,7 @@ search_disk.workspace = true
 sparse_vector_index.workspace = true
 string_utils.workspace = true
 tag_index.workspace = true
+term_score_bound.workspace = true
 thiserror.workspace = true
 trie_rs.workspace = true
 vector_score_source.workspace = true
@@ -48,7 +51,6 @@ workspace_hack.workspace = true
 
 [dev-dependencies]
 geo.workspace = true
-inverted_index_ffi = { path = "../c_entrypoint/inverted_index_ffi" }
 proptest = { workspace = true, features = ["std"] }
 query = { workspace = true, features = ["unittest"] }
 query_flags.workspace = true

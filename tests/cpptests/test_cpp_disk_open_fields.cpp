@@ -419,16 +419,16 @@ TEST_F(DiskSchemaOpenTest, CreateRecordsTheScoreSkippingOptionAsAFlag) {
   QueryError err = QueryError_Default();
   IndexSpec *on = create("skipping_on", {"title", "TEXT"}, &err, {"SCORE_SKIPPING", "YES"});
   ASSERT_NE(on, nullptr) << QueryError_GetUserError(&err);
-  EXPECT_TRUE(on->flags & Index_DiskScoreSkipping);
+  EXPECT_TRUE(on->flags & Index_ScoreSkipping);
   EXPECT_EQ(flagsAtOpen.back(), on->flags);
 
   IndexSpec *off = create("skipping_off", {"title", "TEXT"}, &err, {"SCORE_SKIPPING", "NO"});
   ASSERT_NE(off, nullptr) << QueryError_GetUserError(&err);
-  EXPECT_FALSE(off->flags & Index_DiskScoreSkipping);
+  EXPECT_FALSE(off->flags & Index_ScoreSkipping);
 
   IndexSpec *omitted = create("skipping_omitted", {"title", "TEXT"}, &err);
   ASSERT_NE(omitted, nullptr) << QueryError_GetUserError(&err);
-  EXPECT_TRUE(omitted->flags & Index_DiskScoreSkipping);
+  EXPECT_TRUE(omitted->flags & Index_ScoreSkipping);
 }
 
 TEST_F(DiskSchemaOpenTest, MemoryIndexDoesNotOpenDiskFieldStorage) {
@@ -791,9 +791,9 @@ TEST_F(DiskSchemaOpenLoadTest, RdbLoadKeepsTheScoreSkippingMode) {
     QueryError err = QueryError_Default();
     ASSERT_EQ(IndexSpec_RdbLoadOpenDisk(RSDummyContext, loaded, false, &err), REDISMODULE_OK)
         << QueryError_GetUserError(&err);
-    EXPECT_EQ(!!(loaded->flags & Index_DiskScoreSkipping), saved);
+    EXPECT_EQ(!!(loaded->flags & Index_ScoreSkipping), saved);
     ASSERT_EQ(flagsAtOpen.size(), 1u);
-    EXPECT_EQ(!!(flagsAtOpen.back() & Index_DiskScoreSkipping), saved);
+    EXPECT_EQ(!!(flagsAtOpen.back() & Index_ScoreSkipping), saved);
 
     StrongRef ref = IndexSpec_GetStrongRefUnsafe(loaded);
     SearchDisk_CloseIndexOnMainThread(RSDummyContext, loaded);

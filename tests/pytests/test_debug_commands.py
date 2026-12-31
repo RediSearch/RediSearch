@@ -307,12 +307,13 @@ class TestDebugCommands(object):
         self.env.expect(debug_cmd(), 'dump_schema', 'idx', NEVER_DECODE=True).noError().equal([ANY, ANY])
 
     def testInvertedIndexSummary(self):
+        # The index's flags, score skipping included: it is on by default.
         self.env.expect(debug_cmd(), 'invidx_summary', 'idx', 'meir').equal(['numDocs', 1, 'numEntries', 1, 'lastId', 1, 'flags',
-                                                                            557139, 'numberOfBlocks', 1, 'blocks',
+                                                                            2654291, 'numberOfBlocks', 1, 'blocks',
                                                                             ['firstId', 1, 'lastId', 1, 'numEntries', 1]])
 
         self.env.expect(debug_cmd(), 'INVIDX_SUMMARY', 'idx', 'meir').equal(['numDocs', 1, 'numEntries', 1, 'lastId', 1, 'flags',
-                                                                            557139, 'numberOfBlocks', 1, 'blocks',
+                                                                            2654291, 'numberOfBlocks', 1, 'blocks',
                                                                             ['firstId', 1, 'lastId', 1, 'numEntries', 1]])
 
     def testUnexistsInvertedIndexSummary(self):

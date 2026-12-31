@@ -21,9 +21,21 @@ use search_disk::SearchDiskHandle;
 use crate::{
     Config, Evaluated, QueryEvalContext, QueryNodeRef,
     constant_leaf_bound::ConstantLeaf,
-    disk::{constant_bound_for, with_constant_bound},
     index_load,
+    leaf_bound::{constant_bound_for, with_constant_bound, with_constant_bound_c},
 };
+
+/// Whether an in-memory numeric node reports its score bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NumericBound {
+    /// Reported, for a node below a composite, where the bound lets it skip candidates.
+    Reported,
+    /// Left out, for the root of the tree. There a constant bound skips nothing: the threshold
+    /// is the score of a document the node yielded, which the bound covers. A bare union is
+    /// also what the optimizer trims under a numeric sort, and the bound's wrapper reports the
+    /// union's type without being one.
+    Omitted,
+}
 
 /// `QN_NUMERIC` — a numeric range filter on a numeric field.
 ///
@@ -37,11 +49,14 @@ use crate::{
 ///
 /// A node with a `$yield_value_as` alias is otherwise wrapped by
 /// [`index_load::wrap_in_value_loader`].
+///
+/// An in-memory node reports its score bound only under [`NumericBound::Reported`].
 pub(crate) fn eval<'index>(
     ctx: &'index mut QueryEvalContext,
     node: &QueryNodeRef,
     nf: &NumericFilter,
     config: Config,
+    bound: NumericBound,
 ) -> Option<Evaluated<'index>> {
     // The numeric node always carries a field index; the filter targets that
     // single field by index.
@@ -81,7 +96,7 @@ pub(crate) fn eval<'index>(
     // (`QueryEvalContext` invariants 1/2). `SearchDiskHandle::new` yields `None`
     // for the null (in-memory) case.
     if let Some(disk) = unsafe { SearchDiskHandle::new(ctx.spec().diskSpec) } {
-        let max_score = constant_bound_for(ctx, config, &disk, ConstantLeaf::Numeric);
+        let max_score = constant_bound_for(ctx, config, ConstantLeaf::Numeric);
         let view = NonNull::new(ctx.sctx().diskQueryView)
             .expect("query.sctx.diskQueryView is null for a disk-backed numeric query");
         // SAFETY: the wrapped disk spec is valid for `'index` (`QueryEvalContext`
@@ -119,6 +134,17 @@ pub(crate) fn eval<'index>(
     // 3. `field_ctx.field` is a field index, built as `Index` just above.
     let iter =
         unsafe { build_numeric_filter_iterator(ctx.sctx(), nf, min_union_iter_heap, &field_ctx) };
+    // A quick-exit union of weight 1 over numeric results: each document gets one of them, as
+    // from a single disk leaf.
+    let max_score = match bound {
+        NumericBound::Reported => constant_bound_for(ctx, config, ConstantLeaf::Numeric),
+        NumericBound::Omitted => None,
+    };
 
-    iter.map(|it| index_load::wrap_in_value_loader(ctx, load, Evaluated::RustCompound(it)))
+    iter.map(|it| {
+        // SAFETY: `build_numeric_filter_iterator` returns an owning query iterator with all the
+        // callbacks `CRQEIterator` requires.
+        let it = unsafe { with_constant_bound_c(it, max_score) };
+        index_load::wrap_in_value_loader(ctx, load, Evaluated::RustCompound(it))
+    })
 }

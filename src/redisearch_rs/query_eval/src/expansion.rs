@@ -24,7 +24,7 @@ use rqe_core::FieldMask;
 use rqe_iterators::{build_term_iterator, c2rust::CRQEIterator, interop::RQEIteratorWrapper};
 use search_disk::SearchDiskHandle;
 
-use crate::{QueryEvalContext, disk, scorers::BuiltInScorer};
+use crate::{QueryEvalContext, disk, leaf_bound::with_term_bound, scorers::BuiltInScorer};
 
 /// Whether the query should stop for memory pressure (or an earlier stop), ending an
 /// expansion early. The cap is user-configurable up to `u32::MAX`, so the readers opened
@@ -205,7 +205,7 @@ fn open_expanded_term_reader(
             CHILD_WEIGHT,
         )
     };
-    let ptr = RQEIteratorWrapper::boxed_new(iter);
+    let ptr = RQEIteratorWrapper::boxed_new(with_term_bound(ctx, scorer, iter, CHILD_WEIGHT));
     // SAFETY: `ptr` is a valid, owning C `QueryIterator` with all callbacks
     // populated — exactly the precondition of `CRQEIterator::new`.
     Some(unsafe { CRQEIterator::new(ptr) })
@@ -234,8 +234,7 @@ pub(super) struct Expansion<'a> {
     pub(super) is_disk: bool,
     /// Whether expanded disk readers must carry term offsets (disk path only).
     pub(super) needs_offsets: bool,
-    /// The query's built-in scorer, handed to expanded disk readers (disk path
-    /// only).
+    /// The query's built-in scorer, which bounds the expanded readers' scores.
     pub(super) scorer: Option<BuiltInScorer>,
     /// Upper bound on the number of terms an expansion may open.
     pub(super) max_expansions: usize,

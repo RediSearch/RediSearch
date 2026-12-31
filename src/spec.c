@@ -2356,6 +2356,7 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
     {AC_MKBITFLAG(SPEC_SCHEMA_EXPANDABLE_STR, &options->flags, Index_WideSchema)},
     {AC_MKBITFLAG(SPEC_ASYNC_STR, &options->flags, Index_Async)},
     {AC_MKBITFLAG(SPEC_SKIPINITIALSCAN_STR, &options->flags, Index_SkipInitialScan)},
+    {.name = SPEC_SCORE_SKIPPING_STR, .target = &scoreSkipping, .len = &dummy2, .type = AC_ARGTYPE_STRING},
 
     // For compatibility
     {.name = "NOSCOREIDX", .target = &dummy, .type = AC_ARGTYPE_BOOLFLAG},
@@ -2380,15 +2381,15 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
   }
   if (scoreSkipping) {
     if (!strcasecmp(scoreSkipping, "YES")) {
-      options->flags |= Index_DiskScoreSkipping;
+      options->flags |= Index_ScoreSkipping;
     } else if (strcasecmp(scoreSkipping, "NO")) {
       QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS,
                                     SPEC_SCORE_SKIPPING_STR " must be YES or NO", ", got `%s`",
                                     scoreSkipping);
       return REDISMODULE_ERR;
     }
-  } else if (flex) {
-    options->flags |= Index_DiskScoreSkipping;
+  } else {
+    options->flags |= Index_ScoreSkipping;
   }
   if ((options->flags & Index_WideSchema) && !(options->flags & Index_StoreFieldFlags)) {
     QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,

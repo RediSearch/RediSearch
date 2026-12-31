@@ -21,7 +21,7 @@ use search_disk::SearchDiskHandle;
 
 use crate::{
     Config, Evaluated, OffsetRequirement, QueryEvalContext, QueryNodeRef, disk, effective_scorer,
-    expansion_needs_offsets,
+    expansion_needs_offsets, leaf_bound::with_term_bound, scorers::BuiltInScorer,
 };
 
 /// `QN_TOKEN` — a single-term lookup.
@@ -65,7 +65,8 @@ pub(crate) fn eval<'index>(
             offsets,
         )
     } else {
-        open_term_reader(ctx, tok, term, weight, effective_field_mask)
+        let scorer = effective_scorer(ctx, config);
+        open_term_reader(ctx, tok, term, weight, effective_field_mask, scorer)
     }
 }
 
@@ -81,6 +82,7 @@ fn open_term_reader<'index>(
     term: Box<RSQueryTerm>,
     weight: f64,
     effective_field_mask: FieldMask,
+    scorer: Option<BuiltInScorer>,
 ) -> Option<Evaluated<'index>> {
     debug_assert!(!ctx.sctx_ptr().is_null(), "sctx must not be null");
 
@@ -110,7 +112,9 @@ fn open_term_reader<'index>(
         )
     };
 
-    Some(Evaluated::rust_leaf(iter))
+    Some(Evaluated::RustLeaf(with_term_bound(
+        ctx, scorer, iter, weight,
+    )))
 }
 
 /// Search-on-disk evaluation of a `QN_TOKEN` node.
