@@ -43,6 +43,18 @@ public:
     }
 };
 
+// The disk HNSW workload dims, comparable with the naive runs below.
+#define INITIALIZE_SQ8_SQ8_WORKLOAD_BM(arch, metric, supported)                                    \
+    INITIALIZE_BM(BM_VecSimSpaces_SQ8_SQ8, SQ8_SQ8, arch, metric, workload, supported)             \
+        ->Arg(128)                                                                                 \
+        ->Arg(768)                                                                                 \
+        ->Arg(1536)
+
+#define INITIALIZE_SQ8_SQ8_WORKLOAD_BENCHMARKS(arch, supported)                                    \
+    INITIALIZE_SQ8_SQ8_WORKLOAD_BM(arch, L2, supported);                                           \
+    INITIALIZE_SQ8_SQ8_WORKLOAD_BM(arch, IP, supported);                                           \
+    INITIALIZE_SQ8_SQ8_WORKLOAD_BM(arch, Cosine, supported)
+
 #ifdef CPU_FEATURES_ARCH_AARCH64
 cpu_features::Aarch64Features opt = cpu_features::GetAarch64Info().features;
 
@@ -84,13 +96,28 @@ INITIALIZE_BENCHMARKS_SET_L2_IP(BM_VecSimSpaces_SQ8_SQ8, SQ8_SQ8, AVX512F_BW_VL_
                                 avx512_f_bw_vl_vnni_supported);
 INITIALIZE_BENCHMARKS_SET_Cosine(BM_VecSimSpaces_SQ8_SQ8, SQ8_SQ8, AVX512F_BW_VL_VNNI, 64,
                                  avx512_f_bw_vl_vnni_supported);
-
+INITIALIZE_SQ8_SQ8_WORKLOAD_BENCHMARKS(AVX512F_BW_VL_VNNI, avx512_f_bw_vl_vnni_supported);
 #endif // AVX512_F_BW_VL_VNNI
+
+// The AVX2 and SSE4 tails reload the last full block, so every run has at least one block.
+#ifdef OPT_AVX2
+bool avx2_supported = opt.avx2;
+INITIALIZE_BENCHMARKS_SET_L2_IP(BM_VecSimSpaces_SQ8_SQ8, SQ8_SQ8, AVX2, 32, avx2_supported);
+INITIALIZE_BENCHMARKS_SET_Cosine(BM_VecSimSpaces_SQ8_SQ8, SQ8_SQ8, AVX2, 32, avx2_supported);
+INITIALIZE_SQ8_SQ8_WORKLOAD_BENCHMARKS(AVX2, avx2_supported);
+#endif // AVX2
+
+#ifdef OPT_SSE4
+bool sse4_supported = opt.sse4_1;
+INITIALIZE_BENCHMARKS_SET_L2_IP(BM_VecSimSpaces_SQ8_SQ8, SQ8_SQ8, SSE4, 16, sse4_supported);
+INITIALIZE_BENCHMARKS_SET_Cosine(BM_VecSimSpaces_SQ8_SQ8, SQ8_SQ8, SSE4, 16, sse4_supported);
+INITIALIZE_SQ8_SQ8_WORKLOAD_BENCHMARKS(SSE4, sse4_supported);
+#endif // SSE4
 #endif // x86_64
 
 // Naive SQ8-to-SQ8 algorithms
-INITIALIZE_NAIVE_BM(BM_VecSimSpaces_SQ8_SQ8, SQ8_SQ8, InnerProduct, 16);
-INITIALIZE_NAIVE_BM(BM_VecSimSpaces_SQ8_SQ8, SQ8_SQ8, Cosine, 16);
-INITIALIZE_NAIVE_BM(BM_VecSimSpaces_SQ8_SQ8, SQ8_SQ8, L2Sqr, 16);
+INITIALIZE_NAIVE_BM(BM_VecSimSpaces_SQ8_SQ8, SQ8_SQ8, InnerProduct, 16)->Arg(128)->Arg(768)->Arg(1536);
+INITIALIZE_NAIVE_BM(BM_VecSimSpaces_SQ8_SQ8, SQ8_SQ8, Cosine, 16)->Arg(128)->Arg(768)->Arg(1536);
+INITIALIZE_NAIVE_BM(BM_VecSimSpaces_SQ8_SQ8, SQ8_SQ8, L2Sqr, 16)->Arg(128)->Arg(768)->Arg(1536);
 
 BENCHMARK_MAIN();

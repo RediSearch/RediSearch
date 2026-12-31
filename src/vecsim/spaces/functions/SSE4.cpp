@@ -10,6 +10,7 @@
 #include "vecsim/spaces/IP/IP_SSE4_SQ8_FP32.h"
 #include "vecsim/spaces/L2/L2_SSE4_SQ8_FP32.h"
 #include "vecsim/spaces/sq8_fp64_simd.h"
+#include "vecsim/spaces/quantized_distance_helpers.h"
 
 namespace spaces {
 
@@ -69,6 +70,36 @@ dist_func_t<double> Choose_SQ8FP64_FP64_IP_implementation_SSE4(size_t dim) {
 
 dist_func_t<double> Choose_SQ8FP64_FP64_L2_implementation_SSE4(size_t dim) {
     return ChooseSQ8FP64<SQ8FP64Ops_SSE4, SQ8FP64Kernel::L2Query>(dim);
+}
+
+// Split the two bytes of each word before multiplying so all 255 * 255 products fit.
+static int sq8DotSSE4(const uint8_t *a, const uint8_t *b, size_t dim) {
+    __m128i even = {}, odd = {};
+    auto step = [&](__m128i x, __m128i y) {
+        const auto mask = _mm_set1_epi16(255);
+        even = _mm_add_epi32(even, _mm_madd_epi16(x & mask, y & mask));
+        odd = _mm_add_epi32(odd, _mm_madd_epi16(_mm_srli_epi16(x, 8), _mm_srli_epi16(y, 8)));
+    };
+    const size_t tail = dim % 16;
+    if (tail) {
+        const auto mask = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        const auto keep = _mm_cmpgt_epi8(_mm_set1_epi8(tail), mask);
+        step(load_unaligned<__m128i>(a) & keep, load_unaligned<__m128i>(b));
+    }
+    for (size_t i = tail; i < dim; i += 16) {
+        step(load_unaligned<__m128i>(a + i), load_unaligned<__m128i>(b + i));
+    }
+    auto s = _mm_add_epi32(even, odd);
+    s = _mm_add_epi32(s, _mm_srli_si128(s, 8));
+    return _mm_cvtsi128_si32(_mm_add_epi32(s, _mm_srli_si128(s, 4)));
+}
+
+dist_func_t<float> Choose_SQ8_SQ8_IP_implementation_SSE4(size_t) {
+    return quantized::sq8Distance<VecSimMetric_IP, sq8DotSSE4>;
+}
+
+dist_func_t<float> Choose_SQ8_SQ8_L2_implementation_SSE4(size_t) {
+    return quantized::sq8Distance<VecSimMetric_L2, sq8DotSSE4>;
 }
 
 #include "implementation_chooser_cleanup.h"

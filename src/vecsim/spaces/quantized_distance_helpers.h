@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include "vecsim/utils/alignment.h"
+#include "vecsim/types/sq8.h"
 
 namespace spaces {
 namespace quantized {
@@ -35,6 +36,20 @@ static inline float Stored_InnerProduct_FromCodeDot(const uint8_t *a, const uint
 
     return min_val1 * sum2 + min_val2 * sum1 - static_cast<float>(dim) * min_val1 * min_val2 +
            delta1 * delta2 * code_dot;
+}
+
+// The stored SQ8 dot is shared by IP, normalized cosine and squared L2.
+template <VecSimMetric metric, auto dot>
+static float sq8Distance(const void *a, const void *b, size_t dim) {
+    using vecsim_types::sq8;
+    const auto *x = static_cast<const uint8_t *>(a);
+    const auto *y = static_cast<const uint8_t *>(b);
+    const float ip = Stored_InnerProduct_FromCodeDot<sq8>(x, y, dim, dot(x, y, dim));
+    if constexpr (metric == VecSimMetric_L2) {
+        const size_t offset = dim + sq8::SUM_SQUARES * sizeof(float);
+        return load_unaligned<float>(x + offset) + load_unaligned<float>(y + offset) - 2.0f * ip;
+    }
+    return 1.0f - ip;
 }
 
 } // namespace quantized

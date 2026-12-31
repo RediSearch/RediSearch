@@ -111,6 +111,24 @@ dist_func_t<float> GetDistFunc<uint8_t, float>(VecSimMetric metric, size_t dim,
     throw std::invalid_argument("Invalid metric");
 }
 
+dist_func_t<float> ChooseSQ8Fallback(VecSimMetric metric, size_t dim,
+                                     const decltype(getCpuOptimizationFeatures()) &features,
+                                     dist_func_t<float> scalar) {
+#ifdef OPT_AVX2
+    if (dim >= 32 && features.avx2) {
+        return metric == VecSimMetric_L2 ? Choose_SQ8_SQ8_L2_implementation_AVX2(dim)
+                                         : Choose_SQ8_SQ8_IP_implementation_AVX2(dim);
+    }
+#endif
+#ifdef OPT_SSE4
+    if (dim >= 16 && features.sse4_1) {
+        return metric == VecSimMetric_L2 ? Choose_SQ8_SQ8_L2_implementation_SSE4(dim)
+                                         : Choose_SQ8_SQ8_IP_implementation_SSE4(dim);
+    }
+#endif
+    return scalar;
+}
+
 // All four kernels share the same floating-point tiers. Only stored pairs can use code sums.
 template <SQ8FP64Kernel Kernel>
 static dist_func_t<double> selectSQ8FP64(size_t dim, unsigned char *alignment,

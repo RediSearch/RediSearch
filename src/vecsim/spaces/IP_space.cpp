@@ -467,8 +467,7 @@ dist_func_t<float> IP_SQ8_SQ8_GetDistFunc(size_t dim, unsigned char *alignment,
 
     dist_func_t<float> ret_dist_func = SQ8_SQ8_InnerProduct;
 
-    // The SQ8_SQ8 kernels call the shared UINT8_InnerProductImp directly, so they inherit its
-    // 32-bit total and the same bound, and no uint8 chooser sees these calls. The scalar fallback
+    // The SIMD code dot must fit int32. The scalar fallback
     // accumulates in float: imprecise past 2^24, but well defined, unlike a wrapped signed reduce.
     if (dim > spaces::UINT8_MAX_EXACT_SIMD_DIM) {
         return ret_dist_func;
@@ -508,6 +507,7 @@ dist_func_t<float> IP_SQ8_SQ8_GetDistFunc(size_t dim, unsigned char *alignment,
         return Choose_SQ8_SQ8_IP_implementation_AVX512F_BW_VL_VNNI(dim);
     }
 #endif
+    return ChooseSQ8Fallback(VecSimMetric_IP, dim, features, ret_dist_func);
 #endif // __x86_64__
     return ret_dist_func;
 }
@@ -522,7 +522,6 @@ dist_func_t<float> Cosine_SQ8_SQ8_GetDistFunc(size_t dim, unsigned char *alignme
 
     dist_func_t<float> ret_dist_func = SQ8_SQ8_Cosine;
 
-    // Same bound as IP_SQ8_SQ8: these kernels reuse the shared UINT8_InnerProductImp.
     if (dim > spaces::UINT8_MAX_EXACT_SIMD_DIM) {
         return ret_dist_func;
     }
@@ -561,6 +560,7 @@ dist_func_t<float> Cosine_SQ8_SQ8_GetDistFunc(size_t dim, unsigned char *alignme
         return Choose_SQ8_SQ8_Cosine_implementation_AVX512F_BW_VL_VNNI(dim);
     }
 #endif
+    return ChooseSQ8Fallback(VecSimMetric_Cosine, dim, features, ret_dist_func);
 #endif // __x86_64__
     return ret_dist_func;
 }
