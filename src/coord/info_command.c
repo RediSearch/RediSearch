@@ -102,18 +102,6 @@ static InfoFieldSpec storageResourceSpecs[] = {
     {.name = "storage_bytes", .type = InfoField_WholeSum},
 };
 
-static InfoFieldSpec missingResourceSpecs[] = {
-    {.name = "write_buffer_ram_bytes", .type = InfoField_WholeSum},
-    {.name = "storage_bytes", .type = InfoField_WholeSum},
-    {.name = "active_memtable_bytes", .type = InfoField_WholeSum},
-    {.name = "immutable_memtable_count", .type = InfoField_WholeSum},
-    {.name = "immutable_memtable_entry_count", .type = InfoField_WholeSum},
-    {.name = "flush_pending_column_family_count", .type = InfoField_WholeSum},
-    {.name = "live_version_count", .type = InfoField_WholeSum},
-    {.name = "compaction_cycles_total", .type = InfoField_WholeSum},
-    {.name = "compaction_duration_ms_total", .type = InfoField_WholeSum},
-};
-
 static InfoFieldSpec vectorResourceSpecs[] = {
     {.name = "frontend_ram_bytes", .type = InfoField_WholeSum},
     {.name = "backend_ram_bytes", .type = InfoField_WholeSum},
@@ -176,6 +164,7 @@ typedef struct {
   MRReply *indexDef;
   MRReply *indexSchema;
   MRReply *indexOptions;
+  MRReply *gcSettings;
   InfoValue toplevelValues[NUM_FIELDS_SPEC];
   AggregatedFieldSpecInfo *fieldSpecInfo_arr;
   IndexError indexError;
@@ -186,7 +175,7 @@ typedef struct {
   InfoValue wholeIndexResources[ARRAY_SIZE(wholeIndexResourceSpecs)];
   InfoValue textResources[ARRAY_SIZE(textResourceSpecs)];
   InfoValue tagResources[ARRAY_SIZE(tagResourceSpecs)];
-  InfoValue missingResources[ARRAY_SIZE(missingResourceSpecs)];
+  InfoValue missingResources[ARRAY_SIZE(storageResourceSpecs)];
   InfoValue numericResources[ARRAY_SIZE(storageResourceSpecs)];
   InfoValue geoResources[ARRAY_SIZE(storageResourceSpecs)];
   InfoValue vectorResources[ARRAY_SIZE(vectorResourceSpecs)];
@@ -356,6 +345,10 @@ static void handleSpecialField(InfoFields *fields, const char *name, MRReply *va
     if (!fields->indexOptions) {
       fields->indexOptions = value;
     }
+  } else if (!strcmp(name, "gc_settings")) {
+    if (!fields->gcSettings) {
+      fields->gcSettings = value;
+    }
   } else if (!strcmp(name, "stopwords_list")) {
     if (!fields->stopWordList) {
       fields->stopWordList = value;
@@ -375,7 +368,7 @@ static void handleSpecialField(InfoFields *fields, const char *name, MRReply *va
                          tagResourceSpecs, ARRAY_SIZE(tagResourceSpecs), 1, error);
         } else if (group && !strcmp(group, "missing")) {
           processKvArray(fields, MRReply_ArrayElement(value, i + 1), fields->missingResources,
-                         missingResourceSpecs, ARRAY_SIZE(missingResourceSpecs), 1, error);
+                         storageResourceSpecs, ARRAY_SIZE(storageResourceSpecs), 1, error);
         } else if (group && !strcmp(group, "geo")) {
           processKvArray(fields, MRReply_ArrayElement(value, i + 1), fields->geoResources,
                          storageResourceSpecs, ARRAY_SIZE(storageResourceSpecs), 1, error);
@@ -514,6 +507,11 @@ static void generateFieldsReply(InfoFields *fields, RedisModule_Reply *reply, bo
   replyKvArray(reply, fields, fields->gcValues, gcSpecs, NUM_GC_FIELDS_SPEC);
   RedisModule_Reply_MapEnd(reply);
 
+  // Absent when no shard sent one: a TEMPORARY index, or shards older than the section.
+  if (fields->gcSettings) {
+    RedisModule_ReplyKV_MRReply(reply, "gc_settings", fields->gcSettings);
+  }
+
   RedisModule_ReplyKV_Map(reply, "cursor_stats");
   replyKvArray(reply, fields, fields->cursorValues, cursorSpecs, NUM_CURSOR_FIELDS_SPEC);
   RedisModule_Reply_MapEnd(reply);
@@ -561,8 +559,8 @@ static void generateFieldsReply(InfoFields *fields, RedisModule_Reply *reply, bo
     }
     if (fields->missingResources[0].isSet) {
       RedisModule_ReplyKV_Map(reply, "missing");
-      replyKvArray(reply, fields, fields->missingResources, missingResourceSpecs,
-                   ARRAY_SIZE(missingResourceSpecs));
+      replyKvArray(reply, fields, fields->missingResources, storageResourceSpecs,
+                   ARRAY_SIZE(storageResourceSpecs));
       RedisModule_Reply_MapEnd(reply);
     }
     if (fields->tagResources[0].isSet) {

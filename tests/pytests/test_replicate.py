@@ -577,6 +577,7 @@ def testReplicationReceiversMatchRegisteredCommands():
 
 THREAD_RI = 'search-thread-gc-run-interval'
 THREAD_CT = 'search-thread-gc-clean-threshold'
+THREAD_CR = 'search-gc-clean-ratio-ppm'
 
 
 def _gc_timer(conn, idx):
@@ -591,6 +592,12 @@ def _wait_for_armed_interval(env, conn, idx, seconds, message):
     message, timeout=30)
 
 
+def _gc_overrides(conn, idx):
+  """The override of each setting in FT.INFO's gc_settings."""
+  settings = to_dict(to_dict(conn.execute_command('FT.INFO', idx))['gc_settings'])
+  return {name: to_dict(value)['override'] for name, value in settings.items()}
+
+
 def testGCAlterReplicates():
   """FT.ALTER ... CONFIG SET replicates as _FT._ALTERIFNX, and the replica arms with what it gets."""
   env = initEnv()
@@ -599,6 +606,7 @@ def testGCAlterReplicates():
   env.expect('FT.ALTER', 'idx', 'CONFIG', 'SET', THREAD_RI, 77, THREAD_CT, 0).ok()
   env.expect('WAIT', 1, 10000).equal(1)
   _wait_for_armed_interval(env, replica, 'idx', 77, 'the replica never got the value')
+  env.assertEqual(_gc_overrides(replica, 'idx'), {THREAD_RI: 77, THREAD_CT: 0, THREAD_CR: None})
 
   env.expect('FT.ALTER', 'idx', 'CONFIG', 'SET', THREAD_RI, 'DEFAULT').ok()
   env.expect('WAIT', 1, 10000).equal(1)
@@ -606,6 +614,7 @@ def testGCAlterReplicates():
   env.assertNotEqual(primary_interval, 77000)
   _wait_for_armed_interval(env, replica, 'idx', primary_interval // 1000,
                            'the replica never cleared the value')
+  env.assertEqual(_gc_overrides(replica, 'idx'), {THREAD_RI: None, THREAD_CT: 0, THREAD_CR: None})
 
 
 def _free_port():
@@ -650,6 +659,7 @@ def testGCOverrideCrossesASearchNoGCNode():
       no_gc.execute_command('REPLICAOF', '127.0.0.1', gc_port)
       _wait_for_link_up(env, no_gc, 'the search-no-gc node never synced')
       env.assertEqual(no_gc.execute_command('FT._LIST'), ['idx'])
+      env.assertEqual(_gc_overrides(no_gc, 'idx')[THREAD_RI], 77)
 
       # Swap the roles. The GC node's own write after the split rules out a partial resync, so
       # it drops its data, the value 55 included, and loads the search-no-gc node's.

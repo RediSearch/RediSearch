@@ -526,24 +526,6 @@ typedef struct {
     };
 } VecSimIndexDebugInfo;
 
-// Memory function declarations.
-typedef void *(*allocFn)(size_t n);
-typedef void *(*callocFn)(size_t nelem, size_t elemsz);
-typedef void *(*reallocFn)(void *p, size_t n);
-typedef void (*freeFn)(void *p);
-typedef char *(*strdupFn)(const char *s);
-
-/**
- * @brief A struct to pass 3rd party memory functions to Vecsimlib.
- *
- */
-typedef struct {
-    allocFn allocFunction;     // Malloc like function.
-    callocFn callocFunction;   // Calloc like function.
-    reallocFn reallocFunction; // Realloc like function.
-    freeFn freeFunction;       // Free function.
-} VecSimMemoryFunctions;
-
 /**
  * @brief A 3rd party function that tells Vecsimlib to stop a running query, on a timeout or memory
  * pressure. Called at every search step, so it should be cheap or amortize.

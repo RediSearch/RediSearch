@@ -31,12 +31,6 @@ class DocIdMetaTest : public ::testing::Test {
   }
 
   void SetUp() override {
-    // The DocIdMeta RDB save/load callbacks are a disk-mode feature and are only
-    // registered when disk mode is (really or simulated) enabled. Simulate it so
-    // DocIdMeta_Init registers rdb_save/rdb_load for these tests.
-    prevSimulateInFlex = RSGlobalConfig.simulateInFlex;
-    RSGlobalConfig.simulateInFlex = true;
-
     // Get context - MyEnvironment already initialized redismock
     ctx = RedisModule_GetThreadSafeContext(nullptr);
     RMCK::flushdb(ctx);
@@ -44,7 +38,12 @@ class DocIdMetaTest : public ::testing::Test {
     // Initialize spec dictionary (creates specDict_g)
     Indexes_Init(ctx);
 
-    ASSERT_TRUE(DocIdMeta_Init(ctx));
+    // Register the disk callbacks without enabling disk behavior for the rest of the test.
+    const bool savedFlex = isFlex;
+    isFlex = true;
+    const bool initialized = DocIdMeta_Init(ctx);
+    isFlex = savedFlex;
+    ASSERT_TRUE(initialized);
 
     // Create a mock key name for testing
     testKeyName = RedisModule_CreateString(ctx, "testkey", 7);
@@ -84,8 +83,6 @@ class DocIdMetaTest : public ::testing::Test {
       RedisModule_FreeThreadSafeContext(ctx);
       ctx = nullptr;
     }
-
-    RSGlobalConfig.simulateInFlex = prevSimulateInFlex;
   }
 
   // Helper: creates a spec in specDict_g with the given name and specId.
@@ -239,8 +236,6 @@ class DocIdMetaTest : public ::testing::Test {
   RedisModuleString *testKeyName;
   RedisModuleIO *rdbIO;
   std::vector<RefManager *> createdSpecs;
-  bool prevSimulateInFlex = false;
-
   // Helper constants for spec IDs and names
   static constexpr uint32_t DOC_LEN = 7;
   static constexpr uint64_t SPEC1_ID = 1;

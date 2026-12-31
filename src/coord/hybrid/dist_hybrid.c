@@ -30,6 +30,7 @@
 #include "rpnet.h"
 #include "hybrid_cursor_mappings.h"
 #include "info/global_stats.h"
+#include "info/info_redis/block_client.h"
 #include "profile/profile.h"
 #include "dist_profile.h"
 #include "config.h"
@@ -37,6 +38,7 @@
 #include "result_processor.h"
 #include "concurrent_ctx.h"
 #include "document.h"
+#include "module.h"
 #include "info/info_redis/threads/current_thread.h"
 #include "aggregate/reply_empty.h"
 #include "aggregate/aggregate_exec_common.h"
@@ -1324,7 +1326,7 @@ static inline void recordCoordHybridTimeoutStage(HybridRequest *hreq, bool isErr
 
 // Timeout callback for Coordinator HybridRequest execution
 // Called on the main thread when the blocking client times out (FAIL policy only).
-int DistHybridTimeoutFailCallback(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+static int DistHybridTimeoutFailCallback(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   UNUSED(argv);
   UNUSED(argc);
 
@@ -1354,7 +1356,7 @@ int DistHybridTimeoutFailCallback(RedisModuleCtx *ctx, RedisModuleString **argv,
 
 // Timeout callback for Coordinator HybridRequest execution
 // Called on the main thread when the blocking client times out (RETURN-STRICT policy only).
-int DistHybridTimeoutReturnStrictCallback(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+static int DistHybridTimeoutReturnStrictCallback(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   QueryRequest *request = RedisModule_GetBlockedClientPrivateData(ctx);
   // Installed by BeginCycle on the main thread before the command returned,
   // so no callback can observe missing privdata.
@@ -1404,7 +1406,7 @@ int DistHybridTimeoutReturnStrictCallback(RedisModuleCtx *ctx, RedisModuleString
 // Called on the main thread when the background thread calls UnblockClient.
 // The background thread stored results in hreq->base.reply, which we use to build the reply.
 // Note: This callback is NOT called if timeout fired first (bc->client becomes NULL).
-int DistHybridReplyCallback(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+static int DistHybridReplyCallback(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   UNUSED(argv);
   UNUSED(argc);
 
@@ -1446,10 +1448,63 @@ static void runDistHybrid(DistQueryDispatchCtx *dispatch, bool isDebug) {
   DistQueryDispatchCtx_Finish(dispatch, ctx);
 }
 
-void RSExecDistHybrid(void *arg) {
+static void RSExecDistHybrid(void *arg) {
   runDistHybrid(arg, false);
 }
 
-void DEBUG_RSExecDistHybrid(void *arg) {
+static void DEBUG_RSExecDistHybrid(void *arg) {
   runDistHybrid(arg, true);
+}
+
+int Coord_DispatchHybrid(RedisModuleCtx *ctx, HybridRequest *hreq, StrongRef spec_ref,
+                         bool isDebug, size_t queryTimeoutMS, bool timeoutWasCapped) {
+  // Coord callback
+  void (*dist_callback)(void *) = RSExecDistHybrid;
+  if (isDebug) {
+    dist_callback = DEBUG_RSExecDistHybrid;
+  }
+
+  // Arm RETURN before dispatch so time spent in the coordinator queue is part of the deadline.
+  // initQueryTimeout already resolved the command override and foreground cap.
+  hreq->base.limits.timeout.config.queryTimeoutMS = (long long)queryTimeoutMS;
+  if (timeoutWasCapped) {
+    hreq->requests[SEARCH_INDEX]->stateflags |= QEXEC_S_MAX_TIMEOUT_CAPPED;
+  }
+  for (size_t i = 0; i < hreq->nrequests; i++) {
+    AREQ *subquery = hreq->requests[i];
+    subquery->base.limits.timeout.config.queryTimeoutMS = hreq->base.limits.timeout.config.queryTimeoutMS;
+  }
+  if (hreq->base.limits.timeout.config.timeoutPolicy == TimeoutPolicy_Return) {
+    HybridRequest_BeginTimeoutCycle(hreq, QUERY_REQUEST_TIMEOUT_CLOCK_DEADLINE);
+  }
+  // The tail and sub sctxs aliased this handler's ctx, which dies when the
+  // handler returns. The BG executor re-points the tail at its own thread-safe
+  // ctx; the coordinator pipelines (RPNet chains) never read a sub's ctx.
+  hreq->sctx->redisCtx = NULL;
+  for (size_t i = 0; i < hreq->nrequests; i++) {
+    AREQ_SearchCtx(hreq->requests[i])->redisCtx = NULL;
+  }
+
+  RSTimeoutPolicy policy = hreq->base.limits.timeout.config.timeoutPolicy;
+  hreq->base.async.requiresAggregateResultsSync = (policy == TimeoutPolicy_ReturnStrict);
+
+  RedisModuleCmdFunc reply_cb = NULL, timeout_cb = NULL;
+  rs_wall_clock_ms_t timeout_ms = 0;
+
+  if (policy != TimeoutPolicy_Return) {
+    reply_cb = policy == TimeoutPolicy_ReturnStrict ? DistHybridReplyCallback : NULL;
+    timeout_cb = (policy == TimeoutPolicy_Fail) ? DistHybridTimeoutFailCallback
+                                                : DistHybridTimeoutReturnStrictCallback;
+    timeout_ms = queryTimeoutMS;
+  }
+
+  DistQueryDispatchCtx *dispatch = rm_new(DistQueryDispatchCtx);
+  *dispatch = (DistQueryDispatchCtx){
+      .request = &hreq->base,
+      .spec_ref = StrongRef_Demote(spec_ref),
+      .numShards = GetNumShards_UnSafe(),
+      .bc = BlockQueryClientWithTimeout(ctx, &hreq->base, reply_cb, timeout_cb, timeout_ms),
+  };
+  ConcurrentSearch_ThreadPoolRun(dist_callback, dispatch);
+  return REDISMODULE_OK;
 }

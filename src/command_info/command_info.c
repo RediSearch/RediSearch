@@ -472,7 +472,7 @@ int SetFtAlterInfo(RedisModuleCommand *cmd) {
                 .subargs = (RedisModuleCommandArg[]){
                   {
                     .name = "name",
-                    .summary = "A `CONFIG SET` name, matched without regard to case: `search-fork-gc-run-interval`, `search-fork-gc-clean-threshold`, `search-thread-gc-run-interval` or `search-thread-gc-clean-threshold`.",
+                    .summary = "A `CONFIG SET` name, matched without regard to case: `search-fork-gc-run-interval`, `search-fork-gc-clean-threshold`, `search-fork-gc-clean-ratio-ppm`, `search-thread-gc-run-interval`, `search-thread-gc-clean-threshold` or `search-gc-clean-ratio-ppm`.",
                     .type = REDISMODULE_ARG_TYPE_STRING,
                   },
                   {

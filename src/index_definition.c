@@ -76,6 +76,7 @@ static void copyFieldDefinition(FieldSpec *dst, const FieldSpec *src) {
 IndexSpecCache *IndexDefinition_New(const IndexDefinitionParams *params) {
   IndexSpecCache *cache = rm_calloc(1, sizeof(*cache));
   cache->refcount = 1;
+  cache->owns_nested_defs = true;
   cache->name = HiddenString_Duplicate(params->name);
   cache->generation = params->generation;
   cache->schema_version = params->schema_version;
@@ -100,6 +101,12 @@ IndexSpecCache *IndexDefinition_New(const IndexDefinitionParams *params) {
   return cache;
 }
 
+HiddenUnicodeString *const *IndexDefinition_GetPrefixes(const IndexSpecCache *definition,
+                                                        size_t *count) {
+  *count = definition->num_prefixes;
+  return definition->prefixes;
+}
+
 IndexSpecCache *IndexSpecCache_Incref(IndexSpecCache *cache) {
   if (cache) {
     __atomic_fetch_add(&cache->refcount, 1, __ATOMIC_RELAXED);
@@ -117,8 +124,7 @@ void IndexSpecCache_Decref(IndexSpecCache *cache) {
       HiddenString_Free(field->fieldName, true);
     }
     HiddenString_Free(field->fieldPath, true);
-    // Schema-only caches created by the Rust lookup wrapper do not own nested definitions.
-    if (cache->name && FIELD_IS(field, INDEXFLD_T_NESTED)) {
+    if (cache->owns_nested_defs && FIELD_IS(field, INDEXFLD_T_NESTED)) {
       NestedDef *def = field->nestedOpts.def;
       for (size_t j = 0; j < def->numSubFields; ++j) {
         rm_free(def->subFields[j].name);
