@@ -1225,7 +1225,7 @@ int ProfileCommandHandlerImp(RedisModuleCtx *ctx, RedisModuleString **argv, int 
           rc = runDistSearch(ctx, argv, argc, isDebug, coordInitialTime, &definition, localSpec);
         }
       } else {
-        rc = Coord_DistAggregateCommandImpl(ctx, argv, argc, isDebug, definition, localSpec);
+        rc = DistAggregateCommandImpl(ctx, argv, argc, isDebug, definition, localSpec);
       }
       IndexSpecCache_Decref(definition);
       return rc;

@@ -687,12 +687,12 @@ void RediSearch_CleanupModule(RedisModuleCtx *ctx) {
 }
 
 int DistAggregateCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
-  return Coord_DistAggregateCommandImpl(ctx, argv, argc, false, NULL, INVALID_STRONG_REF);
+  return DistAggregateCommandImpl(ctx, argv, argc, false, NULL, INVALID_STRONG_REF);
 }
 
-int Coord_DistAggregateCommandImpl(RedisModuleCtx *ctx, RedisModuleString **argv,
-                                   int argc, bool isDebug,
-                                   IndexSpecCache *profileDefinition, StrongRef spec_ref) {
+int DistAggregateCommandImpl(RedisModuleCtx *ctx, RedisModuleString **argv,
+                             int argc, bool isDebug,
+                             IndexSpecCache *profileDefinition, StrongRef spec_ref) {
   // Capture start time for coordinator dispatch time tracking
   rs_wall_clock_ns_t coordInitialTime = rs_wall_clock_now_ns();
 

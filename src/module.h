@@ -190,9 +190,9 @@ void processResultFormat(uint32_t *flags, MRReply *map);
 IndexSpecCache *lookupIndexDefinitionAndLocal(const char *indexName, StrongRef *localSpec);
 int DistAggregateCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 // A supplied definition must already be authorized under the GIL.
-int Coord_DistAggregateCommandImpl(RedisModuleCtx *ctx, RedisModuleString **argv,
-                                   int argc, bool isDebug,
-                                   IndexSpecCache *profileDefinition, StrongRef spec_ref);
+int DistAggregateCommandImpl(RedisModuleCtx *ctx, RedisModuleString **argv,
+                             int argc, bool isDebug,
+                             IndexSpecCache *profileDefinition, StrongRef spec_ref);
 int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug);
 int DistHybridCommandInternal(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug, bool isProfile);
 int RSSearchCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);

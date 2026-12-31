@@ -2357,7 +2357,7 @@ DEBUG_COMMAND(DistAggregateCommand_DebugWrapper) {
     return DEBUG_RSAggregateCommand(ctx, ++argv, --argc);
   }
 
-  return Coord_DistAggregateCommandImpl(ctx, ++argv, --argc, true, NULL, INVALID_STRONG_REF);
+  return DistAggregateCommandImpl(ctx, ++argv, --argc, true, NULL, INVALID_STRONG_REF);
 }
 
 DEBUG_COMMAND(RSSearchCommandShard) {
