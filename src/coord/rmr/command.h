@@ -13,6 +13,7 @@
 #include "obfuscation/hidden_unicode.h"
 #include "redismodule.h"
 #include "rs_wall_clock.h"
+#include "util/dict.h"
 
 #include <assert.h>
 #include <stdbool.h>
@@ -139,6 +140,11 @@ void MRCommand_Append(MRCommand *cmd, const char *s, size_t len);
  * rejects anything that is not a string literal. */
 #define MRCommand_AppendLiteral(cmd, lit) MRCommand_Append((cmd), (lit), sizeof("" lit "") - 1)
 void MRCommand_AppendRstr(MRCommand *cmd, RedisModuleString *rmstr);
+
+/** Append a `PARAMS <count> [<name> <value>]...` clause rebuilt from a parsed parameter dictionary
+ * (see param.h). Appends nothing if `params` is NULL or empty. Arguments follow dictionary order,
+ * which shards do not depend on since parameters are referenced by name. */
+void MRCommand_AppendParams(MRCommand *cmd, dict *params);
 void MRCommand_Insert(MRCommand *cmd, int pos, const char *s, size_t n);
 
 // Insert _INDEX_PREFIXES, the count, and the ordered prefixes. Returns the next argument position.

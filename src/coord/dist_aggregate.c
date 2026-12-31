@@ -615,17 +615,8 @@ static void buildMRCommand(RedisModuleString **argv, int argc, ProfileOptions pr
   // Prepare placeholder for dispatch time (will be filled in when sending to shards)
   MRCommand_PrepareForDispatchTime(xcmd, xcmd->num);
 
-  // PARAMS was already validated at AREQ_Compile
-  int loc = RMUtil_ArgIndex("PARAMS", argv + 3 + profileArgs, argc - 3 - profileArgs);
-  if (loc != -1) {
-    long long nargs;
-    int rc = RedisModule_StringToLongLong(argv[loc + 3 + 1 + profileArgs], &nargs);
-
-    // append params string including PARAMS keyword and nargs
-    for (int i = 0; i < nargs + 2; ++i) {
-      MRCommand_AppendRstr(xcmd, argv[loc + 3 + i + profileArgs]);
-    }
-  }
+  // Forwarded from the parsed dictionary, so shards get exactly what AREQ_Compile accepted.
+  MRCommand_AppendParams(xcmd, searchOpts->params);
 
   // check for timeout argument and append it to the command.
   // If TIMEOUT exists, it was already validated at AREQ_Compile.

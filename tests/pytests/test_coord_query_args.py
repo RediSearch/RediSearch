@@ -7,7 +7,7 @@
 
 import struct
 
-from common import debug_cmd, env_spec, getConnectionByEnv, skip
+from common import debug_cmd, env_spec, getConnectionByEnv, skip, to_dict
 
 
 def _check_coord_query_args(env):
@@ -186,3 +186,31 @@ def test_queued_aggregate_hybrid_args_resp2(env):
 @env_spec(protocol=3)
 def test_queued_aggregate_hybrid_args_resp3(env):
     _check_queued_dispatch_args(env)
+
+
+@skip(cluster=False, min_shards=2)
+def test_coord_aggregate_params_token_as_name(env):
+    """Only the PARAMS clause is forwarded as PARAMS."""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'n', 'NUMERIC', 'SORTABLE').ok()
+    conn = getConnectionByEnv(env)
+    for i in range(1, 5):
+        conn.execute_command('HSET', f'doc:{i}', 'n', i, 'PARAMS', f'v{i}')
+
+    tails = (
+        ['LOAD', 1, 'PARAMS'],
+        ['LOAD', 2, 'PARAMS', 1000000000],
+        ['LOAD', 2, 'PARAMS', 'x'],
+        ['APPLY', '1', 'AS', 'PARAMS'],
+    )
+    for command in (['FT.AGGREGATE', 'idx', '*'],
+                    ['FT.PROFILE', 'idx', 'AGGREGATE', 'QUERY', '*']):
+        for tail in tails:
+            res = env.cmd(*command, *tail)
+            if command[0] == 'FT.PROFILE':
+                res = res[0]
+            env.assertEqual(len(res) - 1, 4, message=(command, tail, res))
+
+    # The real PARAMS clause must still reach the shards when the name precedes it.
+    res = env.cmd('FT.AGGREGATE', 'idx', '@n:[$min +inf]', 'LOAD', 1, 'PARAMS',
+                  'SORTBY', 2, '@n', 'ASC', 'PARAMS', 2, 'min', 3, 'DIALECT', 2)
+    env.assertEqual([to_dict(row)['PARAMS'] for row in res[1:]], ['v3', 'v4'], message=res)

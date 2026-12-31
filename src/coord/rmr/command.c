@@ -17,6 +17,7 @@
 #include "rs_wall_clock.h"
 #include "info/global_stats.h"
 #include "rmutil/rm_assert.h"
+#include "util/charbuf.h"
 
 #define shift_right(arr, len, start, by) \
   memmove((arr) + (start) + (by), (arr) + (start), ((len) - (start)) * sizeof(*(arr)));
@@ -176,6 +177,25 @@ void MRCommand_AppendRstr(MRCommand *cmd, RedisModuleString *rmstr) {
   size_t len;
   const char *cstr = RedisModule_StringPtrLen(rmstr, &len);
   MRCommand_Append(cmd, cstr, len);
+}
+
+void MRCommand_AppendParams(MRCommand *cmd, dict *params) {
+  if (!params || dictSize(params) == 0) {
+    return;
+  }
+  char count[32];
+  int countLen = snprintf(count, sizeof(count), "%lu", (unsigned long)dictSize(params) * 2);
+  MRCommand_Append(cmd, "PARAMS", strlen("PARAMS"));
+  MRCommand_Append(cmd, count, countLen);
+
+  dictIterator *it = dictGetIterator(params);
+  const dictEntry *entry;
+  while ((entry = dictNext(it))) {
+    const CharBuf *name = dictGetKey(entry);
+    MRCommand_Append(cmd, name->buf, name->len);
+    MRCommand_AppendRstr(cmd, dictGetVal(entry));
+  }
+  dictReleaseIterator(it);
 }
 
 /** Set the prefix of the command (i.e {prefix}.{command}) to a given prefix. If the command has a
