@@ -262,9 +262,6 @@ static void startPipelineHybrid(HybridRequest *hreq, ResultProcessor *rp, Search
   CommonPipelineCtx ctx = {
     .limits = &hreq->base.limits,
     .oomPolicy = hreq->base.reqConfig.oomPolicy,
-    // Only for AggregateResults' debug pause, which a subquery timeout releases:
-    // HybridRequest_PropagateTimeoutToSubqueries marks every subquery AREQ.
-    .areq = hreq->requests[SEARCH_INDEX],
   };
 
 #ifdef ENABLE_ASSERT

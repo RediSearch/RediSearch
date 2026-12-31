@@ -74,20 +74,14 @@ bool PipelineRead_ShouldStop(struct QueryProcessingCtx *qctx, int *rc);
 
 void destroyResults(SearchResult **results);
 
-/**
- * Buffers the pipeline's rows until EOF, an error, the result limit or a stop. A stop returns the
- * rows buffered so far with RS_RESULT_STOPPED in `rc`. `areq` is only for the debug pause.
- */
-SearchResult **AggregateResults(ResultProcessor *rp, struct AREQ *areq, int *rc);
-
 typedef struct CommonPipelineCtx {
   const struct QueryRequestLimits *limits;
   RSOomPolicy oomPolicy;
-
-  // AREQ for the request being executed; its debug pause loop releases itself
-  // on the request timeout. A subquery AREQ on hybrid.
-  struct AREQ *areq;
 } CommonPipelineCtx;
+
+// Consume a complete pipeline. Count-only requests consume the source for its
+// counts and warnings without retaining rows.
+SearchResult **Pipeline_CollectResults(ResultProcessor *rp, bool storeRows, int *rc);
 
 void startPipelineCommon(CommonPipelineCtx *ctx, ResultProcessor *rp, SearchResult ***results, SearchResult *r, int *rc);
 

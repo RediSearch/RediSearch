@@ -135,12 +135,12 @@ bool PipelineRead_ShouldStop(QueryProcessingCtx *qctx, int *rc) {
 
 #ifdef ENABLE_ASSERT
 // Helper function to check and pause after extracting a result from the
-// AggregateResults loop (for testing pipeline state mid-aggregation).
+// result collection loop (for testing pipeline state mid-aggregation).
 // Self-releases the pause when the request has been marked as timed out by
 // the main-thread timeout callback (RETURN-STRICT path): the callback waits
 // synchronously for BG to signal completion, so the test cannot send a
 // resume command while it is in flight.
-static inline void debugCheckAndPauseAfterAggregateResult(AREQ *areq) {
+static inline void debugCheckAndPauseAfterAggregateResult(const QueryRequestLimits *limits) {
   int pauseAfterN = AggregateResultsDebugCtx_GetPauseAfterN();
   if (pauseAfterN <= AGGREGATE_RESULTS_NO_PAUSE) {
     return;
@@ -152,7 +152,7 @@ static inline void debugCheckAndPauseAfterAggregateResult(AREQ *areq) {
   // Pause after the Nth result has been extracted (1-based)
   AggregateResultsDebugCtx_SetPause(true);
   while (AggregateResultsDebugCtx_IsPaused()) {
-    if (areq && QueryRequestLimits_IsBlockedClientTimedOut(&areq->base.limits)) {
+    if (limits && QueryRequestLimits_IsBlockedClientTimedOut(limits)) {
       AggregateResultsDebugCtx_SetPause(false);
       break;
     }
@@ -161,43 +161,38 @@ static inline void debugCheckAndPauseAfterAggregateResult(AREQ *areq) {
 }
 #else
 // Compiler eliminates the function completely in release builds - zero overhead
-static inline void debugCheckAndPauseAfterAggregateResult(AREQ *areq) {}
+static inline void debugCheckAndPauseAfterAggregateResult(const QueryRequestLimits *limits) {}
 #endif
 
- SearchResult **AggregateResults(ResultProcessor *rp, struct AREQ *areq, int *rc) {
-   SearchResult **results = array_new(SearchResult *, 8);
-   SearchResult r = SearchResult_New();
-   while (rp->parent->resultLimit && (*rc = rp->Next(rp, &r)) == RS_RESULT_OK) {
-     // Decrement the result limit, now that we got a valid result.
-     rp->parent->resultLimit--;
+static inline SearchResult **collectResults(ResultProcessor *rp, const CommonPipelineCtx *chunk,
+                                            bool storeRows, int *rc) {
+  SearchResult **results = array_new(SearchResult *, 8);
+  SearchResult row = SearchResult_New();
+  while ((!chunk || rp->parent->resultLimit) && (*rc = rp->Next(rp, &row)) == RS_RESULT_OK) {
+    if (storeRows) {
+      array_append(results, SearchResult_AllocateMove(&row));
+      row = SearchResult_New();
+    } else {
+      SearchResult_Clear(&row);
+    }
+    if (chunk) {
+      rp->parent->resultLimit--;
+      debugCheckAndPauseAfterAggregateResult(rp->parent->limits);
+      if (QueryRequestLimits_IsBlockedClientTimedOut(rp->parent->limits)) {
+        *rc = RS_RESULT_STOPPED;
+        break;
+      }
+      // A full cursor page must survive a memory stop on its last row.
+      if (rp->parent->resultLimit && PipelineRead_ShouldStop(rp->parent, rc)) break;
+    }
+  }
+  SearchResult_Destroy(&row);
+  return results;
+}
 
-     array_append(results, SearchResult_AllocateMove(&r));
-
-     debugCheckAndPauseAfterAggregateResult(areq);
-
-     // clean the search result
-     r = SearchResult_New();
-
-     // Honour a main-thread timeout flag at the row boundary: buffering
-     // stages (safe loader, sorter yield) can keep emitting from internal
-     // buffers without re-touching upstream's per-row timeout check.
-     if (QueryRequestLimits_IsBlockedClientTimedOut(rp->parent->limits)) {
-       *rc = RS_RESULT_STOPPED;
-       break;
-     }
-     // These rows are what fills memory. Not on the row that fills the limit, which would end a
-     // full cursor chunk: startPipelineCommon checks the stop after.
-     if (rp->parent->resultLimit && PipelineRead_ShouldStop(rp->parent, rc)) {
-       break;
-     }
-   }
-
-   if (*rc != RS_RESULT_OK) {
-     SearchResult_Destroy(&r);
-   }
-
-   return results;
- }
+SearchResult **Pipeline_CollectResults(ResultProcessor *rp, bool storeRows, int *rc) {
+  return storeRows ? collectResults(rp, NULL, true, rc) : collectResults(rp, NULL, false, rc);
+}
 
  void startPipelineCommon(CommonPipelineCtx *ctx, ResultProcessor *rp, SearchResult ***results, SearchResult *r, int *rc) {
    // The loops check memory only from the second row of a read on, so a read that starts under a
@@ -209,7 +204,7 @@ static inline void debugCheckAndPauseAfterAggregateResult(AREQ *areq) {}
        *results = array_new(SearchResult *, 0);
        *rc = RS_RESULT_STOPPED;
      } else {
-       *results = AggregateResults(rp, ctx->areq, rc);
+       *results = collectResults(rp, ctx, true, rc);
      }
      // Check timeout after aggregation; a memory stop raised while filling the limit ends it the
      // same way, except under ON_OOM RETURN, where the held rows keep coming over the next reads.
