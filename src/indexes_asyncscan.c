@@ -111,8 +111,7 @@ static void Indexes_AsyncScanKeyCB(RedisModuleCtx *ctx, RedisModuleScanCursor *c
     // through instead of reopening by name.
     if (SchemaRule_ShouldIndex(sp, name, type, key)) {
       uint64_t docId = 0;
-      // Writes skipped after OOM leave a valid doc ID pointing at outdated content.
-      if (sp->recoveryMode == SCAN_REINDEX ||
+      if (IndexSpec_ShouldReindexExisting(sp) ||
           DocIdMeta_GetWithOpenKey(key, sp->specId, &docId) != REDISMODULE_OK || docId == 0) {
         IndexSpec_UpdateDoc(sp, ctx, name, type, key, NULL, 0);
       }

@@ -471,6 +471,12 @@ static inline size_t IndexSpec_TakeGCDeferredDeletes(IndexSpec *sp) {
   return __atomic_exchange_n(&sp->stats.gcDeferredDeletes, 0, __ATOMIC_RELAXED);
 }
 
+// Writes skipped during OOM can leave valid document IDs pointing to stale content.
+// Revisit them once recovery has lifted the write block.
+static inline bool IndexSpec_ShouldReindexExisting(const IndexSpec *sp) {
+  return sp->recoveryMode == SCAN_REINDEX && !RS_AtomicBoolLoadRelaxed(&sp->scan_failed_OOM);
+}
+
 // Whether any field in the schema was declared INDEXMISSING.
 static inline bool IndexSpec_HasIndexMissing(const IndexSpec *sp) {
   return array_len(sp->missing.fields) != 0;
