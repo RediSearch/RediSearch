@@ -127,6 +127,8 @@ redisearch_thpool_t *depleterPool = NULL;
 // Number of shards in the cluster. Hint we can read and modify from the main thread
 size_t NumShards = 0;
 
+static SearchRoles searchRoles;
+
 // Strings returned by CONFIG GET functions
 RedisModuleString *config_ext_load = NULL;
 RedisModuleString *config_friso_ini = NULL;
@@ -495,7 +497,7 @@ int RediSearch_InitModuleInternal(RedisModuleCtx *ctx, SearchRoles roles) {
   if (RediSearch_Init(ctx, roles) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  ModuleUtils_SetSearchRoles(roles);
+  searchRoles = roles;
 
   // register trie-dictionary type
   RM_TRY_F(DictRegister, ctx);
@@ -737,7 +739,7 @@ int DistAggregateCommandImpl(RedisModuleCtx *ctx, RedisModuleString **argv,
 
   const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
   IndexSpecCache *definition = profileDefinition ? IndexSpecCache_Incref(profileDefinition)
-                                                : lookupIndexDefinitionAndLocal(idx, &spec_ref);
+                                                : lookupIndexDefinitionAndLocal(idx, searchRoles, &spec_ref);
   if (!definition) {
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
   }
@@ -965,7 +967,7 @@ int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
 
   const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
   StrongRef localSpec;
-  IndexSpecCache *definition = lookupIndexDefinitionAndLocal(idx, &localSpec);
+  IndexSpecCache *definition = lookupIndexDefinitionAndLocal(idx, searchRoles, &localSpec);
   if (!definition) {
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
   }
@@ -1003,7 +1005,7 @@ int ProfileCommandHandlerImp(RedisModuleCtx *ctx, RedisModuleString **argv, int 
   if (searchProfile || aggregateProfile) {
     const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
     StrongRef localSpec;
-    IndexSpecCache *definition = lookupIndexDefinitionAndLocal(idx, &localSpec);
+    IndexSpecCache *definition = lookupIndexDefinitionAndLocal(idx, searchRoles, &localSpec);
     if (!definition) {
       return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
     }

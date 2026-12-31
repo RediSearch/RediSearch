@@ -123,15 +123,10 @@ int QueryMemoryGuardFailure_WithReply(RedisModuleCtx *ctx) {
   return RedisModule_ReplyWithError(ctx, QueryError_Strerror(QUERY_ERROR_CODE_OUT_OF_MEMORY));
 }
 
-static SearchRoles searchRoles;
-
-void ModuleUtils_SetSearchRoles(SearchRoles roles) {
-  searchRoles = roles;
-}
-
 // Resolve under the GIL. The definition is retained and the local spec reference is borrowed.
-IndexSpecCache *lookupIndexDefinitionAndLocal(const char *indexName, StrongRef *localSpec) {
-  if (searchRoles & IndexShardRole) {
+IndexSpecCache *lookupIndexDefinitionAndLocal(const char *indexName, SearchRoles roles,
+                                             StrongRef *localSpec) {
+  if (roles & IndexShardRole) {
     IndexLoadOptions options = {
         .nameC = indexName,
         .flags = INDEXSPEC_LOAD_NOCOUNTERINC | INDEXSPEC_LOAD_NOTIMERUPDATE,
