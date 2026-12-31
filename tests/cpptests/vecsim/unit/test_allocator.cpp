@@ -86,10 +86,14 @@ TEST_F(AllocatorTest, test_nested_object) {
 }
 
 TEST_F(AllocatorTest, HalfPrecisionNormalization) {
-    auto allocator = VecSimAllocator::newVecsimAllocator();
-    auto check = [&]<typename T>(T, VecSimType type, auto narrow) {
+    auto check = []<typename T>(T, VecSimType type, auto narrow) {
         const size_t allocations = type == VecSimType_FLOAT16 ? 1 : 0;
         for (size_t dim : {2, 17, 768, 1536}) {
+            BFParams params = {.dim = dim, .metric = VecSimMetric_Cosine};
+            std::unique_ptr<VecSimIndex, decltype(&VecSimIndex_Free)> index(
+                test_utils::CreateNewIndex(params, type), VecSimIndex_Free);
+            auto allocator = index->getAllocator();
+            const auto before = allocator->getAllocationSize();
             std::vector<T> input(dim);
             // 3 and -4 times the smallest subnormal give a norm of 5 such units.
             input.front() = T(3);
@@ -97,7 +101,8 @@ TEST_F(AllocatorTest, HalfPrecisionNormalization) {
             auto expected = input;
             {
                 AllocationProbe probe;
-                VecSim_Normalize(expected.data(), dim, type);
+                VecSim_Normalize(index.get(), expected.data());
+                EXPECT_EQ(allocator->getAllocationSize(), before);
                 EXPECT_EQ(probe.defaultAllocations(), 0);
                 EXPECT_EQ(probe.backendAllocations(), allocations);
                 EXPECT_EQ(probe.backendFrees(), allocations);
@@ -108,7 +113,6 @@ TEST_F(AllocatorTest, HalfPrecisionNormalization) {
 
             const size_t bytes = dim * sizeof(T);
             CosinePreprocessor<T> processor(allocator, dim, bytes);
-            const auto before = allocator->getAllocationSize();
             AllocationProbe probe;
             processor.preprocessStorageInPlace(input.data(), bytes);
             EXPECT_EQ(probe.defaultAllocations(), 0);

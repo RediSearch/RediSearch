@@ -786,7 +786,7 @@ TEST(PreprocessorsTest, multiPPContainerMixedThenCosinePreprocess) {
     auto expected_processed_blob = [&](int8_t *blob, int8_t value_to_add) {
         memcpy(blob, original_blob, normalized_blob_bytes_count);
         blob[0] += value_to_add;
-        VecSim_Normalize(blob, dim, VecSimType_INT8);
+        test_utils::normalize<int8_t>(blob, dim);
     };
 
     int8_t expected_processed_storage[normalized_blob_bytes_count] = {0};
@@ -864,7 +864,7 @@ void AsymmetricPPThenCosine(dummyPreprocessors::pp_mode MODE) {
     auto expected_processed_blob = [&](float *blob, float value_to_add) {
         memcpy(blob, original_blob, original_blob_size);
         blob[0] += value_to_add;
-        VecSim_Normalize(blob, dim, VecSimType_FLOAT32);
+        test_utils::normalize<float>(blob, dim);
     };
 
     float expected_processed_storage[dim] = {0};
@@ -946,7 +946,7 @@ TEST(PreprocessorsTest, DecreaseSizeThenFloatNormalize) {
     float expected_processed_blob[elements] = {0};
     memcpy(expected_processed_blob, original_blob, new_processed_bytes_count);
     // Only use half of the blob for normalization
-    VecSim_Normalize(expected_processed_blob, new_elem_amount, VecSimType_FLOAT32);
+    test_utils::normalize<float>(expected_processed_blob, new_elem_amount);
 
     // A pp that decreases the original blob size
     auto decrease_size_preprocessor = new (allocator)
@@ -1008,7 +1008,7 @@ TEST(PreprocessorsTest, Int8NormalizeThenIncreaseSize) {
     int8_t expected_processed_blob[elements + sizeof(float) + elements_addition] = {0};
     memcpy(expected_processed_blob, original_blob, original_blob_size);
     // normalize the original blob
-    VecSim_Normalize(expected_processed_blob, elements, VecSimType_INT8);
+    test_utils::normalize<int8_t>(expected_processed_blob, elements);
     // add the values of the pp that increases the blob size
     unsigned char added_value = DummyChangeAllocSizePreprocessor<int8_t>::getExcessValue();
     for (size_t i = 0; i < elements_addition; i++) {

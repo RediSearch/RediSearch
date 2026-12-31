@@ -21,7 +21,7 @@ using float16 = vecsim_types::float16;
 namespace spaces {
 
 template <typename DataType>
-static inline void normalizeVector_imp(void *vec, const size_t dim, VecSimAllocator *) {
+static inline void normalizeVector_imp(void *vec, const size_t dim, VecSimAllocator &) {
     DataType *input_vector = (DataType *)vec;
     // Stay in double: squaring overflows large floats, and a float norm loses subnormal precision.
     double sum = 0;
@@ -37,7 +37,7 @@ static inline void normalizeVector_imp(void *vec, const size_t dim, VecSimAlloca
 }
 
 template <bool is_little>
-static inline void bfloat16_normalizeVector(void *vec, const size_t dim, VecSimAllocator *) {
+static inline void bfloat16_normalizeVector(void *vec, const size_t dim, VecSimAllocator &) {
     bfloat16 *input_vector = (bfloat16 *)vec;
 
     // Squares of small bfloat16 values underflow in float.
@@ -57,13 +57,11 @@ static inline void bfloat16_normalizeVector(void *vec, const size_t dim, VecSimA
 }
 
 static inline void float16_normalizeVector(void *vec, const size_t dim,
-                                           VecSimAllocator *allocator) {
+                                           VecSimAllocator &allocator) {
     float16 *input_vector = (float16 *)vec;
 
-    // Standalone VecSim_Normalize has no index to charge.
-    const size_t bytes = dim * sizeof(float);
-    auto *f32_tmp =
-        static_cast<float *>(allocator ? allocator->allocate(bytes) : vecsim_malloc(bytes));
+    auto buffer = allocator.allocate_unique(dim * sizeof(float));
+    auto *f32_tmp = static_cast<float *>(buffer.get());
 
     float sum = 0;
 
@@ -78,11 +76,10 @@ static inline void float16_normalizeVector(void *vec, const size_t dim,
     for (size_t i = 0; i < dim; i++) {
         input_vector[i] = vecsim_types::FP32_to_FP16(f32_tmp[i] / norm);
     }
-    allocator ? allocator->free_allocation(f32_tmp) : vecsim_free(f32_tmp);
 }
 
 template <typename DataType>
-static inline void integer_normalizeVector(void *vec, const size_t dim, VecSimAllocator *) {
+static inline void integer_normalizeVector(void *vec, const size_t dim, VecSimAllocator &) {
     DataType *input_vector = static_cast<DataType *>(vec);
 
     float norm = IntegralType_ComputeNorm<DataType>(input_vector, dim);

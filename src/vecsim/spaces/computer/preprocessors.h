@@ -84,8 +84,8 @@ public:
             }
 
             // Normalize both blobs.
-            normalize_func(storage_blob, this->dim, this->allocator.get());
-            normalize_func(query_blob, this->dim, this->allocator.get());
+            normalize_func(storage_blob, this->dim, *this->allocator);
+            normalize_func(query_blob, this->dim, *this->allocator);
         } else { // Case 2: Blobs are the same (either both are null or processed in the same way).
             if (query_blob == nullptr) {
                 // Single buffer must satisfy both the storage and the query alignment hint.
@@ -97,7 +97,7 @@ public:
                 storage_blob = query_blob;
             }
             // normalize one of them (since they point to the same memory).
-            normalize_func(query_blob, this->dim, this->allocator.get());
+            normalize_func(query_blob, this->dim, *this->allocator);
         }
 
         storage_blob_size = processed_bytes_count;
@@ -116,7 +116,7 @@ public:
             blob = this->allocator->allocate_aligned(processed_bytes_count, storage_alignment);
             memcpy(blob, original_blob, input_blob_size);
         }
-        normalize_func(blob, this->dim, this->allocator.get());
+        normalize_func(blob, this->dim, *this->allocator);
         input_blob_size = processed_bytes_count;
     }
 
@@ -128,14 +128,14 @@ public:
             blob = this->allocator->allocate_aligned(processed_bytes_count, alignment);
             memcpy(blob, original_blob, input_blob_size);
         }
-        normalize_func(blob, this->dim, this->allocator.get());
+        normalize_func(blob, this->dim, *this->allocator);
         input_blob_size = processed_bytes_count;
     }
 
     void preprocessStorageInPlace(void *blob, size_t input_blob_size) const override {
         assert(blob);
         assert(input_blob_size == this->processed_bytes_count);
-        normalize_func(blob, this->dim, this->allocator.get());
+        normalize_func(blob, this->dim, *this->allocator);
     }
 
 private:

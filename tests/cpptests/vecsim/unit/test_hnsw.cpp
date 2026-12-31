@@ -1611,7 +1611,7 @@ TYPED_TEST(HNSWTest, hnsw_get_distance) {
 
     TEST_DATA_T *query = v1;
     TEST_DATA_T *norm = v2;                   // {e, e}
-    VecSim_Normalize(norm, dim, params.type); // now {1/sqrt(2), 1/sqrt(2)}
+    VecSim_Normalize(index[VecSimMetric_Cosine], norm); // now {1/sqrt(2), 1/sqrt(2)}
     ASSERT_FLOAT_EQ(norm[0], 1.0 / sqrt(2.0));
     ASSERT_FLOAT_EQ(norm[1], 1.0 / sqrt(2.0));
     double dist;
@@ -1746,7 +1746,7 @@ TYPED_TEST(HNSWTest, testCosine) {
     TEST_DATA_T normalized_query[dim];
     GenerateVector<TEST_DATA_T>(query, dim, 1.0);
     GenerateVector<TEST_DATA_T>(normalized_query, dim, 1.0);
-    VecSim_Normalize(normalized_query, dim, params.type);
+    VecSim_Normalize(index, normalized_query);
 
     auto verify_res = [&](size_t id, double score, size_t result_rank) {
         ASSERT_EQ(id, (n - result_rank));
@@ -2017,7 +2017,7 @@ TYPED_TEST(HNSWTest, rangeQueryCosine) {
         normalized_query[i] = 1.0;
     }
 
-    VecSim_Normalize(normalized_query, dim, params.type);
+    VecSim_Normalize(index, normalized_query);
     auto verify_res = [&](size_t id, double score, size_t result_rank) {
         ASSERT_EQ(id, result_rank + 1);
         double expected_score = index->getDistanceFrom_Unsafe(id, normalized_query);

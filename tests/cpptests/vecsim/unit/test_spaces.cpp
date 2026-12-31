@@ -167,8 +167,8 @@ TEST_F(SpacesTest, float_ip_no_optimization_func_test) {
         b[i] = float(i + 1.5);
     }
 
-    spaces::GetNormalizeFunc<float>()(a, dim, nullptr);
-    spaces::GetNormalizeFunc<float>()(b, dim, nullptr);
+    test_utils::normalize<float>(a, dim);
+    test_utils::normalize<float>(b, dim);
 
     float dist = FP32_InnerProduct((const void *)a, (const void *)b, dim);
     ASSERT_FLOAT_EQ(dist, 0.0f);
@@ -183,8 +183,8 @@ TEST_F(SpacesTest, double_ip_no_optimization_func_test) {
         b[i] = double(i + 1.5);
     }
 
-    spaces::GetNormalizeFunc<double>()(a, dim, nullptr);
-    spaces::GetNormalizeFunc<double>()(b, dim, nullptr);
+    test_utils::normalize<double>(a, dim);
+    test_utils::normalize<double>(b, dim);
 
     double dist = FP64_InnerProduct((const void *)a, (const void *)b, dim);
     ASSERT_NEAR(dist, 0.0, 0.00000001);
@@ -201,8 +201,8 @@ TEST_F(SpacesTest, bf16_normalize_test) {
         a[i] = vecsim_types::float_to_bf16(sanity_a[i]);
     }
 
-    spaces::GetNormalizeFunc<bfloat16>()(a, dim, nullptr);
-    spaces::GetNormalizeFunc<float>()(sanity_a, dim, nullptr);
+    test_utils::normalize<bfloat16>(a, dim);
+    test_utils::normalize<float>(sanity_a, dim);
     // Convert assuming little endian system
     for (size_t i = 0; i < dim; i++) {
         ASSERT_EQ(vecsim_types::bfloat16_to_float32(a[i]), sanity_a[i])
@@ -223,8 +223,8 @@ TEST_F(SpacesTest, fp16_normalize_test) {
         a[i] = vecsim_types::FP32_to_FP16(sanity_a[i]);
     }
 
-    spaces::GetNormalizeFunc<float16>()(a, dim, nullptr);
-    spaces::GetNormalizeFunc<float>()(sanity_a, dim, nullptr);
+    test_utils::normalize<float16>(a, dim);
+    test_utils::normalize<float>(sanity_a, dim);
     for (size_t i = 0; i < dim; i++) {
         ASSERT_EQ(vecsim_types::FP16_to_FP32(a[i]), sanity_a[i])
             << " fp16 normalization failed for i = " << i;
@@ -3549,7 +3549,7 @@ TEST(SQ8_FP32_EdgeCases, CosineConstantVectorTest) {
         dim * sizeof(uint8_t) + sq8::storage_metadata_count<VecSimMetric_L2>() * sizeof(float);
     std::vector<uint8_t> v_const_quantized(quantized_size);
     std::vector<float> v_const(dim, 0.5f);
-    spaces::GetNormalizeFunc<float>()(v_const.data(), dim, nullptr);
+    test_utils::normalize<float>(v_const.data(), dim);
     test_utils::quantize_float_vec_to_sq8_with_metadata(v_const.data(), dim,
                                                         v_const_quantized.data());
 
@@ -4837,7 +4837,7 @@ TEST(SQ8_SQ8_EdgeCases, CosineConstantVectorTest) {
         dim * sizeof(uint8_t) + sq8::storage_metadata_count<VecSimMetric_L2>() * sizeof(float);
     std::vector<uint8_t> v_const_quantized(quantized_size);
     std::vector<uint8_t> v_random_quantized(quantized_size);
-    spaces::GetNormalizeFunc<float>()(v_const.data(), dim, nullptr);
+    test_utils::normalize<float>(v_const.data(), dim);
     test_utils::quantize_float_vec_to_sq8_with_metadata(v_const.data(), dim,
                                                         v_const_quantized.data());
     test_utils::populate_float_vec_to_sq8_with_metadata(v_random_quantized.data(), dim, true);
@@ -4913,8 +4913,8 @@ TEST(SQ8_SQ8_EdgeCases, CosineExtremeValuesTest) {
         v2[i] = (i % 3 == 0) ? 1.0f : -1.0f;
     }
 
-    spaces::GetNormalizeFunc<float>()(v1.data(), dim, nullptr);
-    spaces::GetNormalizeFunc<float>()(v2.data(), dim, nullptr);
+    test_utils::normalize<float>(v1.data(), dim);
+    test_utils::normalize<float>(v2.data(), dim);
 
     size_t quantized_size =
         dim * sizeof(uint8_t) + sq8::storage_metadata_count<VecSimMetric_L2>() * sizeof(float);

@@ -52,7 +52,7 @@ static inline unsigned char combineAlignments(unsigned char a, unsigned char b) 
 }
 
 template <typename DataType>
-using normalizeVector_f = void (*)(void *input_vector, size_t dim, VecSimAllocator *allocator);
+using normalizeVector_f = void (*)(void *input_vector, size_t dim, VecSimAllocator &allocator);
 
 template <typename DataType>
 normalizeVector_f<DataType> GetNormalizeFunc();
