@@ -15,6 +15,7 @@
 #include "vecsim/algorithms/hnsw/hnsw_single.h"
 #include "unit_test_utils.h"
 #include "allocation_probe.h"
+#include "vecsim/spaces/computer/preprocessors.h"
 #include "vecsim/utils/serializer.h"
 #include "vecsim/index_factories/hnsw_factory.h"
 
@@ -82,6 +83,57 @@ TEST_F(AllocatorTest, test_nested_object) {
     expectedAllocationSize += sizeof(int) + vecsimAllocationOverhead;
     ASSERT_EQ(allocator->getAllocationSize(), expectedAllocationSize);
     delete obj;
+}
+
+TEST_F(AllocatorTest, HalfPrecisionNormalization) {
+    auto allocator = VecSimAllocator::newVecsimAllocator();
+    auto check = [&]<typename T>(T, VecSimType type, auto narrow) {
+        const size_t allocations = type == VecSimType_FLOAT16 ? 1 : 0;
+        for (size_t dim : {2, 17, 768, 1536}) {
+            std::vector<T> input(dim);
+            // 3 and -4 times the smallest subnormal give a norm of 5 such units.
+            input.front() = T(3);
+            input.back() = T(0x8004);
+            auto expected = input;
+            {
+                AllocationProbe probe;
+                VecSim_Normalize(expected.data(), dim, type);
+                EXPECT_EQ(probe.defaultAllocations(), 0);
+                EXPECT_EQ(probe.backendAllocations(), allocations);
+                EXPECT_EQ(probe.backendFrees(), allocations);
+            }
+
+            EXPECT_EQ(expected.front().val, narrow(0.6f).val);
+            EXPECT_EQ(expected.back().val, narrow(-0.8f).val);
+
+            const size_t bytes = dim * sizeof(T);
+            CosinePreprocessor<T> processor(allocator, dim, bytes);
+            const auto before = allocator->getAllocationSize();
+            AllocationProbe probe;
+            processor.preprocessStorageInPlace(input.data(), bytes);
+            EXPECT_EQ(probe.defaultAllocations(), 0);
+            EXPECT_EQ(probe.backendAllocations(), allocations);
+            EXPECT_EQ(probe.backendFrees(), allocations);
+            EXPECT_EQ(allocator->getAllocationSize(), before);
+            EXPECT_EQ(std::memcmp(input.data(), expected.data(), bytes), 0);
+        }
+    };
+    check(vecsim_types::float16{}, VecSimType_FLOAT16, vecsim_types::FP32_to_FP16);
+    check(vecsim_types::bfloat16{}, VecSimType_BFLOAT16, vecsim_types::float_to_bf16);
+}
+
+TEST_F(AllocatorTest, Float16NormalizationWithoutScratch) {
+    vecsim_types::float16 input[] = {vecsim_types::float16(3), vecsim_types::float16(0x8004)};
+    auto allocator = VecSimAllocator::newVecsimAllocator();
+    CosinePreprocessor<vecsim_types::float16> processor(allocator, 2, sizeof(input));
+    AllocationProbe probe;
+    // The index allocation includes a header beyond the two cached floats.
+    probe.rejectBackendRequestsFrom(2 * sizeof(float) + 1);
+    processor.preprocessStorageInPlace(input, sizeof(input));
+    EXPECT_EQ(probe.rejectedBackendRequests(), 1);
+    EXPECT_EQ(probe.defaultAllocations(), 0);
+    EXPECT_EQ(input[0].val, vecsim_types::FP32_to_FP16(0.6f).val);
+    EXPECT_EQ(input[1].val, vecsim_types::FP32_to_FP16(-0.8f).val);
 }
 
 TEST_F(AllocatorTest, ControlBlockUsesBackendAndOutlivesLastOwner) {

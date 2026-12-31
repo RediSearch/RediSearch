@@ -23,6 +23,7 @@
 
 #include "vecsim/memory/vecsim_base.h"
 #include "vecsim/spaces/spaces.h"
+#include "vecsim/spaces/normalize/normalize_naive.h"
 #include "vecsim/memory/memory_utils.h"
 #include "vecsim/types/float16.h"
 #include "vecsim/types/sq8.h"
@@ -84,8 +85,8 @@ public:
             }
 
             // Normalize both blobs.
-            normalize_func(storage_blob, this->dim);
-            normalize_func(query_blob, this->dim);
+            normalize(storage_blob);
+            normalize(query_blob);
         } else { // Case 2: Blobs are the same (either both are null or processed in the same way).
             if (query_blob == nullptr) {
                 // Single buffer must satisfy both the storage and the query alignment hint.
@@ -97,7 +98,7 @@ public:
                 storage_blob = query_blob;
             }
             // normalize one of them (since they point to the same memory).
-            normalize_func(query_blob, this->dim);
+            normalize(query_blob);
         }
 
         storage_blob_size = processed_bytes_count;
@@ -116,7 +117,7 @@ public:
             blob = this->allocator->allocate_aligned(processed_bytes_count, storage_alignment);
             memcpy(blob, original_blob, input_blob_size);
         }
-        normalize_func(blob, this->dim);
+        normalize(blob);
         input_blob_size = processed_bytes_count;
     }
 
@@ -128,17 +129,25 @@ public:
             blob = this->allocator->allocate_aligned(processed_bytes_count, alignment);
             memcpy(blob, original_blob, input_blob_size);
         }
-        normalize_func(blob, this->dim);
+        normalize(blob);
         input_blob_size = processed_bytes_count;
     }
 
     void preprocessStorageInPlace(void *blob, size_t input_blob_size) const override {
         assert(blob);
         assert(input_blob_size == this->processed_bytes_count);
-        normalize_func(blob, this->dim);
+        normalize(blob);
     }
 
 private:
+    void normalize(void *blob) const {
+        if constexpr (std::same_as<DataType, vecsim_types::float16>) {
+            spaces::float16_normalizeVector(blob, dim, this->allocator.get());
+        } else {
+            normalize_func(blob, dim);
+        }
+    }
+
     spaces::normalizeVector_f<DataType> normalize_func;
     const size_t dim;
     const size_t processed_bytes_count;

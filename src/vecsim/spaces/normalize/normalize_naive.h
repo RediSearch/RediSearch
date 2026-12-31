@@ -8,11 +8,13 @@
  */
 #pragma once
 
+#include "vecsim/memory/vecsim_malloc.h"
 #include "vecsim/types/bfloat16.h"
 #include "vecsim/types/float16.h"
 #include "compute_norm.h"
 #include <cmath>
 #include <cstring>
+#include <memory>
 
 using bfloat16 = vecsim_types::bfloat16;
 using float16 = vecsim_types::float16;
@@ -55,22 +57,33 @@ static inline void bfloat16_normalizeVector(void *vec, const size_t dim) {
     }
 }
 
-template <auto to_float>
-static inline void float16_normalizeVector(void *vec, const size_t dim) {
-    float16 *input_vector = (float16 *)vec;
+static inline void float16_normalizeVector(void *vec, size_t dim, VecSimAllocator *owner) {
+    auto *input = static_cast<float16 *>(vec);
+    if (dim == 0 || dim > PTRDIFF_MAX / sizeof(float)) {
+        return;
+    }
+
+    // VecSim_Normalize has no owning index. Use the configured backend directly in that case.
+    const size_t bytes = dim * sizeof(float);
+    auto release = [owner](void *p) { owner ? owner->free_allocation(p) : vecsim_free(p); };
+    std::unique_ptr<void, decltype(release)> buffer(
+        owner ? owner->allocate(bytes) : vecsim_malloc(bytes), release);
+    // If allocation fails, convert again in the second pass.
+    auto *cache = static_cast<float *>(buffer.get());
 
     float sum = 0;
-
-    for (size_t i = 0; i < dim; i++) {
-        float val = to_float(input_vector[i]);
+    for (size_t i = 0; i < dim; ++i) {
+        float val = vecsim_types::FP16_to_FP32(input[i]);
+        if (cache) {
+            cache[i] = val;
+        }
         sum += val * val;
     }
 
     float norm = sqrt(sum);
-
-    for (size_t i = 0; i < dim; i++) {
-        float val = to_float(input_vector[i]);
-        input_vector[i] = vecsim_types::FP32_to_FP16(val / norm);
+    for (size_t i = 0; i < dim; ++i) {
+        float val = cache ? cache[i] : vecsim_types::FP16_to_FP32(input[i]);
+        input[i] = vecsim_types::FP32_to_FP16(val / norm);
     }
 }
 
