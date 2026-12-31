@@ -1506,9 +1506,9 @@ def test_ft_info():
       initial_doc_table_size_mb = 8104 / (1024 * 1024)
       # No map allocation until this index receives an INKEYS query.
       key_table_sz_mb = 0
-      # The doc table's page store holds no rows yet: its header only. It is part of the doc
-      # table's size.
-      empty_page_store_sz_mb = 128 / (1024 * 1024)
+      # The empty DocPageStore holds a 128-byte Store and two 8-byte counters.
+      # Its size rounds up to the Store's 64-byte alignment.
+      empty_page_store_sz_mb = 192 / (1024 * 1024)
       per_node_index_memory_sz_mb = (initial_doc_table_size_mb + key_table_sz_mb +
                                      empty_page_store_sz_mb)
 

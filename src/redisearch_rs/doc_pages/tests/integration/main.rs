@@ -368,8 +368,14 @@ mod randomized {
                     .chain((1 << 16) - 300..(1 << 16) + 300)
                     .chain((40 << 16)..(40 << 16) + 520);
                 for id in regions {
-                    prop_assert_eq!(store.contains(id), model.contains_key(&id));
+                    let live = model.contains_key(&id);
+                    prop_assert_eq!(store.contains(id), live);
                     prop_assert_eq!(store.get(id), model.get(&id));
+                    if let Some(page) = store.page(id) {
+                        let offset = (id - 1) as usize % PAGE_IDS;
+                        let word = page.live_mask()[offset / 64];
+                        prop_assert_eq!(word & (1 << (offset % 64)) != 0, live);
+                    }
                 }
                 Ok(())
             })

@@ -104,6 +104,9 @@ const LEAF_SHIFT: u32 = 16;
 /// most this many, and a page that holds this many is full.
 pub const PAGE_IDS: usize = 1 << PAGE_SHIFT;
 
+/// Words in the live mask of a [Page], one bit per ID.
+pub const PAGE_WORDS: usize = PAGE_IDS / u64::BITS as usize;
+
 /// Pages per leaf: 256, so a leaf covers 65,536 consecutive IDs and a page
 /// number within a leaf fits a `u8`.
 pub const LEAF_PAGES: usize = 1 << (LEAF_SHIFT - PAGE_SHIFT);

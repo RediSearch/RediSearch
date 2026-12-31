@@ -27,6 +27,16 @@ typedef struct DocPageStore DocPageStore;
 typedef uint32_t DocExpiration;
 
 /**
+ * Snapshot of the IDs with a row on a single page, before visibility checks.
+ */
+typedef struct DocPageLiveMask {
+  /**
+   * Bit `b` of word `w` denotes offset `64 * w + b` from the page's first ID.
+   */
+  uint64_t words[4];
+} DocPageLiveMask;
+
+/**
  * Counts for diagnostics, and the rows' allocation of one requested page.
  */
 typedef struct DocPageStats {
@@ -135,6 +145,21 @@ extern "C" {
 #endif // __cplusplus
 
 /**
+ * Whether the store exists and every live row has score 1 and a length
+ * representable as a C `int`. The answer holds under continuous shared
+ * access. Check [DocPages_HasExpirations] separately for visibility.
+ *
+ * # Safety
+ *
+ * 1. `store` is null or points to a live, properly aligned [DocPageStore]
+ *    from [DocPages_New], [valid] for reads.
+ * 2. The caller has shared or exclusive access for the call.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+bool DocPages_CanBatch(const struct DocPageStore *store);
+
+/**
  * Set every row's expiration to [DocExpiration_None].
  *
  * # Safety
@@ -203,6 +228,21 @@ bool DocPages_Get(const struct DocPageStore *store, t_docId id, struct DocScalar
 bool DocPages_GetOnPage(const struct DocPageStore *store, struct DocPagesCurrentPage *current, t_docId id, struct DocScalars *out);
 
 /**
+ * Whether any row may have a document-level expiration. A null store has
+ * none. [DocPages_SetExpiration] can change the answer under shared access,
+ * so recheck at each visibility checkpoint.
+ *
+ * # Safety
+ *
+ * 1. `store` is null or points to a live, properly aligned [DocPageStore]
+ *    from [DocPages_New], [valid] for reads.
+ * 2. The caller has shared or exclusive access for the call.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+bool DocPages_HasExpirations(const struct DocPageStore *store);
+
+/**
  * Add the row of a nonzero ID that has none. Return false, and leave the
  * rows as they were, for ID 0 or an ID that already has a row.
  *
@@ -214,6 +254,21 @@ bool DocPages_GetOnPage(const struct DocPageStore *store, struct DocPagesCurrent
  * 2. The caller has exclusive access for the call.
  */
 bool DocPages_Insert(struct DocPageStore *store, t_docId id, struct DocScalars scalars);
+
+/**
+ * Copy the live bits of the page covering `id`, even when `id` has no row.
+ * Pages start at 1 and repeat every [DOC_PAGES_PAGE_IDS] IDs. ID 0, a
+ * missing page or a null store gives an all-zero mask.
+ *
+ * # Safety
+ *
+ * 1. `store` is null or points to a live, properly aligned [DocPageStore]
+ *    from [DocPages_New], [valid] for reads.
+ * 2. The caller has shared or exclusive access for the call.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+struct DocPageLiveMask DocPages_LiveMask(const struct DocPageStore *store, t_docId id);
 
 /**
  * Requested allocation bytes, the store itself included, without allocator
@@ -256,11 +311,9 @@ bool DocPages_Remove(struct DocPageStore *store, t_docId id, struct DocScalars *
  * Set where a reader finds the expiration of `id`. Return false, and change
  * nothing, if `id` has no row.
  *
- * Shared access suffices: only the row's flags word changes, with a relaxed
- * atomic read-modify-write, so a concurrent lookup sees the old or the new
- * value. Nothing else in the store changes, its
- * [generation](Store::generation) included, so a [DocPagesCurrentPage] that
- * covers `id` stays valid.
+ * Shared access suffices. Atomic updates to the flag and the count for
+ * [DocPages_HasExpirations] leave the store's [generation](Store::generation)
+ * unchanged, so a [DocPagesCurrentPage] that covers `id` stays valid.
  *
  * # Safety
  *

@@ -36,8 +36,8 @@
 //! the access each function names. Functions that change the store's shape
 //! or a row's scalars need exclusive access, as under the spec write lock.
 //! Lookups and [DocPages_SetExpiration] need shared access, as under either
-//! lock: the expiration flag is the one field written under shared access,
-//! with a relaxed atomic update that concurrent lookups read atomically.
+//! lock. The expiration flag and the count used by [DocPages_HasExpirations]
+//! are the only fields written under shared access. Both are atomic.
 //!
 //! # Per-match lookups
 //!
@@ -59,9 +59,9 @@
 //! would split one row in four across two cache lines and give full pages of
 //! 3 KiB.
 
-use std::ffi::c_void;
+use std::ffi::{c_int, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use doc_pages::{Page, Store};
 use rqe_core::DocId;
@@ -185,7 +185,41 @@ const fn expiration(flags: u32) -> DocExpiration {
 
 /// The rows of one index. Opaque to C.
 #[cheadergen::config(opaque)]
-pub struct DocPageStore(Store<Row>);
+#[derive(Default)]
+pub struct DocPageStore {
+    /// Live scalars, addressed by document ID.
+    rows: Store<Row>,
+    /// Rows that prevent [DocPages_CanBatch] from proving the scoring assumptions.
+    unsupported: usize,
+    /// Rows with a TTL plus reservations held by [DocPages_SetExpiration].
+    expirations: AtomicUsize,
+}
+
+impl DocPageStore {
+    /// [Store::bytes] and [Store::stats] already include [Store] itself.
+    /// Count the rest of the allocation, including alignment padding, once.
+    const OVERHEAD: usize = size_of::<Self>() - size_of::<Store<Row>>();
+
+    /// Account for one successful exclusive mutation. A row with both an
+    /// unsupported score and an excessive length counts only once.
+    fn update_counts(&mut self, old: Option<DocScalars>, new: Option<DocScalars>) {
+        let unsupported = |row: DocScalars| row.score != 1.0 || row.doc_len > c_int::MAX as u32;
+        let expires = |row: DocScalars| row.expiration != DocExpiration_None;
+        self.unsupported -= usize::from(old.is_some_and(unsupported));
+        self.unsupported += usize::from(new.is_some_and(unsupported));
+        let expirations = self.expirations.get_mut();
+        *expirations -= usize::from(old.is_some_and(expires));
+        *expirations += usize::from(new.is_some_and(expires));
+    }
+}
+
+/// Snapshot of the IDs with a row on a single page, before visibility checks.
+#[cheadergen::config(export)]
+#[repr(C)]
+pub struct DocPageLiveMask {
+    /// Bit `b` of word `w` denotes offset `64 * w + b` from the page's first ID.
+    pub words: [u64; doc_pages::PAGE_WORDS],
+}
 
 /// Counts for diagnostics, and the rows' allocation of one requested page.
 #[repr(C)]
@@ -218,7 +252,7 @@ fn debug_assert_store(store: *const DocPageStore) {
 /// Allocate an empty store. Release it with [DocPages_Free].
 #[unsafe(no_mangle)]
 pub extern "C" fn DocPages_New() -> *mut DocPageStore {
-    Box::into_raw(Box::new(DocPageStore(Store::new())))
+    Box::into_raw(Box::<DocPageStore>::default())
 }
 
 /// Release a store and all its rows. A null `store` is a no-op.
@@ -256,7 +290,11 @@ pub unsafe extern "C" fn DocPages_Insert(
     debug_assert_store(store);
     // SAFETY: 1. `store` is a live store. 2. No other reference to it exists.
     let store = unsafe { store.as_mut() }.expect("expected a store from DocPages_New");
-    store.0.insert(id, Row::new(scalars))
+    if !store.rows.insert(id, Row::new(scalars)) {
+        return false;
+    }
+    store.update_counts(None, Some(scalars));
+    true
 }
 
 /// Replace the scalars of an ID that has a row. Return false, and leave the
@@ -280,10 +318,11 @@ pub unsafe extern "C" fn DocPages_Update(
     let Some(store) = (unsafe { store.as_mut() }) else {
         return false;
     };
-    let Some(row) = store.0.get_mut(id) else {
+    let Some(row) = store.rows.get_mut(id) else {
         return false;
     };
-    *row = Row::new(scalars);
+    let old = std::mem::replace(row, Row::new(scalars));
+    store.update_counts(Some(old.load()), Some(scalars));
     true
 }
 
@@ -313,12 +352,14 @@ pub unsafe extern "C" fn DocPages_Remove(
     let Some(store) = (unsafe { store.as_mut() }) else {
         return false;
     };
-    let Some(row) = store.0.remove(id) else {
+    let Some(row) = store.rows.remove(id) else {
         return false;
     };
+    let scalars = row.load();
+    store.update_counts(Some(scalars), None);
     if !out.is_null() {
         // SAFETY: 3. A non-null `out` is valid for writes.
-        unsafe { out.write(row.load()) };
+        unsafe { out.write(scalars) };
     }
     true
 }
@@ -348,12 +389,69 @@ pub unsafe extern "C" fn DocPages_Get(
     let Some(store) = (unsafe { store.as_ref() }) else {
         return false;
     };
-    let Some(row) = store.0.get(id) else {
+    let Some(row) = store.rows.get(id) else {
         return false;
     };
     // SAFETY: 3. `out` is valid for writes.
     unsafe { out.write(row.load()) };
     true
+}
+
+/// Copy the live bits of the page covering `id`, even when `id` has no row.
+/// Pages start at 1 and repeat every [DOC_PAGES_PAGE_IDS] IDs. ID 0, a
+/// missing page or a null store gives an all-zero mask.
+///
+/// # Safety
+///
+/// 1. `store` is null or points to a live, properly aligned [DocPageStore]
+///    from [DocPages_New], [valid] for reads.
+/// 2. The caller has shared or exclusive access for the call.
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn DocPages_LiveMask(
+    store: *const DocPageStore,
+    id: DocId,
+) -> DocPageLiveMask {
+    // SAFETY: 1. A non-null store is live. 2. The lock pins its pages.
+    let page = unsafe { store.as_ref() }.and_then(|store| store.rows.page(id));
+    DocPageLiveMask {
+        words: page.map_or([0; doc_pages::PAGE_WORDS], Page::live_mask),
+    }
+}
+
+/// Whether the store exists and every live row has score 1 and a length
+/// representable as a C `int`. The answer holds under continuous shared
+/// access. Check [DocPages_HasExpirations] separately for visibility.
+///
+/// # Safety
+///
+/// 1. `store` is null or points to a live, properly aligned [DocPageStore]
+///    from [DocPages_New], [valid] for reads.
+/// 2. The caller has shared or exclusive access for the call.
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn DocPages_CanBatch(store: *const DocPageStore) -> bool {
+    // SAFETY: 1. A non-null store is live. 2. Exclusive mutations are excluded.
+    unsafe { store.as_ref() }.is_some_and(|store| store.unsupported == 0)
+}
+
+/// Whether any row may have a document-level expiration. A null store has
+/// none. [DocPages_SetExpiration] can change the answer under shared access,
+/// so recheck at each visibility checkpoint.
+///
+/// # Safety
+///
+/// 1. `store` is null or points to a live, properly aligned [DocPageStore]
+///    from [DocPages_New], [valid] for reads.
+/// 2. The caller has shared or exclusive access for the call.
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn DocPages_HasExpirations(store: *const DocPageStore) -> bool {
+    // SAFETY: 1. A non-null store is live. 2. Concurrent setters use atomics.
+    unsafe { store.as_ref() }.is_some_and(|store| store.expirations.load(Ordering::SeqCst) != 0)
 }
 
 /// The page of the last ID a query looked up, for [DocPages_GetOnPage].
@@ -434,7 +532,7 @@ fn remembered_full<'store>(
     current: &DocPagesCurrentPage,
     id: DocId,
 ) -> Option<&'store Row> {
-    if current.generation != store.0.generation()
+    if current.generation != store.rows.generation()
         || doc_pages::page_number(id) != Some(current.page_number)
     {
         return None;
@@ -492,7 +590,7 @@ fn remembered<'store>(
     current: &DocPagesCurrentPage,
     id: DocId,
 ) -> Option<&'store Page<Row>> {
-    if current.generation != store.0.generation()
+    if current.generation != store.rows.generation()
         || doc_pages::page_number(id) != Some(current.page_number)
     {
         return None;
@@ -513,14 +611,14 @@ fn walk<'store>(
     current: &mut DocPagesCurrentPage,
     id: DocId,
 ) -> Option<&'store Row> {
-    let Some(page) = store.0.page(id) else {
+    let Some(page) = store.rows.page(id) else {
         current.page = ptr::null();
         return None;
     };
     *current = DocPagesCurrentPage {
         page_number: doc_pages::page_number(id).expect("ID 0 is in no page"),
         page: ptr::from_ref(page).cast(),
-        generation: store.0.generation(),
+        generation: store.rows.generation(),
     };
     page.row(id)
 }
@@ -528,11 +626,9 @@ fn walk<'store>(
 /// Set where a reader finds the expiration of `id`. Return false, and change
 /// nothing, if `id` has no row.
 ///
-/// Shared access suffices: only the row's flags word changes, with a relaxed
-/// atomic read-modify-write, so a concurrent lookup sees the old or the new
-/// value. Nothing else in the store changes, its
-/// [generation](Store::generation) included, so a [DocPagesCurrentPage] that
-/// covers `id` stays valid.
+/// Shared access suffices. Atomic updates to the flag and the count for
+/// [DocPages_HasExpirations] leave the store's [generation](Store::generation)
+/// unchanged, so a [DocPagesCurrentPage] that covers `id` stays valid.
 ///
 /// # Safety
 ///
@@ -548,13 +644,24 @@ pub unsafe extern "C" fn DocPages_SetExpiration(
 ) -> bool {
     // SAFETY: 1. `store` is null or a live store. 2. Nothing changes its
     // shape during the call.
-    let Some(row) = unsafe { store.as_ref() }.and_then(|store| store.0.get(id)) else {
+    let Some(store) = (unsafe { store.as_ref() }) else {
         return false;
     };
-    if flags(expiration) == 0 {
-        row.flags.fetch_and(!TTL, Ordering::Relaxed);
+    let Some(row) = store.rows.get(id) else {
+        return false;
+    };
+    // The count, the flag transitions and HasExpirations share one SeqCst
+    // order. Every set bit owns a reservation from before it was set until
+    // after it is cleared. An overlapping setter can only overcount, by at
+    // most one per call in flight in addition to the live rows.
+    let old = if flags(expiration) == 0 {
+        row.flags.fetch_and(!TTL, Ordering::SeqCst)
     } else {
-        row.flags.fetch_or(TTL, Ordering::Relaxed);
+        store.expirations.fetch_add(1, Ordering::SeqCst);
+        row.flags.fetch_or(TTL, Ordering::SeqCst)
+    };
+    if old & TTL != 0 {
+        store.expirations.fetch_sub(1, Ordering::SeqCst);
     }
     true
 }
@@ -573,7 +680,8 @@ pub unsafe extern "C" fn DocPages_ClearExpirations(store: *mut DocPageStore) {
     // SAFETY: 1. `store` is null or a live store. 2. No other reference to it
     // exists.
     if let Some(store) = unsafe { store.as_mut() } {
-        store.0.visit(|row| *row.flags.get_mut() &= !TTL);
+        store.rows.visit(|row| *row.flags.get_mut() &= !TTL);
+        *store.expirations.get_mut() = 0;
     }
 }
 
@@ -590,7 +698,7 @@ pub unsafe extern "C" fn DocPages_ClearExpirations(store: *mut DocPageStore) {
 pub unsafe extern "C" fn DocPages_MemoryUsage(store: *const DocPageStore) -> usize {
     // SAFETY: 1. `store` is null or a live store. 2. Nothing changes it during
     // the call.
-    unsafe { store.as_ref() }.map_or(0, |store| store.0.bytes())
+    unsafe { store.as_ref() }.map_or(0, |store| store.rows.bytes() + DocPageStore::OVERHEAD)
 }
 
 /// Count the store's leaves, pages, rows and bytes by walking every page, and
@@ -621,13 +729,13 @@ pub unsafe extern "C" fn DocPages_Stats(store: *const DocPageStore, id: DocId) -
     let Some(store) = (unsafe { store.as_ref() }) else {
         return out;
     };
-    let stats = store.0.stats();
+    let stats = store.rows.stats();
     out.pages = stats.pages;
     out.leaves = stats.leaves;
     out.span_leaves = stats.span_leaves;
     out.records = stats.records;
-    out.bytes = stats.bytes;
-    if let Some(page) = store.0.page_info(id) {
+    out.bytes = stats.bytes + DocPageStore::OVERHEAD;
+    if let Some(page) = store.rows.page_info(id) {
         out.page_rows = page.rows.cast();
         out.page_records = page.records;
         out.page_capacity = page.capacity;

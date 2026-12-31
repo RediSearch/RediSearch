@@ -9,13 +9,13 @@
 
 //! One page: the rows of up to [PAGE_IDS] consecutive IDs and their live mask.
 
-use crate::PAGE_IDS;
+use crate::{PAGE_IDS, PAGE_WORDS};
 #[cfg(doc)]
 use crate::{Store, page_number};
 
 /// One bit per offset in a page.
 #[derive(Clone, Copy, Default)]
-struct Mask([u64; 4]);
+struct Mask([u64; PAGE_WORDS]);
 
 impl Mask {
     /// The word and the bit of an offset.
@@ -121,7 +121,7 @@ impl<T: Default> Page<T> {
     pub(crate) const fn new() -> Self {
         Self {
             rows: Vec::new(),
-            live: Mask([0; 4]),
+            live: Mask([0; PAGE_WORDS]),
             count: 0,
             addressing: Addressing::Packed,
         }
@@ -139,6 +139,13 @@ impl<T: Default> Page<T> {
     #[inline]
     pub(crate) fn contains(&self, offset: u8) -> bool {
         self.live.contains(offset)
+    }
+
+    /// Copy the live offsets in ID order. The low bit of the first word
+    /// represents the first ID in the page, even when the rows are packed.
+    #[inline]
+    pub const fn live_mask(&self) -> [u64; PAGE_WORDS] {
+        self.live.0
     }
 
     /// The row of a live offset.

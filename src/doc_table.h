@@ -248,14 +248,10 @@ void DocTable_SetByteOffsets(RSDocumentMetadata *dmd, RSByteOffsets *offsets);
 
 void DocTable_UpdateExpiration(DocTable *t, RSDocumentMetadata* dmd, t_expirationTimePoint ttl, FieldExpirations allFieldSorted);
 
-// Sets only the doc-level TTL on `dmd` (relaxed atomic store on
-// `expirationTimeNs`) without touching the per-field TTL table, and the
-// matching expiration flag of its row in `t->pages`. Safe to call under the
-// spec read lock: the only mutations are the atomic store, paired with the
-// relaxed atomic load in DocTable_IsDocExpired, and the flag, which
-// DocPages_SetExpiration flips with a relaxed atomic. Used by the
-// EXPIRE/PERSIST keyspace-notification fast path, which must leave HFE
-// state intact.
+// Update the document TTL without touching field expirations. The spec read
+// lock suffices because the deadline, the row flag and the page store's
+// expiration count are atomic. DocTable_IsDocExpired reads the deadline.
+// DocPages_SetExpiration keeps the count conservative while the flag changes.
 void DocTable_SetDocExpiration(const DocTable *t, RSDocumentMetadata *dmd,
                                t_expirationTimePoint ttl);
 

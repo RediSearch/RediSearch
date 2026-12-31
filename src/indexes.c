@@ -1119,16 +1119,9 @@ void Indexes_UpdateMatchingDocExpiration(RedisModuleCtx *ctx, RedisModuleString 
       continue;
     }
     RedisSearchCtx sctx = SEARCH_CTX_STATIC(ctx, spec);
-    // Read lock is sufficient: the only mutations are the relaxed atomic store on
-    // `dmd->expirationTimeNs` inside DocTable_SetDocExpiration (paired with a
-    // relaxed atomic load in DocTable_IsDocExpired) and the relaxed atomic
-    // expiration flag of the document's row in the page store. The DMD chain traversal
-    // and refcount manipulation in IndexSpec_BorrowDocByKeyR / DMD_Return are
-    // explicitly documented as safe under either lock mode (doc_table.c, near
-    // DocTable_GetOwn). Concurrent writers cannot race here because keyspace
-    // notifications all dispatch on the Redis main thread, so this callback is
-    // serialized against itself and against other notification-driven writers
-    // by the event loop, not by the spec lock.
+    // The read lock keeps the borrowed metadata and its page alive through
+    // DocTable_SetDocExpiration. The Redis event loop serializes notification
+    // writers, even when they hold only the read lock.
     IndexSpec_LockRead(sctx.spec);
     const RSDocumentMetadata *cdmd = IndexSpec_BorrowDocByKeyR(spec, ctx, key);
     if (cdmd) {
