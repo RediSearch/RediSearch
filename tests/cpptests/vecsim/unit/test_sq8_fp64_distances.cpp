@@ -28,6 +28,10 @@
 #include "vecsim/spaces/functions/AVX2.h"
 #include "vecsim/spaces/functions/AVX512F_BW_VL_VNNI.h"
 #include "vecsim/spaces/functions/AVX2_FMA.h"
+#include "vecsim/spaces/functions/NEON.h"
+#include "vecsim/spaces/functions/NEON_DOTPROD.h"
+#include "vecsim/spaces/functions/SVE.h"
+#include "vecsim/spaces/functions/SVE2.h"
 
 namespace {
 using vecsim_types::sq8_fp64;
@@ -265,6 +269,30 @@ std::vector<KernelUnderTest> kernelsUnderTest() {
 #define SQ8FP64_INT_CHOOSERS(tier)                                                                 \
     Choosers{spaces::Choose_SQ8FP64_INT_IP_implementation_##tier, nullptr,                         \
              spaces::Choose_SQ8FP64_INT_L2_implementation_##tier, nullptr}
+#ifdef OPT_SVE2
+    add(
+        "SVE2", SQ8FP64_FP_CHOOSERS(SVE2), SQ8FP64_INT_CHOOSERS(SVE2),
+        [](const Features &f) -> bool { return f.sve2; }, [](Features &f) { f.sve2 = 0; }, 1,
+        spaces::SQ8FP64_INT_MIN_DIM_SVE);
+#endif
+#ifdef OPT_SVE
+    add(
+        "SVE", SQ8FP64_FP_CHOOSERS(SVE), SQ8FP64_INT_CHOOSERS(SVE),
+        [](const Features &f) -> bool { return f.sve; }, [](Features &f) { f.sve = 0; }, 1,
+        spaces::SQ8FP64_INT_MIN_DIM_SVE);
+#endif
+#ifdef OPT_NEON_DOTPROD
+    add(
+        "NEON_DOTPROD integer", none, SQ8FP64_INT_CHOOSERS(NEON_DOTPROD),
+        [](const Features &f) -> bool { return f.asimddp; }, [](Features &f) { f.asimddp = 0; }, 1,
+        spaces::SQ8FP64_INT_MIN_DIM_NEON_DOTPROD);
+#endif
+#ifdef OPT_NEON
+    add(
+        "NEON integer", none, SQ8FP64_INT_CHOOSERS(NEON),
+        [](const Features &f) -> bool { return f.asimd; }, [](Features &f) { f.asimd = 0; }, 1,
+        spaces::SQ8FP64_INT_MIN_DIM_NEON);
+#endif
 #ifdef OPT_AVX512_F_BW_VL_VNNI
     add(
         "AVX512F_BW_VL_VNNI", none, SQ8FP64_INT_CHOOSERS(AVX512F_BW_VL_VNNI),
@@ -557,6 +585,9 @@ TEST(SQ8FP64Dispatch, EveryTierMatchesScalarWhenTheSIMDCombinationIsNotADistance
         UnalignedBlob right;
         // Unset: any positive value.
         std::optional<double> expected;
+        // Whether the scalar residual is fused is the compiler's choice (GCC fuses it by default on
+        // aarch64), so the scalar kernel may give this value or infinity.
+        bool fused_scalar_overflows = false;
     };
     std::vector<uint8_t> huge_codes(8, 0);
     huge_codes.back() = 255;
@@ -573,7 +604,7 @@ TEST(SQ8FP64Dispatch, EveryTierMatchesScalarWhenTheSIMDCombinationIsNotADistance
     // A fused residual keeps the rounding error of delta * 255, about 2^544, and its square
     // overflows.
     cases.push_back({"L2Query of a vector against itself", "L2Query", 8,
-                     storedBlob(huge_codes, 0.0, 0x1p600 / 255), queryBlob(huge), 0.0});
+                     storedBlob(huge_codes, 0.0, 0x1p600 / 255), queryBlob(huge), 0.0, true});
     // Every lane sums products of one sign and overflows; the scalar sum cancels pairwise.
     cases.push_back({"IP of +-1 against 2^1023", "IP", 16,
                      storedBlob(std::vector<uint8_t>(16, 0), 0x1p1023, 1.0),
@@ -590,7 +621,9 @@ TEST(SQ8FP64Dispatch, EveryTierMatchesScalarWhenTheSIMDCombinationIsNotADistance
         });
         ASSERT_NE(kernel, kernels.end()) << c.name;
         const double expected = kernel->scalar(c.left.data(), c.right.data(), c.dim);
-        if (c.expected) {
+        if (c.fused_scalar_overflows && std::isinf(expected)) {
+            EXPECT_GT(expected, 0.0) << c.name;
+        } else if (c.expected) {
             EXPECT_EQ(expected, *c.expected) << c.name;
         } else {
             EXPECT_GT(expected, 0.0) << c.name;
@@ -649,7 +682,8 @@ TEST_P(SQ8FP64SIMDDistances, L2KeepsSmallResidualsUnderLargeOffset) {
 }
 
 // Every residual class of the 2-, 4- and 8-lane x86 registers (blocks of 4, 8 and 16) and of
-// the 32- and 64-byte integer blocks, then sizes that run the main loops many times.
+// the 16-, 32- and 64-byte integer blocks, then sizes that run the main loops many times and
+// leave SVE partial chunks at any vector length.
 INSTANTIATE_TEST_SUITE_P(Residuals, SQ8FP64SIMDDistances, testing::Range(size_t{1}, size_t{41}));
 INSTANTIATE_TEST_SUITE_P(IntegerResiduals, SQ8FP64SIMDDistances,
                          testing::Range(size_t{64}, size_t{129}));

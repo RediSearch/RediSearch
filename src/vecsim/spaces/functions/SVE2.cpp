@@ -16,20 +16,23 @@
 
 #include "vecsim/spaces/IP/IP_SVE_FP64.h"
 #include "vecsim/spaces/L2/L2_SVE_FP64.h"
-#include "vecsim/spaces/L2/L2_SVE_INT8.h"      // SVE2 implementation is identical to SVE
-#include "vecsim/spaces/IP/IP_SVE_INT8.h"      // SVE2 implementation is identical to SVE
-#include "vecsim/spaces/L2/L2_SVE_UINT8.h"     // SVE2 implementation is identical to SVE
-#include "vecsim/spaces/IP/IP_SVE_UINT8.h"     // SVE2 implementation is identical to SVE
-#include "vecsim/spaces/IP/IP_SVE_SQ8_FP32.h"  // SVE2 implementation is identical to SVE
-#include "vecsim/spaces/L2/L2_SVE_SQ8_FP32.h"  // SVE2 implementation is identical to SVE
-#include "vecsim/spaces/IP/IP_SVE2_SQ8_FP16.h" // SVE2 fast path: FMLALB/FMLALT widening
-#include "vecsim/spaces/L2/L2_SVE2_SQ8_FP16.h" // SVE2 fast path: FMLALB/FMLALT widening
-#include "vecsim/spaces/IP/IP_SVE_SQ8_SQ8.h"   // SVE2 implementation is identical to SVE
-#include "vecsim/spaces/L2/L2_SVE_SQ8_SQ8.h"   // SVE2 implementation is identical to SVE
-#include "vecsim/spaces/IP/IP_SVE_SQ4_FP32.h"  // SVE2 implementation is identical to SVE
-#include "vecsim/spaces/L2/L2_SVE_SQ4_FP32.h"  // SVE2 implementation is identical to SVE
-#include "vecsim/spaces/IP/IP_SVE_SQ4_SQ4.h"   // SVE2 implementation is identical to SVE
-#include "vecsim/spaces/L2/L2_SVE_SQ4_SQ4.h"   // SVE2 implementation is identical to SVE
+#include "vecsim/spaces/L2/L2_SVE_INT8.h"        // SVE2 implementation is identical to SVE
+#include "vecsim/spaces/IP/IP_SVE_INT8.h"        // SVE2 implementation is identical to SVE
+#include "vecsim/spaces/L2/L2_SVE_UINT8.h"       // SVE2 implementation is identical to SVE
+#include "vecsim/spaces/IP/IP_SVE_UINT8.h"       // SVE2 implementation is identical to SVE
+#include "vecsim/spaces/IP/IP_SVE_SQ8_FP32.h"    // SVE2 implementation is identical to SVE
+#include "vecsim/spaces/L2/L2_SVE_SQ8_FP32.h"    // SVE2 implementation is identical to SVE
+#include "vecsim/spaces/IP/IP_SVE2_SQ8_FP16.h"   // SVE2 fast path: FMLALB/FMLALT widening
+#include "vecsim/spaces/L2/L2_SVE2_SQ8_FP16.h"   // SVE2 fast path: FMLALB/FMLALT widening
+#include "vecsim/spaces/IP/IP_SVE_SQ8_SQ8.h"     // SVE2 implementation is identical to SVE
+#include "vecsim/spaces/L2/L2_SVE_SQ8_SQ8.h"     // SVE2 implementation is identical to SVE
+#include "vecsim/spaces/IP/IP_SVE_SQ4_FP32.h"    // SVE2 implementation is identical to SVE
+#include "vecsim/spaces/L2/L2_SVE_SQ4_FP32.h"    // SVE2 implementation is identical to SVE
+#include "vecsim/spaces/IP/IP_SVE_SQ4_SQ4.h"     // SVE2 implementation is identical to SVE
+#include "vecsim/spaces/L2/L2_SVE_SQ4_SQ4.h"     // SVE2 implementation is identical to SVE
+#include "vecsim/spaces/IP/IP_SVE_SQ8FP64.h"     // SVE2 implementation is identical to SVE
+#include "vecsim/spaces/L2/L2_SVE_SQ8FP64.h"     // SVE2 implementation is identical to SVE
+#include "vecsim/spaces/IP/IP_SVE_SQ8FP64_INT.h" // SVE2 implementation is identical to SVE
 
 namespace spaces {
 
@@ -186,6 +189,38 @@ dist_func_t<float> Choose_SQ8_SQ8_L2_implementation_SVE2(size_t dim) {
     dist_func_t<float> ret_dist_func;
     CHOOSE_SVE_IMPLEMENTATION(ret_dist_func, SQ8_SQ8_L2SqrSIMD_SVE, dim, svcntb);
     return ret_dist_func;
+}
+
+dist_func_t<double> Choose_SQ8FP64_IP_implementation_SVE2(size_t dim) {
+    dist_func_t<double> ret_dist_func;
+    CHOOSE_SVE_IMPLEMENTATION(ret_dist_func, SQ8FP64_InnerProductSIMD_SVE, dim, svcntd);
+    return ret_dist_func;
+}
+
+dist_func_t<double> Choose_SQ8FP64_L2_implementation_SVE2(size_t dim) {
+    dist_func_t<double> ret_dist_func;
+    CHOOSE_SVE_IMPLEMENTATION(ret_dist_func, SQ8FP64_L2SqrSIMD_SVE, dim, svcntd);
+    return ret_dist_func;
+}
+
+dist_func_t<double> Choose_SQ8FP64_FP64_IP_implementation_SVE2(size_t dim) {
+    dist_func_t<double> ret_dist_func;
+    CHOOSE_SVE_IMPLEMENTATION(ret_dist_func, SQ8FP64_FP64_InnerProductSIMD_SVE, dim, svcntd);
+    return ret_dist_func;
+}
+
+dist_func_t<double> Choose_SQ8FP64_FP64_L2_implementation_SVE2(size_t dim) {
+    dist_func_t<double> ret_dist_func;
+    CHOOSE_SVE_IMPLEMENTATION(ret_dist_func, SQ8FP64_FP64_L2SqrSIMD_SVE, dim, svcntd);
+    return ret_dist_func;
+}
+
+dist_func_t<double> Choose_SQ8FP64_INT_IP_implementation_SVE2(size_t) {
+    return SQ8FP64_IntegerDistance_SVE<SQ8FP64Kernel::IP>;
+}
+
+dist_func_t<double> Choose_SQ8FP64_INT_L2_implementation_SVE2(size_t) {
+    return SQ8FP64_IntegerDistance_SVE<SQ8FP64Kernel::L2>;
 }
 
 #include "implementation_chooser_cleanup.h"
