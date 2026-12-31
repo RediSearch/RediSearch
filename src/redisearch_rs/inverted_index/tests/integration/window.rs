@@ -246,6 +246,40 @@ fn peeking_and_reading_share_one_physical_posting_budget() {
 }
 
 #[test]
+fn a_short_block_moves_the_next_poll_inside_its_successor() {
+    let interval = DocId::from(QUERY_REQUEST_TIMEOUT_COUNTER_LIMIT);
+    // The gap forces a block split. The first field match spends the last unit of the budget.
+    let start = 1 + (1_u64 << 32);
+    let first_match = start + interval - 2;
+    let index = index(
+        [(1, 2, 1)]
+            .into_iter()
+            .chain((start..first_match).map(|id| (id, 2, 1)))
+            .chain([(first_match, 1, 0), (first_match + 1, 1, 3)]),
+    );
+    let source = FilterMaskReader::new(1, index.reader());
+    let mut reader = source.full_window_reader().unwrap();
+    let mut polls = 0;
+    let mut stop = || {
+        polls += 1;
+        polls == 2
+    };
+
+    assert_eq!(reader.next_window_start(&mut stop).unwrap(), Some(start));
+    let error = reader
+        .read_window(
+            start,
+            &mut [0; WINDOW_WORDS],
+            &mut [0; WINDOW_SIZE],
+            &mut stop,
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Interrupted);
+    assert_eq!(polls, 2);
+    assert_eq!(reader.next_window_start(&mut || false).unwrap(), None);
+}
+
+#[test]
 fn cancellation_reaches_the_middle_of_a_filtered_run() {
     let interval = DocId::from(QUERY_REQUEST_TIMEOUT_COUNTER_LIMIT);
     let index = index(
@@ -298,6 +332,27 @@ fn a_bad_offset_in_a_later_block_fails_only_the_unfinished_window() {
         .read_window(WIDTH + 1, &mut mask, &mut frequencies, &mut || false)
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+}
+
+#[test]
+fn lookahead_at_a_block_end_checks_for_trailing_bytes_before_returning() {
+    let mut index = index([(1, 1, 8), (WIDTH + 1, 1, 3)]);
+    let mut bytes = index.block_ref(0).unwrap().data().to_vec();
+    bytes.push(0);
+    overwrite_block_buffer(&mut index, 0, &bytes);
+    let source = FilterMaskReader::new(1, index.reader());
+    let mut reader = source.full_window_reader().unwrap();
+
+    let error = reader
+        .read_window(
+            1,
+            &mut [0; WINDOW_WORDS],
+            &mut [0; WINDOW_SIZE],
+            &mut || false,
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert_eq!(reader.next_window_start(&mut || false).unwrap(), None);
 }
 
 #[test]

@@ -97,29 +97,33 @@ impl<'reader> FullWindowReader<'reader> {
         if start == 0 || !(start - 1).is_multiple_of(WINDOW_SIZE as DocId) {
             return Err(ErrorKind::InvalidInput.into());
         }
-        let Some((mut id, mut frequency)) = self.peek(should_stop)? else {
+        let Some((id, frequency)) = self.peek(should_stop)? else {
             return Ok(None);
         };
         if start > id {
             return Err(ErrorKind::InvalidInput.into());
         }
 
-        self.pending = None;
-        loop {
+        // A filtered suffix can advance the physical cursor past the last accepted ID.
+        let mut last = id;
+        let mut insert = |id: DocId, frequency| {
             // Subtraction also works for the partial window containing DocId::MAX.
             let offset = id - start;
             if offset >= WINDOW_SIZE as DocId {
-                self.pending = Some((id, frequency));
-                return Ok(None);
+                return false;
             }
             let slot = offset as usize;
             mask[slot / u64::BITS as usize] |= 1 << (slot % u64::BITS as usize);
             frequencies[slot] = frequency;
-            let Some(next) = self.next_matching(should_stop)? else {
-                return Ok(Some(id));
-            };
-            (id, frequency) = next;
+            last = id;
+            true
+        };
+        if !insert(id, frequency) {
+            return Ok(None);
         }
+        self.pending = None;
+        self.scan_while(should_stop, insert)?;
+        Ok(self.pending.is_none().then_some(last))
     }
 
     /// Fill the lookahead once, regardless of how many earlier ranges other leaves occupy.
@@ -129,73 +133,87 @@ impl<'reader> FullWindowReader<'reader> {
         should_stop: &mut (impl FnMut() -> bool + ?Sized),
     ) -> io::Result<Option<(DocId, u32)>> {
         if self.pending.is_none() {
-            self.pending = self.next_matching(should_stop)?;
+            self.scan_while(should_stop, |_, _| false)?;
         }
         Ok(self.pending)
     }
 
-    /// Follow physical deltas across field misses, resetting the base at each block.
-    #[inline(always)]
-    fn next_matching(
+    /// Scan from the unread suffix, saving the first field match that `consume` declines
+    /// as lookahead. Both peeking and filling a window use the same physical cursor.
+    #[inline]
+    fn scan_while(
         &mut self,
         should_stop: &mut (impl FnMut() -> bool + ?Sized),
-    ) -> io::Result<Option<(DocId, u32)>> {
+        mut consume: impl FnMut(DocId, u32) -> bool,
+    ) -> io::Result<()> {
         // Restore the unread suffix only on success. An error makes this drain terminal.
         let mut blocks = std::mem::take(&mut self.blocks);
-        while let Some((block, rest)) = blocks.split_first() {
-            if self.until_poll == 0 {
+        let mut data = self.data;
+        let mut previous = self.previous;
+        let mut remaining = self.remaining;
+        let mut until_poll = self.until_poll;
+        let mask = self.mask;
+        'blocks: while let Some((block, rest)) = blocks.split_first() {
+            if until_poll == 0 {
                 if should_stop() {
                     return Err(ErrorKind::Interrupted.into());
                 }
-                self.until_poll = ffi::QUERY_REQUEST_TIMEOUT_COUNTER_LIMIT;
+                until_poll = ffi::QUERY_REQUEST_TIMEOUT_COUNTER_LIMIT;
             }
-            self.until_poll -= 1;
 
-            let first = self.data.is_empty();
+            let mut first = remaining == 0;
             if first {
-                if block.first_doc_id <= self.previous || block.num_entries == 0 {
+                if block.first_doc_id <= previous || block.num_entries == 0 {
                     return Err(Error::new(
                         ErrorKind::InvalidData,
                         "invalid first posting in block",
                     ));
                 }
-                self.previous = block.first_doc_id;
-                self.remaining = block.num_entries;
-                self.data = &block.buffer;
+                previous = block.first_doc_id;
+                remaining = block.num_entries;
+                data = &block.buffer;
             }
-            let (delta, freq, fields) = Full::decode_frequency(&mut self.data)?;
-            if first != (delta == 0) {
-                return Err(Error::new(
-                    ErrorKind::InvalidData,
-                    "invalid full posting delta",
-                ));
-            }
-            self.previous = self
-                .previous
-                .checked_add(DocId::from(delta))
-                .ok_or_else(|| {
-                    Error::new(ErrorKind::InvalidData, "posting document ID overflow")
-                })?;
-            self.remaining -= 1;
-            if self.remaining == 0 {
-                if !self.data.is_empty() || self.previous != block.last_doc_id {
+
+            // A short block can put the next poll in the middle of its successor.
+            for _ in 0..u32::from(remaining).min(until_poll) {
+                let (delta, freq, fields) = Full::decode_frequency(&mut data)?;
+                if first != (delta == 0) {
                     return Err(Error::new(
                         ErrorKind::InvalidData,
-                        "invalid end of posting block",
+                        "invalid full posting delta",
                     ));
                 }
-                blocks = rest;
-            } else if self.data.is_empty() || self.previous >= block.last_doc_id {
-                return Err(Error::new(
-                    ErrorKind::InvalidData,
-                    "inconsistent posting block bounds",
-                ));
-            }
-            if matches_fields(fields, self.mask) {
-                self.blocks = blocks;
-                return Ok(Some((self.previous, freq)));
+                first = false;
+                previous = previous.checked_add(DocId::from(delta)).ok_or_else(|| {
+                    Error::new(ErrorKind::InvalidData, "posting document ID overflow")
+                })?;
+                remaining -= 1;
+                until_poll -= 1;
+                if remaining == 0 {
+                    if !data.is_empty() || previous != block.last_doc_id {
+                        return Err(Error::new(
+                            ErrorKind::InvalidData,
+                            "invalid end of posting block",
+                        ));
+                    }
+                    blocks = rest;
+                } else if data.is_empty() || previous >= block.last_doc_id {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "inconsistent posting block bounds",
+                    ));
+                }
+                if matches_fields(fields, mask) && !consume(previous, freq) {
+                    self.pending = Some((previous, freq));
+                    break 'blocks;
+                }
             }
         }
-        Ok(None)
+        self.blocks = blocks;
+        self.data = data;
+        self.previous = previous;
+        self.remaining = remaining;
+        self.until_poll = until_poll;
+        Ok(())
     }
 }
