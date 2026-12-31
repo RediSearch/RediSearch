@@ -28,7 +28,7 @@ typedef struct {
     int threads_required;
     int threads_left;
     volatile unsigned int cycle;
-    volatile size_t received;
+    atomic_size_t received;
     pthread_t creator_id;
 } pthread_barrier_t;
 
