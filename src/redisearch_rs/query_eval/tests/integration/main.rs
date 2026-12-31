@@ -27,6 +27,7 @@ mod optional;
 mod phrase;
 mod prefix;
 mod tag;
+mod term_block_bound;
 mod term_list_bound;
 mod token;
 mod union;

@@ -2261,6 +2261,7 @@ dependencies = [
  "sparse_vector_index",
  "string_utils",
  "tag_index",
+ "term_score_bound",
  "thiserror",
  "trie_rs",
  "vector_score_source",
@@ -3746,6 +3747,14 @@ dependencies = [
  "redisearch_rs",
  "term_dictionary",
  "term_dictionary_ffi",
+ "workspace_hack",
+]
+
+[[package]]
+name = "term_score_bound"
+version = "0.0.1"
+dependencies = [
+ "query_types",
  "workspace_hack",
 ]
 
