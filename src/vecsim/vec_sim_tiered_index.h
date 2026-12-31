@@ -340,6 +340,9 @@ public:
      * - An ingest job inserts into the backend before removing from the buffer, so a vector
      *   caught inside that window is reported by both tiers and appears twice.
      *
+     * Best-effort retrieval holds across the tiers: a backend that cannot retrieve its share of a
+     * multi-value label also discards the buffer's.
+     *
      * An SQ8 HNSW backend cannot report vector elements. Reads append nothing, including during
      * training, when the requested label is still buffered in the flat tier.
      *
