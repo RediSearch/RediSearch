@@ -497,6 +497,98 @@ def testLegacySpecUnderUnexpectedKeyFailsToLoad():
     env.assertContains('Refusing a legacy index that is not stored under its index key in db 0', log)
 
 
+@skip(cluster=True, asan=True)
+def testLegacySpecAliasWithoutTerminatingNulFailsToLoad():
+    """Legacy aliases are saved with their terminating NUL. An alias that is empty, or does not end
+    in NUL, fails the load instead of being read past its end."""
+    def body(alias):
+        spec = _legacy_spec_body(_legacy_doc(0, b''), LEGACY_SPEC_ENC_VER)
+        no_aliases = _module_uint(0)
+        env.assertTrue(spec.endswith(no_aliases))
+        return spec[:-len(no_aliases)] + _module_uint(1) + _module_string(alias)
+
+    for name, alias in (('empty', b''), ('without NUL', b'al')):
+        # Each failed startup needs its own server and log to distinguish load failure from a crash.
+        env = _legacy_upgrade_env(fresh=True)
+        log_path = _write_legacy_spec_body_rdb(env, body(alias), LEGACY_SPEC_ENC_VER)
+        _assert_legacy_startup_failure(env, log_path, 'Legacy index alias is not NUL-terminated',
+                                       name)
+
+    # The same spec with a terminated alias loads, so the failures above come from the alias.
+    env = _legacy_upgrade_env(fresh=True)
+    _write_legacy_spec_body_rdb(env, body(b'al\x00'), LEGACY_SPEC_ENC_VER)
+    env.start()
+    env.expect('FT.SEARCH', 'al', '*', 'NOCONTENT').equal([0])
+    env.stop()
+
+
+@skip(cluster=True, asan=True)
+def testLegacySpecNameWithoutTerminatingNulFailsToLoad():
+    """The legacy index name is saved with its terminating NUL. A name that is empty, or does not
+    end in NUL, fails the load instead of being read past its end."""
+    def body(name):
+        spec = _legacy_spec_body(_legacy_doc(0, b''), LEGACY_SPEC_ENC_VER)
+        saved_name = _module_string(b'idx\0')
+        env.assertTrue(spec.startswith(saved_name))
+        return _module_string(name) + spec[len(saved_name):]
+
+    for case, name in (('empty', b''), ('without NUL', b'idx')):
+        # Each failed startup needs its own server and log to distinguish load failure from a crash.
+        env = _legacy_upgrade_env(fresh=True)
+        log_path = _write_legacy_spec_body_rdb(env, body(name), LEGACY_SPEC_ENC_VER)
+        _assert_legacy_startup_failure(env, log_path, 'Legacy index name is not NUL-terminated',
+                                       case)
+
+    # The same spec with a terminated name loads, so the failures above come from the name.
+    env = _legacy_upgrade_env(fresh=True)
+    _write_legacy_spec_body_rdb(env, body(b'idx\x00'), LEGACY_SPEC_ENC_VER)
+    env.start()
+    env.expect('FT.SEARCH', 'idx', '*', 'NOCONTENT').equal([0])
+    env.stop()
+
+
+@skip(cluster=True, asan=True)
+def testSpellCheckDictNameWithoutTerminatingNulFailsToLoad():
+    """Spellcheck dictionary names are saved in the RDB aux data with their terminating NUL. A name
+    that is empty, or does not end in NUL, fails the load instead of being read past its end. The
+    RDB comes from the server itself, with only the saved name rewritten and the checksum redone."""
+    saved_name = _module_string(b'scdict\x00')
+
+    def saved_rdb():
+        env = Env(freshEnv=True)
+        skipOnExistingEnv(env)
+        env.expect('FT.DICTADD', 'scdict', 'hello').equal(1)
+        env.cmd('SAVE')
+        db_dir = env.cmd('CONFIG', 'GET', 'dir')[1]
+        rdb_path = os.path.join(db_dir, env.cmd('CONFIG', 'GET', 'dbfilename')[1])
+        log_path = os.path.join(db_dir, env.cmd('CONFIG', 'GET', 'logfile')[1])
+        env.stop()
+        with open(rdb_path, 'rb') as f:
+            rdb = f.read()
+        # The rewrite below must touch only the dictionary name.
+        assert rdb.count(saved_name) == 1, rdb.count(saved_name)
+        return env, rdb_path, log_path, rdb[:-8]
+
+    def rewrite(rdb_path, rdb, name):
+        rdb = rdb.replace(saved_name, _module_string(name))
+        with open(rdb_path, 'wb') as f:
+            f.write(rdb + struct.pack('<Q', _crc64(rdb)))
+
+    for case, name in (('empty', b''), ('without NUL', b'scdict')):
+        # Each failed startup needs its own server and log to distinguish load failure from a crash.
+        env, rdb_path, log_path, rdb = saved_rdb()
+        rewrite(rdb_path, rdb, name)
+        _assert_legacy_startup_failure(env, log_path,
+                                       'Spellcheck dictionary name is not NUL-terminated', case)
+
+    # The rewritten file with the name unchanged loads, so the failures above come from the name.
+    env, rdb_path, _, rdb = saved_rdb()
+    rewrite(rdb_path, rdb, b'scdict\x00')
+    env.start()
+    env.expect('FT.DICTDUMP', 'scdict').equal(['hello'])
+    env.stop()
+
+
 def _fail_full_sync(env, shard_mock, sync_failed):
     """Make the server a replica of `shard_mock` and cut its full sync short, so the load fails.
 

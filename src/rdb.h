@@ -7,7 +7,20 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 #pragma once
+#include <stdbool.h>
+#include <stddef.h>
 #include "redismodule.h"
+
+// A string saved with its terminating NUL is malformed when its saved bytes are empty or do not end
+// in NUL. Returns false for such a buffer; otherwise drops the NUL from *len and returns true. The
+// length is what callers must use: the string may hold interior NULs, which strlen would stop at.
+static inline bool savedCStringLength(const char *buf, size_t *len) {
+  if (*len == 0 || buf[*len - 1] != '\0') {
+    return false;
+  }
+  --*len;
+  return true;
+}
 
 // For rdb short read
 

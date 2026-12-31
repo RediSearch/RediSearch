@@ -112,7 +112,14 @@ TermData* TermData_RdbLoad(RedisModuleIO* rdb, int encver) {
   char* term = NULL;
   uint64_t ids_len = 0;
 
-  term = LoadStringBuffer_IOError(rdb, NULL, goto cleanup);
+  size_t len = 0;
+  term = LoadStringBuffer_IOError(rdb, &len, goto cleanup);
+  // The term and group IDs are saved with their terminating NUL and used as C strings.
+  if (!savedCStringLength(term, &len)) {
+    RedisModule_Free(term);
+    RedisModule_LogIOError(rdb, "warning", "RDB Load: Synonym term is not NUL-terminated");
+    goto cleanup;
+  }
   t_data = TermData_New(sdsnew(term));
   RedisModule_Free(term);
   ids_len = LoadUnsigned_IOError(rdb, goto cleanup);
@@ -131,7 +138,12 @@ TermData* TermData_RdbLoad(RedisModuleIO* rdb, int encver) {
       uint64_t id = LoadUnsigned_IOError(rdb, goto cleanup);
       rm_asprintf(&groupId, "%" PRIu64, id);
     } else {
-      groupId = LoadStringBuffer_IOError(rdb, NULL, goto cleanup);
+      groupId = LoadStringBuffer_IOError(rdb, &len, goto cleanup);
+      if (!savedCStringLength(groupId, &len)) {
+        RedisModule_Free(groupId);
+        RedisModule_LogIOError(rdb, "warning", "RDB Load: Synonym group ID is not NUL-terminated");
+        goto cleanup;
+      }
     }
     SynonymMapResult ret = TermData_AddId(t_data, groupId);
     // Should not fail since we already checked ids_len <= MAX_SYNONYM_GROUP_IDS
