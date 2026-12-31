@@ -99,18 +99,27 @@ impl FieldExpirationChecker {
     }
 }
 
+/// Check the context and spec pointers before loading their fields.
+#[track_caller]
+fn debug_assert_non_null_aligned<T>(ptr: *const T) {
+    debug_assert!(!ptr.is_null() && ptr.is_aligned());
+}
+
 impl ExpirationChecker for FieldExpirationChecker {
     fn has_expiration(&self) -> bool {
-        // SAFETY: Guaranteed by the safety contract of `new`.
-        let sctx = unsafe { self.sctx.as_ref() };
-        // SAFETY: Guaranteed by the safety contract of `new`.
-        let spec = unsafe { &(*sctx.spec) };
+        debug_assert_non_null_aligned(self.sctx.as_ptr());
+        // SAFETY: 1 and 3 of `new` keep the initialized search context live.
+        let spec = unsafe { (*self.sctx.as_ptr()).spec };
+        debug_assert_non_null_aligned(spec);
+        // SAFETY: 2 and 3 of `new` keep the spec live. The read lock protects
+        // the TTL pointer while other readers can update unrelated counters.
+        let ttl = unsafe { (*spec).docs.ttl };
 
         // The TTL table holds field-level (HEXPIRE) entries only and is
         // destroyed once the last one leaves the index, so a NULL `ttl`
         // pointer is a sufficient and tight gate by itself: it means no doc
         // in this spec currently has a field-level expiration.
-        if spec.docs.ttl.is_null() {
+        if ttl.is_null() {
             return false;
         }
 
