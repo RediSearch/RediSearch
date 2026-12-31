@@ -293,6 +293,50 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Combine(::testing::Values(FillPath::Scalar, FillPath::Text, FillPath::Unconfigured),
                        ::testing::Values(StopCause::Clock, StopCause::Memory, StopCause::Both)));
 
+TEST_F(BorrowAdmissionTest, CursorReportsTimeoutOnceAfterBufferedRows) {
+  putDocs(kDocs);
+  MockIterator *mock = pushRoot(kDocs);
+  pushScorerAndSorter(7);
+  QueryError err = QueryError_Default();
+  qctx.err = &err;
+  qctx.limits = &limits;
+  qctx.resultLimit = 2;
+  qctx.timeoutPolicy = TimeoutPolicy_Return;
+  qctx.oomPolicy = OomPolicy_Return;
+  QITR_ConfigureStandaloneSearch(&qctx, QEXEC_F_IS_SEARCH | QEXEC_F_IS_CURSOR);
+
+  ResultProcessor *sorter = qctx.endProc;
+  sorter->upstream->Next = [](ResultProcessor *rp, SearchResult *res) {
+    if (rp->parent->totalResults == 64) {
+      *QueryRequestLimits_GetClockDeadlineForUpdate(rp->parent->limits) = {0, 0};
+      RP_EndRowSourceOnStop(rp->parent);
+    }
+    return rp->upstream->Next(rp->upstream, res);
+  };
+
+  SearchResult res = SearchResult_New();
+  for (t_docId id = 1; id <= 7; ++id) {
+    ASSERT_EQ(sorter->Next(sorter, &res), RS_RESULT_OK);
+    EXPECT_EQ(SearchResult_GetDocId(&res), id);
+    SearchResult_Clear(&res);
+    if (id == 2) {
+      // The first chunk ends before the sorter can surface its stop.
+      EXPECT_TRUE(QueryRequestLimits_IsTimedOutExact(&limits));
+      EXPECT_TRUE(QueryError_IsOk(&err));
+      QueryError_ClearError(&err);
+      QueryRequestLimits_BeginCycle(&limits, QUERY_REQUEST_TIMEOUT_CLOCK_DEADLINE);
+      qctx.resultLimit = 10;
+    }
+  }
+  EXPECT_FALSE(QueryRequestLimits_IsTimedOutExact(&limits));
+  EXPECT_EQ(sorter->Next(sorter, &res), RS_RESULT_STOPPED);
+  EXPECT_EQ(sorter->Next(sorter, &res), RS_RESULT_EOF);
+  EXPECT_TRUE(QueryError_IsOk(&err));
+  EXPECT_EQ(mock->readCount, 64u);
+  SearchResult_Destroy(&res);
+  QueryError_ClearError(&err);
+}
+
 // The root alone yields unowned rows: reading them and clearing them leaves the count at one.
 TEST_F(BorrowAdmissionTest, RootRowsAreUnowned) {
   putDocs(5);

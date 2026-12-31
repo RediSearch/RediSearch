@@ -2515,7 +2515,8 @@ ResultProcessor *RPLoader_New(RedisSearchCtx *sctx, uint32_t reqflags, RLookup *
 }
 
 void QITR_ConfigureStandaloneSearch(QueryProcessingCtx *qctx, uint32_t reqflags) {
-  if (!(reqflags & QEXEC_F_IS_SEARCH) || qctx->isProfile) {
+  // A later cursor read can consume the deferred stop. Reporting it now would warn twice.
+  if (!(reqflags & QEXEC_F_IS_SEARCH) || (reqflags & QEXEC_F_IS_CURSOR) || qctx->isProfile) {
     return;
   }
 
