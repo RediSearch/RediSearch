@@ -358,6 +358,13 @@ where
         delegate_variant_ref_mut!(self, read)
     }
 
+    fn project_batch<'tree>(&'tree self, request: &mut crate::BatchRequest<'tree>) -> bool {
+        match &self.variant {
+            UnionVariant::FlatFull(flat) => flat.project_batch(request),
+            _ => false,
+        }
+    }
+
     #[inline(always)]
     fn skip_to(
         &mut self,

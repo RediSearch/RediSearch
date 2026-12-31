@@ -71,7 +71,7 @@ pub struct RawInvIndIterator<'query, Rf: Ref, R, E = NoOpChecker, RA = R> {
     pub(super) result: RawIndexResult<'query, Rf>,
 
     /// The expiration checker used to determine if documents are expired.
-    expiration_checker: E,
+    pub(super) expiration_checker: E,
 
     /// Cached [`IndexFlags`] of the underlying inverted index, snapshotted at
     /// construction time from `reader.flags()`. Kept here so FFI introspection

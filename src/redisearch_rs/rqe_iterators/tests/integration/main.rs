@@ -30,5 +30,6 @@ mod score_bound_composition;
 mod score_bound_reader;
 mod score_bound_topk;
 mod score_bound_windows;
+mod text_batch;
 mod timeout_context;
 mod wildcard;

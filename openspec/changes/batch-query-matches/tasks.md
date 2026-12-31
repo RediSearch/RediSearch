@@ -8,7 +8,7 @@
    adapter, type-erased forwarding and a native ID list implementation.
    Compare capacities one and many with ordinary reads. Mix reads, seeks,
    rewind, exact-capacity EOF and partial errors.
-3. [ ] **Text batches.** Read the full posting format into bounded windows.
+3. [x] **Text batches.** Read the full posting format into bounded windows.
    Compare IDs, term frequencies and contributor order with scalar leaves
    and flat unions across block boundaries, sparse gaps, field filters,
    zero frequencies, simultaneous exhaustion and malformed data.

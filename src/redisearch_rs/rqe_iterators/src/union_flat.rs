@@ -863,6 +863,16 @@ where
         }
     }
 
+    fn project_batch<'tree>(&'tree self, request: &mut crate::BatchRequest<'tree>) -> bool {
+        !QUICK_EXIT
+            && self.last_doc_id() == 0
+            && !self.at_eof()
+            && self.num_active == self.children.len()
+            && self.result.weight == 1.0
+            && result_is_borrowed_union(&self.result)
+            && request.flat_union(self.children.iter().map(|child| &child.inner))
+    }
+
     fn skip_to(
         &mut self,
         doc_id: DocId,

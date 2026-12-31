@@ -208,6 +208,28 @@ where
         self.it.read()
     }
 
+    fn project_batch<'tree>(&'tree self, request: &mut crate::BatchRequest<'tree>) -> bool {
+        if self.last_doc_id() != 0
+            || self.at_eof()
+            || self.it.result.weight != 1.0
+            || self.it.expiration_checker.has_expiration()
+        {
+            return false;
+        }
+        let Some(term) = self
+            .it
+            .result
+            .as_term()
+            .and_then(|record| record.query_term())
+        else {
+            return false;
+        };
+        let Some(reader) = self.reader().full_window_reader() else {
+            return false;
+        };
+        request.term(reader, term.bm25_idf())
+    }
+
     #[inline(always)]
     fn skip_to(
         &mut self,
@@ -425,7 +447,14 @@ impl<Rf: Ref> ReseatIndex<inverted_index::opaque::InvertedIndex> for RawTermInde
     }
 }
 
-impl<'index> TermReader<'index> for TermIndexReader<'index> {}
+impl<'index> TermReader<'index> for TermIndexReader<'index> {
+    fn full_window_reader(&self) -> Option<inverted_index::FullWindowReader<'_>> {
+        match self {
+            Self::Full(reader) => reader.full_window_reader(),
+            _ => None,
+        }
+    }
+}
 
 /// `TermIndexReader<'index>` suspends to `RawTermIndexReader<Suspended>` — the
 /// same generic enum with the ref mode weakened.

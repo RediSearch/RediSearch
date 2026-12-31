@@ -18,6 +18,7 @@
 
 struct RLookupKey; // Forward declaration
 struct IndexSpec;
+typedef struct QueryBatchRequest QueryBatchRequest;  // Opaque Rust batch projection request.
 typedef struct MapBuilder RsMapBuilder; // Opaque Rust type (redis_reply::MapBuilder)
 typedef struct ProfilePrintCtx RsProfilePrintCtx; // Opaque Rust type (rqe_iterators::profile_print::ProfilePrintCtx)
 
@@ -185,11 +186,12 @@ typedef struct QueryIterator {
   /**
    * Called immediately before the spec read lock is released, to inform the iterator that it
    * must drop any state that depends on the lock being held (in particular, borrows into
-   * inverted-index data). After `Suspend` returns, and until the lock is re-acquired and
-   * `Revalidate` is called, the only callbacks that may be invoked on the iterator are `Free`,
-   * `PrintProfile`, which `FT.PROFILE` calls after the lock was released, and `NumEstimated`.
-   * `PrintProfile` and `NumEstimated` must therefore read only query-owned state, never index
-   * data.
+   * inverted-index data). After `Suspend` returns and until the lock is re-acquired and
+   * `Revalidate` is called, callbacks are limited to `Free`, `PrintProfile`, `NumEstimated`
+   * and repeated `Suspend`. Rust may also probe `ProjectBatch` before releasing the original
+   * read lock.
+   * `FT.PROFILE` calls `PrintProfile` after unlock. Both `PrintProfile` and `NumEstimated`
+   * must read only query-owned state, never index data.
    *
    * It may also run late: an iterator left active across an unlock is suspended at the start of
    * `Revalidate`, and a parent suspends its children whenever it is itself suspended. By then the
@@ -209,6 +211,14 @@ typedef struct QueryIterator {
   /* The weight an intersection multiplies this child's `NumEstimated` by to order its children:
    * the lowest product goes first. NULL means 1.0, a neutral weight. */
   double (*IntersectionSortWeight)(const struct QueryIterator *self, bool prioritizeUnionChildren);
+
+  /* Rust-only hook for borrowing the evaluated tree under the spec read lock.
+   * Pass the original pointer to the full wrapper with its own callback.
+   * NULL or false declines without consuming a match.
+   * A suspended wrapper may be probed only while the original read lock is still held.
+   * It returns false without accessing index data.
+   * The entire tree and its postings stay unchanged until the loan ends before unlock. */
+  bool (*ProjectBatch)(const struct QueryIterator *self, QueryBatchRequest *request);
 } QueryIterator;
 
 static inline ValidateStatus Default_Revalidate(struct QueryIterator *base, struct IndexSpec *spec) {

@@ -64,6 +64,7 @@ pub mod profile_print;
 pub mod resume_outcome;
 pub mod score_batch;
 pub mod score_bound;
+pub mod text_batch;
 pub mod union;
 mod union_flat;
 mod union_heap;
@@ -98,6 +99,7 @@ pub use metric::Metric;
 pub use metric_lazy::MetricLazy;
 pub use resume_outcome::ResumeOutcome;
 pub use rqe_iterator_type::IteratorType;
+use text_batch::BatchRequest;
 pub use union::{
     Union, UnionFlat, UnionFullFlat, UnionFullHeap, UnionHeap, UnionQuickFlat, UnionQuickHeap,
     UnionTrimmed,
@@ -235,6 +237,14 @@ pub trait RQEIterator<'index>: profile_print::ProfilePrint + 'index {
     /// [current](Self::current) without probing for another match.
     fn read_ids(&mut self, output: &mut MatchBatch<'_>) -> BatchEnd {
         output.fill_with(|| Ok(self.read()?.map(|result| result.doc_id)))
+    }
+
+    /// Lend the requested batch projection without moving this iterator. Decline
+    /// by default, including for decorators that change their child's behavior.
+    /// This hook is sealed so a raw tree loan can only reach that tree's children.
+    #[doc(hidden)]
+    fn project_batch<'tree>(&'tree self, _request: &mut BatchRequest<'tree>) -> bool {
+        false
     }
 
     /// Skip to the next record in the iterator with an ID greater or equal to the given `docId`.

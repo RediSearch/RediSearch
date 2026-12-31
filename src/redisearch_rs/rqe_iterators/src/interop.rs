@@ -262,6 +262,7 @@ where
                 CurrentBlockBound: Some(current_block_bound::<I>),
                 ReadWithThreshold: Some(read_with_threshold::<I>),
                 IntersectionSortWeight: Some(intersection_sort_weight::<I>),
+                ProjectBatch: Some(project_batch::<I>),
             },
             state: WrapperState::Active(Box::new(inner)),
         });
@@ -597,6 +598,52 @@ where
     let wrapper = unsafe { wrapper_from_callback::<'_, 'index, I>(base) };
     wrapper.state.active_mut().rewind();
     wrapper.sync_header_from_active();
+}
+
+/// Check the pointer requirements of [`project_batch`] before either cast.
+#[track_caller]
+fn debug_assert_batch_pointers<'index, I: RQEIterator<'index>>(
+    base: *const QueryIterator,
+    request: *mut ffi::QueryBatchRequest,
+) {
+    debug_assert!(!base.is_null() && base.cast::<RQEIteratorWrapper<'index, I>>().is_aligned());
+    debug_assert!(!request.is_null() && request.cast::<crate::BatchRequest<'_>>().is_aligned());
+}
+
+/// Recover the concrete wrapper through the callback installed for its own `I`.
+/// A suspended wrapper declines without dereferencing index data.
+///
+/// # Safety
+///
+/// 1. `base` is the [valid] header of a live [`RQEIteratorWrapper`] for `I` with
+///    this callback. Its provenance covers the whole wrapper allocation.
+///    The wrapper and its active index data stay shared and unchanged for
+///    the loan requested by `request`.
+/// 2. `request` is a [valid], aligned, exclusively borrowed [`crate::BatchRequest`]
+///    passed by the Rust caller under the same spec read lock. A probe after
+///    suspension requires that the original lock has never been released.
+/// 3. `base` belongs to the tree pinned for this request by
+///    [`TextDrain::bind_raw`](crate::text_batch::TextDrain::bind_raw), whose
+///    guarantees cover every descendant reached by the projection.
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+unsafe extern "C" fn project_batch<'index, I: RQEIterator<'index>>(
+    base: *const QueryIterator,
+    request: *mut ffi::QueryBatchRequest,
+) -> bool {
+    debug_assert_batch_pointers::<I>(base, request);
+    let base = NonNull::new(base.cast_mut()).expect("a batch callback has a header");
+    // SAFETY: 1–2. The callback belongs to this concrete wrapper and the
+    // original pointer covers its entire allocation (1).
+    // 3. Its index data remains pinned by the read lock throughout the loan (1–2).
+    let wrapper = unsafe { RQEIteratorWrapper::<'index, I>::ref_from_header_ptr(base) };
+    let InnerState::Active(inner) = wrapper.state() else {
+        return false;
+    };
+    // SAFETY: 2. The opaque pointer came from this exact, exclusive Rust borrow.
+    let request = unsafe { request.cast::<crate::BatchRequest<'_>>().as_mut() }
+        .expect("a batch callback has a request");
+    inner.project_batch(request)
 }
 
 /// `NumEstimated` C callback. Returns the inner iterator's estimate in whichever
