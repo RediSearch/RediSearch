@@ -50,6 +50,7 @@ redis_reply.workspace = true
 rqe_core.workspace = true
 rqe_iterators = { workspace = true }
 rqe_iterators_test_utils = { workspace = true }
+term_score_bound.workspace = true
 workspace_hack.workspace = true
 
 # Crate required to invoke C symbols

@@ -38,14 +38,14 @@ use ffi::{
     IndexFlags_Index_StoreTermOffsets,
 };
 use index_result::{RSIndexResult, RSOffsetSlice};
-use inverted_index::{FieldMaskTrackingIndex, full::Full};
+use inverted_index::{DocStats, FieldMaskTrackingIndex, full::Full, score_bound::TermBlockScoring};
 use query_eval::constant_leaf_bound::term_list_bound;
 use query_term::RSQueryTerm;
 use query_types::scorers::BuiltInScorer;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use rqe_core::DocId;
 use rqe_iterators::{
-    ConstantBound, Intersection, NoOpChecker, RQEIterator, TypeErasedRQEIterator,
+    Intersection, NoOpChecker, RQEIterator, TypeErasedRQEIterator,
     config::IteratorsConfig,
     inverted_index::{Term, TermIndexReader},
     score_bound::{BoundComposition, MinCompetitiveScore},
@@ -602,25 +602,41 @@ impl Drop for RamIndex {
 fn write_posting(
     ii: &mut FieldMaskTrackingIndex<Full>,
     record: &RSIndexResult,
-    _doc: &ScoredDoc,
-    _skipping: bool,
+    doc: &ScoredDoc,
+    skipping: bool,
 ) {
-    ii.add_record(record).expect("an in-memory write succeeds");
+    if skipping {
+        let stats = DocStats {
+            doc_len: doc.doc_len,
+            max_term_freq: doc.max_term_freq,
+            score: doc.score,
+        };
+        ii.add_term_record(record, &stats)
+    } else {
+        ii.add_record(record)
+    }
+    .expect("an in-memory write succeeds");
 }
 
 impl RamIndex {
     /// `it`, the iterator of the term at `term`, reporting the score bounds `with_term_bound`
-    /// gives it under `scorer`: its list bound, through [`ConstantBound`].
+    /// gives it under `scorer`: each block's, from its stats, never above the list bound. No
+    /// score is raised in place.
     fn bounded<'index>(
         &self,
-        it: Term<'index, TermIndexReader<'index>, NoOpChecker>,
+        mut it: Term<'index, TermIndexReader<'index>, NoOpChecker>,
         term: usize,
         scorer: BuiltInScorer,
     ) -> TypeErasedRQEIterator<'index> {
-        match self.list_bound(term, scorer) {
-            Some(bound) => TypeErasedRQEIterator::boxed(ConstantBound::new(it, bound)),
-            None => TypeErasedRQEIterator::boxed(it),
+        let idf = self.idf(term, scorer);
+        let scoring = self.list_bound(term, scorer).and_then(|list_bound| {
+            let bound = term_score_bound::TermBound::new(scorer, idf, 1.0, self.avg_doc_len)?;
+            Some(TermBlockScoring::new(bound, list_bound, 0.0))
+        });
+        if let Some(scoring) = scoring {
+            it.set_block_scoring(scoring);
         }
+        TypeErasedRQEIterator::boxed(it)
     }
 }
 
