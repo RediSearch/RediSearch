@@ -173,7 +173,7 @@ class VectorRelabelTest : public PartialUpdateTest {
     if (!idx) return false;
     std::array<float, 4> normalized;
     memcpy(normalized.data(), blob, sizeof(normalized));
-    VecSim_Normalize(normalized.data(), normalized.size(), VecSimType_FLOAT32);
+    VecSim_Normalize(nullptr, normalized.data(), normalized.size(), VecSimType_FLOAT32);
     double d = VecSimIndex_GetDistanceFrom_Unsafe(idx, label, normalized.data());
     return !std::isnan(d) && std::fabs(d) < 1e-6;
   }

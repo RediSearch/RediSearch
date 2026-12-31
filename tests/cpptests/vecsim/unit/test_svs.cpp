@@ -416,8 +416,8 @@ TYPED_TEST(SVSTest, svs_get_distance) {
     }
 
     TEST_DATA_T *query = v1;
-    TEST_DATA_T *norm = v2;                   // {e, e}
-    VecSim_Normalize(norm, dim, params.type); // now {1/sqrt(2), 1/sqrt(2)}
+    TEST_DATA_T *norm = v2;                            // {e, e}
+    VecSim_Normalize(nullptr, norm, dim, params.type); // now {1/sqrt(2), 1/sqrt(2)}
 
     ASSERT_TYPE_EQ(norm[0], TEST_DATA_T(1.0 / sqrt(2.0)));
     ASSERT_TYPE_EQ(norm[1], TEST_DATA_T(1.0 / sqrt(2.0)));
@@ -1961,7 +1961,7 @@ TYPED_TEST(SVSTest, svs_vector_search_test_cosine) {
     // avoid normalizing twice.
     TEST_DATA_T normalized_query[dim];
     memcpy(normalized_query, query, dim * sizeof(TEST_DATA_T));
-    VecSim_Normalize(normalized_query, dim, params.type);
+    VecSim_Normalize(nullptr, normalized_query, dim, params.type);
 
     auto verify_res = [&](size_t id, double score, size_t result_rank) {
         ASSERT_EQ(id, (n - result_rank));
@@ -2384,7 +2384,7 @@ TYPED_TEST(SVSTest, rangeQueryCosine) {
     uint expected_num_results = 31;
     // Calculate the score of the 31st distant vector from the query vector (whose id should be 30)
     // to get the radius.
-    VecSim_Normalize(query, dim, params.type);
+    VecSim_Normalize(nullptr, query, dim, params.type);
     double radius = index->getDistanceFrom_Unsafe(31, query);
     runRangeQueryTest(index, query, radius, verify_res, expected_num_results, BY_SCORE);
     // Return results BY_ID should give the same results.

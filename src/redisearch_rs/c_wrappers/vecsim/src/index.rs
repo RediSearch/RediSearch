@@ -426,7 +426,7 @@ impl<'index> IndexRef<'index> {
         // 1. `blob` is initialized, exclusively owned and sized for this index,
         //    including any appended norm. The module allocator provides malloc alignment.
         // 2. `self` keeps the index valid for the call. Its metadata supplies dim and type.
-        unsafe { VecSim_Normalize(blob.as_mut_ptr().cast(), info.dim, info.type_, ptr.as_ptr()) };
+        unsafe { VecSim_Normalize(ptr.as_ptr(), blob.as_mut_ptr().cast(), info.dim, info.type_) };
         PreparedAdhocQueryBlob::Normalized(blob)
     }
 }

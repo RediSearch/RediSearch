@@ -2750,7 +2750,7 @@ TYPED_TEST(SVSTieredIndexTestBasic, KNNSearchCosine) {
     // avoid normalizing twice.
     TEST_DATA_T normalized_query[dim];
     memcpy(normalized_query, query, dim * sizeof(TEST_DATA_T));
-    VecSim_Normalize(normalized_query, dim, params.type);
+    VecSim_Normalize(nullptr, normalized_query, dim, params.type);
 
     auto verify_res = [&](size_t id, double score, size_t result_rank) {
         ASSERT_EQ(id, (n - result_rank));

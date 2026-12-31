@@ -330,8 +330,8 @@ extern "C" size_t VecSimIndex_EstimateElementSize(const VecSimParams *params) {
     return VecSimFactory::EstimateElementSize(params);
 }
 
-extern "C" void VecSim_Normalize(void *blob, size_t dim, VecSimType type,
-                                 const VecSimIndex *index) {
+extern "C" void VecSim_Normalize(const VecSimIndex *index, void *blob, size_t dim,
+                                 VecSimType type) {
     const auto allocator = index ? index->getAllocator() : VecSimAllocator::newVecsimAllocator();
     if (type == VecSimType_FLOAT32) {
         spaces::GetNormalizeFunc<float>()(blob, dim, *allocator);

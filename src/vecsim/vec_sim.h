@@ -140,16 +140,12 @@ double VecSimIndex_GetDistanceFrom_Unsafe(VecSimIndex *index, size_t label, cons
 
 /**
  * @brief Normalize a vector in place.
+ * @param index Owning index for temporary allocations. Pass NULL for standalone vectors.
  * @param blob Writable vector with room for the appended float norm for INT8 and UINT8.
  * @param dim Vector dimension.
  * @param type Vector type.
- * @param index Owning index for temporary allocations. Pass NULL for standalone vectors.
  */
-#ifdef __cplusplus
-void VecSim_Normalize(void *blob, size_t dim, VecSimType type, const VecSimIndex *index = nullptr);
-#else
-void VecSim_Normalize(void *blob, size_t dim, VecSimType type, const VecSimIndex *index);
-#endif
+void VecSim_Normalize(const VecSimIndex *index, void *blob, size_t dim, VecSimType type);
 
 /**
  * @brief Returns the required blob size for a query vector that will be normalized.
