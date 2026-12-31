@@ -504,6 +504,11 @@ impl<'index, E: DecodedBy<Decoder = D> + 'index, D: Decoder> RawIndexReaderCore<
         self.ii.get()
     }
 
+    /// A block skip can move the reader without decoding any bytes in its new block.
+    pub(super) const fn at_start(&self) -> bool {
+        self.current_block_idx == 0 && self.buf_pos == 0
+    }
+
     /// Set the current active block to the given index
     #[inline(always)]
     fn set_current_block(&mut self, index: usize) {

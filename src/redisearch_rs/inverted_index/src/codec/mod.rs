@@ -156,8 +156,11 @@ pub trait Decoder {
 
 /// Marker trait for decoders producing numeric results.
 pub trait NumericDecoder: Decoder {}
-/// Marker trait for decoders producing term results.
-pub trait TermDecoder: Decoder {}
+/// A decoder producing term results.
+pub trait TermDecoder: Decoder {
+    /// Whether this decoder uses the exact posting format of [`full::Full`].
+    const USES_FULL_FORMAT: bool = false;
+}
 /// Marker trait for decoders producing only document IDs.
 pub trait DocIdsDecoder: Decoder {}
 

@@ -28,9 +28,9 @@ pub use gc::{DocLiveness, GcApplyInfo, GcScanDelta, GcSnapshotScope, RepairConte
 
 // Re-export reader types.
 pub use reader::{
-    IndexReader, IndexReaderCore, NumericFilter, NumericReader, PointsToOpaqueIndex,
-    RawIndexReaderCore, RefreshOutcome, ReseatIndex, ResumableReader, SuspendableReader,
-    TermReader,
+    FullWindowReader, IndexReader, IndexReaderCore, NumericFilter, NumericReader,
+    PointsToOpaqueIndex, RawIndexReaderCore, RefreshOutcome, ReseatIndex, ResumableReader,
+    SuspendableReader, TermReader, WINDOW_SIZE, WINDOW_WORDS,
 };
 
 // Re-export filter types.

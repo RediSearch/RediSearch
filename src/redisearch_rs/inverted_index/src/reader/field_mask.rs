@@ -8,8 +8,8 @@
 */
 
 use super::{
-    IndexReader, IndexReaderCore, PointsToOpaqueIndex, RefreshOutcome, ReseatIndex,
-    ResumableReader, SuspendableReader, TermReader,
+    FullWindowReader, IndexReader, IndexReaderCore, PointsToOpaqueIndex, RefreshOutcome,
+    ReseatIndex, ResumableReader, SuspendableReader, TermReader,
 };
 use crate::{
     DecodedBy, Decoder, HasInnerIndex, InvertedIndex, TermDecoder,
@@ -19,6 +19,12 @@ use crate::{
 use ffi::IndexFlags;
 use index_result::RSIndexResult;
 use rqe_core::{DocId, FieldMask};
+
+/// A posting contributes if it occurs in any requested field.
+#[inline(always)]
+pub(super) const fn matches_fields(fields: FieldMask, mask: FieldMask) -> bool {
+    fields & mask != 0
+}
 
 /// A reader that filters out records that do not match a given field mask. It is used to
 /// filter records in an index based on their field mask, allowing only those that match the
@@ -110,7 +116,7 @@ impl<'index, IR: IndexReader<'index>> IndexReader<'index> for FilterMaskReader<I
                 return Ok(false);
             }
 
-            if result.field_mask & self.mask > 0 {
+            if matches_fields(result.field_mask, self.mask) {
                 return Ok(true);
             }
         }
@@ -128,7 +134,7 @@ impl<'index, IR: IndexReader<'index>> IndexReader<'index> for FilterMaskReader<I
             return Ok(false);
         }
 
-        if result.field_mask & self.mask > 0 {
+        if matches_fields(result.field_mask, self.mask) {
             Ok(true)
         } else {
             self.next_record(result)
@@ -186,7 +192,7 @@ impl<'index, IR: IndexReader<'index>> IndexReader<'index> for FilterMaskReader<I
                 return Ok(false);
             }
 
-            if result.field_mask & self.mask > 0 {
+            if matches_fields(result.field_mask, self.mask) {
                 return Ok(true);
             }
         }
@@ -233,4 +239,13 @@ impl<'index, E: DecodedBy<Decoder = D> + OpaqueEncoding + 'index, D: Decoder + T
 where
     E::Storage: HasInnerIndex<E>,
 {
+    fn full_window_reader(&self) -> Option<FullWindowReader<'_>> {
+        if !D::USES_FULL_FORMAT || !self.inner.at_start() || self.needs_revalidation() {
+            return None;
+        }
+        Some(FullWindowReader::new(
+            &self.internal_index().blocks,
+            self.mask,
+        ))
+    }
 }

@@ -11,6 +11,7 @@ mod core;
 mod field_mask;
 mod geo;
 mod numeric;
+mod window;
 
 use ffi::IndexFlags;
 use index_result::RSIndexResult;
@@ -22,6 +23,7 @@ pub use self::core::{IndexReaderCore, RawIndexReaderCore};
 pub use field_mask::FilterMaskReader;
 pub use geo::FilterGeoReader;
 pub use numeric::{FilterNumericReader, NumericFilter};
+pub use window::{FullWindowReader, WINDOW_SIZE, WINDOW_WORDS};
 
 /// Outcome of [`ResumableReader::refresh_pointers`].
 ///
@@ -269,6 +271,11 @@ pub trait ReseatIndex<I: ?Sized> {
 pub trait TermReader<'index>:
     IndexReader<'index> + PointsToOpaqueIndex + ReseatIndex<crate::opaque::InvertedIndex>
 {
+    /// Borrow a forward-only projection without advancing this reader. Readers that
+    /// cannot supply the full posting stream from the beginning decline the loan.
+    fn full_window_reader(&self) -> Option<FullWindowReader<'_>> {
+        None
+    }
 }
 
 /// Filter to apply when reading from an index. Entries which don't match the filter will not be

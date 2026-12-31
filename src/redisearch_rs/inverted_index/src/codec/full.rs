@@ -29,6 +29,31 @@ use rqe_core::{DocId, FieldMask};
 #[derive(Debug)]
 pub struct Full;
 
+impl Full {
+    /// Decode the fields needed for a frequency window and skip the checked offset slice.
+    #[inline(always)]
+    pub(crate) fn decode_frequency(data: &mut &[u8]) -> std::io::Result<(u32, u32, FieldMask)> {
+        // Header zero gives four single bytes, so one slice match checks the whole tuple.
+        let [delta, freq, fields, offsets] = match *data {
+            [0, delta, freq, fields, offsets, tail @ ..] => {
+                *data = tail;
+                [*delta, *freq, *fields, *offsets].map(u32::from)
+            }
+            _ => qint_decode::<4, _>(data)?.0,
+        };
+        *data = data.get(offsets as usize..).ok_or_else(truncated_offsets)?;
+        Ok((delta, freq, fields.into()))
+    }
+}
+
+/// The posting claims more offset bytes than remain in the block.
+fn truncated_offsets() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        "offsets vector is too short",
+    )
+}
+
 /// Return a slice of the offsets vector from a term record.
 ///
 /// # Safety
@@ -90,11 +115,7 @@ pub fn decode_term_record_offsets<'index>(
     let offsets = {
         let buf = cursor.get_ref();
         if end > buf.len() {
-            // record wrongly claims to have `offsets_sz` offsets but the actual array is shorter.
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "offsets vector is too short",
-            ));
+            return Err(truncated_offsets());
         }
         // SAFETY: We just checked that `end` is in bound.
         let sub_slice = unsafe { buf.get_unchecked(start..end) };
@@ -268,5 +289,7 @@ impl Decoder for FullWide {
     }
 }
 
-impl TermDecoder for Full {}
+impl TermDecoder for Full {
+    const USES_FULL_FORMAT: bool = true;
+}
 impl TermDecoder for FullWide {}

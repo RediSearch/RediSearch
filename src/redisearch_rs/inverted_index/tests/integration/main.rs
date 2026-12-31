@@ -11,4 +11,5 @@ mod codec;
 mod controlled_cursor;
 mod index;
 mod index_result;
+mod window;
 mod yielded_values;
