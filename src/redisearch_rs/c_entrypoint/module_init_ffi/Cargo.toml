@@ -11,12 +11,13 @@ publish.workspace = true
 bench = false
 
 [dependencies]
-chrono.workspace = true
 redis-module.workspace = true
 tracing = { workspace = true }
 tracing_redismodule.workspace = true
 workspace_hack.workspace = true
 
+[dev-dependencies]
+proptest = { workspace = true, features = ["std"] }
 
 [lints]
 workspace = true
