@@ -14,11 +14,11 @@
 //! document runs before the spec write lock is taken: the loader fills a [`NestedRows`] element by
 //! element, and [`CompoundFieldIndex_IndexDocument`] checks and writes it under the lock.
 
-use std::ffi::c_char;
+use std::ffi::{c_char, c_void};
 
 use compound_field_index::{
-    CompoundFieldIndex, Element, FloatCompression, IndexParams, TagLevel, TerminalKind,
-    TerminalValue,
+    CompoundFieldIndex, Element, FloatCompression, IndexParams, MAX_LEVELS, TagLevel, TerminalId,
+    TerminalKind, TerminalValue,
 };
 use ffi::t_docId;
 use tag_index::{DocIdEncoding, Tag};
@@ -402,6 +402,156 @@ pub const unsafe extern "C" fn CompoundFieldIndex_NumTerminals(
 ) -> usize {
     // SAFETY: guaranteed by 1.
     unsafe { &*index }.routing().num_terminals()
+}
+
+/// The id the next terminal created will get. Save it after the terminals, for
+/// [`CompoundFieldIndex_RestoreNextTerminalId`].
+///
+/// # Safety
+///
+/// 1. `index` is a [valid] pointer returned by [`CompoundFieldIndex_New`], not written concurrently.
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+#[unsafe(no_mangle)]
+pub const unsafe extern "C" fn CompoundFieldIndex_NextTerminalId(
+    index: *const CompoundFieldIndex,
+) -> u64 {
+    // SAFETY: guaranteed by 1.
+    unsafe { &*index }.next_terminal_id().get()
+}
+
+/// Called once per terminal by [`CompoundFieldIndex_ForEachTerminalById`] with the terminal's
+/// id and path: `num_keys` routing values, the `i`-th `key_lens[i]` bytes at `keys[i]`. The
+/// arrays are valid for the call only.
+pub type CompoundTerminalVisitor = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    id: u64,
+    keys: *const *const c_char,
+    key_lens: *const usize,
+    num_keys: usize,
+);
+
+/// Calls `visit` with every terminal's id and path, in increasing order of id, the order
+/// [`CompoundFieldIndex_RestoreTerminal`] takes them in.
+///
+/// # Safety
+///
+/// 1. `index` is a [valid] pointer returned by [`CompoundFieldIndex_New`], not written
+///    concurrently, nor by `visit`.
+/// 2. `visit` is safe to call with `ctx` and the arguments described on
+///    [`CompoundTerminalVisitor`].
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CompoundFieldIndex_ForEachTerminalById(
+    index: *const CompoundFieldIndex,
+    visit: CompoundTerminalVisitor,
+    ctx: *mut c_void,
+) {
+    // SAFETY: guaranteed by 1.
+    let index = unsafe { &*index };
+    for (id, path) in index.terminals_by_id() {
+        let keys: Vec<*const c_char> = path.iter().map(|key| key.as_ptr().cast()).collect();
+        let lens: Vec<usize> = path.iter().map(Vec::len).collect();
+        // SAFETY: guaranteed by 2; `keys` and `lens` hold `path.len()` entries, each key valid
+        // for its length, and outlive the call.
+        unsafe { visit(ctx, id.get(), keys.as_ptr(), lens.as_ptr(), path.len()) };
+    }
+}
+
+/// Recreates a saved terminal, empty, with `id` at the path of `num_keys` routing values, the
+/// `i`-th `key_lens[i]` bytes at `keys[i]`. Terminals come in the order
+/// [`CompoundFieldIndex_ForEachTerminalById`] gave them; then
+/// [`CompoundFieldIndex_RestoreNextTerminalId`] restores the counter.
+///
+/// The saved state is checked, not trusted. Returns false when it is rejected, after writing a
+/// NUL-terminated reason into `err`; the index is then unchanged.
+///
+/// # Safety
+///
+/// 1. `index` is a [valid] pointer returned by [`CompoundFieldIndex_New`], not accessed
+///    concurrently.
+/// 2. `keys` and `key_lens` are [valid] for reads of `num_keys` entries, or `num_keys` is zero.
+/// 3. Each `keys[i]` is [valid] for reads of `key_lens[i]` bytes, or `key_lens[i]` is zero.
+/// 4. `err` is [valid] for writes of `err_len` bytes, or `err_len` is zero.
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CompoundFieldIndex_RestoreTerminal(
+    index: *mut CompoundFieldIndex,
+    keys: *const *const c_char,
+    key_lens: *const usize,
+    num_keys: usize,
+    id: u64,
+    err: *mut c_char,
+    err_len: usize,
+) -> bool {
+    // SAFETY: guaranteed by 1.
+    let index = unsafe { &mut *index };
+    // A saved path longer than any index is rejected before reading it, so a corrupt count reads
+    // nothing out of bounds of what `restore_terminal` would check anyway.
+    if num_keys > MAX_LEVELS {
+        let message = format!("a terminal path has {num_keys} values, over {MAX_LEVELS}");
+        // SAFETY: guaranteed by 4.
+        unsafe { write_error(err, err_len, &message) };
+        return false;
+    }
+    let (keys, key_lens) = if num_keys == 0 {
+        (&[][..], &[][..])
+    } else {
+        // SAFETY: guaranteed by 2.
+        let keys = unsafe { std::slice::from_raw_parts(keys, num_keys) };
+        // SAFETY: guaranteed by 2.
+        let key_lens = unsafe { std::slice::from_raw_parts(key_lens, num_keys) };
+        (keys, key_lens)
+    };
+    let path: Vec<&[u8]> = keys
+        .iter()
+        .zip(key_lens)
+        .map(|(&key, &len)| {
+            // SAFETY: guaranteed by 3.
+            unsafe { bytes(key, len) }
+        })
+        .collect();
+    match index.restore_terminal(&path, TerminalId::new(id)) {
+        Ok(()) => true,
+        Err(e) => {
+            // SAFETY: guaranteed by 4.
+            unsafe { write_error(err, err_len, &e.to_string()) };
+            false
+        }
+    }
+}
+
+/// Restores the id the next terminal created gets, after
+/// [`CompoundFieldIndex_RestoreTerminal`] restored every terminal. Returns false when `next` is
+/// below an id in use, after writing a NUL-terminated reason into `err`; the index is then
+/// unchanged.
+///
+/// # Safety
+///
+/// 1. `index` is a [valid] pointer returned by [`CompoundFieldIndex_New`], not accessed
+///    concurrently.
+/// 2. `err` is [valid] for writes of `err_len` bytes, or `err_len` is zero.
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CompoundFieldIndex_RestoreNextTerminalId(
+    index: *mut CompoundFieldIndex,
+    next: u64,
+    err: *mut c_char,
+    err_len: usize,
+) -> bool {
+    // SAFETY: guaranteed by 1.
+    let index = unsafe { &mut *index };
+    match index.restore_next_terminal_id(TerminalId::new(next)) {
+        Ok(()) => true,
+        Err(e) => {
+            // SAFETY: guaranteed by 2.
+            unsafe { write_error(err, err_len, &e.to_string()) };
+            false
+        }
+    }
 }
 
 /// The bytes at `ptr`, or an empty slice when `len` is zero.
