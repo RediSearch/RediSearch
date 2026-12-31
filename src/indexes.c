@@ -1363,15 +1363,16 @@ void Indexes_ReplaceMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleStri
       // the source yet, leave the destination pending for indexing below.
       uint64_t docId;
       if (DocIdMeta_Get(ctx, to_key, spec->specId, &docId) == REDISMODULE_OK) {
-        const bool onDisk = SearchDisk_IsEnabled();
-        if (onDisk) {
+        SpecOpCtx *dest = &to_specs->specsOps[entry->v.u64];
+        if (SearchDisk_IsEnabled()) {
           SearchDisk_ReplaceKey(spec->diskSpec, docId, to_str, to_len);
+          // Recovery may have already scanned the destination.
+          if (!IndexSpec_ShouldReindexExisting(spec)) {
+            dest->op = SpecOp_Renamed;
+          }
         } else {
           DocTable_SetKeyById(&spec->docs, (t_docId)docId, to_str, to_len);
-        }
-        // The destination may fall in a range the recovery scan already visited.
-        if (!onDisk || !IndexSpec_ShouldReindexExisting(spec)) {
-          to_specs->specsOps[entry->v.u64].op = SpecOp_Renamed;
+          dest->op = SpecOp_Renamed;
         }
       }
 
