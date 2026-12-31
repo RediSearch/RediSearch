@@ -41,9 +41,11 @@ use rand::{RngExt, SeedableRng, rngs::StdRng};
 use rqe_core::DocId;
 use rqe_iterators::{
     ConstantBound, Intersection, IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator,
-    ResumeOutcome, SkipToOutcome, TypeErasedRQEIterator, UnionFullHeap,
+    ResumeOutcome, SkipToOutcome, TypeErasedRQEIterator,
+    config::IteratorsConfig,
     profile_print::{ProfilePrint, ProfilePrintCtx},
     score_bound::{BlockBound, BoundComposition, MinCompetitiveScore, can_drop},
+    union_reducer::{NewUnionIterator, new_union_iterator},
 };
 
 /// Documents per block, as the disk term reader writes them.
@@ -360,6 +362,33 @@ enum Query {
     Or(Vec<Query>),
 }
 
+/// A scored union over `children`, of the kind the server builds: a heap union above the
+/// default `min_union_iter_heap` children, and a flat union otherwise.
+fn server_union(children: Vec<TypeErasedRQEIterator<'static>>) -> TypeErasedRQEIterator<'static> {
+    let min_union_iter_heap = IteratorsConfig::default().min_union_iter_heap as usize;
+    let composition = BoundComposition::WeightedSum;
+    let mut union = match new_union_iterator(children, false, min_union_iter_heap) {
+        NewUnionIterator::Flat(union) => {
+            TypeErasedRQEIterator::boxed(union.with_bound_composition(composition))
+        }
+        NewUnionIterator::Heap(union) => {
+            TypeErasedRQEIterator::boxed(union.with_bound_composition(composition))
+        }
+        NewUnionIterator::ReducedEmpty(_) | NewUnionIterator::ReducedSingle(_) => {
+            unreachable!("every benchmark union has several non-empty children")
+        }
+        NewUnionIterator::FlatQuick(_) | NewUnionIterator::HeapQuick(_) => {
+            unreachable!("a scored union does not exit early")
+        }
+    };
+    // The query builder sets every node's weight; a union's result starts at 0.
+    union
+        .current()
+        .expect("an unread union over children holds a result")
+        .weight = 1.0;
+    union
+}
+
 impl Query {
     fn build(&self, list_bound: bool) -> TypeErasedRQEIterator<'static> {
         let children = |queries: &[Self]| queries.iter().map(|q| q.build(list_bound)).collect();
@@ -371,18 +400,7 @@ impl Query {
                 Intersection::new(children(queries), 1.0, false)
                     .with_bound_composition(BoundComposition::WeightedSum),
             ),
-            Self::Or(queries) => {
-                let mut union = TypeErasedRQEIterator::boxed(
-                    UnionFullHeap::new(children(queries))
-                        .with_bound_composition(BoundComposition::WeightedSum),
-                );
-                // The query builder sets every node's weight; a union's result starts at 0.
-                union
-                    .current()
-                    .expect("an unread union over children holds a result")
-                    .weight = 1.0;
-                union
-            }
+            Self::Or(queries) => server_union(children(queries)),
         }
     }
 
@@ -403,17 +421,7 @@ impl Query {
                 Intersection::new(children(queries), 1.0, false)
                     .with_bound_composition(BoundComposition::WeightedSum),
             ),
-            Self::Or(queries) => {
-                let mut union = TypeErasedRQEIterator::boxed(
-                    UnionFullHeap::new(children(queries))
-                        .with_bound_composition(BoundComposition::WeightedSum),
-                );
-                union
-                    .current()
-                    .expect("an unread union over children holds a result")
-                    .weight = 1.0;
-                union
-            }
+            Self::Or(queries) => server_union(children(queries)),
         }
     }
 
