@@ -81,7 +81,6 @@ typedef struct IndexesScanner {
   bool cancelled;
   bool isDebug;
   bool scanFailedOnOOM;
-  bool asyncScanExhausted;
   // Recorded once, right after construction, by the private scheduler in indexes_scan.c;
   // non-empty only for a scan scheduled through IndexSpec_ScanAndReindexForAlter (see
   // indexes_scan.h) that was able to stay selective.
@@ -115,7 +114,7 @@ typedef struct DebugIndexesScanner {
 IndexesScanner *IndexesScanner_NewGlobal();
 IndexesScanner *IndexesScanner_New(StrongRef global_ref);
 DebugIndexesScanner *DebugIndexesScanner_New(StrongRef global_ref);
-void IndexesScanner_Free(IndexesScanner *scanner);
+void IndexesScanner_Free(IndexesScanner *scanner, bool completed);
 // Latch the cancellation flag (relaxed-atomic store). The only supported way to set `cancelled`.
 void IndexesScanner_Cancel(struct IndexesScanner *scanner);
 void IndexesScanner_ResetProgression(struct IndexesScanner *scanner);

@@ -85,6 +85,7 @@ void IndexesScanner_RecordBackgroundFailure(RedisModuleCtx *ctx, IndexesScanner 
       // single key is to blame; IndexError_AddError falls back to the NA sentinel then.
       IndexError_AddError(&sp->stats.indexError, error, error, scanner->OOMkey);
       if (oom) {
+        sp->recoveryMode = SCAN_REINDEX;
         RS_AtomicBoolStoreRelaxed(&sp->scan_failed_OOM, true);
         // Freeze how far the aborted scan got: once IndexesScanner_Free clears the
         // scanner, IndexesScanner_IndexedPercent would otherwise default to 1.0 and hide
@@ -219,6 +220,9 @@ IndexesScanner *IndexesScanner_New(StrongRef global_ref) {
   }
   spec->scanner = scanner;
   spec->scan_in_progress = true;
+  if (spec->recoveryMode == SCAN_NONE) {
+    spec->recoveryMode = SCAN_RESUME;
+  }
   // A fresh scan supersedes any earlier OOM-aborted build: clear the persisted OOM state so
   // percent_indexed, FT.INFO's background-indexing status, and the new-document write-block in
   // IndexSpec_UpdateDoc reflect this run rather than the old failure. If this scan also aborts on
@@ -231,7 +235,7 @@ IndexesScanner *IndexesScanner_New(StrongRef global_ref) {
   return scanner;
 }
 
-void IndexesScanner_Free(IndexesScanner *scanner) {
+void IndexesScanner_Free(IndexesScanner *scanner, bool completed) {
   rm_free(scanner->spec_name_for_logs);
   if (global_spec_scanner == scanner) {
     global_spec_scanner = NULL;
@@ -242,9 +246,8 @@ void IndexesScanner_Free(IndexesScanner *scanner) {
       if (spec->scanner == scanner) {
         spec->scanner = NULL;
         spec->scan_in_progress = false;
-        // A failed recovery can still leave stale documents with valid IDs.
-        if (scanner->asyncScanExhausted || spec->sstScanMode != SST_SCAN_REINDEX) {
-          spec->sstScanMode = SST_SCAN_NONE;
+        if (completed) {
+          spec->recoveryMode = SCAN_NONE;
         }
       }
       StrongRef_Release(tmp);

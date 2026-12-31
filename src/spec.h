@@ -307,10 +307,10 @@ typedef enum {
 
 // Persisted in the SST snapshot. Older readers treat any nonzero value as resume.
 typedef enum {
-  SST_SCAN_NONE = 0,
-  SST_SCAN_RESUME = 1,
-  SST_SCAN_REINDEX = 2,
-} SstScanMode;
+  SCAN_NONE = 0,
+  SCAN_RESUME = 1,
+  SCAN_REINDEX = 2,
+} ScanRecoveryMode;
 
 // State backing INDEXMISSING fields.
 typedef struct {
@@ -366,6 +366,8 @@ typedef struct IndexSpec {
   // build is distinguishable from a completed one (which reports 1.0). Only meaningful
   // when scan_failed_OOM is set.
   size_t scan_failed_OOM_scanned_keys;
+  // Work still required after an SST restore, even if no scanner is running.
+  ScanRecoveryMode recoveryMode;
   bool monitorDocumentExpiration;
   bool monitorFieldExpiration;
   bool isDuplicate;               // Marks that this index is a duplicate of an existing one
@@ -420,8 +422,6 @@ typedef struct IndexSpec {
   // replication ending. Vector index state is stored inline in each field.
   RedisSearchDiskRdbState *pendingDiskRdbState;
   bool diskRegistered;
-
-  uint8_t sstScanMode;  // SstScanMode
 
   IndexDropMode dropMode;
 } IndexSpec;

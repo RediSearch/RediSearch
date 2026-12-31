@@ -112,7 +112,7 @@ static void Indexes_AsyncScanKeyCB(RedisModuleCtx *ctx, RedisModuleScanCursor *c
     if (SchemaRule_ShouldIndex(sp, name, type, key)) {
       uint64_t docId = 0;
       // Writes skipped after OOM leave a valid doc ID pointing at outdated content.
-      if (sp->sstScanMode == SST_SCAN_REINDEX ||
+      if (sp->recoveryMode == SCAN_REINDEX ||
           DocIdMeta_GetWithOpenKey(key, sp->specId, &docId) != REDISMODULE_OK || docId == 0) {
         IndexSpec_UpdateDoc(sp, ctx, name, type, key, NULL, 0);
       }
@@ -569,7 +569,7 @@ void Indexes_AsyncScanAndReindexTask(IndexesScanner *scanner) {
       break;
 
     case REDISMODULE_ASYNCSCAN_EXHAUSTED:
-      scanner->asyncScanExhausted = true;
+      // Natural completion: the full keyspace was swept.
       RedisModule_Log(ctx, "notice",
                       "AsyncScan: index %s completed: scanned=%zu keys in %zu batches "
                       "(rc=EXHAUSTED)",
@@ -674,7 +674,7 @@ done:
   // also touches the process-global global_spec_scanner, and INFO reads sp->scanner without any
   // per-spec lock (it relies on the GIL). The GIL is the real contract here, same as the sync scan.
   ReindexPool_LockGIL(ctx);
-  IndexesScanner_Free(scanner);
+  IndexesScanner_Free(scanner, rc == REDISMODULE_ASYNCSCAN_EXHAUSTED);
   ReindexPool_UnlockGIL(ctx);
 
   pthread_cond_destroy(&driver.cond);

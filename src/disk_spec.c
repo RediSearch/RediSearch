@@ -116,7 +116,7 @@ void Indexes_FinishSSTReplication(RedisModuleCtx *ctx) {
     IndexSpec_StartGC(spec_ref, sp, GCPolicy_Disk);
     IndexSpec_ResumeDiskSlotTrims(sp);
 
-    if (sp->sstScanMode != SST_SCAN_NONE) {
+    if (sp->recoveryMode != SCAN_NONE) {
       IndexSpec_ScanAndReindex(ctx, spec_ref);
     }
   }

@@ -3119,10 +3119,10 @@ static void initializeIndexSpec(IndexSpec *sp, const HiddenString *name, IndexFl
   sp->scan_in_progress = false;
   RS_AtomicBoolStoreRelaxed(&sp->scan_failed_OOM, false);
   sp->scan_failed_OOM_scanned_keys = 0;
+  sp->recoveryMode = SCAN_NONE;
   sp->diskSpec = NULL;
   sp->pendingDiskRdbState = NULL;
   sp->diskRegistered = false;
-  sp->sstScanMode = SST_SCAN_NONE;
   sp->monitorDocumentExpiration = RSGlobalConfig.monitorExpiration;
   sp->monitorFieldExpiration = RSGlobalConfig.monitorExpiration &&
                                RedisModule_HashFieldMinExpire != NULL;
@@ -4029,12 +4029,7 @@ void IndexSpec_RdbSave(RedisModuleIO *rdb, IndexSpec *sp, int contextFlags) {
   // assume it was not set in when the RDB will be loaded as well
   if (saveDiskSpec) {
     RedisModule_SaveUnsigned(rdb, sp->specId);
-    // A second restart during OOM recovery must still revisit previously indexed keys.
-    SstScanMode mode = sp->scan_in_progress ? SST_SCAN_RESUME : SST_SCAN_NONE;
-    if (RS_AtomicBoolLoadRelaxed(&sp->scan_failed_OOM) || sp->sstScanMode == SST_SCAN_REINDEX) {
-      mode = SST_SCAN_REINDEX;
-    }
-    RedisModule_SaveUnsigned(rdb, mode);
+    RedisModule_SaveUnsigned(rdb, sp->recoveryMode);
     IndexScoringStats_RdbSave(rdb, &sp->stats.scoring);
     TrieType_GenericSave(rdb, sp->terms, false, true);
     SearchDisk_IndexSpecRdbSave(rdb, sp->diskSpec);
@@ -4229,10 +4224,10 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
                       IndexSpec_FormatName(sp, RSGlobalConfig.hideUserDataFromLog), encver);
     }
     uint64_t mode = LoadUnsigned_IOError(rdb, goto cleanup);
-    if (mode > SST_SCAN_REINDEX) {
+    if (mode > SCAN_REINDEX) {
       goto cleanup;
     }
-    sp->sstScanMode = (SstScanMode)mode;
+    sp->recoveryMode = (ScanRecoveryMode)mode;
     IndexScoringStats_RdbLoad(rdb, &sp->stats.scoring, encver);
     if (sp->terms) {
       TrieType_Free(sp->terms);
