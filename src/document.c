@@ -212,9 +212,11 @@ void AddDocumentCtx_Free(RSAddDocumentCtx *aCtx) {
     } else if ((types & INDEXFLD_T_SPARSE_VECTOR) && data->sparseVec) {
       PreparedSparseVector_Free(data->sparseVec);
       data->sparseVec = NULL;
-    } else if ((types & INDEXFLD_T_NESTED) && data->nestedRows) {
+    } else if ((types & INDEXFLD_T_NESTED) && (data->nestedRows || data->nestedStaged)) {
       NestedRows_Free(data->nestedRows);
       data->nestedRows = NULL;
+      NestedStagedDocument_Free(data->nestedStaged);
+      data->nestedStaged = NULL;
     } else if ((types & INDEXFLD_T_GEO) && data->isMulti && data->arrNumeric && !data->isNull) {
       array_free(data->arrNumeric);
       data->arrNumeric = NULL;
@@ -691,7 +693,50 @@ FIELD_PREPROCESSOR(nestedPreprocessor) {
   return 0;
 }
 
+/* Stage a disk NESTED field's writes into the document's batch: each numeric terminal's values
+ * under its id, and every tag terminal's postings under their full keys. `nestedApplier` records
+ * them in RAM once the batch commits. */
+static int indexNestedOnDiskBatch(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx, const FieldSpec *fs,
+                                  FieldIndexerData *fdata, QueryError *status) {
+  struct CompoundFieldIndex *idx = ctx->spec->fields[fs->index].nestedOpts.compoundIndex;
+  RS_ASSERT(CompoundFieldIndex_IsOnDisk(idx));
+  char err[256];
+  struct NestedStagedDocument *staged =
+      CompoundFieldIndex_StageDocument(idx, aCtx->doc->docId, fdata->nestedRows, err, sizeof(err));
+  if (!staged) {
+    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL,
+                                  "Could not index NESTED field", ": %s", err);
+    return -1;
+  }
+  fdata->nestedStaged = staged;
+  for (size_t i = 0; i < NestedStagedDocument_NumNumericTerminals(staged); i++) {
+    uint64_t terminalId;
+    size_t numValues;
+    const double *values = NestedStagedDocument_NumericTerminal(staged, i, &terminalId, &numValues);
+    if (!SearchDisk_IndexNestedNumerics(ctx->redisCtx, ctx->spec->diskSpec, aCtx->disk.batch,
+                                        values, numValues, aCtx->doc->docId, fs->index,
+                                        terminalId)) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_GENERIC, "NESTED numeric indexing failed");
+      return -1;
+    }
+  }
+  const char *const *keys;
+  const size_t *keyLens;
+  size_t numKeys = NestedStagedDocument_TagKeys(staged, &keys, &keyLens);
+  // A key holds every routing value and the tag, so the disk index sees one more level.
+  if (numKeys && !SearchDisk_IndexTagsWithLengths(
+                     ctx->redisCtx, ctx->spec->diskSpec, aCtx->disk.batch, keys, keyLens, numKeys,
+                     aCtx->doc->docId, fs->index, FieldSpec_NestedNumLevels(fs) + 1)) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_GENERIC, "NESTED tag indexing failed");
+    return -1;
+  }
+  return 0;
+}
+
 FIELD_BULK_INDEXER(nestedIndexer) {
+  if (aCtx->disk.batch) {
+    return indexNestedOnDiskBatch(aCtx, ctx, fs, fdata, status);
+  }
   struct CompoundFieldIndex *idx = ctx->spec->fields[fs->index].nestedOpts.compoundIndex;
   CompoundIndexOutcome rv = {0};
   char err[256];
@@ -878,6 +923,17 @@ FIELD_BULK_APPLIER(geoApplier) {
   FieldsGlobalStats_UpdateFieldDocsIndexed(INDEXFLD_T_GEO, 1);
 }
 
+FIELD_BULK_APPLIER(nestedApplier) {
+  (void)field;
+  // A RAM index wrote everything in `nestedIndexer`; only a disk index staged writes to apply.
+  if (!fdata->nestedStaged) return;
+  CompoundIndexOutcome rv = {0};
+  CompoundFieldIndex_ApplyStaged(aCtx->spec->fields[fs->index].nestedOpts.compoundIndex,
+                                 fdata->nestedStaged, &rv);
+  // Tag postings, as `TagIndex_Commit` counts a TAG field's on disk.
+  aCtx->spec->stats.numRecords += (size_t)rv.records;
+}
+
 FIELD_BULK_APPLIER(geometryApplier) {
   // TODO: when geometry lands on the per-document disk write batch, move the
   // R-tree mutation here. Today `geometryIndexer` does the insert inline and
@@ -961,6 +1017,7 @@ void IndexerBulkApply(RSAddDocumentCtx *aCtx, const DocumentField *field,
       // No vector applier: an entry that moved can be an indexing or relabeling op, and only the insert
       // sites know which happened. They keep both counters instead.
       case IXFLDPOS_GEOMETRY: geometryApplier(aCtx, field, fs, fdata); break;
+      case IXFLDPOS_NESTED:   nestedApplier(aCtx, field, fs, fdata);   break;
       case IXFLDPOS_FULLTEXT: break;
     }
   }

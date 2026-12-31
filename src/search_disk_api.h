@@ -413,13 +413,13 @@ typedef struct IndexDiskAPI {
   bool (*indexNumerics)(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchHandle *batch, const double *values, size_t numValues, t_docId docId, t_fieldIndex fieldIndex, FieldType fieldType);
 
   /**
-   * @brief Stages a document's keys for one tag terminal of a NESTED field, as `indexTags`
-   * does for the values of a TAG field.
+   * @brief Stages a document's keys for the tag terminals of a NESTED field, as `indexTags`
+   * does for the values of a TAG field. One call may carry keys of several terminals.
    *
-   * Each key is the terminal's full key: the element's routing values and its tag, joined with
-   * `0x00`. Such a key cannot travel as a C string, so each one comes with its length.
+   * Each key is an element's full key: its routing values and its tag, joined with `0x00`. Such
+   * a key cannot travel as a C string, so each one comes with its length.
    *
-   * A key without `levels` levels stages nothing from the call and returns false. The caller
+   * A key without `levels` parts stages nothing from the call and returns false. The caller
    * keeps the rest of the key shape: `levels` is the same in every call for `fieldIndex`, no
    * level contains `0x00`, and the field is never written through `indexTags`. Otherwise reads
    * find keys of the wrong shape and fail.
@@ -437,7 +437,8 @@ typedef struct IndexDiskAPI {
    * @param numValues Number of keys
    * @param docId Document ID to index
    * @param fieldIndex Field index of the NESTED field
-   * @param levels The field's level count, at least 1
+   * @param levels The number of `0x00`-separated parts of every key: the field's routing levels
+   *               plus the tag, at least 1
    * @return true if all writes were staged, false otherwise
    */
   bool (*indexTagsWithLengths)(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchHandle *batch, const char *const *values, const size_t *lengths, size_t numValues, t_docId docId, t_fieldIndex fieldIndex, size_t levels);
@@ -559,7 +560,7 @@ typedef struct IndexDiskAPI {
    * does for a TAG value.
    *
    * `tok` is the terminal's full key, as `indexTagsWithLengths` staged it: routing values and tag
-   * joined with `0x00`. A key without `levels` levels fails, returning NULL with `status` set.
+   * joined with `0x00`. A key without `levels` parts fails, returning NULL with `status` set.
    * Never call `newTagIterator` for a NESTED field: it would read keys of the wrong shape.
    *
    * @param index Pointer to the index
@@ -567,7 +568,8 @@ typedef struct IndexDiskAPI {
    * @param yieldRequestIdx As for `newTagIterator`
    * @param yieldTagTermValueIdx As for `newTagIterator`; a hit's query term carries the full key
    * @param fieldIndex Field index of the NESTED field
-   * @param levels The field's level count, at least 1
+   * @param levels The number of `0x00`-separated parts of `tok`: the field's routing levels plus
+   *               the tag, at least 1
    * @param weight Weight for the iterator (used in scoring)
    * @param numDocs The key's document count, reported as the iterator's estimate
    * @param view Required per-query read view, as for `newTagIterator`

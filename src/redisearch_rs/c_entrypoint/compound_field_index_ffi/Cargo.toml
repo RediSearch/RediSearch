@@ -17,6 +17,7 @@ bench = false
 cheadergen.workspace = true
 ffi.workspace = true
 compound_field_index.workspace = true
+redis-module.workspace = true
 tag_index.workspace = true
 workspace_hack.workspace = true
 

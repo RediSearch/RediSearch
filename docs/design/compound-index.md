@@ -384,7 +384,8 @@ if types & NESTED:
           u64 type, u64 case_sensitive
   only in an SST RDB of a disk index (see Flex below):
   u64  num_terminals
-  repeat, in increasing order of id: u64 terminal_id, string routing value per level
+  repeat, in increasing order of id: u64 terminal_id, string routing value per level,
+          [the TAG value counts, if the terminal is TAG]
   u64  next_terminal_id
 ```
 
@@ -407,6 +408,27 @@ creates it. The counter only goes up and is saved, so no id is given out twice, 
 garbage collector drops the terminal that held it. Terminals are saved in increasing order of id
 and restored empty; the load rejects a path of the wrong depth, a path or id given twice, and a
 saved counter below an id in use. A plain RDB, and an in-memory index, save no terminals.
+
+How each part of the index is kept on disk:
+
+| Part | In RAM | On disk |
+| --- | --- | --- |
+| Routing levels, terminals | the whole tree, ids, paths | nothing |
+| NUMERIC terminal | its id only | its values, keyed by the terminal id |
+| TAG terminal | the count of documents per value | one posting list per value, keyed by the routing values and the value, each followed by `0x00` |
+
+Because `0x00` separates the parts of a TAG key, a routing value holding it is rejected at
+ingest on a disk index.
+
+Ingest runs in two steps around the document's disk batch. Staging checks the document as RAM
+mode does, creates its terminals, and lays out the writes: each numeric terminal's values, and
+each `(path, value)` TAG key once. The batch writes them, and after it commits, applying the
+staged document counts each TAG value and adds the TAG postings to `numRecords`. A document
+the checks reject changes nothing.
+
+A query walks the tree in RAM as in §5, then opens a disk iterator per matched terminal: by id
+for NUMERIC, by key and its count for each matched TAG value. The fork GC never runs on a disk
+index; the disk GC reports which numeric terminals it emptied, so they can be dropped.
 
 ---
 
