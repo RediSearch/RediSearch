@@ -103,3 +103,11 @@ def test_a_raised_document_score_is_not_skipped(env):
     res = search(env, 'skip', 'rare|common', 'SCORER', 'BM25STD')
     env.assertEqual(res[1], 'doc:late')
     assert_same_top(env, 'rare|common', 'SCORER', 'BM25STD')
+
+
+def test_info_reports_whether_an_index_skips(env):
+    # Through the coordinator too, whose merge takes the shards' maximum.
+    env.expect('FT.CREATE', 'on', 'SCHEMA', 'body', 'TEXT').ok()
+    env.expect('FT.CREATE', 'off', 'SCORE_SKIPPING', 'NO', 'SCHEMA', 'body', 'TEXT').ok()
+    env.assertEqual(int(index_info(env, 'on')['disk_score_skipping']), 1)
+    env.assertEqual(int(index_info(env, 'off')['disk_score_skipping']), 0)
