@@ -342,6 +342,11 @@ public:
      * whether the index holds it -- and likewise for an index type that cannot read its stored
      * vectors back at all, which is how `SVSIndex` answers.
      *
+     * Retrieval is best effort: an implementation may also append nothing when the vectors are
+     * unavailable for now, e.g. because reading them would block on disk, so empty output does not
+     * prove absence. It never exposes a partial set: on failing to retrieve any vector of the
+     * label it leaves `vectors_output` empty, dropping whatever a tiered caller had put there.
+     *
      * Returns ONLY the vector elements, even where the stored vector carries extra
      * metadata -- with int8_t/uint8_t under cosine, the trailing norm is not included.
      * Use getStoredVectorDataByLabel() when the complete stored form is wanted.
