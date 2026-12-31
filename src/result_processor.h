@@ -209,6 +209,10 @@ void RPQueryIterator_GetCandidateCounts(ResultProcessor *rp, uint64_t *discarded
  */
 void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp);
 
+/** Only for a RAM index feeding a counter directly. Successful reads may yield just the document
+ * ID. */
+void RPQueryIterator_SetCountOnly(ResultProcessor *rp);
+
 /**
  * For profiled queries only: write accumulated metadata completion-wait time to out_ns in
  * nanoseconds. Return false without writing when the processor has no async read pool.

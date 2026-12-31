@@ -164,6 +164,10 @@ static inline int DocTable_ValidateDocId(const DocTable *t, t_docId docId) {
  * Returns NULL if docId is not inside the table or is hidden by a pending slot deletion */
 const RSDocumentMetadata *DocTable_Borrow(const DocTable *t, t_docId docId);
 
+/* Same visibility as DocTable_Borrow. The pointer is valid only while the caller holds the
+ * spec lock and must not be passed to DMD_Return. */
+const RSDocumentMetadata *DocTable_GetLocked(const DocTable *t, t_docId docId);
+
 /* Whether DocTable_Borrow would return metadata, without acquiring a reference.
  * Caller holds the spec read or write lock. */
 bool DocTable_IsVisible(const DocTable *t, t_docId docId);

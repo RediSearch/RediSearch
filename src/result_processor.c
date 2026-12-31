@@ -229,11 +229,13 @@ void QITR_SuspendRootIterator(QueryProcessingCtx *qctx) {
  * @param dmd The document metadata pointer to set
  * @param self The owning query iterator processor
  * @param isProfiled Whether to record candidate counts for this query
+ * @param lockedLookup Use the spec lock to pin a fresh RAM lookup for this call to Next.
  * @return true if the document is not deleted or expired, false otherwise.
  */
 static inline __attribute__((always_inline)) bool getDocumentMetadata(
     IndexSpec *spec, DocTable *docs, RedisSearchCtx *sctx, const QueryIterator *it,
-    bool prefetchDmd, const RSDocumentMetadata **dmd, RPQueryIterator *self, bool isProfiled) {
+    bool prefetchDmd, const RSDocumentMetadata **dmd, RPQueryIterator *self, bool isProfiled,
+    bool lockedLookup) {
   if (spec->diskSpec) {
     RSDocumentMetadata *diskDmd = (RSDocumentMetadata *)rm_calloc(1, sizeof(RSDocumentMetadata));
     diskDmd->sortVector = RSSortingVector_Empty();
@@ -270,7 +272,8 @@ static inline __attribute__((always_inline)) bool getDocumentMetadata(
       if (prefetchDmd) {
         DocTable_Prefetch(docs, it->lastDocId + WILDCARD_DMD_PREFETCH_DISTANCE);
       }
-      *dmd = DocTable_Borrow(docs, it->lastDocId);
+      *dmd = lockedLookup ? DocTable_GetLocked(docs, it->lastDocId)
+                          : DocTable_Borrow(docs, it->lastDocId);
     }
     // RAM lookups also reject missing metadata and pending slot deletions.
     // Expiration and visibility are checked afterward and do not affect the candidate counts.
@@ -278,7 +281,7 @@ static inline __attribute__((always_inline)) bool getDocumentMetadata(
     recordCandidate(self, deleted, isProfiled);
     if (deleted || DocTable_IsDocExpired(docs, *dmd, &sctx->currentTime) ||
         !SearchCtx_IsDocVisible(sctx, (*dmd)->id)) {
-      DMD_Return(*dmd);
+      if (!lockedLookup) DMD_Return(*dmd);
       return false;
     }
   }
@@ -505,10 +508,8 @@ static RevalidateOutcome handleSpecLockAndRevalidate(RPQueryIterator *self) {
 }
 
 /* Next implementation for sync disk and regular (in-memory) flow */
-static inline __attribute__((always_inline)) int rpQueryItNextImpl(ResultProcessor *base,
-                                                                   SearchResult *res,
-                                                                   bool withThreshold,
-                                                                   bool isProfiled) {
+static inline __attribute__((always_inline)) int rpQueryItNextImpl(
+    ResultProcessor *base, SearchResult *res, bool withThreshold, bool isProfiled, bool countOnly) {
   RPQueryIterator *self = (RPQueryIterator *)base;
   QueryIterator *it = self->iterator;
   RedisSearchCtx *sctx = self->sctx;
@@ -562,18 +563,25 @@ static inline __attribute__((always_inline)) int rpQueryItNextImpl(ResultProcess
     // validate current result only once
     needToValidateCurrent = false;
 
-    // Get document metadata (either from disk or in-memory DocTable)
-    if (!getDocumentMetadata(spec, &spec->docs, sctx, it, self->prefetchDmd, &dmd, self,
-                             isProfiled)) {
+    // The optimizer can hand us an existing reference. Transfer it to the row as usual.
+    const bool lockedLookup = countOnly && !it->current->dmd;
+    RS_ASSERT(!lockedLookup || IndexSpec_IsLocked(spec));
+    if (!getDocumentMetadata(spec, &spec->docs, sctx, it, self->prefetchDmd, &dmd, self, isProfiled,
+                             lockedLookup)) {
       continue;
     }
 
     if (!validateDmdSlot(self, dmd)) {
-      DMD_Return(dmd);
+      if (!lockedLookup) DMD_Return(dmd);
       continue;
     }
 
-    setSearchResult(base, res, it->current, dmd);
+    if (lockedLookup) {
+      base->parent->totalResults++;
+      SearchResult_SetDocId(res, dmd->id);
+    } else {
+      setSearchResult(base, res, it->current, dmd);
+    }
     return RS_RESULT_OK;
   }
 }
@@ -674,12 +682,22 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
   }
 }
 
+static int rpQueryItNextCount(ResultProcessor *base, SearchResult *res) {
+  RPQueryIterator *self = (RPQueryIterator *)base;
+  return rpQueryItNextImpl(base, res, self->readsScoreThreshold, base->parent->isProfile, true);
+}
+
+void RPQueryIterator_SetCountOnly(ResultProcessor *rp) {
+  RS_ASSERT(rp->type == RP_INDEX && !((RPQueryIterator *)rp)->sctx->spec->diskSpec);
+  rp->Next = rpQueryItNextCount;
+}
+
 static int rpQueryItNext(ResultProcessor *base, SearchResult *res) {
-  return rpQueryItNextImpl(base, res, false, false);
+  return rpQueryItNextImpl(base, res, false, false, false);
 }
 
 static int rpQueryItNextProfiled(ResultProcessor *base, SearchResult *res) {
-  return rpQueryItNextImpl(base, res, false, true);
+  return rpQueryItNextImpl(base, res, false, true, false);
 }
 
 static int rpQueryItNextAsyncDisk(ResultProcessor *base, SearchResult *res) {
@@ -691,11 +709,11 @@ static int rpQueryItNextAsyncDiskProfiled(ResultProcessor *base, SearchResult *r
 }
 
 static int rpQueryItNextWithThreshold(ResultProcessor *base, SearchResult *res) {
-  return rpQueryItNextImpl(base, res, true, false);
+  return rpQueryItNextImpl(base, res, true, false, false);
 }
 
 static int rpQueryItNextWithThresholdProfiled(ResultProcessor *base, SearchResult *res) {
-  return rpQueryItNextImpl(base, res, true, true);
+  return rpQueryItNextImpl(base, res, true, true, false);
 }
 
 static int rpQueryItNextAsyncDiskWithThreshold(ResultProcessor *base, SearchResult *res) {
