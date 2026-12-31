@@ -1815,7 +1815,6 @@ static int parseFieldSpec(ArgsCursor *ac, IndexSpec *sp, StrongRef sp_ref, Field
     // Like dense vectors, sparse vectors take no SORTABLE or NOINDEX options.
     return 1;
   } else if (AC_AdvanceIfMatch(ac, SPEC_NESTED_STR)) {  // nested field
-    if (!SearchDisk_MarkUnsupportedFieldIfDiskEnabled(SPEC_NESTED_STR, fs, status)) goto error;
     if (!parseNestedField(sp, fs, ac, status)) goto error;
     // Sub-fields carry their own options; the field takes no SORTABLE or NOINDEX.
     return 1;
@@ -2151,8 +2150,12 @@ static int IndexSpec_AddFieldsInternal(IndexSpec *sp, StrongRef spec_ref, RedisM
       if (!validateDiskJsonPath(sp, fs, status)) {
         goto reset;
       }
-      if (!FIELD_IS(fs, INDEXFLD_T_FULLTEXT) && !FIELD_IS(fs, INDEXFLD_T_VECTOR) && !FIELD_IS(fs, INDEXFLD_T_TAG) && !FIELD_IS(fs, INDEXFLD_T_NUMERIC) && !FIELD_IS(fs, INDEXFLD_T_GEO)) {
-        QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL, "Disk index does not support non-TEXT/VECTOR/TAG/NUMERIC/GEO fields");
+      if (!FIELD_IS(fs, INDEXFLD_T_FULLTEXT) && !FIELD_IS(fs, INDEXFLD_T_VECTOR) &&
+          !FIELD_IS(fs, INDEXFLD_T_TAG) && !FIELD_IS(fs, INDEXFLD_T_NUMERIC) &&
+          !FIELD_IS(fs, INDEXFLD_T_GEO) && !FIELD_IS(fs, INDEXFLD_T_NESTED)) {
+        QueryError_SetWithoutUserDataFmt(
+            status, QUERY_ERROR_CODE_INVAL,
+            "Disk index does not support non-TEXT/VECTOR/TAG/NUMERIC/GEO/NESTED fields");
         goto reset;
       }
       if (fs->options & FieldSpec_NotIndexable) {
