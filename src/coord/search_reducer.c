@@ -1002,6 +1002,16 @@ static bool searchResultsUseDroppedDefinition(const searchRequestCtx *req) {
   return req->rctx && req->rctx->hasShardResults && IndexDefEntry_IsDropped(req->definitionEntry);
 }
 
+static void normalizeDroppedIndexError(searchRequestCtx *req) {
+  QueryError *err = &req->base.reply.err;
+  if (QueryError_GetCode(err) == QUERY_ERROR_CODE_NO_INDEX &&
+      IndexDefEntry_IsDropped(req->definitionEntry)) {
+    // A shard may have looked up the index after the coordinator's registration was dropped.
+    QueryError_ClearError(err);
+    QueryError_SetCode(err, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
+  }
+}
+
 // Replies with the request's stored error, or with its reduced results, which it consumes.
 // The error stays stored for the reply callback's accounting.
 // ctx must target the client or its blocked-client reply buffer.
@@ -1009,6 +1019,7 @@ static void serializeSearchReply(RedisModuleCtx *ctx, searchRequestCtx *req) {
   struct MRCtx *mrctx = req->mrctx;
   QueryError *err = &req->base.reply.err;
   if (QueryError_HasError(err)) {
+    normalizeDroppedIndexError(req);
     RedisModule_ReplyWithError(ctx, QueryError_GetUserError(err));
     return;
   }
@@ -1420,6 +1431,7 @@ int CoordSearchReducer_TimeoutPartial(RedisModuleCtx *ctx, RedisModuleString **a
   }
   // A stored error takes precedence over partial results.
   if (QueryError_HasError(&request->reply.err)) {
+    normalizeDroppedIndexError(req);
     QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(&request->reply.err), 1, COORD_ERR_WARN);
     QueryError_ReplyAndClear(ctx, &request->reply.err);
     return REDISMODULE_OK;
