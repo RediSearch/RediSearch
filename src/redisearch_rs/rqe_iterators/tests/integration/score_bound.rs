@@ -265,10 +265,10 @@ fn intersection_residuals_follow_the_threshold() {
     );
 }
 
-/// Union children get plain reads: a union skips up to its Block-Max WAND pivot instead.
+/// A union child that can reach the threshold on its own is read as usual.
 #[test]
-fn union_children_get_plain_reads() {
-    let leaf = Blocked::single([3], 1.0);
+fn union_children_that_reach_the_threshold_alone_get_plain_reads() {
+    let leaf = Blocked::single([3], 1.0).with_list_bound(0.0);
     let log = leaf.log();
     let mut or = UnionFullFlat::new(vec![leaf]);
     let doc = or

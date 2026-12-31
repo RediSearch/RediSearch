@@ -82,6 +82,9 @@ pub(crate) struct BlockedLog {
     /// Every document the leaf positioned on, in order. A document in a block that a skip jumped
     /// over, or that a skip inside a block stepped over, is not visited.
     pub(crate) visited: Vec<DocId>,
+    /// Set by a test to make the leaf's next [`skip_to`](RQEIterator::skip_to) fail with
+    /// [`RQEIteratorError::Stopped`] without moving, as a read that hits an error does.
+    pub(crate) fail_next_skip: bool,
 }
 
 /// A leaf over [`Block`]s that implements every score-bound hook: its document bound is the exact
@@ -270,7 +273,13 @@ impl<'index> RQEIterator<'index> for Blocked<'index> {
         &mut self,
         doc_id: DocId,
     ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
-        self.log.borrow_mut().skip_tos += 1;
+        {
+            let mut log = self.log.borrow_mut();
+            log.skip_tos += 1;
+            if std::mem::take(&mut log.fail_next_skip) {
+                return Err(RQEIteratorError::Stopped);
+            }
+        }
         assert!(doc_id > self.result.doc_id, "skip_to must move forward");
         if self.past_end() {
             return Ok(None);

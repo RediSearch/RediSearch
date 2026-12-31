@@ -391,12 +391,11 @@ pub trait RQEIterator<'index>: profile_print::ProfilePrint + 'index {
     /// [report bounds](Self::reports_score_bounds), which is never given a threshold; one that
     /// does must override this.
     ///
-    /// The caller passes the threshold its own score is measured against. [`Intersection`] hands
-    /// each child the residual: the score that child must reach for the intersection to reach the
-    /// threshold, whatever its other children add. It also skips whole windows of blocks its
-    /// children's bounds show cannot reach the threshold. [`Union`] reads its children with plain
-    /// [`read`](Self::read) and [`skip_to`](Self::skip_to), and skips documents their bounds show
-    /// cannot reach the threshold up to a Block-Max WAND pivot.
+    /// The caller passes the threshold its own score is measured against. A composite hands each
+    /// child the residual: the score that child must reach for the composite to reach the
+    /// threshold, whatever its other children add. [`Union`] also skips documents its children's
+    /// bounds show cannot reach the threshold, by a Block-Max WAND pivot or, once some children
+    /// cannot reach it on their own, by MaxScore; [`Intersection`] by whole windows of blocks.
     ///
     /// Every document passed over stays dropped for the rest of the query: a later move,
     /// thresholded or not, may resume past it, since the query's threshold only rises.

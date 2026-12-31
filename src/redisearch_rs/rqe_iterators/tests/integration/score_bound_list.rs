@@ -327,6 +327,70 @@ fn a_resumed_union_forgets_the_list_bound_it_kept() {
     }
 }
 
+/// A MaxScore walk that fails after moving a child leaves the union on the document it last
+/// yielded, with only a weak child still standing on it. A resume settles the union there,
+/// backed by that child, and the drain goes on without repeating or losing a document.
+#[test]
+fn a_union_resumed_after_a_failed_max_score_walk_keeps_its_drain() {
+    let ctx = MockContext::new(0, 0);
+    let guard = ctx.spec_read();
+    let theta = min_competitive(3.0);
+    for case in FULL_UNIONS {
+        // Under 3 `weak` is weak and `strong` essential; both match 1 and 3.
+        let (strong, _) = leaf(vec![Block::uniform([1, 3], 5.0)]);
+        let (weak, weak_log) = leaf(vec![Block::uniform([1, 3], 1.0)]);
+        let mut it = Box::new((case.build)(vec![strong, weak]));
+        let first = it
+            .read_with_threshold(theta)
+            .expect("read failed")
+            .map(|r| r.doc_id);
+        assert_eq!(first, Some(1), "{}", case.name);
+
+        // The walk moves `strong` onto 3, then fails moving `weak`, which stays on 1.
+        weak_log.borrow_mut().fail_next_skip = true;
+        assert!(it.read_with_threshold(theta).is_err(), "{}", case.name);
+        assert_eq!(visited(&weak_log), [1], "{}", case.name);
+
+        let ResumeOutcome::Ok(mut it) = it.suspend().resume(&guard).expect("resume failed") else {
+            panic!("{}: the union should stay on document 1", case.name);
+        };
+        let current = it.current().map(|r| r.doc_id);
+        assert_eq!(current, Some(1), "{}", case.name);
+        assert_eq!(drain_above(&mut *it, theta), [3], "{}", case.name);
+    }
+}
+
+/// A flat union swaps its last live child into the slot of one that ran out. While enough children
+/// stay live it keeps its MaxScore lanes, pointed at the children's new slots, so the child moved
+/// into the slot moves with its own residual threshold, not with that of the child that left.
+#[test]
+fn a_flat_union_keeps_each_childs_residual_after_a_slot_swap() {
+    // Under 8, `first` and `third` are weak and `second` essential. `first` runs out on the
+    // first read, so `third` takes its slot 0 while two of the three children are still live.
+    // `third`'s residual is 8 minus the other list bounds, 1 and 6: 1. Every later move of
+    // `third` is onto the next document, a thresholded read that records it.
+    let (first, _) = leaf(vec![Block::uniform([1], 1.0)]);
+    let (second, _) = leaf(vec![Block::uniform(2..=20, 6.0)]);
+    let (third, third_log) = leaf(vec![Block::uniform(1..=20, 3.0)]);
+    let mut it = UnionFullFlat::new(vec![first, second, third]);
+    let theta = min_competitive(8.0);
+
+    let first_doc = it
+        .read_with_threshold(theta)
+        .expect("read failed")
+        .map(|r| r.doc_id);
+    assert_eq!(first_doc, Some(2));
+    third_log.borrow_mut().last_threshold = None;
+
+    // Every document from 2 on, where `second` and `third` both score, reaches 8.
+    let rest: Vec<DocId> = (3..=20).collect();
+    assert_eq!(drain_above(&mut it, theta), rest);
+    assert_eq!(
+        third_log.borrow().last_threshold,
+        Some(min_competitive(1.0))
+    );
+}
+
 /****************************** lagging children ******************************/
 
 #[test]
@@ -352,8 +416,8 @@ fn intersection_rejects_a_target_by_a_lagging_childs_list_bound() {
 #[test]
 fn full_unions_pivot_past_an_earlier_block_end_by_its_childs_list_bound() {
     for case in FULL_UNIONS {
-        // Before 15 only `a` can match, and its list bound alone cannot reach 3, so the pivot
-        // walk goes past the end of its first block.
+        // Before 15 only `a` can match, and its list bound alone cannot reach 3, so `a` is weak
+        // and is first moved onto `b`'s first document, past the end of its own first block.
         let (a, a_log) = leaf(blocks_of_four(1..=20, 1.0));
         let (b, _) = leaf(vec![Block::uniform(15..=20, 2.5)]);
         let mut it = (case.build)(vec![a, b]);
@@ -364,9 +428,7 @@ fn full_unions_pivot_past_an_earlier_block_end_by_its_childs_list_bound() {
             "{}",
             case.name
         );
-        let mut expected = vec![1];
-        expected.extend(15..=20);
-        assert_eq!(visited(&a_log), expected, "{}", case.name);
+        assert_eq!(visited(&a_log), ids(15..=20), "{}", case.name);
     }
 }
 
@@ -461,6 +523,51 @@ fn full_unions_end_once_the_children_left_cannot_reach_the_threshold() {
             case.name
         );
         assert!(it.at_eof(), "{}", case.name);
-        assert_eq!(visited(&b_log), ids(1..=6), "{}", case.name);
+        // `b` cannot reach 3.5 alone, so it never moves past the last document `a` proposes.
+        assert_eq!(visited(&b_log), ids(1..=5), "{}", case.name);
+    }
+}
+
+/****************************** MaxScore ******************************/
+
+#[test]
+fn full_unions_leave_weak_children_behind_a_candidate_the_others_rule_out() {
+    for case in FULL_UNIONS {
+        // `weak` cannot reach 3 alone. Document 10 cannot reach it either, `strong` scoring 1
+        // there, so `weak` is only moved onto document 20.
+        let (strong, _) = leaf(vec![Block::tight(&[(10, 1.0), (20, 5.0)])]);
+        let (weak, weak_log) = leaf(vec![Block::uniform(1..=30, 1.0)]);
+        let mut it = (case.build)(vec![strong, weak]);
+        let doc = it
+            .read_with_threshold(min_competitive(3.0))
+            .expect("read failed")
+            .map(|r| r.doc_id);
+        assert_eq!(doc, Some(20), "{}", case.name);
+        assert_eq!(visited(&weak_log), [20], "{}", case.name);
+    }
+}
+
+#[test]
+fn full_unions_split_their_children_afresh_as_the_threshold_rises() {
+    for case in FULL_UNIONS {
+        let (strong, _) = leaf(vec![Block::tight(&[(1, 4.0), (10, 4.0)])]);
+        let (middle, middle_log) = leaf(vec![Block::tight(&[
+            (1, 2.0),
+            (2, 2.0),
+            (3, 2.0),
+            (11, 2.0),
+        ])]);
+        let (low, _) = leaf(vec![Block::tight(&[(1, 2.0), (12, 2.0)])]);
+        let mut it = (case.build)(vec![strong, middle, low]);
+        let mut read = |theta| {
+            it.read_with_threshold(min_competitive(theta))
+                .expect("read failed")
+                .map(|r| r.doc_id)
+        };
+        // Under 3 only one of the two children bounded by 2 is weak; under 5 both are, so
+        // `middle` proposes no candidate and its documents 2 and 3 are never visited.
+        assert_eq!(read(3.0), Some(1), "{}", case.name);
+        assert_eq!(read(5.0), None, "{}", case.name);
+        assert_eq!(visited(&middle_log), [1, 11], "{}", case.name);
     }
 }
