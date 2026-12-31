@@ -186,10 +186,20 @@ void SpecialCaseCtx_Free(specialCaseCtx* ctx);
 
 void processResultFormat(uint32_t *flags, MRReply *map);
 
-int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug);
+int SpellCheckCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
+int DistAggregateCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
+// A supplied definition must already be authorized under the GIL.
+int DistAggregateCommandImpl(RedisModuleCtx *ctx, RedisModuleString **argv,
+                             int argc, bool isDebug,
+                             IndexSpecCache *profileDefinition, StrongRef spec_ref);
+int DistSearchCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug);
+int DistHybridCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 int DistHybridCommandInternal(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug, bool isProfile);
+int RSSearchCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
+int RSClientHybridCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 int RSProfileCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug);
+int ProfileCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 int ProfileCommandHandlerImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug);
 
 bool QueryMemoryGuard(RedisModuleCtx *ctx);
@@ -199,6 +209,9 @@ int QueryMemoryGuardFailure_WithReply(RedisModuleCtx *ctx);
 void sendSearchResults_EmptyResults(RedisModule_Reply *reply, searchRequestCtx *req);
 
 int rscParseProfile(searchRequestCtx *req, RedisModuleString **argv);
+
+int RSExecuteAggregateOrSearch(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
+                              CommandType type, ProfileOptions profileOptions);
 
 typedef int (*execCommandCommonHandler)(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
                              CommandType type, ProfileOptions profileOptions);
