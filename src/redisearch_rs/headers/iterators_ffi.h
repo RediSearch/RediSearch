@@ -23,6 +23,28 @@ typedef struct timespec timespec;
 
 
 /**
+ * Only [`Self::Declined`] allows ordinary iteration to begin.
+ */
+typedef enum TextBatchStatus {
+  /**
+   * The tree or its term statistics were ineligible. No read or callback ran.
+   */
+  TextBatchStatus_Declined,
+  /**
+   * All complete windows were delivered.
+   */
+  TextBatchStatus_Eof,
+  /**
+   * A request limit or the visitor stopped the drain.
+   */
+  TextBatchStatus_Stopped,
+  /**
+   * Decoding failed. Discard the unfinished window and report a query error.
+   */
+  TextBatchStatus_IoError,
+} TextBatchStatus;
+
+/**
  * An opaque inverted index structure. The actual implementation is determined at runtime based on
  * the index flags provided when creating the index. This allows us to have a single interface for
  * all index types while still being able to optimize the storage and performance for each index
@@ -81,6 +103,77 @@ typedef struct NumericRangeTree NumericRangeTree;
 typedef struct RSQueryTerm RSQueryTerm;
 
 typedef struct RedisModuleCtx RedisModuleCtx;
+
+/**
+ * Active branches in scalar addition order until one or more branches retire.
+ */
+typedef struct TextBatchOrder {
+  /**
+   * Last document ID covered by this order, inclusive.
+   */
+  t_docId through;
+  /**
+   * Indices into [`TextBatchView::terms`]. Include only terms whose mask contains the ID.
+   */
+  const uint8_t *slots;
+  /**
+   * Number of entries in [`Self::slots`].
+   */
+  size_t len;
+} TextBatchOrder;
+
+/**
+ * One query branch, including a separate slot for each repeated term.
+ */
+typedef struct TextBatchTerm {
+  /**
+   * Membership bits in the same order as [`TextBatchView::mask`].
+   */
+  const uint64_t *mask;
+  /**
+   * Frequency at each set bit, possibly zero. Other entries can be stale.
+   */
+  const uint32_t *freq;
+  /**
+   * Inverse document frequency stored on the evaluated term.
+   */
+  double bm25_idf;
+} TextBatchTerm;
+
+/**
+ * A complete window. All pointers are read-only and expire when the visitor returns.
+ */
+typedef struct TextBatchView {
+  /**
+   * One-based ID at bit zero of the first mask word.
+   */
+  t_docId start;
+  /**
+   * Union of the term masks, [`TEXT_BATCH_IDS`] bits in low-to-high order within each word.
+   */
+  const uint64_t *mask;
+  /**
+   * Contributions in stable branch order across every window.
+   */
+  const struct TextBatchTerm *terms;
+  /**
+   * Number of entries in [`Self::terms`].
+   */
+  size_t num_terms;
+  /**
+   * Use the first order whose [`TextBatchOrder::through`] covers the candidate.
+   */
+  const struct TextBatchOrder *orders;
+  /**
+   * Number of entries in [`Self::orders`].
+   */
+  size_t num_orders;
+} TextBatchView;
+
+/**
+ * Number of possible document IDs in each mask and frequency array.
+ */
+#define TEXT_BATCH_IDS 1024
 
 #ifdef __cplusplus
 extern "C" {
@@ -444,6 +537,32 @@ QueryIterator *NewWildcardIterator_NonOptimized(t_docId max_id, double weight);
  *    [`CRQEIterator::into_profiled`](rqe_iterators::c2rust::CRQEIterator::into_profiled).
  */
 void Profile_PrintIterators(struct RedisModuleCtx *ctx, const QueryIterator *root, bool limited, bool print_profile_clock);
+
+/**
+ * Drain an evaluated text union without advancing its scalar cursor.
+ * A true `should_stop` or false `visit` ends the drain, even on the last window.
+ * Wrappers that change read semantics must clear `ProjectBatch` before binding.
+ *
+ * # Safety
+ *
+ * 1. `root` and all C descendants are non-null pointers to [valid], aligned, initialized
+ *    [`QueryIterator`] headers. Each projection hook is null or the original hook for that wrapper.
+ *    Pass the original pointers with provenance over each entire allocation, never
+ *    pointers derived from references to just the headers. See [`TextDrain::bind_raw`].
+ * 2. The caller holds the original spec read lock continuously from iterator
+ *    construction until this call returns, including during both callbacks.
+ * 3. The entire tree, its callbacks and the postings and context data borrowed from
+ *    each leaf stay [valid], shared and unchanged until return. No iterator reads,
+ *    suspension or destruction may intervene, including from a callback.
+ * 4. Both callbacks are non-null, [ABI-compatible] and callable synchronously with
+ *    `ctx` throughout. The context is [valid] for each callback's accesses, disjoint
+ *    from the borrowed data for writes. Neither callback may reenter the drain,
+ *    unwind, mutate a view or retain any borrowed pointers after it returns.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ * [ABI-compatible]: https://doc.rust-lang.org/std/primitive.fn.html#abi-compatibility
+ */
+enum TextBatchStatus QueryIterator_DrainText(const QueryIterator *root, void *ctx, bool (*should_stop)(void *ctx), bool (*visit)(void *ctx, const struct TextBatchView *window));
 
 /**
  * Report whether [`RQEIterators_SetMockRevalidateTimeout`] is currently on.
