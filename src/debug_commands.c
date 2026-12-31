@@ -20,6 +20,7 @@
 #include "indexes_scan.h"
 #include "indexes_scanner.h"
 #include "coord/debug_command_names.h"
+#include "coord_module.h"
 #include "vecsim/vec_sim_debug.h"
 #include "inverted_index.h"
 #include "redis_index.h"
@@ -2357,7 +2358,7 @@ DEBUG_COMMAND(DistAggregateCommand_DebugWrapper) {
     return DEBUG_RSAggregateCommand(ctx, ++argv, --argc);
   }
 
-  return DistAggregateCommandImp(ctx, ++argv, --argc, true);
+  return Coord_DistAggregateCommandImpl(ctx, ++argv, --argc, true, NULL, INVALID_STRONG_REF);
 }
 
 DEBUG_COMMAND(RSSearchCommandShard) {

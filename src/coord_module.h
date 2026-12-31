@@ -15,3 +15,8 @@ void Coord_SetSearchRoles(SearchRoles roles);
 int Coord_InitSearchCluster(RedisModuleCtx *ctx, bool isClusterEnabled);
 int Coord_RegisterPublicCommands(RedisModuleCtx *ctx, bool isClusterEnabled);
 void Coord_RegisterLoadingEvents(RedisModuleCtx *ctx);
+
+// A supplied definition must already be authorized under the GIL.
+int Coord_DistAggregateCommandImpl(RedisModuleCtx *ctx, RedisModuleString **argv,
+                                   int argc, bool isDebug,
+                                   IndexSpecCache *profileDefinition, StrongRef spec_ref);

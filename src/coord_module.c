@@ -911,20 +911,12 @@ static int initQueryTimeout(size_t *timeout, bool *wasCapped, RedisModuleString 
                             QueryError *status);
 
 int DistAggregateCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
-  return DistAggregateCommandImp(ctx, argv, argc, false);
+  return Coord_DistAggregateCommandImpl(ctx, argv, argc, false, NULL, INVALID_STRONG_REF);
 }
 
-static int distAggregateCommandWithDefinition(RedisModuleCtx *ctx, RedisModuleString **argv,
-                                          int argc, bool isDebug,
-                                          IndexSpecCache *profileDefinition, StrongRef spec_ref);
-
-int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug) {
-  return distAggregateCommandWithDefinition(ctx, argv, argc, isDebug, NULL, INVALID_STRONG_REF);
-}
-
-static int distAggregateCommandWithDefinition(RedisModuleCtx *ctx, RedisModuleString **argv,
-                                          int argc, bool isDebug,
-                                          IndexSpecCache *profileDefinition, StrongRef spec_ref) {
+int Coord_DistAggregateCommandImpl(RedisModuleCtx *ctx, RedisModuleString **argv,
+                                   int argc, bool isDebug,
+                                   IndexSpecCache *profileDefinition, StrongRef spec_ref) {
   // Capture start time for coordinator dispatch time tracking
   rs_wall_clock_ns_t coordInitialTime = rs_wall_clock_now_ns();
 
@@ -1426,7 +1418,7 @@ int ProfileCommandHandlerImp(RedisModuleCtx *ctx, RedisModuleString **argv, int 
           rc = runDistSearch(ctx, argv, argc, isDebug, coordInitialTime, &definition, localSpec);
         }
       } else {
-        rc = distAggregateCommandWithDefinition(ctx, argv, argc, isDebug, definition, localSpec);
+        rc = Coord_DistAggregateCommandImpl(ctx, argv, argc, isDebug, definition, localSpec);
       }
       IndexSpecCache_Decref(definition);
       return rc;
