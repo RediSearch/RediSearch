@@ -368,6 +368,23 @@ def test_memory_stop_during_heap_fill(env):
 
 
 @skip(cluster=True)
+@env_spec(protocol=3, moduleArgs='WORKERS 0 ON_TIMEOUT RETURN ON_OOM RETURN')
+def test_full_page_keeps_only_memory_warning(env):
+    """A memory stop as the heap fills must preserve the tied page and only the OOM warning."""
+    _ties(env)
+    query = ('FT.SEARCH', 'idx', 'alpha|beta', 'NOCONTENT', 'VERBATIM', 'WITHSCORES',
+             'SCORER', 'BM25STD', 'WITHCOUNT', 'LIMIT', 3, 4, 'DIALECT', 2, 'TIMEOUT', 0)
+    clean = env.cmd(*query)
+    env.assertEqual((clean['total_results'], ids(clean), clean['warning']),
+                    (320, ['doc:3', 'doc:4', 'doc:5', 'doc:6'], []), message=clean)
+    env.assertEqual(len({row['score'] for row in clean['results']}), 1, message=clean)
+
+    # The build takes the first checkpoint. The seventh admission fills the heap.
+    reply = _compare(env, query, run=lambda: run_at_call(env, 8, *query), hot_rows=7)
+    env.assertEqual(reply, dict(clean, total_results=7, warning=[COORD_OOM_WARNING]))
+
+
+@skip(cluster=True)
 def test_text_drains_selector(env):
     """The selector ignores case but must match the entire Redis string."""
     skipIfNoEnableAssert(env)
