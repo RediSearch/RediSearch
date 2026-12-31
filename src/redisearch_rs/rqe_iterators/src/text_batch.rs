@@ -135,10 +135,10 @@ impl<'tree> TextDrain<'tree> {
     /// [`Self::bind_raw`] because its backing data has no Rust lifetime.
     pub fn bind<'index>(
         root: &'tree impl RQEIterator<'index>,
-        guard: &'tree IndexSpecReadGuard<'_>,
+        _guard: &'tree IndexSpecReadGuard<'_>,
         should_stop: &'tree mut dyn FnMut() -> bool,
     ) -> Option<Self> {
-        Self::bind_with(Traversal::Native, guard, should_stop, |request| {
+        Self::bind_with(Traversal::Native, should_stop, |request| {
             root.project_batch(request)
         })
     }
@@ -160,19 +160,20 @@ impl<'tree> TextDrain<'tree> {
     ///    allocation. Use the original owning pointer, such as
     ///    [`CRQEIterator::as_raw`](crate::c2rust::CRQEIterator::as_raw).
     ///    Reborrowing a header reference would cover only the header.
-    /// 2. Under `guard`, the whole tree, its callbacks and the postings and
-    ///    contexts behind every leaf stay [valid], shared and unchanged for
-    ///    `'tree`, including during callbacks. A wrapper already suspended may
-    ///    be probed only while its original read lock is still held. No read,
-    ///    suspension, unlock or destruction can intervene during the loan.
+    /// 2. The caller must hold the original spec read lock throughout `'tree`,
+    ///    the lifetime of the `should_stop` borrow. The whole tree, its callbacks
+    ///    and the postings and context data borrowed from every leaf must stay
+    ///    [valid], shared and unchanged for that lifetime, including during
+    ///    callbacks. A suspended wrapper may be probed only before the original
+    ///    lock is released. No read, suspension, unlock or destruction can
+    ///    intervene during the loan.
     ///
     /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
     pub unsafe fn bind_raw(
         root: NonNull<ffi::QueryIterator>,
-        guard: &'tree IndexSpecReadGuard<'_>,
         should_stop: &'tree mut dyn FnMut() -> bool,
     ) -> Option<Self> {
-        Self::bind_with(Traversal::PinnedTree, guard, should_stop, |request| {
+        Self::bind_with(Traversal::PinnedTree, should_stop, |request| {
             // SAFETY: 1. This is the root of the tree pinned by preconditions 1–2.
             unsafe { request.project_raw(root) }
         })
@@ -181,7 +182,6 @@ impl<'tree> TextDrain<'tree> {
     /// Seal the projection only after the root and every leaf have accepted.
     fn bind_with(
         traversal: Traversal,
-        _guard: &'tree IndexSpecReadGuard<'_>,
         should_stop: &'tree mut dyn FnMut() -> bool,
         project: impl FnOnce(&mut BatchRequest<'tree>) -> bool,
     ) -> Option<Self> {

@@ -238,9 +238,11 @@ fn c_wrapped_reduction_preserves_repeated_branches_and_header_position() {
     let mut hook = None;
     // SAFETY: 1. build_union boxed the union after reduction. 2. No alias exists yet.
     unsafe { patch_vtable(raw, |header| hook = header.ProjectBatch.take()) };
-    // SAFETY: 1. Only the root hook is absent. Each child has its original callback.
-    // 2. All wrappers and their shared index stay live under the guard.
-    let declined = unsafe { TextDrain::bind_raw(raw, &guard, &mut keep_going) };
+    // SAFETY: 1. The original wrapper pointers retain their own callbacks
+    // except for the cleared root hook.
+    // 2. The guard stays held and the tree, index and contexts stay shared
+    // and unchanged throughout the probe.
+    let declined = unsafe { TextDrain::bind_raw(raw, &mut keep_going) };
     assert!(declined.is_none());
     // SAFETY: 1. This is still the fresh union header. 2. The failed bind
     // returned no loan and no other owner has adopted it.
@@ -252,10 +254,11 @@ fn c_wrapped_reduction_preserves_repeated_branches_and_header_position() {
     assert!(TextDrain::bind(&root, &guard, &mut keep_going).is_none());
     let mut batch = TextBatch::default();
     {
-        // SAFETY: 1. The root and all descendants have their own callbacks.
-        // 2. The tree, contexts and index stay shared under the guard through the drain.
-        let mut drain =
-            unsafe { TextDrain::bind_raw(root.as_raw(), &guard, &mut keep_going) }.unwrap();
+        // SAFETY: 1. The original root and child pointers cover the full
+        // wrappers and each hook belongs to its wrapper.
+        // 2. The guard stays held and the tree, contexts and index remain
+        // shared and unchanged throughout the drain, including during polling.
+        let mut drain = unsafe { TextDrain::bind_raw(root.as_raw(), &mut keep_going) }.unwrap();
         assert_eq!(drain.bm25_idfs().len(), 4);
         assert!(matches!(drain.read_batch(&mut batch), BatchEnd::Eof));
     }
@@ -278,8 +281,9 @@ fn c_wrapped_reduction_preserves_repeated_branches_and_header_position() {
     let mut no_poll = || -> bool { panic!("polled a suspended wrapper") };
     // SAFETY: 1. The suspended handle retains the original wrapper pointer
     // and every callback still belongs to its own wrapper.
-    // 2. The tree, index and contexts stay live under the original read guard.
-    let declined = unsafe { TextDrain::bind_raw(suspended.as_raw(), &guard, &mut no_poll) };
+    // 2. The original guard remains held across suspension and this probe.
+    // The tree, index and contexts stay shared and unchanged during the probe.
+    let declined = unsafe { TextDrain::bind_raw(suspended.as_raw(), &mut no_poll) };
     assert!(declined.is_none());
     drop(suspended);
 }
@@ -335,6 +339,8 @@ fn one_unsupported_child_declines_the_whole_tree() {
     let ctx = MockContext::new(6, 6);
     let guard = ctx.spec_read();
     let postings = index([(1, 1, 3), (6, 1, 3)]);
+    let sentinel = index([(DocId::MAX, 1, 2)]);
+    let freqs = InvertedIndex::<FreqsOnly>::new(IndexFlags_Index_StoreFreqs);
     let ordinary = || term(&ctx, &postings, 1, 0);
     let mut weighted = ordinary();
     weighted.current().unwrap().weight = 2.0;
@@ -342,8 +348,6 @@ fn one_unsupported_child_declines_the_whole_tree() {
     *missing_term.current().unwrap().as_term_mut().unwrap() = RSTermRecord::new();
     let mut advanced = ordinary();
     assert_eq!(advanced.read().unwrap().unwrap().doc_id, 1);
-    let sentinel = index([(DocId::MAX, 1, 2)]);
-    let freqs = InvertedIndex::<FreqsOnly>::new(IndexFlags_Index_StoreFreqs);
     // SAFETY: 1–2. The mock owns the live search context and spec.
     let unsupported = unsafe {
         Term::new(
