@@ -60,6 +60,8 @@ enum Stop {
     Never,
     /// Fail the first poll, before a window is delivered.
     OnPoll,
+    /// Stop on the first poll after a successful visit.
+    AfterFirstWindow,
     /// Stop as soon as a window is delivered.
     OnVisit,
 }
@@ -98,7 +100,11 @@ unsafe extern "C" fn should_stop(ctx: *mut c_void) -> bool {
     // SAFETY: 1. Only this callback holds the caller's collector during this poll.
     let collector = unsafe { ctx.cast::<Collector>().as_mut() }.unwrap();
     collector.polls += 1;
-    matches!(collector.stop, Stop::OnPoll)
+    match collector.stop {
+        Stop::OnPoll => true,
+        Stop::AfterFirstWindow => !collector.starts.is_empty(),
+        Stop::Never | Stop::OnVisit => false,
+    }
 }
 
 /// Interpret the masks and inclusive contributor spans as a C scorer would.
@@ -278,6 +284,17 @@ fn a_stop_before_the_first_read_is_terminal() {
     assert_eq!(status, TextBatchStatus::Stopped);
     assert_eq!(collector.polls, 1);
     assert!(collector.starts.is_empty());
+}
+
+#[test]
+fn a_stop_between_windows_preserves_the_first_window_exactly_once() {
+    let first = index((1..=64).map(|id| (id, 1)));
+    let next = index([(WIDTH + 1, 1)]);
+    let (status, collector) = drain(&[(&first, 1.0), (&next, 2.0)], Stop::AfterFirstWindow);
+    assert_eq!(status, TextBatchStatus::Stopped);
+    assert_eq!(collector.starts, [1]);
+    let ids: Vec<_> = collector.rows.iter().map(|row| row.0).collect();
+    assert_eq!(ids, (1..=64).collect::<Vec<DocId>>());
 }
 
 #[test]
