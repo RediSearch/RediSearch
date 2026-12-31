@@ -26,6 +26,7 @@
 #include "redismock/redismock.h"
 #include "redismock/util.h"
 #include "result_processor.h"
+#include "result_processor_ffi.h"
 #include "rmalloc.h"
 #include "search_ctx.h"
 #include "search_result.h"
@@ -639,4 +640,57 @@ TEST_F(ScoreBoundCompositeTest, plainNextSkipsNothing) {
   next(root);
 
   EXPECT_EQ(a->visited, idRange(1, 20));
+}
+
+static double scoreBorrowed(const ScoringFunctionArgs *, const RSIndexResult *ir,
+                            const RSDocumentMetadata *dmd, double) {
+  EXPECT_EQ(dmd->id, ir->docId);
+  EXPECT_EQ(dmd->ref_count, 1u);
+  const double scores[] = {2, 4, 1, 3, RS_SCORE_FILTEROUT};
+  return scores[ir->docId - 1];
+}
+
+TEST_F(ScoreThresholdChainTest, SorterOwnsInsertedAndReplacedRowsAfterUnlock) {
+  pushIndex(5, false);
+  pushProfile();
+  push(newScorer(scoreBorrowed));
+  push(RPSorter_NewByScore(2, nullptr, false));
+  QITR_ConfigureMetadata(&qctx);
+
+  SearchResult res = SearchResult_New();
+  auto *end = qctx.endProc;
+  for (t_docId id : {2, 4}) {
+    ASSERT_EQ(end->Next(end, &res), RS_RESULT_OK);
+    EXPECT_FALSE(IndexSpec_IsLocked(sctx->spec));
+    const auto *dmd = SearchResult_GetDocumentMetadata(&res);
+    ASSERT_NE(dmd, nullptr);
+    EXPECT_EQ(dmd->id, id);
+    EXPECT_EQ(dmd->ref_count, 2u);
+    SearchResult_Clear(&res);
+  }
+  EXPECT_EQ(end->Next(end, &res), RS_RESULT_EOF);
+  EXPECT_EQ(qctx.totalResults, 4u);
+  SearchResult_Destroy(&res);
+}
+
+TEST_F(ScoreThresholdChainTest, ScoredCountBorrowsThroughFilterOut) {
+  pushIndex(5, false);
+  push(newScorer(scoreBorrowed));
+  push(RPCounter_New());
+  QITR_ConfigureMetadata(&qctx);
+  drain();
+  EXPECT_EQ(qctx.totalResults, 4u);
+}
+
+TEST_F(ScoreThresholdChainTest, UnknownProcessorBeforeSorterRequiresOwnedMetadata) {
+  pushIndex(5, false);
+  push(newScorer([](const ScoringFunctionArgs *, const RSIndexResult *,
+                    const RSDocumentMetadata *dmd, double) {
+    EXPECT_EQ(dmd->ref_count, 2u);
+    return 1.0;
+  }));
+  push(new PassThrough());
+  push(RPSorter_NewByScore(2, nullptr, false));
+  QITR_ConfigureMetadata(&qctx);
+  drain();
 }

@@ -213,6 +213,9 @@ void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp);
  * ID. */
 void RPQueryIterator_SetCountOnly(ResultProcessor *rp);
 
+/** Select metadata ownership once the pipeline is complete, before the first read. */
+void QITR_ConfigureMetadata(QueryProcessingCtx *qctx);
+
 /**
  * For profiled queries only: write accumulated metadata completion-wait time to out_ns in
  * nanoseconds. Return false without writing when the processor has no async read pool.
