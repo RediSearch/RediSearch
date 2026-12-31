@@ -119,7 +119,7 @@ impl OptimizerFixture {
     /// that the tree's leaves report their score bounds.
     fn with_score_skipping(mut self) -> Self {
         // SAFETY: the test context owns a live spec that nothing else accesses meanwhile.
-        unsafe { (*self.context.spec).flags |= ffi::IndexFlags_Index_DiskScoreSkipping };
+        unsafe { (*self.context.spec).flags |= ffi::IndexFlags_Index_ScoreSkipping };
         self.config.default_scorer = Some(BuiltInScorer::default());
         self
     }

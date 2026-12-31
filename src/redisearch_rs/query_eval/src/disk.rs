@@ -53,7 +53,7 @@ pub(crate) fn new_term_iterator<'index>(
 ) -> Option<crate::EvalResult<'index>> {
     let view = NonNull::new(ctx.sctx().diskQueryView)
         .expect("query.sctx.diskQueryView is null for a disk-backed query");
-    let scoring = if ctx.spec().flags & ffi::IndexFlags_Index_DiskScoreSkipping != 0 {
+    let scoring = if ctx.spec().flags & ffi::IndexFlags_Index_ScoreSkipping != 0 {
         scoring_context(&term, scorer, weight, avg_doc_len(ctx.spec()))
     } else {
         TermScoringContext::without_bounds(scorer, weight)

@@ -11,7 +11,7 @@
 //!
 //! Each holds for every document its leaf yields, from the query's scorer and the index's
 //! maximum document score. An index reports them only when it was created with
-//! `SCORE_SKIPPING YES` ([`ffi::IndexFlags_Index_DiskScoreSkipping`]): skipping a candidate also
+//! `SCORE_SKIPPING YES` ([`ffi::IndexFlags_Index_ScoreSkipping`]): skipping a candidate also
 //! leaves it out of the query's total.
 
 use std::ptr::NonNull;
@@ -61,7 +61,7 @@ fn leaf_bound(
     leaf: ConstantLeaf,
     stats: impl FnOnce() -> (f64, f64),
 ) -> Option<f64> {
-    if flags & ffi::IndexFlags_Index_DiskScoreSkipping == 0 {
+    if flags & ffi::IndexFlags_Index_ScoreSkipping == 0 {
         return None;
     }
     let scorer = scorer?;
@@ -106,7 +106,7 @@ fn term_bound(
     weight: f64,
     max_doc_score: impl FnOnce() -> f64,
 ) -> Option<f64> {
-    if flags & ffi::IndexFlags_Index_DiskScoreSkipping == 0 {
+    if flags & ffi::IndexFlags_Index_ScoreSkipping == 0 {
         return None;
     }
     let scorer = scorer?;
@@ -180,7 +180,7 @@ pub(crate) unsafe fn with_constant_bound_c(
 mod tests {
     use super::*;
 
-    const SKIPPING: ffi::IndexFlags = ffi::IndexFlags_Index_DiskScoreSkipping;
+    const SKIPPING: ffi::IndexFlags = ffi::IndexFlags_Index_ScoreSkipping;
 
     fn unread() -> (f64, f64) {
         panic!("the stats are only read for an index that keeps score bounds and a built-in scorer")

@@ -2381,7 +2381,7 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
   }
   if (scoreSkipping) {
     if (!strcasecmp(scoreSkipping, "YES")) {
-      options->flags |= Index_DiskScoreSkipping;
+      options->flags |= Index_ScoreSkipping;
     } else if (strcasecmp(scoreSkipping, "NO")) {
       QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS,
                                     SPEC_SCORE_SKIPPING_STR " must be YES or NO", ", got `%s`",
@@ -2389,7 +2389,7 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
       return REDISMODULE_ERR;
     }
   } else {
-    options->flags |= Index_DiskScoreSkipping;
+    options->flags |= Index_ScoreSkipping;
   }
   if ((options->flags & Index_WideSchema) && !(options->flags & Index_StoreFieldFlags)) {
     QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
