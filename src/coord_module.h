@@ -14,5 +14,4 @@
 void Coord_SetSearchRoles(SearchRoles roles);
 int Coord_InitSearchCluster(RedisModuleCtx *ctx, bool isClusterEnabled);
 int Coord_RegisterPublicCommands(RedisModuleCtx *ctx, bool isClusterEnabled);
-int Coord_RegisterDebugSubcommands(RedisModuleCtx *ctx, RedisModuleCommand *debugCommand);
 void Coord_RegisterLoadingEvents(RedisModuleCtx *ctx);

@@ -23,7 +23,6 @@
 #include "concurrent_ctx.h"
 #include "coord/cluster_spell_check.h"
 #include "coord/config.h"
-#include "coord/debug_commands.h"
 #include "coord/dist_aggregate.h"
 #include "coord/dist_search.h"
 #include "coord/dist_utils.h"
@@ -34,6 +33,7 @@
 #include "coord/rmr/redise.h"
 #include "coord/rmr/rmr.h"
 #include "coord/search_reducer.h"
+#include "debug_commands.h"
 #include "fast_float/fast_float_strtod.h"
 #include "hybrid/hybrid_debug.h"
 #include "hybrid/hybrid_exec.h"
@@ -124,15 +124,6 @@ static int RegisterCoordConfigSubCommands(RedisModuleCtx* ctx, RedisModuleComman
   RedisModuleCmdFunc func = SafeCmd(ConfigCommand);
   CONFIG_SUBCOMMANDS("FT.CONFIG", func, "readonly");
   return CreateSubCommands(ctx, configCommand, subcommands, sizeof(subcommands) / sizeof(SubCommand));
-}
-
-int Coord_RegisterDebugSubcommands(RedisModuleCtx *ctx, RedisModuleCommand *debugCommand) {
-  int rc = (searchRoles & IndexShardRole) ? RegisterDebugCommands(debugCommand)
-                                        : RegisterDebugCommandsForCoordinator(debugCommand);
-  if (rc != REDISMODULE_OK) {
-    return rc;
-  }
-  return RegisterCoordDebugCommands(debugCommand);
 }
 
 static void Coord_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent event,
