@@ -569,7 +569,7 @@ void Indexes_AsyncScanAndReindexTask(IndexesScanner *scanner) {
       break;
 
     case REDISMODULE_ASYNCSCAN_EXHAUSTED:
-      // Natural completion: the full keyspace was swept.
+      scanner->asyncScanExhausted = true;
       RedisModule_Log(ctx, "notice",
                       "AsyncScan: index %s completed: scanned=%zu keys in %zu batches "
                       "(rc=EXHAUSTED)",

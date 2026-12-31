@@ -81,6 +81,7 @@ typedef struct IndexesScanner {
   bool cancelled;
   bool isDebug;
   bool scanFailedOnOOM;
+  bool asyncScanExhausted;
   // Recorded once, right after construction, by the private scheduler in indexes_scan.c;
   // non-empty only for a scan scheduled through IndexSpec_ScanAndReindexForAlter (see
   // indexes_scan.h) that was able to stay selective.

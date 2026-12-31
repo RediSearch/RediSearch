@@ -31,6 +31,8 @@ extern "C" {
 #include "spec.h"
 #include "vector_index.h"
 #include "indexes.h"
+#include "indexes_asyncscan.h"
+#include "indexes_scanner.h"
 #include "indexer.h"
 #include "query_error_ffi.h"
 #include "rules.h"
@@ -700,6 +702,66 @@ TEST_F(RdbMockTest, testFailedRestoreCapacityUnpublishesSpec) {
 TEST_F(RdbMockTest, testFailedDiskOpenUnpublishesSpec) {
     ScopedMockDisk mockDisk;
     ExpectFailedLoadUnpublishes();
+}
+
+template <RedisModuleAsyncScanResult result>
+static void runDiskScan(StrongRef ref) {
+    auto create = RedisModule_ScanCursorCreateWithName;
+    auto start = RedisModule_AsyncScanStart;
+    RedisModule_ScanCursorCreateWithName = [](const char *) {
+        return RedisModule_ScanCursorCreate();
+    };
+    RedisModule_AsyncScanStart = [](auto...) { return result; };
+    Indexes_AsyncScanAndReindexTask(IndexesScanner_New(ref));
+    RedisModule_AsyncScanStart = start;
+    RedisModule_ScanCursorCreateWithName = create;
+}
+
+TEST_F(RdbMockTest, OomRecoverySurvivesIoErrorUntilScanCompletes) {
+    const char *args[] = {"SCHEMA", "title", "TEXT"};
+    QueryError err = QueryError_Default();
+    StrongRef ref = IndexSpec_ParseC(NULL, "oom_retry", args, std::size(args), &err);
+    ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+
+    ScopedMockDisk mockDisk;
+    isFlex = true;
+    mockDisk.api.basic.indexSpecRdbSave = [](RedisModuleIO *, RedisSearchDiskIndexSpec *) {};
+    mockDisk.api.basic.loadRdbToTempObject = [](RedisModuleIO *) {
+        return reinterpret_cast<RedisSearchDiskRdbState *>(disk_db);
+    };
+    mockDisk.api.basic.freeRdbState = [](RedisSearchDiskRdbState *) {};
+
+    auto reload = [](IndexSpec *spec) {
+        std::unique_ptr<RedisModuleIO, decltype(&RMCK_FreeRdbIO)> io(
+            RMCK_CreateRdbIO(), RMCK_FreeRdbIO);
+        spec->diskSpec = reinterpret_cast<RedisSearchDiskIndexSpec *>(disk_db);
+        IndexSpec_RdbSave(io.get(), spec,
+                          REDISMODULE_CTX_FLAGS_SST_RDB | REDISMODULE_CTX_FLAGS_IS_CHILD);
+        spec->diskSpec = nullptr;
+        io->read_pos = 0;
+        QueryError status = QueryError_Default();
+        auto *loaded = IndexSpec_RdbLoad(io.get(), INDEX_CURRENT_VERSION, true, &status);
+        EXPECT_FALSE(QueryError_HasError(&status)) << QueryError_GetUserError(&status);
+        QueryError_ClearError(&status);
+        auto discard = [](IndexSpec *sp) { IndexSpec_RdbLoadDiscard(sp->own_ref); };
+        return std::unique_ptr<IndexSpec, decltype(discard)>(loaded, discard);
+    };
+
+    runDiskScan<REDISMODULE_ASYNCSCAN_OUT_OF_MEMORY>(ref);
+    auto recovery = reload(static_cast<IndexSpec *>(StrongRef_Get(ref)));
+    Indexes_RemoveSpecFromGlobals(ref, false);
+    ASSERT_NE(recovery, nullptr);
+    ASSERT_EQ(recovery->sstScanMode, SST_SCAN_REINDEX);
+
+    runDiskScan<REDISMODULE_ASYNCSCAN_IO_ERROR>(recovery->own_ref);
+    auto retry = reload(recovery.get());
+    ASSERT_NE(retry, nullptr);
+    ASSERT_EQ(retry->sstScanMode, SST_SCAN_REINDEX);
+
+    runDiskScan<REDISMODULE_ASYNCSCAN_EXHAUSTED>(retry->own_ref);
+    auto complete = reload(retry.get());
+    ASSERT_NE(complete, nullptr);
+    EXPECT_EQ(complete->sstScanMode, SST_SCAN_NONE);
 }
 
 // Leaves stack slots that, read as an uninitialized QueryError, carry an OK code and non-null

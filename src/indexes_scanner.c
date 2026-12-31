@@ -242,7 +242,10 @@ void IndexesScanner_Free(IndexesScanner *scanner) {
       if (spec->scanner == scanner) {
         spec->scanner = NULL;
         spec->scan_in_progress = false;
-        spec->sstScanMode = SST_SCAN_NONE;
+        // A failed recovery can still leave stale documents with valid IDs.
+        if (scanner->asyncScanExhausted || spec->sstScanMode != SST_SCAN_REINDEX) {
+          spec->sstScanMode = SST_SCAN_NONE;
+        }
       }
       StrongRef_Release(tmp);
     }
