@@ -305,7 +305,7 @@ typedef enum {
   IndexDrop_KeepDocs,
 } IndexDropMode;
 
-// Persisted in the SST snapshot. Older readers treat any nonzero value as resume.
+// Persisted in the SST snapshot.
 typedef enum {
   SCAN_NONE = 0,
   SCAN_RESUME = 1,
@@ -366,7 +366,6 @@ typedef struct IndexSpec {
   // build is distinguishable from a completed one (which reports 1.0). Only meaningful
   // when scan_failed_OOM is set.
   size_t scan_failed_OOM_scanned_keys;
-  // Work still required after an SST restore, even if no scanner is running.
   ScanRecoveryMode recoveryMode;
   bool monitorDocumentExpiration;
   bool monitorFieldExpiration;
