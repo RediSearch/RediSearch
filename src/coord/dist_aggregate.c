@@ -360,10 +360,6 @@ static int rpnetNext_Start(ResultProcessor *rp, SearchResult *r) {
       QueryRequestLimits_IsBlockedClientTimedOut(&nc->areq->base.limits)) {
     return RS_RESULT_STOPPED;
   }
-  if (IndexDefEntry_IsDropped(nc->areq->definitionEntry)) {
-    QueryError_SetCode(AREQ_QueryProcessingCtx(nc->areq)->err, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
-    return RS_RESULT_ERROR;
-  }
 
   // Lazy (non-deferred) path: create and immediately dispatch the iterator, then
   // pull the first reply. The async WITHCOUNT path creates the iterator eagerly

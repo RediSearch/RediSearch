@@ -806,9 +806,6 @@ int rpnetNext(ResultProcessor *self, SearchResult *r) {
     // pipeline (popped from the channel, about to emit its rows).
     SyncPoint_WaitUntil(SYNC_POINT_RPNET_REPLY_ADMITTED, areq_timed_out, nc->areq);
 #endif
-    if (IndexDefEntry_IsDropped(areq->definitionEntry)) {
-      return rejectDroppedAggregateIndex(nc);
-    }
     // The IO thread can stop after the pre-pop check yet before queueing this reply. Publish it
     // now: a satisfied LIMIT may never call rpnetNext again. The reply is kept, as for a stop
     // seen earlier, and the next read returns the stop. An elapsed deadline keeps its ON_TIMEOUT
