@@ -71,14 +71,6 @@ class TestDebugCommands(object):
         self.env.expect(debug_cmd(), 'DISK_LIVE_QUERY_VIEWS', 'extra').error().contains(
             'wrong number of arguments')
 
-    def testResidentDocMetadataBytesRequiresDiskIndex(self):
-        """The resident heap estimate is a per-index Flex diagnostic."""
-        command = (debug_cmd(), 'RESIDENT_DOC_METADATA_BYTES')
-        self.env.expect(*command).error().contains('wrong number of arguments')
-        self.env.expect(*command, 'idx', 'extra').error().contains('wrong number of arguments')
-        self.env.expect(*command, 'invalid_idx').error().contains('Can not create a search ctx')
-        self.env.expect(*command, 'idx').error().contains('only supported on disk indexes')
-
     def testDiskStatsRequiresDiskIndex(self):
         self.env.expect(debug_cmd(), 'DISK_STATS', 'idx').error().contains(
             'only supported on disk indexes')
@@ -156,7 +148,6 @@ class TestDebugCommands(object):
             'GET_MAX_DOC_ID',
             'DUMP_DELETED_IDS',
             'NUMERIC_BUCKET_MAP',
-            'RESIDENT_DOC_METADATA_BYTES',
             'DISK_STATS',
             'DISK_IO_CONTROL',
             'REGISTER_TEST_SCORERS',

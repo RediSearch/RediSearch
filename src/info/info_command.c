@@ -499,6 +499,7 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     REPLY_KVINT("write_buffer_ram_bytes", resources.doc_table.write_buffer_ram_bytes);
     REPLY_KVINT("storage_bytes", resources.doc_table.storage_bytes);
     REPLY_KVINT("deleted_ids_count", resources.doc_table.deleted_ids_count);
+    REPLY_KVINT("resident_doc_metadata_bytes", resources.doc_table.resident_doc_metadata_bytes);
     REPLY_MAP_END;
     REPLY_KVMAP("missing");
     REPLY_KVINT("write_buffer_ram_bytes", resources.missing.write_buffer_ram_bytes);
