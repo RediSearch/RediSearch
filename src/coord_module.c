@@ -126,16 +126,17 @@ static int RegisterCoordConfigSubCommands(RedisModuleCtx* ctx, RedisModuleComman
   return CreateSubCommands(ctx, configCommand, subcommands, sizeof(subcommands) / sizeof(SubCommand));
 }
 
-int Coord_RegisterOnlyDebugCommands(RedisModuleCtx *ctx, RedisModuleCommand *debugCommand) {
-  int rc = RegisterDebugCommandsForCoordinator(debugCommand);
+int Coord_RegisterDebugSubcommands(RedisModuleCtx *ctx, RedisModuleCommand *debugCommand) {
+  int rc = (searchRoles & IndexShardRole) ? RegisterDebugCommands(debugCommand)
+                                        : RegisterDebugCommandsForCoordinator(debugCommand);
   if (rc != REDISMODULE_OK) {
     return rc;
   }
   return RegisterCoordDebugCommands(debugCommand);
 }
 
-void Coord_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent event,
-                                    uint64_t subevent, void *data) {
+static void Coord_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent event,
+                               uint64_t subevent, void *data) {
   switch (subevent) {
     case REDISMODULE_SUBEVENT_LOADING_RDB_START:
     case REDISMODULE_SUBEVENT_LOADING_AOF_START:
@@ -149,6 +150,10 @@ void Coord_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent event,
       QueryMemory_UpdateOomThreshold();
       break;
   }
+}
+
+void Coord_RegisterLoadingEvents(RedisModuleCtx *ctx) {
+  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Loading, Coord_LoadingEvent);
 }
 
 // A reducer that just merges N sets of strings by chaining them into one big array with no

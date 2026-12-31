@@ -37,7 +37,6 @@
 #include "aggregate/aggregate.h"
 #include "rmalloc.h"
 #include "cursor.h"
-#include "debug_commands.h"
 #include "dictionary.h"
 #include "suggest.h"
 #include "alias.h"
@@ -50,7 +49,6 @@
 #include "query_error_ffi.h"
 #include "coord/rmr/rmr.h"
 #include "coord/config.h"
-#include "coord/debug_commands.h"
 #include "uv.h"
 #include "info/global_stats.h"
 #include "info/info_redis/block_client.h"
@@ -213,14 +211,6 @@ static int RegisterConfigSubCommands(RedisModuleCtx* ctx, RedisModuleCommand *co
   return CreateSubCommands(ctx, configCommand, subcommands, sizeof(subcommands) / sizeof(SubCommand));
 }
 
-static int RegisterAllDebugCommands(RedisModuleCtx* ctx, RedisModuleCommand *debugCommand) {
-  int rc = RegisterDebugCommands(debugCommand);
-  if (rc != REDISMODULE_OK) {
-    return rc;
-  }
-  return RegisterCoordDebugCommands(debugCommand);
-}
-
 int RediSearch_InitModuleInternal(RedisModuleCtx *ctx, SearchRoles roles) {
   const bool indexerEnabled = roles & IndexShardRole;
   GetRedisVersion(ctx);
@@ -269,7 +259,7 @@ int RediSearch_InitModuleInternal(RedisModuleCtx *ctx, SearchRoles roles) {
       return REDISMODULE_ERR;
     }
   } else {
-    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Loading, Coord_LoadingEvent);
+    Coord_RegisterLoadingEvents(ctx);
   }
 
   // Create the `search` ACL command category
@@ -336,7 +326,7 @@ int RediSearch_InitModuleInternal(RedisModuleCtx *ctx, SearchRoles roles) {
     DEFINE_COMMAND(RS_MGET_CMD,      DiskDisabledCmd(GetDocumentsCommand),      "readonly"                , SetDontCacheInfo,          SET_COMMAND_INFO,      "read",                 indexerEnabled,             indexOnlyCmdArgs, true),
     DEFINE_COMMAND(RS_TAGVALS_CMD,   TagValsCommand,                            "readonly"                , SetFtTagvalsInfo,          SET_COMMAND_INFO,      "read slow dangerous",  indexerEnabled,             indexOnlyCmdArgs, true),
     DEFINE_COMMAND(RS_CURSOR_CMD,    NULL,                     "readonly"                , IndexShard_RegisterCursorCommands,    SUBSCRIBE_SUBCOMMANDS, "read",                 indexerEnabled,             indexOnlyCmdArgs, true),
-    DEFINE_COMMAND(RS_DEBUG,         NULL,                     RS_READ_ONLY_FLAGS_DEFAULT, indexerEnabled ? RegisterAllDebugCommands : Coord_RegisterOnlyDebugCommands,  SUBSCRIBE_SUBCOMMANDS, "admin slow dangerous",                true,             indexOnlyCmdArgs, false),
+    DEFINE_COMMAND(RS_DEBUG,         NULL,                     RS_READ_ONLY_FLAGS_DEFAULT, Coord_RegisterDebugSubcommands, SUBSCRIBE_SUBCOMMANDS, "admin slow dangerous",                true,             indexOnlyCmdArgs, false),
     DEFINE_COMMAND(RS_SPELL_CHECK,   DiskDisabledCmd(SpellCheckCommand),        "readonly"                , SetFtSpellcheckInfo,       SET_COMMAND_INFO,      "",                     indexerEnabled,             indexOnlyCmdArgs, true),
     DEFINE_COMMAND(RS_CONFIG,        NULL,                     RS_READ_ONLY_FLAGS_DEFAULT, RegisterConfigSubCommands, SUBSCRIBE_SUBCOMMANDS, "admin",                true,             indexOnlyCmdArgs, false),
   };
