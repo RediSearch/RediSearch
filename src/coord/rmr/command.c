@@ -122,7 +122,7 @@ static void extendCommandList(MRCommand *cmd, size_t toAdd) {
   cmd->lens = rm_realloc(cmd->lens, sizeof(*cmd->lens) * cmd->num);
 }
 
-static void MRCommand_updateArgIndices(MRCommand *cmd, int pos, int toAdd) {
+static void MRCommand_updateArgIndices(MRCommand *cmd, uint32_t pos, uint32_t toAdd) {
   RS_LOG_ASSERT(!cmd->slotsInfoArgIndex || cmd->slotsInfoArgIndex != pos, "Cannot insert between "SLOTS_STR" and its data");
   RS_LOG_ASSERT(!cmd->dispatchTimeArgIndex || cmd->dispatchTimeArgIndex != pos, "Cannot insert between "COORD_DISPATCH_TIME_STR" and its data");
   if (cmd->slotsInfoArgIndex && pos < cmd->slotsInfoArgIndex) {
@@ -134,18 +134,37 @@ static void MRCommand_updateArgIndices(MRCommand *cmd, int pos, int toAdd) {
   }
 }
 
+static void insertCommandArgs(MRCommand *cmd, uint32_t pos, uint32_t count) {
+  RS_ASSERT(pos <= cmd->num);
+  uint32_t oldNum = cmd->num;
+  extendCommandList(cmd, count);
+
+  MRCommand_updateArgIndices(cmd, pos, count);
+
+  shift_right(cmd->strs, oldNum, pos, count);
+  shift_right(cmd->lens, oldNum, pos, count);
+}
+
 void MRCommand_Insert(MRCommand *cmd, int pos, const char *s, size_t n) {
-  RS_ASSERT(0 <= pos && pos <= cmd->num);
-  int oldNum = cmd->num;
-  extendCommandList(cmd, 1);
-
-  MRCommand_updateArgIndices(cmd, pos, 1);
-
-  // shift right all arguments that comes after pos
-  shift_right(cmd->strs, oldNum, pos, 1);
-  shift_right(cmd->lens, oldNum, pos, 1);
-
+  RS_ASSERT(pos >= 0);
+  insertCommandArgs(cmd, pos, 1);
   assignStr(cmd, pos, s, n);
+}
+
+uint32_t MRCommand_InsertIndexPrefixes(MRCommand *cmd, uint32_t pos,
+                                       HiddenUnicodeString *const *prefixes, size_t count) {
+  insertCommandArgs(cmd, pos, count + 2);
+  assignStr(cmd, pos++, "_INDEX_PREFIXES", sizeof("_INDEX_PREFIXES") - 1);
+  char countArg[32];
+  int countLen = snprintf(countArg, sizeof(countArg), "%zu", count);
+  assignStr(cmd, pos++, countArg, countLen);
+
+  for (size_t i = 0; i < count; ++i) {
+    size_t len;
+    const char *prefix = HiddenUnicodeString_GetUnsafe(prefixes[i], &len);
+    assignStr(cmd, pos++, prefix, len);
+  }
+  return pos;
 }
 
 void MRCommand_Append(MRCommand *cmd, const char *s, size_t n) {

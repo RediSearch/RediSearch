@@ -320,8 +320,84 @@ fn an_overflowing_weighted_sum_keeps_every_document() {
     );
 }
 
+/// How far, relative to it, a summed bound may round below the score.
+const ROUNDING_TOLERANCE: f64 = 1e-12;
+
+/// The composites that sum every child's score for a document all of them match.
+fn summing_composites(
+    leaves: impl Fn() -> Vec<Blocked<'static>>,
+    weight: f64,
+) -> Vec<(&'static str, TypeErasedRQEIterator<'static>)> {
+    let mut composites: Vec<_> = UNIONS
+        .into_iter()
+        // A quick-exit union scores a document by one child alone.
+        .filter(|(name, _)| !name.starts_with("quick"))
+        .map(|(name, build)| {
+            let mut it = build(leaves(), BoundComposition::WeightedSum);
+            it.current().expect("an unread union holds a result").weight = weight;
+            (name, it)
+        })
+        .collect();
+    composites.push((
+        "intersection",
+        TypeErasedRQEIterator::boxed(
+            Intersection::new(leaves(), weight, false)
+                .with_bound_composition(BoundComposition::WeightedSum),
+        ),
+    ));
+    composites
+}
+
+/// A summing scorer divides the children's sum by the document's norm once, while each child's
+/// bound is already a quotient. The sum of the quotients rounds below the quotient of the sum,
+/// by too little to drop a document scoring above the threshold by more than that.
+#[test]
+fn a_weighted_sum_bound_rounds_within_the_tolerance() {
+    let score = (1.0 + 7.0) / 10.0;
+    let (first, second) = (1.0 / 10.0, 7.0 / 10.0);
+    assert!(first + second < score, "the quotients no longer round down");
+    let leaves = || vec![reporting(1..=4, first), reporting(1..=4, second)];
+    for (name, mut it) in summing_composites(leaves, 1.0) {
+        assert_eq!(
+            drain_above(&mut it, min_competitive(score * (1.0 - ROUNDING_TOLERANCE))),
+            vec![1, 2, 3, 4],
+            "{name}"
+        );
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(1024))]
+
+    /// `TFIDF` scores a composite as `score * (weight * sum) / norm`, and bounds each child by
+    /// `score * term / norm`: a document scoring above the threshold by more than
+    /// [`ROUNDING_TOLERANCE`] is kept.
+    #[test]
+    #[cfg_attr(miri, ignore = "Thousands of iterators: too slow under Miri")]
+    fn a_weighted_sum_keeps_every_document_above_the_threshold(
+        terms in prop::collection::vec(1u32..10_000, 2..24),
+        idf in 0.01f64..20.0,
+        document_score in 0.01f64..=1.0,
+        norm in 1u32..10_000,
+        weight in 0.1f64..8.0,
+    ) {
+        let norm = f64::from(norm);
+        let terms: Vec<f64> = terms.into_iter().map(|freq| f64::from(freq) * idf).collect();
+        let score = document_score * (weight * terms.iter().sum::<f64>()) / norm;
+        let leaves = || {
+            terms
+                .iter()
+                .map(|term| reporting(1..=4, document_score * term / norm))
+                .collect()
+        };
+        for (name, mut it) in summing_composites(leaves, weight) {
+            prop_assert_eq!(
+                drain_above(&mut it, min_competitive(score * (1.0 - ROUNDING_TOLERANCE))),
+                vec![1, 2, 3, 4],
+                "{}", name
+            );
+        }
+    }
 
     /// Every leaf scores a document alike, as under `DOCSCORE`, and the composites combine
     /// bounds as [`BoundComposition::DocumentScore`] does: no competitive document is skipped.

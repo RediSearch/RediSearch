@@ -962,6 +962,8 @@ static int parseVectorField_hnsw(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Q
       return 0;
     }
   } else if (hnswParams->quantType != VecSimQuant_NONE &&
+             !(hnswParams->type == VecSimType_FLOAT64 && hnswParams->quantType == VecSimQuant_SQ8 &&
+               isSpecOnDiskForValidation(sp)) &&
              hnswParams->type != VecSimType_FLOAT32 && hnswParams->type != VecSimType_FLOAT16) {
     QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
                         "COMPRESSION is only supported for FLOAT32 and FLOAT16 vector types");

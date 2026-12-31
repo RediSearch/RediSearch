@@ -166,13 +166,12 @@ bool Indexes_RegisterSpec(StrongRef spec_ref) {
     return false;
   }
   if (sp->spcache) {
-    if (!definitionRegistry) {
-      definitionRegistry = IndexDefRegistry_New();
+    if (!Indexes_RegisterDefinition(sp->spcache, (const HiddenString *const *)sp->aliases,
+                                    array_len(sp->aliases))) {
+      SpecIdRegistry_Remove(sp->specId);
+      dictDelete(specDict_g, sp->specName);
+      return false;
     }
-    // Register aliases already attached by callers that build specs directly.
-    RS_ASSERT_ALWAYS(IndexDefRegistry_Load(definitionRegistry, sp->spcache,
-                                           (const HiddenString *const *)sp->aliases,
-                                           array_len(sp->aliases)));
     sp->definitionRegistry = definitionRegistry;
   }
   // A per-key RDB load can return before the index is registered. Publishing aliases during
@@ -203,12 +202,8 @@ void Indexes_RemoveSpecFromGlobals(StrongRef spec_ref, bool removeActive) {
   dictDelete(specDict_g, spec->specName);
   SpecIdRegistry_Remove(spec->specId);
   if (spec->definitionRegistry) {
-    IndexDefRegistry_Remove(definitionRegistry, spec->specName);
+    Indexes_RemoveDefinition(spec->specName);
     spec->definitionRegistry = NULL;
-    if (IndexDefRegistry_IsEmpty(definitionRegistry)) {
-      IndexDefRegistry_Free(definitionRegistry);
-      definitionRegistry = NULL;
-    }
   }
 
   // Unwind the spec's remaining global state and consume the reference.
@@ -226,6 +221,24 @@ static StrongRef lookupSpecByName(const HiddenString *name, bool allowAlias) {
   return !ref.rm && allowAlias ? IndexAlias_Get(name) : ref;
 }
 
+bool Indexes_RegisterDefinition(IndexSpecCache *definition,
+                               const HiddenString *const *aliases, size_t numAliases) {
+  if (!definitionRegistry) {
+    definitionRegistry = IndexDefRegistry_New();
+  }
+  return IndexDefRegistry_Load(definitionRegistry, definition, aliases, numAliases);
+}
+
+void Indexes_RemoveDefinition(const HiddenString *name) {
+  if (definitionRegistry) {
+    IndexDefRegistry_Remove(definitionRegistry, name);
+    if (IndexDefRegistry_IsEmpty(definitionRegistry)) {
+      IndexDefRegistry_Free(definitionRegistry);
+      definitionRegistry = NULL;
+    }
+  }
+}
+
 IndexSpecCache *Indexes_GetDefinition(const HiddenString *name) {
   return definitionRegistry ? IndexDefRegistry_Get(definitionRegistry, name) : NULL;
 }
@@ -235,6 +248,9 @@ IndexSpecCache *Indexes_GetDefinition(const HiddenString *name) {
 // The call does not increase the spec's strong reference counter (the returned
 // StrongRef is a borrow; NULL payload if the index does not exist).
 StrongRef Indexes_LoadIndexSpecUnsafeEx(IndexLoadOptions *options) {
+  if (!specDict_g) {
+    return INVALID_STRONG_REF;
+  }
   const char *ixname = NULL;
   size_t ixlen = 0;
   if (options->flags & INDEXSPEC_LOAD_KEY_RSTRING) {
@@ -265,6 +281,9 @@ StrongRef Indexes_LoadIndexSpecUnsafe(const char *name) {
 
 // Assuming the GIL is locked before calling this function.
 void Indexes_SetTempSpecsTimers(TimerOp op) {
+  if (!specDict_g) {
+    return;
+  }
   dictIterator *iter = dictGetIterator(specDict_g);
   dictEntry *entry = NULL;
   while ((entry = dictNext(iter))) {
@@ -308,6 +327,10 @@ void Indexes_Free(RedisModuleCtx *ctx, dict *d, bool deleteDiskData) {
     Indexes_RemoveSpecFromGlobals(specs[i], false);
   }
   array_free(specs);
+  if (definitionRegistry) {
+    IndexDefRegistry_Free(definitionRegistry);
+    definitionRegistry = NULL;
+  }
 }
 
 // Load one spec from the RDB stream and resolve its registry-dependent state:
@@ -617,21 +640,27 @@ static void onFlush(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subevent
   if (specDict_g) {
     Indexes_Free(ctx, specDict_g, true);
     // specDict_g itself is not actually freed
+  } else {
+    CursorList_Empty(&g_CursorsListCoord);
   }
   Dictionary_Clear();
   RSGlobalStats.totalStats.used_dialects = 0;
+}
+
+void Indexes_SubscribeToFlush(RedisModuleCtx *ctx) {
+  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_FlushDB, onFlush);
 }
 
 void Indexes_Init(RedisModuleCtx *ctx) {
   if (!specDict_g) {
     specDict_g = dictCreate(&dictTypeHeapHiddenStrings, NULL);
   }
-  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_FlushDB, onFlush);
+  Indexes_SubscribeToFlush(ctx);
   SchemaPrefixes_Create();
 }
 
 size_t Indexes_Count() {
-  return dictSize(specDict_g);
+  return specDict_g ? dictSize(specDict_g) : 0;
 }
 
 SpecOpIndexingCtx *Indexes_FindMatchingSchemaRules(RedisModuleCtx *ctx, RedisModuleString *key,
@@ -1390,6 +1419,9 @@ void Indexes_ReplaceMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleStri
 }
 
 void Indexes_ForEachSpec(IndexesSpecVisitor visit, void *ud) {
+  if (!specDict_g) {
+    return;
+  }
   dictIterator *iter = dictGetIterator(specDict_g);
   dictEntry *entry = NULL;
   while ((entry = dictNext(iter))) {

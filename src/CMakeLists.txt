@@ -47,7 +47,10 @@ if(HAS_WNO_ERROR_INCOMPATIBLE_POINTER_TYPES_DISCARDS_QUALIFIERS)
     target_compile_options(uv_a PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wno-error=incompatible-pointer-types-discards-qualifiers>)
 endif()
 
-option(VECSIM_BUILD_TESTS "Build vecsim tests" OFF)
+# VecSim unit tests build in their own tree (make vecsim-tests).
+set(VECSIM_BUILD_TESTS OFF)
+# Targets in this build run inside Redis unless they select another VecSim allocation backend.
+set(VECSIM_DEFAULT_ALLOCATION_BACKEND VectorSimilarityRedisAllocation)
 # The coverage report excludes VectorSimilarity, and instrumenting it slows SVS index builds enough
 # to time out vector tests on the coverage lane.
 set(SAVED_C_FLAGS "${CMAKE_C_FLAGS}")
@@ -251,6 +254,10 @@ set(REDISEARCH_C_BUNDLE_OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/libredisearch_c_bund
 set(LIBS_TO_MERGE "")
 set(VISITED_TARGETS "")
 collect_static_libs(redisearch_c LIBS_TO_MERGE VISITED_TARGETS)
+# VectorSimilarity selects its allocation backend per linked target, which the collection above
+# cannot see. Consumers of the bundle run inside Redis or mock its allocator.
+list(APPEND LIBS_TO_MERGE $<TARGET_FILE:VectorSimilarityRedisAllocation>)
+list(APPEND VISITED_TARGETS VectorSimilarityRedisAllocation)
 
 # On Linux, SVS may be precompiled and fetched via FetchContent.
 # As a consequence, its IMPORTED targets aren't visible from this scope and won't

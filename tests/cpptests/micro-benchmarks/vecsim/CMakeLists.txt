@@ -15,6 +15,7 @@ enable_testing()
 exec_program(${SEARCH_ROOT}/tests/benchmarks/vecsim/benchmarks.sh OUTPUT_VARIABLE BENCHMARKS)
 string(REPLACE "\n" ";" BENCHMARKS ${BENCHMARKS})
 
+# Benchmarks run without Redis, also when built in the Search tree, whose default backend is Redis.
 foreach(benchmark IN ITEMS ${BENCHMARKS})
 	if(${benchmark} MATCHES "spaces*")
 		continue()
@@ -23,6 +24,7 @@ foreach(benchmark IN ITEMS ${BENCHMARKS})
 	# globals are initialized before we use them in the benchmark classes (as globals initialization is done by order).
 	add_executable(bm_${benchmark} ${SEARCH_ROOT}/tests/cpptests/vecsim/utils/mock_thread_pool.cpp bm_vecsim_general.cpp run_files/bm_${benchmark}.cpp)
 	target_link_libraries(bm_${benchmark} VectorSimilarity benchmark::benchmark gtest)
+	set_target_properties(bm_${benchmark} PROPERTIES VECSIM_ALLOCATION_BACKEND VectorSimilarityLibcAllocation)
 endforeach()
 
 include(GoogleTest)
@@ -43,4 +45,5 @@ set(DATA_TYPE fp32 fp64 bf16 fp16 int8 uint8 sq8_fp32 sq8_fp16 sq8_sq8 sq8_fp64 
 foreach(data_type IN LISTS DATA_TYPE)
 	add_executable(bm_spaces_${data_type} spaces_benchmarks/bm_spaces_${data_type}.cpp)
 	target_link_libraries(bm_spaces_${data_type} VectorSimilarity benchmark::benchmark)
+	set_target_properties(bm_spaces_${data_type} PROPERTIES VECSIM_ALLOCATION_BACKEND VectorSimilarityLibcAllocation)
 endforeach()

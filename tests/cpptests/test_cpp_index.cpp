@@ -1480,6 +1480,42 @@ TEST_F(IndexTest, testMetadataRegistryLoadsDefinitionsWithoutIndexStorage) {
   EXPECT_EQ(std::string(second, len), std::string("first\0:", 7));
 }
 
+TEST_F(IndexTest, testCoordinatorResolvesDefinitionWithoutLocalSpec) {
+  const std::string canonical = "metadata_only_index";
+  const std::string alias = "metadata_only_alias";
+  auto freeName = [](HiddenString *name) { HiddenString_Free(name, true); };
+  std::unique_ptr<HiddenString, decltype(freeName)> name(
+      NewHiddenString(canonical.data(), canonical.size(), true), freeName);
+  std::unique_ptr<HiddenString, decltype(freeName)> aliasName(
+      NewHiddenString(alias.data(), alias.size(), true), freeName);
+
+  IndexDefinitionParams params{};
+  params.name = name.get();
+  params.generation = 19;
+  params.document_type = DocumentType_Hash;
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> definition(
+      IndexDefinition_New(&params), IndexSpecCache_Decref);
+  const HiddenString *aliases[] = {aliasName.get()};
+  ASSERT_TRUE(Indexes_RegisterDefinition(definition.get(), aliases, std::size(aliases)));
+  // Remove the registry entry even when an expectation below fails.
+  auto removeDefinition = [](const HiddenString *name) { Indexes_RemoveDefinition(name); };
+  std::unique_ptr<const HiddenString, decltype(removeDefinition)> registered(
+      name.get(), removeDefinition);
+
+  dict *localSpecs = specDict_g;
+  specDict_g = nullptr;
+  const auto localLookup = Indexes_LoadIndexSpecUnsafe(canonical.c_str());
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> byAlias(
+      Indexes_GetDefinition(aliasName.get()), IndexSpecCache_Decref);
+  specDict_g = localSpecs;
+  EXPECT_EQ(localLookup.rm, nullptr);
+  EXPECT_EQ(Indexes_LoadIndexSpecUnsafe(alias.c_str()).rm, nullptr);
+  EXPECT_EQ(byAlias.get(), definition.get());
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> byName(
+      Indexes_GetDefinition(name.get()), IndexSpecCache_Decref);
+  EXPECT_EQ(byName.get(), definition.get());
+}
+
 TEST_F(IndexTest, testCombinedIndexSharesDefinitionAndPublishesAlter) {
   std::array args{"ON", "HASH", "PREFIX", "1", "test-metadata:", "SCHEMA", "price", "NUMERIC"};
   QueryError error = QueryError_Default();
