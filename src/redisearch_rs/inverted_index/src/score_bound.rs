@@ -61,7 +61,8 @@ impl MinCompetitiveScore {
 ///
 /// A plain strict comparison, with no margin: a bound equal to the threshold is kept, so a
 /// document tying the heap minimum still reaches the sorter's tie-break. A bound computed
-/// separately from the scorer must therefore never round below the score the scorer computes.
+/// separately from the scorer can still round a few ULPs below the score: scores that close count
+/// as equal, and such a document may be skipped.
 #[inline(always)]
 pub fn can_drop(bound: f64, min_competitive_score: MinCompetitiveScore) -> bool {
     bound < min_competitive_score.0
