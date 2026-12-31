@@ -27,6 +27,7 @@ extern "C" {
 #include "search_disk.h"
 #include "search_disk_api.h"
 #include "result_processor.h"
+#include "index_result_async_read.h"
 #include "search_result_ffi.h"
 #include "query_request.h"
 #include "types_ffi.h"
@@ -462,6 +463,8 @@ struct BufferedAsyncPool {
   std::vector<t_docId> deletedIds;
   uint64_t queryViewMarker = 0;
   size_t creates = 0, adds = 0, polls = 0, frees = 0, syncReads = 0;
+  // Reads completed per poll; the rest stay in flight.
+  size_t completedPerPoll = SIZE_MAX;
 };
 
 BufferedAsyncPool *bufferedAsyncPool = nullptr;
@@ -548,10 +551,16 @@ class BufferedDiskQuery {
     return activeProcessing->skippedResults;
   }
 
+  // What a worker job does before unblocking the client.
+  RedisSearchDiskAsyncReadPool takePool() {
+    return SearchCtx_TakeAsyncPool(&sctx);
+  }
+
   ~BufferedDiskQuery() {
     SearchResult_Destroy(&result);
     QITR_FreeChain(&hybridProcessing);
     QITR_FreeChain(&processing);
+    IndexResultAsyncRead_DrainAndFreePool(takePool());
     RLookup_Cleanup(&sourceLookup);
     RLookup_Cleanup(&tailLookup);
   }
@@ -631,7 +640,9 @@ class DiskSlotAsyncVisibilityTest : public DiskSlotVisibilityTest {
       ++pool->polls;
       EXPECT_LE(pool->reads.size(), capacity);
       uint16_t ready = 0, failed = 0;
-      for (const auto &read : pool->reads) {
+      const size_t completed = std::min(pool->completedPerPoll, pool->reads.size());
+      for (size_t i = 0; i < completed; i++) {
+        const auto &read = pool->reads[i];
         const auto failure = std::find_if(metadataFailures.begin(), metadataFailures.end(),
             [&](const auto &entry) { return entry.first == read.id; });
         if (failure != metadataFailures.end()) {
@@ -648,8 +659,11 @@ class DiskSlotAsyncVisibilityTest : public DiskSlotVisibilityTest {
         pool->decoded.push_back(dmd);
         results[ready++] = {dmd, read.userData};
       }
-      pool->reads.clear();
-      return AsyncPollResult{ready, failed, 0};
+      pool->reads.erase(pool->reads.begin(), pool->reads.begin() + completed);
+      return AsyncPollResult{ready, failed, static_cast<uint16_t>(pool->reads.size())};
+    };
+    api.docTable.asyncReadPoolGetAsyncWaitTime = [](RedisSearchDiskAsyncReadPool) -> uint64_t {
+      return 0;
     };
     api.docTable.freeAsyncReadPool = [](RedisSearchDiskAsyncReadPool handle) {
       auto *pool = static_cast<BufferedAsyncPool *>(handle);
@@ -738,6 +752,47 @@ TEST_F(DiskSlotAsyncVisibilityTest, EarlyQueryFreeReleasesEveryBufferedMetadataR
   EXPECT_EQ(pool.frees, 1);
   ASSERT_EQ(pool.decoded.size(), 6);
   for (auto *dmd : pool.decoded) EXPECT_EQ(dmd->ref_count, 1);
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, FreeingTheQueryLeavesATakenPoolsReadsToTheJob) {
+  pool.completedPerPoll = 1;
+  auto *query = new BufferedDiskQuery(ctx, spec, view());
+  ASSERT_EQ(query->first(), 1);
+  auto *taken = query->takePool();
+  ASSERT_NE(taken, nullptr);
+  ASSERT_EQ(pool.reads.size(), 5u);
+  const size_t pollsWhenTaken = pool.polls;
+
+  delete query;
+  EXPECT_EQ(pool.polls, pollsWhenTaken);
+  EXPECT_EQ(pool.frees, 0u);
+
+  IndexResultAsyncRead_DrainAndFreePool(taken);
+  EXPECT_TRUE(pool.reads.empty());
+  EXPECT_EQ(pool.frees, 1u);
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, ReadsInFlightWhenThePoolIsTakenAreReissuedNextCycle) {
+  pool.completedPerPoll = 1;
+  BufferedDiskQuery query(ctx, spec, view());
+  ASSERT_EQ(query.first(), 1);
+  IndexResultAsyncRead_DrainAndFreePool(query.takePool());
+  ASSERT_EQ(pool.adds, 6u);
+
+  pool.completedPerPoll = SIZE_MAX;
+  EXPECT_EQ(query.remaining(), (std::vector<t_docId>{2, 3, 4, 5, 6}));
+  EXPECT_EQ(pool.creates, 2u);
+  EXPECT_EQ(pool.adds, 11u);
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, CompletedResultsStayBufferedWhenThePoolIsTaken) {
+  BufferedDiskQuery query(ctx, spec, view());
+  ASSERT_EQ(query.first(), 1);
+  IndexResultAsyncRead_DrainAndFreePool(query.takePool());
+
+  EXPECT_EQ(query.remaining(), (std::vector<t_docId>{2, 3, 4, 5, 6}));
+  EXPECT_EQ(pool.creates, 2u);
+  EXPECT_EQ(pool.adds, 6u);
 }
 
 enum class AcceptedResultBuffer { Sorter, Normalizer, HybridMerger };

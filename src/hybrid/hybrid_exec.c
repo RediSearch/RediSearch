@@ -8,6 +8,7 @@
  */
 
 #include "hybrid_exec.h"
+#include "index_result_async_read.h"
 
 #include <time.h>
 #include <stdio.h>
@@ -1739,15 +1740,25 @@ static void HREQ_Execute_Callback(blockedClientHybridCtx *BCHCtx) {
 
   // Reclaim the cycle's loans on every path — depletion has finished (or never
   // started), and parked subs must not carry a dead ctx into their cursors.
+  arrayof(RedisSearchDiskAsyncReadPool) asyncPools =
+      array_new(RedisSearchDiskAsyncReadPool, hreq->nrequests);
   for (size_t i = 0; i < hreq->nrequests; i++) {
     RedisSearchCtx *subSctx = AREQ_SearchCtx(hreq->requests[i]);
     RedisModule_FreeThreadSafeContext(subSctx->redisCtx);
     subSctx->redisCtx = NULL;
+    RedisSearchDiskAsyncReadPool asyncPool = SearchCtx_TakeAsyncPool(subSctx);
+    if (asyncPool) {
+      array_append(asyncPools, asyncPool);
+    }
   }
 
   RedisModule_FreeThreadSafeContext(outctx);
-  IndexSpecRef_Release(execution_ref);
   // Unblocking the client below may free the request; last touch before destroy.
   IndexSpec_AssertLockNotHeld();
   blockedClientHybridCtx_destroy(BCHCtx);
+  // Freeing a pool waits for its reads, so the pools are freed once the client is unblocked,
+  // while the spec reference still keeps the index open.
+  array_free_ex(asyncPools,
+                IndexResultAsyncRead_DrainAndFreePool(*(RedisSearchDiskAsyncReadPool *)ptr));
+  IndexSpecRef_Release(execution_ref);
 }

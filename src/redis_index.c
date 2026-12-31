@@ -7,6 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 #include "redis_index.h"
+#include "index_result_async_read.h"
 
 #include <stdio.h>
 #include <pthread.h>
@@ -142,7 +143,17 @@ void SearchCtx_UpdateCurrentTime(RedisSearchCtx *sctx) {
   updateTime(&sctx->currentTime);
 }
 
+RedisSearchDiskAsyncReadPool SearchCtx_TakeAsyncPool(RedisSearchCtx *sctx) {
+  RedisSearchDiskAsyncReadPool pool = sctx->asyncPool;
+  if (pool) {
+    sctx->asyncWaitNs += SearchDisk_AsyncReadPool_GetAsyncWaitTime(pool);
+    sctx->asyncPool = NULL;
+  }
+  return pool;
+}
+
 void SearchCtx_CleanUp(RedisSearchCtx *sctx) {
+  IndexResultAsyncRead_DrainAndFreePool(SearchCtx_TakeAsyncPool(sctx));
   // Release the per-query disk read view (no-op when NULL). Must happen after every
   // iterator built from `sctx` has been freed; the OSS query pipeline tears down iterators
   // before reaching SearchCtx_CleanUp/SearchCtx_Free. Also called early, once a subquery is

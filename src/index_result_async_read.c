@@ -35,15 +35,42 @@ void IndexResultAsyncRead_Init(IndexResultAsyncReadState *state, uint16_t poolSi
   state->lastReturnedIndexResult = NULL;
 }
 
+// Move the nodes whose reads are still in flight back to the front of the iterator queue, in
+// order. Nodes whose results are buffered in `readyResults` stay pending.
+static void requeueInFlightReads(IndexResultAsyncReadState *state) {
+  for (uint16_t i = state->readyResultsIndex; i < array_len(state->readyResults); i++) {
+    ((IndexResultNode *)state->readyResults[i].user_data)->ready = true;
+  }
+  DLLIST_node *dlnode = state->pendingResults.prev;
+  while (dlnode != &state->pendingResults) {
+    DLLIST_node *prev = dlnode->prev;
+    IndexResultNode *node = DLLIST_ITEM(dlnode, IndexResultNode, node);
+    if (node->ready) {
+      node->ready = false;
+    } else {
+      dllist_delete(dlnode);
+      dllist_prepend(&state->iteratorResults, dlnode);
+      state->iteratorResultCount++;
+    }
+    dlnode = prev;
+  }
+}
+
 void IndexResultAsyncRead_SetupAsyncPool(IndexResultAsyncReadState *state,
-                                         RedisSearchDiskAsyncReadPool asyncPool) {
+                                         RedisSearchDiskAsyncReadPool asyncPool,
+                                         bool previousPoolTaken) {
   RS_ASSERT(asyncPool);
 
+  if (previousPoolTaken && state->readyResults) {
+    requeueInFlightReads(state);
+  }
   state->asyncPool = asyncPool;
 
   // Allocate async I/O buffers with capacity for poll results (len=0 initially)
-  state->readyResults = array_new(AsyncReadResult, state->poolSize);
-  state->failedReads = array_new(AsyncReadFailure, state->poolSize);
+  if (!state->readyResults) {
+    state->readyResults = array_new(AsyncReadResult, state->poolSize);
+    state->failedReads = array_new(AsyncReadFailure, state->poolSize);
+  }
 }
 
 // Timeout (ms) for each blocking poll while draining in-flight reads at teardown.
@@ -51,50 +78,34 @@ void IndexResultAsyncRead_SetupAsyncPool(IndexResultAsyncReadState *state,
 // loop terminates; the timeout only bounds how long a single poll waits per turn.
 #define ASYNC_DRAIN_POLL_TIMEOUT_MS 1000
 
-// Pop and free every result currently buffered in `readyResults`, returning
-// each result's DMD. Used by the drain path, where the results are discarded.
-static void IndexResultAsyncRead_DiscardReadyResults(IndexResultAsyncReadState *state) {
-  RSIndexResult *r;
-  while ((r = IndexResultAsyncRead_PopReadyResult(state)) != NULL) {
-    if (r->dmd) {
-      DMD_Return(r->dmd);
-    }
-    IndexResult_Free(r);
-  }
-}
-
-// Wait for every in-flight async read to complete and discard its result.
-//
-// The disk-side pool does NOT cancel or wait for pending reads when freed, and
-// `IndexDiskAPI.createAsyncReadPool` requires the query's read view to outlive every
-// in-flight read. Draining to `pending == 0` here, before the pool is freed and the
-// view is released in SearchCtx_CleanUp, upholds that contract; on the normal EOF
-// path `pending` is already 0 so this returns immediately.
-static void IndexResultAsyncRead_Drain(IndexResultAsyncReadState *state) {
+void IndexResultAsyncRead_DrainAndFreePool(RedisSearchDiskAsyncReadPool pool) {
+  if (!pool) return;
+  enum { DRAIN_BATCH = 64 };
+  arrayof(AsyncReadResult) ready = array_new(AsyncReadResult, DRAIN_BATCH);
+  arrayof(AsyncReadFailure) failed = array_new(AsyncReadFailure, DRAIN_BATCH);
   // Value is irrelevant: drained results are discarded regardless of expiration.
   const t_expirationTimePoint expiration = {0};
-  // Consume results already buffered from a prior poll *before* polling again:
-  // IndexResultAsyncRead_Poll fills `readyResults` in place and resets the read
-  // index, so any un-popped entries (readyResultsIndex < len) would otherwise be
-  // overwritten and have their DMDs orphaned and leaked.
-  IndexResultAsyncRead_DiscardReadyResults(state);
-  size_t pending;
+  uint16_t pending;
   do {
-    pending = IndexResultAsyncRead_Poll(state, ASYNC_DRAIN_POLL_TIMEOUT_MS, &expiration);
-    IndexResultAsyncRead_DiscardReadyResults(state);
-  } while (pending > 0);
+    pending =
+        SearchDisk_PollAsyncReads(pool, ASYNC_DRAIN_POLL_TIMEOUT_MS, ready, failed, &expiration);
+    for (uint32_t i = 0; i < array_len(ready); i++) {
+      if (ready[i].dmd) {
+        DMD_Return(ready[i].dmd);
+      }
+    }
+  } while (pending > 0 || array_len(ready) == DRAIN_BATCH || array_len(failed) == DRAIN_BATCH);
+  array_free(ready);
+  array_free(failed);
+  // The disk-side pool does NOT cancel or wait for pending reads when freed (see
+  // `IndexDiskAPI.createAsyncReadPool`).
+  SearchDisk_FreeAsyncReadPool(pool);
 }
 
 void IndexResultAsyncRead_Free(IndexResultAsyncReadState *state) {
   if (!state) return;
 
-  // Drain in-flight reads before freeing the pool: the pool contract requires it
-  // (see `IndexDiskAPI.createAsyncReadPool`), and the pool does not wait on free.
-  if (state->asyncPool) {
-    IndexResultAsyncRead_Drain(state);
-    SearchDisk_FreeAsyncReadPool(state->asyncPool);
-    state->asyncPool = NULL;
-  }
+  state->asyncPool = NULL;
 
   // Free nodes in iteratorResults list
   DLLIST_node *dlnode;
