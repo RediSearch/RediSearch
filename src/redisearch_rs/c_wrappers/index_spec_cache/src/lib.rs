@@ -112,6 +112,7 @@ impl IndexSpecCache {
                 document_type: document::DocumentType::Unsupported,
                 prefixes: ptr::null_mut(),
                 num_prefixes: 0,
+                owns_nested_defs: false,
             });
         }
 

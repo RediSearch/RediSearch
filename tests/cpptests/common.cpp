@@ -32,7 +32,7 @@ static int my_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   if (!DocIdMeta_Init(ctx)) {
     return REDISMODULE_ERR;
   }
-  return RediSearch_InitModuleInternal(ctx);
+  return RediSearch_InitModuleInternal(ctx, SearchCombinedRoles);
 }
 
 }
