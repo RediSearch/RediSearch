@@ -63,9 +63,10 @@ void DiskEvents_LoadingFailed(RedisModuleCtx *ctx);
  * DiskEvents_KeyRestored: a key was RESTOREd. Drops the foreign D-ID before the caller reindexes.
  * DiskEvents_HandleKeyTtlChange: EXPIRE or PERSIST. Returns true when Flex handled it (by
  *   reindexing the key); false means the caller takes the in-memory expiration-only path.
- * DiskEvents_HandleHashFieldExpired / DiskEvents_HandleHashFieldTtlChange: HEXPIRED, or HEXPIRE and
- *   HPERSIST. Return true when Flex handled the event, which it does by ignoring it (logging a
- *   warning once); the caller then does nothing. False means the caller handles it in memory.
+ * DiskEvents_HandleHashFieldTtlChange: HEXPIRE or HPERSIST. Returns true when Flex handled the
+ *   event, which it does by ignoring it (logging a warning once): disk keeps no field TTLs and
+ *   drops an expired field when HEXPIRED reindexes the key. False means the caller handles it in
+ *   memory.
  *
  * The Handle* hooks act as well as answer, so call each exactly once per event and not inside a
  * wider condition.
@@ -74,7 +75,6 @@ void DiskEvents_KeyLoaded(RedisModuleCtx *ctx, RedisModuleString *key);
 void DiskEvents_KeyRestored(RedisModuleCtx *ctx, RedisModuleString *key);
 bool DiskEvents_HandleKeyTtlChange(RedisModuleCtx *ctx, RedisModuleString *key,
                                    RedisModuleString **changedFields, size_t numChangedFields);
-bool DiskEvents_HandleHashFieldExpired(RedisModuleCtx *ctx);
 bool DiskEvents_HandleHashFieldTtlChange(RedisModuleCtx *ctx);
 
 // Extra RedisModule_SetModuleOptions flags Flex needs on top of the generic ones; 0 when disabled.

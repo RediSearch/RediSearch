@@ -301,12 +301,8 @@ int HandleKeyspaceNotification(RedisModuleCtx *ctx, enum RedisCmd redisCommand,
     case hincrby_cmd:
     case hincrbyfloat_cmd:
     case hdel_cmd:
-      if (!IS_SST_RDB_LOADING(ctx)) {
-        Indexes_UpdateMatchingWithSchemaRules(ctx, key, DocumentType_Hash, changedFields, numChangedFields);
-      }
-      break;
     case hexpired_cmd:
-      if (!DiskEvents_HandleHashFieldExpired(ctx)) {
+      if (!IS_SST_RDB_LOADING(ctx)) {
         Indexes_UpdateMatchingWithSchemaRules(ctx, key, DocumentType_Hash, changedFields, numChangedFields);
       }
       break;
