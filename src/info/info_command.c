@@ -428,6 +428,13 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     RedisModule_Reply_MapEnd(reply);
   }
 
+  // Without sp->gc as well: a search-no-gc node keeps the overrides for a node that collects.
+  // A TEMPORARY index takes none, so it has nothing to report.
+  if (!(sp->flags & Index_Temporary)) {
+    RedisModule_Reply_SimpleString(reply, "gc_settings");
+    IndexGCSettings_RenderInfo(reply, &sp->gcSettings, isDisk);
+  }
+
   Cursors_RenderStats(&g_CursorsList, &g_CursorsListCoord, sp, reply);
 
   CachedIndexMetrics resources = {0};
@@ -497,14 +504,6 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     REPLY_KVMAP("missing");
     REPLY_KVINT("write_buffer_ram_bytes", resources.missing.write_buffer_ram_bytes);
     REPLY_KVINT("storage_bytes", resources.missing.storage_bytes);
-    REPLY_KVINT("active_memtable_bytes", resources.missing.active_memtable_bytes);
-    REPLY_KVINT("immutable_memtable_count", resources.missing.immutable_memtable_count);
-    REPLY_KVINT("immutable_memtable_entry_count", resources.missing.immutable_memtable_entry_count);
-    REPLY_KVINT("flush_pending_column_family_count",
-                resources.missing.flush_pending_column_family_count);
-    REPLY_KVINT("live_version_count", resources.missing.live_version_count);
-    REPLY_KVINT("compaction_cycles_total", resources.missing.compaction_cycles_total);
-    REPLY_KVINT("compaction_duration_ms_total", resources.missing.compaction_duration_ms_total);
     REPLY_MAP_END;
     REPLY_KVMAP("tag");
     REPLY_KVINT("write_buffer_ram_bytes", resources.tag.write_buffer_ram_bytes);
