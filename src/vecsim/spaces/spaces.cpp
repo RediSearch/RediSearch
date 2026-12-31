@@ -24,6 +24,10 @@
 #include "vecsim/spaces/functions/AVX2_FMA.h"
 #include "vecsim/spaces/functions/AVX2.h"
 #include "vecsim/spaces/functions/SSE4.h"
+#include "vecsim/spaces/functions/SVE2.h"
+#include "vecsim/spaces/functions/SVE.h"
+#include "vecsim/spaces/functions/NEON_DOTPROD.h"
+#include "vecsim/spaces/functions/NEON.h"
 
 #include <stdexcept>
 namespace spaces {
@@ -130,6 +134,56 @@ static dist_func_t<double> selectSQ8FP64(size_t dim, unsigned char *alignment,
             return l2Query;
         }
     };
+#ifdef CPU_FEATURES_ARCH_AARCH64
+    [[maybe_unused]] const auto features = getCpuOptimizationFeatures(arch_opt);
+    [[maybe_unused]] constexpr bool stored = Kernel == K::IP || Kernel == K::L2;
+    [[maybe_unused]] const bool exact = dim <= UINT8_MAX_EXACT_SIMD_DIM;
+    // The SVE kernels predicate their tails, so they take any dim.
+#ifdef OPT_SVE2
+    if (features.sve2) {
+        if constexpr (stored) {
+            if (exact && dim >= SQ8FP64_INT_MIN_DIM_SVE) {
+                return Kernel == K::IP ? Choose_SQ8FP64_INT_IP_implementation_SVE2(dim)
+                                       : Choose_SQ8FP64_INT_L2_implementation_SVE2(dim);
+            }
+        }
+        return choose(
+            Choose_SQ8FP64_IP_implementation_SVE2, Choose_SQ8FP64_FP64_IP_implementation_SVE2,
+            Choose_SQ8FP64_L2_implementation_SVE2, Choose_SQ8FP64_FP64_L2_implementation_SVE2)(dim);
+    }
+#endif
+#ifdef OPT_SVE
+    if (features.sve) {
+        if constexpr (stored) {
+            if (exact && dim >= SQ8FP64_INT_MIN_DIM_SVE) {
+                return Kernel == K::IP ? Choose_SQ8FP64_INT_IP_implementation_SVE(dim)
+                                       : Choose_SQ8FP64_INT_L2_implementation_SVE(dim);
+            }
+        }
+        return choose(
+            Choose_SQ8FP64_IP_implementation_SVE, Choose_SQ8FP64_FP64_IP_implementation_SVE,
+            Choose_SQ8FP64_L2_implementation_SVE, Choose_SQ8FP64_FP64_L2_implementation_SVE)(dim);
+    }
+#endif
+    // NEON has only two double lanes, which measured no faster than the scalar kernels, so
+    // NEON-only CPUs keep SIMD for the integer kernels alone.
+    if constexpr (stored) {
+        if (exact) {
+#ifdef OPT_NEON_DOTPROD
+            if (dim >= SQ8FP64_INT_MIN_DIM_NEON_DOTPROD && features.asimddp) {
+                return Kernel == K::IP ? Choose_SQ8FP64_INT_IP_implementation_NEON_DOTPROD(dim)
+                                       : Choose_SQ8FP64_INT_L2_implementation_NEON_DOTPROD(dim);
+            }
+#endif
+#ifdef OPT_NEON
+            if (dim >= SQ8FP64_INT_MIN_DIM_NEON && features.asimd) {
+                return Kernel == K::IP ? Choose_SQ8FP64_INT_IP_implementation_NEON(dim)
+                                       : Choose_SQ8FP64_INT_L2_implementation_NEON(dim);
+            }
+#endif
+        }
+    }
+#endif
 #ifdef CPU_FEATURES_ARCH_X86_64
     [[maybe_unused]] const auto features = getCpuOptimizationFeatures(arch_opt);
     if constexpr (Kernel == K::IP || Kernel == K::L2) {

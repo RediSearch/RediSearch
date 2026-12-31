@@ -28,6 +28,10 @@
 #include "vecsim/spaces/functions/AVX2.h"
 #include "vecsim/spaces/functions/AVX512F_BW_VL_VNNI.h"
 #include "vecsim/spaces/functions/AVX2_FMA.h"
+#include "vecsim/spaces/functions/NEON.h"
+#include "vecsim/spaces/functions/NEON_DOTPROD.h"
+#include "vecsim/spaces/functions/SVE.h"
+#include "vecsim/spaces/functions/SVE2.h"
 
 namespace {
 using vecsim_types::sq8_fp64;
@@ -265,6 +269,30 @@ std::vector<KernelUnderTest> kernelsUnderTest() {
 #define SQ8FP64_INT_CHOOSERS(tier)                                                                 \
     Choosers{spaces::Choose_SQ8FP64_INT_IP_implementation_##tier, nullptr,                         \
              spaces::Choose_SQ8FP64_INT_L2_implementation_##tier, nullptr}
+#ifdef OPT_SVE2
+    add(
+        "SVE2", SQ8FP64_FP_CHOOSERS(SVE2), SQ8FP64_INT_CHOOSERS(SVE2),
+        [](const Features &f) -> bool { return f.sve2; }, [](Features &f) { f.sve2 = 0; }, 1,
+        spaces::SQ8FP64_INT_MIN_DIM_SVE);
+#endif
+#ifdef OPT_SVE
+    add(
+        "SVE", SQ8FP64_FP_CHOOSERS(SVE), SQ8FP64_INT_CHOOSERS(SVE),
+        [](const Features &f) -> bool { return f.sve; }, [](Features &f) { f.sve = 0; }, 1,
+        spaces::SQ8FP64_INT_MIN_DIM_SVE);
+#endif
+#ifdef OPT_NEON_DOTPROD
+    add(
+        "NEON_DOTPROD integer", none, SQ8FP64_INT_CHOOSERS(NEON_DOTPROD),
+        [](const Features &f) -> bool { return f.asimddp; }, [](Features &f) { f.asimddp = 0; }, 1,
+        spaces::SQ8FP64_INT_MIN_DIM_NEON_DOTPROD);
+#endif
+#ifdef OPT_NEON
+    add(
+        "NEON integer", none, SQ8FP64_INT_CHOOSERS(NEON),
+        [](const Features &f) -> bool { return f.asimd; }, [](Features &f) { f.asimd = 0; }, 1,
+        spaces::SQ8FP64_INT_MIN_DIM_NEON);
+#endif
 #ifdef OPT_AVX512_F_BW_VL_VNNI
     add(
         "AVX512F_BW_VL_VNNI", none, SQ8FP64_INT_CHOOSERS(AVX512F_BW_VL_VNNI),
@@ -649,7 +677,8 @@ TEST_P(SQ8FP64SIMDDistances, L2KeepsSmallResidualsUnderLargeOffset) {
 }
 
 // Every residual class of the 2-, 4- and 8-lane x86 registers (blocks of 4, 8 and 16) and of
-// the 32- and 64-byte integer blocks, then sizes that run the main loops many times.
+// the 16-, 32- and 64-byte integer blocks, then sizes that run the main loops many times and
+// leave SVE partial chunks at any vector length.
 INSTANTIATE_TEST_SUITE_P(Residuals, SQ8FP64SIMDDistances, testing::Range(size_t{1}, size_t{41}));
 INSTANTIATE_TEST_SUITE_P(IntegerResiduals, SQ8FP64SIMDDistances,
                          testing::Range(size_t{64}, size_t{129}));

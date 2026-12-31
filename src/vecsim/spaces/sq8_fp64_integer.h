@@ -30,10 +30,14 @@ namespace spaces {
 // element 0 and masks off the codes past the residual, so it needs one block. The dispatchers
 // gate the tiers on these.
 constexpr size_t SQ8FP64_INT_MIN_DIM_AVX2 = 32;
+constexpr size_t SQ8FP64_INT_MIN_DIM_NEON = 16;
+constexpr size_t SQ8FP64_INT_MIN_DIM_NEON_DOTPROD = 32;
 // VNNI handles any dim, but below 32 its code sums save nothing over the double tiers. The
 // code-sum algebra can also round an ULP away from the scalar kernel, so it promises no exact
 // equality.
 constexpr size_t SQ8FP64_INT_MIN_DIM_VNNI = 32;
+// SVE also handles any dim, so the VNNI bound applies to it for the same reasons.
+constexpr size_t SQ8FP64_INT_MIN_DIM_SVE = SQ8FP64_INT_MIN_DIM_VNNI;
 
 struct SQ8FP64CodeSums {
     int64_t a = 0;
