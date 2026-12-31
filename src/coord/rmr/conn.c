@@ -10,6 +10,7 @@
 
 #include <uv.h>
 #include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 #include <stdatomic.h>
 #include <string.h>
 #include <sys/time.h>
@@ -592,7 +593,8 @@ error:
 
 extern RedisModuleCtx *RSDummyContext;
 static int checkTLS(RedisModuleString **client_key, RedisModuleString **client_cert,
-                    RedisModuleString **ca_cert, RedisModuleString **key_pass) {
+                    RedisModuleString **ca_cert, RedisModuleString **key_pass,
+                    RedisModuleString **expected_peer_names) {
   int ret = REDIS_OK;
   RedisModuleCtx *ctx = RSDummyContext;
   MR_LockGIL(ctx);
@@ -601,6 +603,7 @@ static int checkTLS(RedisModuleString **client_key, RedisModuleString **client_c
   *client_cert = getRedisConfigValue(ctx, "tls-cert-file");
   *ca_cert = getRedisConfigValue(ctx, "tls-ca-cert-file");
   *key_pass = getRedisConfigValue(ctx, "tls-key-file-pass");
+  *expected_peer_names = getRedisConfigValue(ctx, "tls-expected-peer-name");
 
   if (!*client_key || !*client_cert || !*ca_cert){
     ret = REDIS_ERR;
@@ -619,6 +622,10 @@ static int checkTLS(RedisModuleString **client_key, RedisModuleString **client_c
     if (*key_pass) {
       RedisModule_FreeString(ctx, *key_pass);
       *key_pass = NULL;
+    }
+    if (*expected_peer_names) {
+      RedisModule_FreeString(ctx, *expected_peer_names);
+      *expected_peer_names = NULL;
     }
   }
 
@@ -648,6 +655,34 @@ static bool MRConn_UsesTLS(const MRConn *conn) {
   RS_ABORT("Unknown MREndpointTLS");
 }
 
+/* Apply Redis's configured identity policy, independently of the topology address. */
+static int MRConn_SetExpectedPeerNames(SSL *ssl, const RedisModuleString *names) {
+  // Older Redis versions do not expose this setting.
+  if (!names) return REDIS_OK;
+
+  const char *name = RedisModule_StringPtrLen(names, NULL);
+  int status = REDIS_OK;
+  if (*name) {
+    X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+    X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+    bool has_names = false;
+    while (*name) {
+      name += strspn(name, " ");
+      if (!*name) break;
+      size_t len = strcspn(name, " ");
+      int ok = X509_VERIFY_PARAM_add1_host(param, name, len);
+      if (!ok) {
+        status = REDIS_ERR;
+        break;
+      }
+      has_names = true;
+      name += len;
+    }
+    if (!has_names) status = REDIS_ERR;
+  }
+  return status;
+}
+
 /* If TLS is configured for the cluster, build an SSL context and bind it to
  * the given hiredis async context. Returns REDIS_OK on success (including
  * "TLS not configured", which is a no-op) and REDIS_ERR on any setup failure;
@@ -657,8 +692,10 @@ static int MRConn_InitTLS(MRConn *conn) {
     return REDIS_OK;
   }
 
-  RedisModuleString *client_cert = NULL, *client_key = NULL, *ca_cert = NULL, *key_file_pass = NULL;
-  if (checkTLS(&client_key, &client_cert, &ca_cert, &key_file_pass) == REDIS_ERR) {
+  RedisModuleString *client_cert = NULL, *client_key = NULL, *ca_cert = NULL, *key_file_pass = NULL,
+                    *expected_peer_names = NULL;
+  if (checkTLS(&client_key, &client_cert, &ca_cert, &key_file_pass, &expected_peer_names) ==
+      REDIS_ERR) {
     return REDIS_ERR;
   }
 
@@ -671,6 +708,7 @@ static int MRConn_InitTLS(MRConn *conn) {
   if (key_file_pass) RedisModule_FreeString(RSDummyContext, key_file_pass);
 
   if (ssl_context == NULL || ssl_error != 0) {
+    if (expected_peer_names) RedisModule_FreeString(RSDummyContext, expected_peer_names);
     CONN_LOG_WARNING(conn, "Error on ssl context creation: %s",
                      ssl_error != 0 ? redisSSLContextGetError(ssl_error) : "Unknown error");
     if (ssl_context) SSL_CTX_free(ssl_context);
@@ -679,7 +717,17 @@ static int MRConn_InitTLS(MRConn *conn) {
 
   SSL *ssl = SSL_new(ssl_context);
   if (!ssl) {
+    if (expected_peer_names) RedisModule_FreeString(RSDummyContext, expected_peer_names);
     CONN_LOG_WARNING(conn, "Error creating SSL object");
+    SSL_CTX_free(ssl_context);
+    return REDIS_ERR;
+  }
+
+  int peer_names_status = MRConn_SetExpectedPeerNames(ssl, expected_peer_names);
+  if (expected_peer_names) RedisModule_FreeString(RSDummyContext, expected_peer_names);
+  if (peer_names_status != REDIS_OK) {
+    CONN_LOG_WARNING(conn, "Error configuring expected TLS peer names");
+    SSL_free(ssl);
     SSL_CTX_free(ssl_context);
     return REDIS_ERR;
   }
