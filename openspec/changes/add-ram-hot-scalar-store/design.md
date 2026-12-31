@@ -106,7 +106,8 @@ page     = the rows, nothing else
   cost follows the id span, not the document count. One document that is never
   updated pins the start of the span, so under constant churn the array grows by
   32 B per 65,536 ids assigned, about 4 MB a day at 100,000 writes a second. The
-  `doc_pages` crate documents this limit.
+  `doc_pages` crate documents this limit. A page with no live row between a leaf's first and
+  last nonempty page still costs its 64 B descriptor.
 - **Generation.** A counter that changes on every exclusive call (insert,
   update, remove, clear). `DocPages_GetOnPage` compares it against the current
   page before trusting that page. Setting the TTL flag does not change it.
@@ -398,6 +399,19 @@ LOAD of every candidate was inconclusive in that round (all builds 0.87 to
 - **Flat single-level page array.** One load fewer, but it grows with the id
   span and reallocates large blocks under the write lock; the leaf level bounds
   each write's reallocation and stays in cache.
+- **Hash map directory.** One `hashbrown` map from page number to the 64 B page
+  descriptor (FxHasher) in place of the leaf array, with empty pages removed. It
+  was prototyped and measured: it drops the leaf level and the span growth and
+  is about 120 lines shorter. Every lookup that changes page pays the hash, about
+  0.5 to 1 ns: one hit per page was 29 to 49% slower, random lookups 7 to 12%
+  slower, and churn at 10M ids about 17% slower. A hash slot is 72 B at under 7/8
+  load, more than a flat descriptor, so when most pages hold a live row the store
+  grows: one survivor per page used about 2x the bytes, 10% random survivors 11 to
+  17% more, and a one-document index went from 240 B to 444 B. It is smaller only
+  when long runs of pages are empty (one survivor per 16 pages: about 1,050 B per
+  live doc down to 260 to 320 B). The empty descriptors inside a leaf are the
+  remaining weakness; skipping long empty runs inside a leaf would address it
+  without hashing.
 - **Archive of sparse old leaves.** A second lookup path, generation bumps and a
   debug budget for a pathological span. The direct array's growth, 32 B per
   65,536 ids of live span, is accepted and documented instead.
