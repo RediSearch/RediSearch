@@ -962,8 +962,9 @@ static bool updateHashMetadata(IndexSpec *spec, RSDocumentMetadata *dmd, IndexUp
     }
   }
   if (success && (action & IndexUpdate_Score)) {
+    float old = dmd->score;
     dmd->score = score;
-    DocTable_IncludeScore(&spec->docs, dmd->score);
+    DocTable_IncludeScoreChange(&spec->docs, old, dmd->score);
   }
   return success;
 }

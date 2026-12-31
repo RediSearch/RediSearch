@@ -62,4 +62,31 @@ TEST_F(DocTableMaxScoreTest, IsNotLoweredWhenTheTopDocumentIsDeleted) {
   EXPECT_EQ(4.0, dt.maxDocScore);
 }
 
+TEST_F(DocTableMaxScoreTest, AddingDocumentsRaisesNoScoreInPlace) {
+  DMD_Return(put("a", 0.5));
+  DMD_Return(put("b", 4.0));
+  EXPECT_EQ(0, dt.maxRaisedScore);
+}
+
+TEST_F(DocTableMaxScoreTest, AnInPlaceChangeRaisesOnlyWhatGoesUp) {
+  struct Step {
+    float old;
+    float score;
+    double raised;
+  };
+  // Lowered scores raise nothing: the blocks holding the document still cover the old one.
+  for (const Step &step : {Step{1.0, 2.0, 2.0}, Step{5.0, 3.0, 2.0}, Step{0.5, 1.5, 2.0},
+                           Step{2.0, 6.0, 6.0}}) {
+    DocTable_IncludeScoreChange(&dt, step.old, step.score);
+    EXPECT_EQ(step.raised, dt.maxRaisedScore) << step.old << " -> " << step.score;
+  }
+  EXPECT_EQ(6.0, dt.maxDocScore);
+}
+
+TEST_F(DocTableMaxScoreTest, AnInPlaceNanScoreLeavesNoBound) {
+  DocTable_IncludeScoreChange(&dt, 1.0, NAN);
+  EXPECT_EQ(INFINITY, dt.maxRaisedScore);
+  EXPECT_EQ(INFINITY, dt.maxDocScore);
+}
+
 }  // namespace

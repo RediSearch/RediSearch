@@ -81,6 +81,11 @@ typedef struct {
   // score bounds rely on it, so every score written to a document must go through
   // `DocTable_IncludeScore`.
   double maxDocScore;
+  // At least every score a document was raised to in place, after its postings were written: `0`
+  // until the first such raise, `+INFINITY` after a NaN, and never lowered. An in-memory posting
+  // block bounds the scores its postings were written with, and its bound reads this for the rest,
+  // so every in-place score change must go through `DocTable_IncludeScoreChange`.
+  double maxRaisedScore;
 
   DMDChain *buckets;
   // Allocated on first INKEYS use; disk indexes never activate it.
@@ -167,6 +172,18 @@ static inline void DocTable_IncludeScore(DocTable *t, double score) {
     t->maxDocScore = INFINITY;
   } else if (score > t->maxDocScore) {
     t->maxDocScore = score;
+  }
+}
+
+/* Raises `t->maxDocScore` and, when `score` is above `old`, `t->maxRaisedScore`, for a document
+ * whose score changed in place from `old` to `score`, both as stored. A lowered score needs no
+ * raise: the blocks holding the document's postings still cover its old score. */
+static inline void DocTable_IncludeScoreChange(DocTable *t, float old, float score) {
+  DocTable_IncludeScore(t, score);
+  if (isnan(score)) {
+    t->maxRaisedScore = INFINITY;
+  } else if (score > old && score > t->maxRaisedScore) {
+    t->maxRaisedScore = score;
   }
 }
 
