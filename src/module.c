@@ -3281,8 +3281,8 @@ int DistSearchCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   return DistSearchCommandImp(ctx, argv, argc, false);
 }
 
-static searchRequestCtx *prepareDistSearch(RedisModuleString **argv, int argc, bool isDebug,
-                                           size_t *queryTimeoutMS, QueryError *status) {
+static searchRequestCtx *prepareDistSearchRequest(RedisModuleString **argv, int argc, bool isDebug,
+                                                  size_t *queryTimeoutMS, QueryError *status) {
   // Resolve TIMEOUT before the coordinator blocks the client.
   if (initQueryTimeout(queryTimeoutMS, NULL, argv, argc, status) != REDISMODULE_OK) {
     return NULL;
@@ -3361,7 +3361,7 @@ static int runDistSearch(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
   }
   size_t queryTimeoutMS;
   QueryError status = QueryError_Default();
-  searchRequestCtx *req = prepareDistSearch(argv, argc, isDebug, &queryTimeoutMS, &status);
+  searchRequestCtx *req = prepareDistSearchRequest(argv, argc, isDebug, &queryTimeoutMS, &status);
   if (!req) {
     QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(&status), 1, COORD_ERR_WARN);
     return QueryError_ReplyAndClear(ctx, &status);
