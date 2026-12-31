@@ -93,6 +93,8 @@ void IndexesScanner_RecordBackgroundFailure(RedisModuleCtx *ctx, IndexesScanner 
         // partial build is not reported as complete.
         sp->scan_failed_OOM_scanned_keys = scanner->scannedKeys;
         IndexError_RaiseBackgroundIndexFailureFlag(&sp->stats.indexError);
+      } else {
+        sp->scan_failed = true;
       }
     } else {
       RedisModule_Log(ctx, "notice",
@@ -226,6 +228,7 @@ IndexesScanner *IndexesScanner_New(StrongRef global_ref) {
   // stale, superseded scanner from re-setting them behind this scan's back).
   RS_AtomicBoolStoreRelaxed(&spec->scan_failed_OOM, false);
   spec->scan_failed_OOM_scanned_keys = 0;
+  spec->scan_failed = false;
   IndexError_ClearBackgroundIndexFailureFlag(&spec->stats.indexError);
 
   return scanner;
