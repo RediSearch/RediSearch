@@ -15,6 +15,9 @@
 #[cfg(doc)]
 use crate::RQEIterator;
 
+mod bm25;
+
+pub use bm25::Bm25Filter;
 pub use inverted_index::score_bound::{BlockBound, MinCompetitiveScore, can_drop};
 use query_types::scorers::BuiltInScorer;
 

@@ -10,6 +10,8 @@
 //! Composition of [`RQEIterator::current_max_score`] across composite iterators, and the
 //! forwarding of the other score-bound hooks through wrappers, over [`Blocked`] leaves.
 
+mod bm25;
+
 use rqe_core::DocId;
 use rqe_iterators::{
     Intersection, RQEIterator, TypeErasedRQEIterator, UnionFullFlat, UnionFullHeap, UnionQuickFlat,
