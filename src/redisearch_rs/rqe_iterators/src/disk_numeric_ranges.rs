@@ -13,6 +13,7 @@
 
 use inverted_index::NumericFilter;
 use numeric_range_tree::RangeCoverage;
+use rqe_core::DocId;
 
 #[cfg(doc)]
 use numeric_range_tree::{NumericRangeTree, RangeWindow, WindowCursor};
@@ -89,4 +90,14 @@ pub trait DiskNumericRanges<'index> {
     /// The optimizer compares it across a spec lock release to decide whether
     /// collection can resume.
     fn revision(&self) -> u64;
+
+    /// Whether `doc_id` was marked deleted before this provider pinned its
+    /// first reader's view.
+    ///
+    /// Readers see the field as of their pin, so once GC retires a deletion
+    /// marker they can still yield the deleted entry, which the live deletion
+    /// check then accepts. The optimizer also drops a candidate this reports,
+    /// so such an entry cannot take a top-k slot. Read the markers no later
+    /// than the first pin: a marker GC retires in between is in neither set.
+    fn deleted_at_open(&self, doc_id: DocId) -> bool;
 }

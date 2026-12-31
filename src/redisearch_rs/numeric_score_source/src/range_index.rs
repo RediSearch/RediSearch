@@ -14,6 +14,7 @@ use std::ptr::NonNull;
 
 use inverted_index::NumericFilter;
 use numeric_range_tree::{NumericRange, RangeWindow};
+use rqe_core::DocId;
 use rqe_iterators::RQEIteratorError;
 use top_k::ScoreBatch;
 
@@ -73,6 +74,15 @@ pub trait NumericRangeIndex<'index> {
     /// Changes whenever a previously returned [`Range`](Self::Range) may stop
     /// resolving to the same entries.
     fn revision(&self) -> u64;
+
+    /// The contract of
+    /// [`DiskNumericRanges::deleted_at_open`](rqe_iterators::disk_numeric_ranges::DiskNumericRanges::deleted_at_open).
+    ///
+    /// The in-memory tree keeps the default: a RAM deletion is never retired
+    /// while the document's ID can still be read.
+    fn deleted_at_open(&self, _doc_id: DocId) -> bool {
+        false
+    }
 }
 
 /// An in-memory [`NumericRangeTree`] paired with the filter a query reads it

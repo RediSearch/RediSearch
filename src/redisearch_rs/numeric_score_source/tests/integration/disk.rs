@@ -11,7 +11,7 @@
 //! [`DiskNumericRanges`] provider.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::rc::Rc;
 
@@ -35,6 +35,7 @@ struct MockDiskRanges {
     filter: NumericFilter,
     multivalued: bool,
     opened_buckets: Rc<Cell<usize>>,
+    deleted_at_open: BTreeSet<DocId>,
 }
 
 impl MockDiskRanges {
@@ -57,8 +58,15 @@ impl MockDiskRanges {
             filter,
             multivalued: docs.values().any(|&n| n > 1),
             opened_buckets: Rc::clone(&opened_buckets),
+            deleted_at_open: BTreeSet::new(),
         };
         (ranges, opened_buckets)
+    }
+
+    /// Report `doc_ids` from [`DiskNumericRanges::deleted_at_open`].
+    fn with_deleted_at_open(mut self, doc_ids: impl IntoIterator<Item = DocId>) -> Self {
+        self.deleted_at_open = doc_ids.into_iter().collect();
+        self
     }
 
     fn admits(filter: &NumericFilter, value: f64) -> bool {
@@ -140,6 +148,10 @@ impl<'index> DiskNumericRanges<'index> for MockDiskRanges {
 
     fn revision(&self) -> u64 {
         0
+    }
+
+    fn deleted_at_open(&self, doc_id: DocId) -> bool {
+        self.deleted_at_open.contains(&doc_id)
     }
 }
 
@@ -313,6 +325,22 @@ fn multivalue_disk_doc_is_scored_once_on_its_best_value() {
             "ascending: {ascending}"
         );
     }
+}
+
+/// A doc the provider reports deleted when the query opened takes no slot, though
+/// the live check accepts it, and the next live docs fill the page.
+#[test]
+fn a_doc_deleted_at_open_does_not_take_a_top_k_slot() {
+    let entries: Vec<(DocId, f64)> = (1..=20).map(|id| (id, id as f64)).collect();
+    let (ranges, _) = MockDiskRanges::new(&entries, 5, full_range(true));
+    let ranges = ranges.with_deleted_at_open([1, 2]);
+    let source = NumericScoreSource::unfiltered_over(DiskRangeIndex::new(Box::new(ranges)));
+    let mut it = new_numeric_top_k_unfiltered(source, NonZeroUsize::new(3).unwrap());
+
+    assert_eq!(
+        sorted_by_doc(drain(&mut it)),
+        vec![(3, 3.0), (4, 4.0), (5, 5.0)]
+    );
 }
 
 /// Docs `0..100` with `doc = value`, in buckets of ten consecutive values,
