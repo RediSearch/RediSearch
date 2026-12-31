@@ -407,7 +407,9 @@ TEST_P(DiskTurboQuantReplayTest, CreateIsRefusedWhenTheEngineLacksTheQuantizatio
     EXPECT_EQ(create("disk_tq_unsupported", schema, &err), nullptr);
     EXPECT_EQ(QueryError_GetCode(&err), QUERY_ERROR_CODE_INVAL);
     std::string message = QueryError_GetUserError(&err);
-    EXPECT_NE(message.find("not supported by the disk engine"), std::string::npos) << message;
+    EXPECT_NE(message.find("Disk index does not support this vector compression"),
+              std::string::npos)
+        << message;
     QueryError_ClearError(&err);
     EXPECT_TRUE(openCalls.empty());
     EXPECT_TRUE(events.empty());
