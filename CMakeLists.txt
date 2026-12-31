@@ -75,14 +75,19 @@ function(setup_cc_options)
     #   -march=armv8-a+lse   adds LSE without raising -march, so deps that
     #                        probe `-march=armv8-a` (e.g. VecSim's CXX_ARMV8A
     #                        gate on NEON_HP.cpp) still pass.
-    #   -mno-outline-atomics canonical disable spelling (the "=no" form is
-    #                        silently ignored by GCC).
-    # Apple excluded: Apple clang rejects -mno-outline-atomics and Apple
+    #   -moutline-atomics    matches rustc's aarch64-linux default, which build.sh
+    #                        keeps. Once LSE is on it changes no code (atomics stay
+    #                        inline), and it is spelled out because clang's Linux
+    #                        default depends on the libgcc it detects.
+    # Apple excluded: Apple clang rejects -moutline-atomics and Apple
     # Silicon already emits inline LSE.
+    # build.sh gives Rust only `+lse`, so both languages have v8a, neon, lse and
+    # outline-atomics. Change both together, or LTO=1 can no longer inline Rust
+    # functions into C.
     if(NOT APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$" AND INLINE_LSE_ATOMICS)
         include(CheckCCompilerFlag)
         include(CheckCXXCompilerFlag)
-        set(_aarch64_lse_flags "-march=armv8-a+lse -mtune=neoverse-n1 -mno-outline-atomics")
+        set(_aarch64_lse_flags "-march=armv8-a+lse -mtune=neoverse-n1 -moutline-atomics")
         check_c_compiler_flag("${_aarch64_lse_flags}" _c_lse_ok)
         check_cxx_compiler_flag("${_aarch64_lse_flags}" _cxx_lse_ok)
         if(_c_lse_ok AND _cxx_lse_ok)

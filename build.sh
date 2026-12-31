@@ -837,14 +837,21 @@ prepare_cmake_arguments() {
     # same flag to their own cargo invocations. See regen_headers.sh.
     export RUST_DYN_CRT
   fi
-  # MOD-14916: inline LSE atomics for Rust on AArch64. `-C target-cpu=neoverse-n1`
-  # implies +lse so rustc emits LDADDH/LDADD instead of an ldxrh/stxrh LL/SC loop.
+  # MOD-14916: inline LSE atomics for Rust on AArch64. `+lse` is what makes rustc
+  # emit LDADDH/LDADD instead of an ldxrh/stxrh LL/SC loop. It is the only target
+  # feature set here, so Rust keeps its aarch64-linux default (v8a, neon,
+  # outline-atomics) plus lse, which is exactly what C gets from
+  # `-march=armv8-a+lse -moutline-atomics` in CMakeLists.txt. Under LTO=1, LLVM
+  # inlines a function only into callers that have all of its target features,
+  # so any extra Rust feature (e.g. the Armv8.2-a set of
+  # `-C target-cpu=neoverse-n1`) keeps every Rust function from being inlined
+  # into C. Once LSE is on, outline-atomics changes no generated atomics.
   # macOS is excluded to match the CMake NOT APPLE gate: Apple Silicon's default
-  # target-cpu (apple-m1) is already ≥Armv8.5-a with inline LSE, so overriding it
-  # with neoverse-n1 would only downgrade scheduling. Gated by INLINE_LSE_ATOMICS
-  # so users on pre-Armv8.1-a cores (Cortex-A72, Graviton1, RPi4) can opt out.
+  # target-cpu (apple-m1) is already ≥Armv8.5-a with inline LSE. Gated by
+  # INLINE_LSE_ATOMICS, which drops this and the C flags together, so users on
+  # pre-Armv8.1-a cores (Cortex-A72, Graviton1, RPi4) can opt out.
   if [[ "$ARCH" == "aarch64" && "$OS_NAME" != "macos" && "$INLINE_LSE_ATOMICS" == "1" ]]; then
-    RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-cpu=neoverse-n1"
+    RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-feature=+lse"
   fi
   # Set up RUSTFLAGS for warnings
   if [[ "$RUST_DENY_WARNS" == "1" ]]; then
