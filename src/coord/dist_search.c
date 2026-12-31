@@ -68,25 +68,14 @@ static int prepareCommand(MRCommand *cmd, const searchRequestCtx *req, RedisModu
                           int argc, QueryError *status) {
   cmd->protocol = MRSearchCtx_GetCommandProtocol(req->fanout);
 
-  // Handle KNN with shard ratio optimization for both multi-shard and standalone
-  if (req->specialCases) {
-    for (size_t i = 0; i < array_len(req->specialCases); ++i) {
-      if (req->specialCases[i]->specialCaseType == SPECIAL_CASE_KNN) {
-        specialCaseCtx* knnCtx = req->specialCases[i];
-        KNNVectorQuery *knn_query = &knnCtx->knn.queryNode->vn.vq->knn;
-        double ratio = knn_query->shardWindowRatio;
-
-        // Apply optimization only if ratio is valid and < 1.0 (ratio = 1.0 means no optimization)
-        if (ratio < MAX_SHARD_WINDOW_RATIO) {
-          // Calculate effective K based on deployment mode
-          size_t effectiveK = calculateEffectiveK(knn_query->k, ratio, GetNumShards_UnSafe());
-          // No modification needed if K values are the same
-          if (knn_query->k == effectiveK) break;
-          // Modify the command to replace KNN k (shards will ignore $SHARD_K_RATIO)
-          modifyKNNCommand(cmd, 2 + req->profileArgs, knn_query->k, effectiveK,
-                           knn_query->k_token_pos, knn_query->k_token_len);
-        }
-        break; // Only handle KNN context
+  if (req->knn) {
+    KNNVectorQuery *knn_query = &req->knn->queryNode->vn.vq->knn;
+    double ratio = knn_query->shardWindowRatio;
+    if (ratio < MAX_SHARD_WINDOW_RATIO) {
+      size_t effectiveK = calculateEffectiveK(knn_query->k, ratio, GetNumShards_UnSafe());
+      if (knn_query->k != effectiveK) {
+        modifyKNNCommand(cmd, 2 + req->profileArgs, knn_query->k, effectiveK,
+                         knn_query->k_token_pos, knn_query->k_token_len);
       }
     }
   }
