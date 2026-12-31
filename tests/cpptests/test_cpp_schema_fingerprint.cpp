@@ -15,6 +15,7 @@
 #include "util/hash/hash.h"
 extern "C" {
 #include "vector_index.h"
+#include "indexes_scanner.h"
 }
 
 #include <initializer_list>
@@ -109,10 +110,10 @@ TEST_F(SchemaFingerprintTest, DataDependentStateDoesNotAffectFingerprint) {
   IndexSpec *sp = parse("idx_data", {"SCHEMA", "t", "TEXT"});
   ASSERT_NE(sp, nullptr);
   const uint64_t before = fp(sp);
-  // Direct field pokes stand in for a shard that differs only in data state.
-  sp->scan_in_progress = true;
+  auto *scanner = IndexesScanner_New(sp->own_ref);
   sp->stats.termsSize += 42;
-  ASSERT_EQ(before, fp(sp));
+  EXPECT_EQ(before, fp(sp));
+  IndexesScanner_Free(scanner, true);
 }
 
 TEST_F(SchemaFingerprintTest, DoesNotUseRdbSerialization) {

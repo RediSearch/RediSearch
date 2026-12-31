@@ -610,7 +610,7 @@ end:
     Indexes_SetTempSpecsTimers(TimerOp_Add);
   }
 
-  IndexesScanner_Free(scanner);
+  IndexesScanner_Free(scanner, !hasMore && !IndexesScanner_IsCancelled(scanner));
 
   ReindexPool_UnlockGIL(ctx);
   RedisModule_ScanCursorDestroy(cursor);
@@ -686,9 +686,14 @@ static bool ReindexPool_NothingToScan(RedisModuleCtx *ctx) {
 
 // Assumes that the spec is in a safe state to set a scanner on it (write lock or main thread)
 void IndexSpec_ScanAndReindex(RedisModuleCtx *ctx, StrongRef spec_ref) {
-  if (!ReindexPool_NothingToScan(ctx)) {
-    IndexSpec_ScanAndReindexAsync(spec_ref, (AddedFieldsRange){0});
+  if (ReindexPool_NothingToScan(ctx)) {
+    IndexSpec *spec = StrongRef_Get(spec_ref);
+    if (!spec->scanner) {
+      spec->recoveryMode = SCAN_NONE;
+    }
+    return;
   }
+  IndexSpec_ScanAndReindexAsync(spec_ref, (AddedFieldsRange){0});
 }
 
 // See indexes_scan.h for the contract. Falls back to the same full scan

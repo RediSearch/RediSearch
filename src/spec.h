@@ -305,6 +305,13 @@ typedef enum {
   IndexDrop_KeepDocs,
 } IndexDropMode;
 
+// Persisted in the SST snapshot.
+typedef enum {
+  SCAN_NONE = 0,
+  SCAN_RESUME = 1,
+  SCAN_REINDEX = 2,
+} ScanRecoveryMode;
+
 // State backing INDEXMISSING fields.
 typedef struct {
   // Field name -> Index_DocIdsOnly inverted index of the documents lacking
@@ -346,10 +353,7 @@ typedef struct IndexSpec {
   HiddenString **restoredAliases; // Owned by the spec until registration publishes them
 
   struct SchemaRule *rule;        // Contains schema rules for follow-the-hash/JSON. It must always be set
-  struct IndexesScanner *scanner; // Scans new hash/JSON documents or rescan
-  // can be true even if scanner == NULL, in case of a scan being cancelled
-  // in favor on a newer, pending scan
-  bool scan_in_progress;
+  struct IndexesScanner *scanner; // Current per-index scan, including while queued.
   // Background indexing failed due to Out Of Memory. Written under the GIL;
   // read by query workers capturing the warning snapshot — hence atomic.
   RS_Atomic(bool) scan_failed_OOM;
@@ -359,6 +363,7 @@ typedef struct IndexSpec {
   // build is distinguishable from a completed one (which reports 1.0). Only meaningful
   // when scan_failed_OOM is set.
   size_t scan_failed_OOM_scanned_keys;
+  ScanRecoveryMode recoveryMode;
   bool monitorDocumentExpiration;
   bool monitorFieldExpiration;
   bool isDuplicate;               // Marks that this index is a duplicate of an existing one
@@ -414,14 +419,6 @@ typedef struct IndexSpec {
   RedisSearchDiskRdbState *pendingDiskRdbState;
   bool diskRegistered;
 
-  // True when the SST+RDB stream indicated the source node was still
-  // background-indexing (scan in progress, or a previous scan failed on OOM)
-  // when the snapshot was taken. Set at RDB load (SST path only) and consumed at
-  // Indexes_FinishSSTReplication, which restarts the async scan so the loading
-  // node (replica / hot-restart) finishes the partially populated index.
-  // Idempotent re-indexing (DocIdMeta skip) makes the restart a safe backfill.
-  bool resume_bg_indexing;
-
   IndexDropMode dropMode;
 } IndexSpec;
 
@@ -469,6 +466,12 @@ static inline void IndexSpec_DeferGCDeletes(IndexSpec *sp, size_t n) {
 }
 static inline size_t IndexSpec_TakeGCDeferredDeletes(IndexSpec *sp) {
   return __atomic_exchange_n(&sp->stats.gcDeferredDeletes, 0, __ATOMIC_RELAXED);
+}
+
+// Writes skipped during OOM can leave valid document IDs pointing to stale content.
+// Revisit them once recovery has lifted the write block.
+static inline bool IndexSpec_ShouldReindexExisting(const IndexSpec *sp) {
+  return sp->recoveryMode == SCAN_REINDEX && !RS_AtomicBoolLoadRelaxed(&sp->scan_failed_OOM);
 }
 
 // Whether any field in the schema was declared INDEXMISSING.

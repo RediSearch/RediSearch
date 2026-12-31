@@ -3118,13 +3118,12 @@ static void initializeIndexSpec(IndexSpec *sp, const HiddenString *name, IndexFl
   sp->timerId = 0;
 
   sp->scanner = NULL;
-  sp->scan_in_progress = false;
   RS_AtomicBoolStoreRelaxed(&sp->scan_failed_OOM, false);
   sp->scan_failed_OOM_scanned_keys = 0;
+  sp->recoveryMode = SCAN_NONE;
   sp->diskSpec = NULL;
   sp->pendingDiskRdbState = NULL;
   sp->diskRegistered = false;
-  sp->resume_bg_indexing = false;
   sp->monitorDocumentExpiration = RSGlobalConfig.monitorExpiration;
   sp->monitorFieldExpiration = RSGlobalConfig.monitorExpiration &&
                                RedisModule_HashFieldMinExpire != NULL;
@@ -3890,7 +3889,7 @@ void IndexSpec_AddToInfo(RedisModuleInfoCtx *ctx, IndexSpec *sp, bool obfuscate,
 
   RedisModule_InfoBeginDictField(ctx, "index_failures");
   RedisModule_InfoAddFieldLongLong(ctx, "hash_indexing_failures", sp->stats.indexError.error_count);
-  RedisModule_InfoAddFieldLongLong(ctx, "indexing", globalScanActive || sp->scan_in_progress);
+  RedisModule_InfoAddFieldLongLong(ctx, "indexing", globalScanActive || sp->scanner != NULL);
   RedisModule_InfoEndDictField(ctx);
 
   // Garbage collector - safe to call, just reads struct fields
@@ -4031,13 +4030,7 @@ void IndexSpec_RdbSave(RedisModuleIO *rdb, IndexSpec *sp, int contextFlags) {
   // assume it was not set in when the RDB will be loaded as well
   if (saveDiskSpec) {
     RedisModule_SaveUnsigned(rdb, sp->specId);
-    // Persist whether the source node was mid background-indexing, so the
-    // loading node (replica / hot-restart) can restart the async scan and
-    // finish a partially populated index. A scan actively in progress or a
-    // previous scan that failed on OOM both leave the index incomplete.
-    // See Indexes_FinishSSTReplication.
-    RedisModule_SaveUnsigned(
-        rdb, (uint64_t)(sp->scan_in_progress || RS_AtomicBoolLoadRelaxed(&sp->scan_failed_OOM)));
+    RedisModule_SaveUnsigned(rdb, sp->recoveryMode);
     IndexScoringStats_RdbSave(rdb, &sp->stats.scoring);
     TrieType_GenericSave(rdb, sp->terms, false, true);
     SearchDisk_IndexSpecRdbSave(rdb, sp->diskSpec);
@@ -4231,10 +4224,11 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
                       "num_docs is below the number of matching keys, repeat.",
                       IndexSpec_FormatName(sp, RSGlobalConfig.hideUserDataFromLog), encver);
     }
-    // Symmetric with IndexSpec_RdbSave: whether the source node was mid
-    // background-indexing. Consumed at Indexes_FinishSSTReplication to restart
-    // the async scan and backfill the remaining documents.
-    sp->resume_bg_indexing = (bool)LoadUnsigned_IOError(rdb, goto cleanup);
+    uint64_t mode = LoadUnsigned_IOError(rdb, goto cleanup);
+    if (mode > SCAN_REINDEX) {
+      goto cleanup;
+    }
+    sp->recoveryMode = (ScanRecoveryMode)mode;
     IndexScoringStats_RdbLoad(rdb, &sp->stats.scoring, encver);
     if (sp->terms) {
       TrieType_Free(sp->terms);
