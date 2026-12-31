@@ -209,6 +209,26 @@ typedef struct QueryIterator {
   /* The weight an intersection multiplies this child's `NumEstimated` by to order its children:
    * the lowest product goes first. NULL means 1.0, a neutral weight. */
   double (*IntersectionSortWeight)(const struct QueryIterator *self, bool prioritizeUnionChildren);
+
+  /* Upper bound on the final score, under the query's scorer, of the document the iterator stands
+   * on and of every one it can still yield. Unlike `CurrentMaxScore` and `CurrentBlockBound` it
+   * holds whether or not the iterator is positioned, never rises until the iterator is rewound or
+   * revalidated, and must not cost I/O. NULL means `+INFINITY`, which is always correct. */
+  double (*MaxScore)(const struct QueryIterator *self);
+
+  /* Whether every bound the iterator reports, `CurrentMaxScore` and `CurrentBlockBound` included,
+   * is its `MaxScore`: no bound finer than the list's can drop a document. An intersection whose
+   * children all say so checks their summed bound once per thresholded call and then reads
+   * plainly. Fixed when the iterator is built. NULL means false. */
+  bool (*BoundIsConstant)(const struct QueryIterator *self);
+
+  /* `SkipTo`, except that the iterator may move past documents whose `CurrentMaxScore` is below
+   * `minCompetitiveScore`, `docId` included, as `ReadWithThreshold` does; `ITERATOR_OK` only when
+   * it lands on `docId`. After `ITERATOR_EOF` only `atEOF` is promised, not `lastDocId`. NULL
+   * means `SkipTo`, then `ReadWithThreshold` when the document it lands on cannot reach the
+   * threshold. */
+  IteratorStatus (*SkipToWithThreshold)(struct QueryIterator *self, t_docId docId,
+                                        double minCompetitiveScore);
 } QueryIterator;
 
 static inline ValidateStatus Default_Revalidate(struct QueryIterator *base, struct IndexSpec *spec) {
