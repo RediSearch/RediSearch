@@ -248,15 +248,21 @@ fn peeking_and_reading_share_one_physical_posting_budget() {
 #[test]
 fn a_short_block_moves_the_next_poll_inside_its_successor() {
     let interval = DocId::from(QUERY_REQUEST_TIMEOUT_COUNTER_LIMIT);
-    // The gap forces a block split. The first field match spends the last unit of the budget.
+    // The gap forces a split. Peeking leaves two matches in the block but only one decode
+    // before the next poll, so filling the window has to stop within the same block.
     let start = 1 + (1_u64 << 32);
-    let first_match = start + interval - 2;
+    let first_match = start + interval - 3;
+    let matches = [(first_match, 0), (first_match + 1, 3), (first_match + 2, 4)];
     let index = index(
         [(1, 2, 1)]
             .into_iter()
             .chain((start..first_match).map(|id| (id, 2, 1)))
-            .chain([(first_match, 1, 0), (first_match + 1, 1, 3)]),
+            .chain(matches.map(|(id, freq)| (id, 1, freq))),
     );
+    assert_eq!(index.number_of_blocks(), 2);
+    assert_eq!(index.block_ref(1).unwrap().first_block_id(), start);
+    assert_eq!(compare_with_scalar(&index, 1), matches);
+
     let source = FilterMaskReader::new(1, index.reader());
     let mut reader = source.full_window_reader().unwrap();
     let mut polls = 0;
