@@ -20,6 +20,10 @@ harness = false
 name = "score_skipping"
 harness = false
 
+[[bench]]
+name = "score_shapes_ram"
+harness = false
+
 [build-dependencies]
 bindgen.workspace = true
 build_utils = { path = "../build_utils" }
@@ -28,6 +32,7 @@ build_utils = { path = "../build_utils" }
 criterion.workspace = true
 document.workspace = true
 ffi.workspace = true
+idf.workspace = true
 field.workspace = true
 index_result.workspace = true
 index_spec.workspace = true
@@ -35,7 +40,9 @@ inverted_index.workspace = true
 inverted_index_ffi = { version = "0.0.1", path = "../c_entrypoint/inverted_index_ffi" }
 iterators_ffi = { path = "../c_entrypoint/iterators_ffi" }
 itertools.workspace = true
+query_eval.workspace = true
 query_term.workspace = true
+query_types.workspace = true
 rand.workspace = true
 redis-module.workspace = true
 redis_mock.workspace = true
