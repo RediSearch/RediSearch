@@ -101,7 +101,7 @@ TEST_F(AllocatorTest, HalfPrecisionNormalization) {
             auto expected = input;
             {
                 AllocationProbe probe;
-                VecSim_Normalize(index.get(), expected.data());
+                VecSim_Normalize(expected.data(), dim, type, index.get());
                 EXPECT_EQ(allocator->getAllocationSize(), before);
                 EXPECT_EQ(probe.defaultAllocations(), 0);
                 EXPECT_EQ(probe.backendAllocations(), allocations);

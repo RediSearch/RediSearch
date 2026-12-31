@@ -82,7 +82,7 @@ bool holdsVectors(VecSimIndex *index, const VecSimIndexBasicInfo &info, size_t l
       return blob;
     }
     memcpy(scratch.data(), blob, elementsSize);
-    VecSim_Normalize(index, scratch.data());
+    VecSim_Normalize(scratch.data(), info.dim, info.type, index);
     return scratch.data();
   };
 

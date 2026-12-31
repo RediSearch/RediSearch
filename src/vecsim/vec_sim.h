@@ -139,11 +139,17 @@ VecSimUpdateCode VecSimIndex_UpdateVectors(VecSimIndex *index, size_t label, con
 double VecSimIndex_GetDistanceFrom_Unsafe(VecSimIndex *index, size_t label, const void *blob);
 
 /**
- * @brief Normalize a vector in place using the index's type, dimension and allocator.
- * @param index The owning index.
- * @param blob A writable vector with room for the appended float norm for INT8 and UINT8.
+ * @brief Normalize a vector in place.
+ * @param blob Writable vector with room for the appended float norm for INT8 and UINT8.
+ * @param dim Vector dimension.
+ * @param type Vector type.
+ * @param index Owning index for temporary allocations. Pass NULL for standalone vectors.
  */
-void VecSim_Normalize(const VecSimIndex *index, void *blob);
+#ifdef __cplusplus
+void VecSim_Normalize(void *blob, size_t dim, VecSimType type, const VecSimIndex *index = nullptr);
+#else
+void VecSim_Normalize(void *blob, size_t dim, VecSimType type, const VecSimIndex *index);
+#endif
 
 /**
  * @brief Returns the required blob size for a query vector that will be normalized.
