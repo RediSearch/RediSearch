@@ -7,7 +7,7 @@
 
 import struct
 
-from common import getConnectionByEnv, get_results_from_hybrid_response, waitForIndex
+from common import getConnectionByEnv, get_results_from_hybrid_response, skip, waitForIndex
 
 
 def test_dense_fusion(env):
@@ -99,3 +99,23 @@ def test_dense_fusion(env):
         labels = shard.keys() if isinstance(shard, dict) else shard[::2]
         for i in range(1, 4):
             env.assertIn(f'VSIM {i}', labels)
+
+
+@skip(cluster=False)
+def test_fusion_distinguishes_shard_local_ids(env):
+    """The first document on each shard has the same ID and appears in both arms."""
+    if env.shardsCount != 3:
+        env.skip()
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'FLAT', 6,
+               'TYPE', 'FLOAT32', 'DIM', 1, 'DISTANCE_METRIC', 'L2').ok()
+    conn = getConnectionByEnv(env)
+    keys = ('{shard:0}:a', '{shard:1}:b', '{shard:3}:c')
+    for i, key in enumerate(keys):
+        conn.execute_command('HSET', key, 'v', struct.pack('f', i))
+    arm = ('VSIM', '@v', '$q', 'KNN', 2, 'K', 3)
+    reply = env.cmd('FT.HYBRID', 'idx', 2, *arm, *arm, 'COMBINE', 'RRF', 0,
+                    'YIELD_SCORE_AS', 'score', 'PARAMS', 2, 'q', struct.pack('f', 0))
+    docs = get_results_from_hybrid_response(reply)[0]
+    env.assertEqual(set(docs), set(keys), message=reply)
+    for i, key in enumerate(keys):
+        env.assertAlmostEqual(float(docs[key]['score']), 2 / (61 + i), delta=1e-6, message=reply)

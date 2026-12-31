@@ -558,6 +558,7 @@ void DocTable_SetKeyById(DocTable *t, t_docId docId, const char *to_str, size_t 
   if (!dmd) {
     return;
   }
+  __atomic_add_fetch(&t->renameGeneration, 1, __ATOMIC_RELAXED);
   if (t->keyMap) {
     bool removed = DocKeyMap_Remove(t->keyMap, (const uint8_t *)dmd->keyPtr, sdslen(dmd->keyPtr), docId);
     RS_LOG_ASSERT(removed || t->keyMapState == DocKeyMap_Building,

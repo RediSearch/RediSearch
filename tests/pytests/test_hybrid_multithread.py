@@ -430,3 +430,35 @@ def test_hybrid_initial_dispatch_rejection():
                 env.assertEqual(client.execute_command(*public_query)['warnings'], [])
     finally:
         env.expect('CONFIG', 'SET', ON_TIMEOUT_CONFIG, previous).ok()
+
+
+@skip(cluster=True)
+def test_hybrid_rename_overwrites_first_child_hit():
+    """One worker lets RENAME replace the text hit before the vector arm reads its ID."""
+    env = Env(moduleArgs='WORKERS 1', enableDebugCommand=True, protocol=3)
+    skipIfNoEnableAssert(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT', 'v', 'VECTOR', 'FLAT', 6,
+               'TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2').ok()
+    blob = np.array([1, 2], dtype=np.float32).tobytes()
+    conn = getConnectionByEnv(env)
+    conn.execute_command('HSET', 'a', 't', 'blue')
+    conn.execute_command('HSET', 'b', 't', 'red', 'v', blob)
+    query = ('FT.HYBRID', 'idx', 'SEARCH', 'blue', 'VSIM', '@v', '$v', 'KNN', 2, 'K', 1,
+             'COMBINE', 'RRF', 2, 'WINDOW', 5, 'PARAMS', 2, 'v', blob, 'TIMEOUT', 0)
+    point = 'AfterFirstHybridChild'
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        env.expect(debug_cmd(), 'SYNC_POINT', 'ARM', point).ok()
+        try:
+            reply = pool.submit(env.getConnection().execute_command, *query)
+            try:
+                wait_for_condition(
+                    lambda: (env.cmd(debug_cmd(), 'SYNC_POINT', 'IS_WAITING', point) == 1, {}),
+                    'text child did not finish')
+                env.assertTrue(conn.execute_command('RENAME', 'b', 'a'))
+            finally:
+                env.cmd(debug_cmd(), 'SYNC_POINT', 'SIGNAL', point)
+            rows = reply.result(timeout=10)['results']
+        finally:
+            env.cmd(debug_cmd(), 'SYNC_POINT', 'CLEAR')
+    env.assertEqual([row['__key'] for row in rows], ['a'], message=rows)
+    env.assertAlmostEqual(float(rows[0]['__score']), 2 / 61, delta=1e-6, message=rows)

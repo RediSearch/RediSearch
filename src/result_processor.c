@@ -2958,7 +2958,9 @@ dictType dictTypeHybridSearchResult = {
  HybridScoringContext *hybridScoringCtx;  // Store by pointer - RPHybridMerger is responsible for freeing it
  ResultProcessor **upstreams;     // Dynamic array of upstream processors
  size_t numUpstreams;             // Number of upstream processors
- dict *hybridResults;             // keyPtr -> HybridSearchResult mapping
+ dict *hybridResults;
+ dictType idType;
+ uint64_t renameGeneration;
  dictIterator *iterator;          // Iterator for yielding results
  const RLookupKey *scoreKey;      // Key for writing score as field when YIELD_SCORE_AS is specified
  const RLookupKey *docKey;        // Key for reading document key when dmd is not available
@@ -3026,30 +3028,42 @@ static bool hybridMergerStoreUpstreamResult(RPHybridMerger *self, SearchResult *
   RLookupRow_Reset(SearchResult_GetRowDataMut(r));
   SearchResult_SetRowData(r, translated);
 
-  const RSDocumentMetadata *dmd = SearchResult_GetDocumentMetadata(r);
+  void *lookup;
   RString key;
-  if (dmd && dmd->keyPtr) {
-    key.s = DMD_KeyPtrLen(dmd, &key.n);
+  if (self->hybridResults->type == &self->idType) {
+    t_docId id = SearchResult_GetDocId(r);
+    RS_ASSERT(id);
+    lookup = (void *)(uintptr_t)id;
   } else {
-    if (!self->docKey) {
-      return false;
+    const RSDocumentMetadata *dmd = SearchResult_GetDocumentMetadata(r);
+    if (dmd && dmd->keyPtr) {
+      key.s = DMD_KeyPtrLen(dmd, &key.n);
+    } else {
+      if (!self->docKey) {
+        return false;
+      }
+      RSValue *docKeyValue = RLookupRow_Get(self->docKey, SearchResult_GetRowData(r));
+      if (!docKeyValue) {
+        return false;
+      }
+      key.s = RSValue_StringPtrLen(docKeyValue, &key.n);
+      if (!key.s) {
+        return false;
+      }
     }
-    RSValue *docKeyValue = RLookupRow_Get(self->docKey, SearchResult_GetRowData(r));
-    if (!docKeyValue) {
-      return false;
-    }
-    key.s = RSValue_StringPtrLen(docKeyValue, &key.n);
-    if (!key.s) {
-      return false;
-    }
+    lookup = &key;
   }
 
-  HybridSearchResult *hybridResult = dictFetchValue(self->hybridResults, &key);
-  if (!hybridResult) {
+  dictEntry *existing = NULL;
+  dictEntry *added = dictAddRaw(self->hybridResults, lookup, &existing);
+  HybridSearchResult *hybridResult;
+  if (added) {
     hybridResult = HybridSearchResult_New(self->numUpstreams);
-    dictAdd(self->hybridResults, &key, hybridResult);
+    dictSetVal(self->hybridResults, added, hybridResult);
+  } else {
+    RS_ASSERT(existing);
+    hybridResult = dictGetVal(existing);
   }
-
   SearchResult_SetScore(r, score);
   // The merger holds `r` in its dictionary across further upstream Reads;
   // preserve or drop the borrowed RSIndexResult so it does not dangle.
@@ -3134,6 +3148,17 @@ static int RPHybridMerger_Yield(ResultProcessor *rp, SearchResult *r) {
  /* Accumulation phase - consume window results from all upstreams */
  static int RPHybridMerger_Accum(ResultProcessor *rp, SearchResult *r) {
   RPHybridMerger *self = (RPHybridMerger *)rp;
+
+  // A rename between reads can give two existing IDs the same key. Decide once after
+  // depletion and before inserting any row. Coordinator and disk results always use keys.
+  const QueryProcessingCtx *child = self->upstreams[0]->parent;
+  if (sizeof(uintptr_t) >= sizeof(t_docId) && child && child->rootProc &&
+      child->rootProc->type == RP_INDEX && self->sctx->spec && !self->sctx->spec->diskSpec &&
+      self->renameGeneration == DocTable_RenameGeneration(&self->sctx->spec->docs)) {
+    self->idType = dictTypeUint64;
+    self->idType.valDestructor = hybridSearchResultValueDestructor;
+    self->hybridResults->type = &self->idType;
+  }
 
   size_t window;
   if (self->hybridScoringCtx->scoringType == HYBRID_SCORING_RRF) {
@@ -3275,6 +3300,9 @@ ResultProcessor *RPHybridMerger_New(RedisSearchCtx *sctx,
 
    // Since we're storing by pointer, the caller is responsible for memory management
    ret->upstreams = upstreams;
+   if (sctx->spec) {
+     ret->renameGeneration = DocTable_RenameGeneration(&sctx->spec->docs);
+   }
    ret->hybridResults = dictCreate(&dictTypeHybridSearchResult, NULL);
 
    size_t window;

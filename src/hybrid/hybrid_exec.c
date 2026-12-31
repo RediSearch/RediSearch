@@ -1695,6 +1695,11 @@ static void runSearchChild(void *arg, size_t ordinal) {
   blockedClientHybridCtx *job = arg;
   CurrentThread_SetIndexSpec(job->executionRef);
   RPSafeDepleter_RunPreparedJob(job->depleters[ordinal]);
+#ifdef ENABLE_ASSERT
+  if (ordinal == 0) {
+    SyncPoint_Wait(SYNC_POINT_AFTER_FIRST_HYBRID_CHILD);
+  }
+#endif
   CurrentThread_ClearIndexSpec();
 }
 

@@ -156,6 +156,7 @@ void StoreResultsDebugCtx_SetPause(bool pause);
 #define SYNC_POINT_BEFORE_SAFE_LOADER_EXIT_GIL          "BeforeSafeLoaderExitGIL"
 #define SYNC_POINT_BEFORE_HYBRID_RESULTS_CLAIM          "BeforeHybridResultsClaim"
 #define SYNC_POINT_BEFORE_HYBRID_DEPLETION              "BeforeHybridDepletion"
+#define SYNC_POINT_AFTER_FIRST_HYBRID_CHILD "AfterFirstHybridChild"
 #define SYNC_POINT_BEFORE_RPNET_START                   "BeforeRPNetStart"
 #define SYNC_POINT_BEFORE_RPNET_NEXT                    "BeforeRPNetNext"
 #define SYNC_POINT_BEFORE_CURSOR_RESEND_CHECKPOINT      "BeforeCursorResendCheckpoint"

@@ -72,6 +72,7 @@ typedef struct {
   size_t size;
   t_docId maxSize;          // the maximum size this table is allowed to grow to
   t_docId maxDocId;         // the maximum docId assigned
+  uint64_t renameGeneration;  // Detect key changes across hybrid child reads.
   size_t cap;               // current capacity of buckets
   size_t memsize;           // total memory size occupied by the table
   size_t sortablesSize;     // total memory size occupied by the sortables
@@ -307,6 +308,10 @@ void DocTable_Free(DocTable *t);
 /* Remove a document by its internal docId (unified unlink-driven delete path).
  * Ownership of the returned DMD moves to the caller, or NULL if not present. */
 RSDocumentMetadata *DocTable_DeleteById(DocTable *t, t_docId docId);
+
+static inline uint64_t DocTable_RenameGeneration(const DocTable *t) {
+  return __atomic_load_n(&t->renameGeneration, __ATOMIC_RELAXED);
+}
 
 /* Update the stored key of a document (by docId) after a RENAME; the key -> docId
  * mapping is untouched (it rides with the Redis key metadata). No-op if absent. */
