@@ -118,6 +118,7 @@ typedef struct {
   struct MRCtx *mrctx;
   IndexSpecCache *definition;  // Retained for prefix forwarding.
   WeakRef spec_ref;  // Local index lifetime, when the coordinator also owns the index.
+  IndexDefEntry *definitionEntry;  // Index lifetime in coordinator-only mode.
   rs_wall_clock_ns_t coordStartTime;
 
   long long offset;

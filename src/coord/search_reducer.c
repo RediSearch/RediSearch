@@ -996,10 +996,19 @@ void sendSearchResults_EmptyResults(RedisModule_Reply *reply, searchRequestCtx *
   }
 }
 
+static void checkDefinitionDropped(searchRequestCtx *req) {
+  if (IndexDefEntry_IsDropped(req->definitionEntry)) {
+    // Shards may have replied against a replacement index with the same name.
+    QueryError_ClearError(&req->base.reply.err);
+    QueryError_SetCode(&req->base.reply.err, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
+  }
+}
+
 // Replies with the request's stored error, or with its reduced results, which it consumes.
 // The error stays stored for the reply callback's accounting.
 // ctx must target the client or its blocked-client reply buffer.
 static void serializeSearchReply(RedisModuleCtx *ctx, searchRequestCtx *req) {
+  checkDefinitionDropped(req);
   struct MRCtx *mrctx = req->mrctx;
   QueryError *err = &req->base.reply.err;
   if (QueryError_HasError(err)) {
@@ -1402,6 +1411,7 @@ int CoordSearchReducer_TimeoutPartial(RedisModuleCtx *ctx, RedisModuleString **a
     }
   }
 
+  checkDefinitionDropped(req);
   // Check if bailout set an error (e.g., index dropped before fanout)
   // In this case, reply with the error instead of partial results
   if (QueryError_HasError(&request->reply.err)) {

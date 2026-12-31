@@ -310,6 +310,7 @@ void searchRequestCtx_Free(searchRequestCtx *r) {
     array_free(r->requiredFields);
   }
   IndexSpecCache_Decref(r->definition);
+  IndexDefEntry_Release(r->definitionEntry);
   if (r->spec_ref.rm) {
     WeakRef_Release(r->spec_ref);
   }

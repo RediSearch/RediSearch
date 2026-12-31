@@ -613,6 +613,7 @@ void RediSearch_CleanupModule(RedisModuleCtx *ctx) {
     dictRelease(specDict_g);
     specDict_g = NULL;
   } else {
+    Indexes_ClearDefinitions();
     CursorList_Empty(&g_CursorsListCoord);
   }
 
@@ -738,8 +739,9 @@ int DistAggregateCommandImpl(RedisModuleCtx *ctx, RedisModuleString **argv,
   }
 
   const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
-  IndexSpecCache *definition = profileDefinition ? IndexSpecCache_Incref(profileDefinition)
-                                                : lookupIndexDefinitionAndLocal(idx, searchRoles, &spec_ref);
+  IndexSpecCache *definition =
+      profileDefinition ? IndexSpecCache_Incref(profileDefinition)
+                        : lookupIndexDefinitionAndLocal(idx, searchRoles, &spec_ref, NULL);
   if (!definition) {
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
   }
@@ -925,9 +927,9 @@ static bool checkDistSearchCommand(RedisModuleCtx *ctx, RedisModuleString **argv
 }
 
 // The caller owns the authorized definition until dispatch transfers it to the request.
-static int runDistSearch(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
-                         bool isDebug, rs_wall_clock_ns_t coordInitialTime,
-                         IndexSpecCache **definition, StrongRef localSpec) {
+static int runDistSearch(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug,
+                         rs_wall_clock_ns_t coordInitialTime, IndexSpecCache **definition,
+                         StrongRef localSpec, IndexDefEntry *definitionEntry) {
   refreshTemporaryIndex(localSpec);
   if (NumShards == 1 && localSpec.rm) {
     return isDebug ? DEBUG_RSSearchCommand(ctx, argv, argc) : RSSearchCommand(ctx, argv, argc);
@@ -951,6 +953,8 @@ static int runDistSearch(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
   *definition = NULL;
   if (localSpec.rm) {
     req->spec_ref = StrongRef_Demote(localSpec);
+  } else {
+    req->definitionEntry = IndexDefEntry_Retain(definitionEntry);
   }
   req->coordStartTime = coordInitialTime;
   return Coord_DispatchSearch(ctx, req, isDebug, queryTimeoutMS);
@@ -967,7 +971,9 @@ int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
 
   const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
   StrongRef localSpec;
-  IndexSpecCache *definition = lookupIndexDefinitionAndLocal(idx, searchRoles, &localSpec);
+  IndexDefEntry *definitionEntry;
+  IndexSpecCache *definition =
+      lookupIndexDefinitionAndLocal(idx, searchRoles, &localSpec, &definitionEntry);
   if (!definition) {
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
   }
@@ -976,7 +982,8 @@ int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
     return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
   }
 
-  rc = runDistSearch(ctx, argv, argc, isDebug, coordInitialTime, &definition, localSpec);
+  rc = runDistSearch(ctx, argv, argc, isDebug, coordInitialTime, &definition, localSpec,
+                     definitionEntry);
   IndexSpecCache_Decref(definition);
   return rc;
 }
@@ -1005,7 +1012,9 @@ int ProfileCommandHandlerImp(RedisModuleCtx *ctx, RedisModuleString **argv, int 
   if (searchProfile || aggregateProfile) {
     const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
     StrongRef localSpec;
-    IndexSpecCache *definition = lookupIndexDefinitionAndLocal(idx, searchRoles, &localSpec);
+    IndexDefEntry *definitionEntry;
+    IndexSpecCache *definition =
+        lookupIndexDefinitionAndLocal(idx, searchRoles, &localSpec, &definitionEntry);
     if (!definition) {
       return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
     }
@@ -1018,7 +1027,8 @@ int ProfileCommandHandlerImp(RedisModuleCtx *ctx, RedisModuleString **argv, int 
       if (searchProfile) {
         rs_wall_clock_ns_t coordInitialTime = rs_wall_clock_now_ns();
         if (checkDistSearchCommand(ctx, argv, argc, isDebug, &rc)) {
-          rc = runDistSearch(ctx, argv, argc, isDebug, coordInitialTime, &definition, localSpec);
+          rc = runDistSearch(ctx, argv, argc, isDebug, coordInitialTime, &definition, localSpec,
+                             definitionEntry);
         }
       } else {
         rc = DistAggregateCommandImpl(ctx, argv, argc, isDebug, definition, localSpec);

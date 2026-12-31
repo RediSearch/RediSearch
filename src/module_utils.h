@@ -101,8 +101,10 @@ bool ACLUserMayAccessPrefixes(RedisModuleCtx *ctx, HiddenUnicodeString *const *p
 bool ACLUserMayAccessIndex(RedisModuleCtx *ctx, IndexSpec *sp);
 bool ACLUserMayAccessDefinition(RedisModuleCtx *ctx, const IndexSpecCache *definition);
 
+// Resolve under the GIL. The returned definition is owned. The local spec and optional
+// coordinator-only entry are borrowed while the GIL is held.
 IndexSpecCache *lookupIndexDefinitionAndLocal(const char *indexName, SearchRoles roles,
-                                             StrongRef *localSpec);
+                                              StrongRef *localSpec, IndexDefEntry **entry);
 void refreshTemporaryIndex(StrongRef spec_ref);
 
 static inline bool cannotBlockCtx(RedisModuleCtx *ctx) {

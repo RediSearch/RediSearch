@@ -123,10 +123,12 @@ int QueryMemoryGuardFailure_WithReply(RedisModuleCtx *ctx) {
   return RedisModule_ReplyWithError(ctx, QueryError_Strerror(QUERY_ERROR_CODE_OUT_OF_MEMORY));
 }
 
-// Resolve under the GIL. The definition is retained and the local spec reference is borrowed.
 IndexSpecCache *lookupIndexDefinitionAndLocal(const char *indexName, SearchRoles roles,
-                                             StrongRef *localSpec) {
+                                              StrongRef *localSpec, IndexDefEntry **entry) {
   if (roles & IndexShardRole) {
+    if (entry) {
+      *entry = NULL;
+    }
     IndexLoadOptions options = {
         .nameC = indexName,
         .flags = INDEXSPEC_LOAD_NOCOUNTERINC | INDEXSPEC_LOAD_NOTIMERUPDATE,
@@ -138,7 +140,7 @@ IndexSpecCache *lookupIndexDefinitionAndLocal(const char *indexName, SearchRoles
 
   *localSpec = INVALID_STRONG_REF;
   HiddenString *name = NewHiddenString(indexName, strlen(indexName), false);
-  IndexSpecCache *definition = Indexes_GetDefinition(name);
+  IndexSpecCache *definition = Indexes_GetDefinitionWithEntry(name, entry);
   HiddenString_Free(name, false);
   return definition;
 }
