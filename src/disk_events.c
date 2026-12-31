@@ -596,25 +596,13 @@ bool DiskEvents_HandleKeyTtlChange(RedisModuleCtx *ctx, RedisModuleString *key,
   return true;
 }
 
-bool DiskEvents_HandleHashFieldExpired(RedisModuleCtx *ctx) {
-  if (!SearchDisk_IsEnabled()) {
-    return false;
-  }
-  static bool hexpired_warned = false;
-  if (!hexpired_warned && Indexes_Count() > 0) {
-    RedisModule_Log(ctx, "warning", "HEXPIRED event is not supported on Search when Flex is enabled. Ignoring HEXPIRED on Search");
-    hexpired_warned = true;
-  }
-  return true;
-}
-
 bool DiskEvents_HandleHashFieldTtlChange(RedisModuleCtx *ctx) {
   if (!SearchDisk_IsEnabled()) {
     return false;
   }
   static bool hpexpire_warned = false;
   if (!hpexpire_warned && Indexes_Count() > 0) {
-    RedisModule_Log(ctx, "warning", "Field-level expiration is not supported on Search when Flex is enabled. Ignoring HPEXPIRE/HPERSIST on Search");
+    RedisModule_Log(ctx, "warning", "Search on Flex does not track hash field TTLs: an expired field keeps matching until Redis deletes it. Ignoring HEXPIRE/HPERSIST on Search");
     hpexpire_warned = true;
   }
   return true;
