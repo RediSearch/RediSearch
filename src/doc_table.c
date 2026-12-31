@@ -93,6 +93,10 @@ static RSDocumentMetadata *DocTable_GetVisible(const DocTable *t, t_docId docId)
   return dmd;
 }
 
+const RSDocumentMetadata *DocTable_GetLocked(const DocTable *t, t_docId docId) {
+  return DocTable_GetVisible(t, docId);
+}
+
 bool DocTable_IsVisible(const DocTable *t, t_docId docId) {
   return DocTable_GetVisible(t, docId) != NULL;
 }
