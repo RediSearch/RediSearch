@@ -35,6 +35,8 @@
 #include "util/references.h"
 #include "config.h"
 #include "aggregate/aggregate.h"
+#include "aggregate/aggregate_debug.h"
+#include "aggregate/reply_empty.h"
 #include "rmalloc.h"
 #include "cursor.h"
 #include "debug_commands.h"
@@ -50,10 +52,14 @@
 #include "query_error_ffi.h"
 #include "coord/rmr/rmr.h"
 #include "coord/config.h"
+#include "coord/dist_aggregate.h"
+#include "coord/dist_utils.h"
 #include "coord/debug_commands.h"
 #include "uv.h"
 #include "info/global_stats.h"
+#include "hybrid/hybrid_exec.h"
 #include "info/info_redis/block_client.h"
+#include "info/info_redis/threads/current_thread.h"
 #include "info/info_redis/threads/main_thread.h"
 #include "search_disk.h"
 #include "search_disk_utils.h"
@@ -77,13 +83,16 @@
 #include "query_flags.h"
 #include "query_internal.h"
 #include "query_node.h"
+#include "query_param.h"
 #include "query_types.h"
 #include "rmutil/rm_assert.h"
 #include "rules.h"
 #include "search_ctx.h"
 #include "search_options.h"
 #include "slots_tracker_ffi.h"
+#include "spell_check.h"
 #include "stopwords.h"
+#include "trie/levenshtein.h"
 #include "trie/trie.h"
 #include "util/arr/arr.h"
 #include "util/dict/dict.h"
@@ -113,6 +122,8 @@ redisearch_thpool_t *depleterPool = NULL;
 // Number of shards in the cluster. Hint we can read and modify from the main thread
 size_t NumShards = 0;
 
+static SearchRoles searchRoles;
+
 size_t GetNumShards_UnSafe() {
   return NumShards;
 }
@@ -121,6 +132,168 @@ size_t GetNumShards_UnSafe() {
 RedisModuleString *config_ext_load = NULL;
 RedisModuleString *config_friso_ini = NULL;
 RedisModuleString *config_default_scorer = NULL;
+
+// Resolve under the GIL. The definition is retained and the local spec reference is borrowed.
+IndexSpecCache *lookupIndexDefinitionAndLocal(const char *indexName, StrongRef *localSpec) {
+  if (searchRoles & IndexShardRole) {
+    IndexLoadOptions options = {
+        .nameC = indexName,
+        .flags = INDEXSPEC_LOAD_NOCOUNTERINC | INDEXSPEC_LOAD_NOTIMERUPDATE,
+    };
+    *localSpec = Indexes_LoadIndexSpecUnsafeEx(&options);
+    const IndexSpec *spec = StrongRef_Get(*localSpec);
+    return spec && spec->spcache ? IndexSpec_GetSpecCache(spec) : NULL;
+  }
+
+  *localSpec = INVALID_STRONG_REF;
+  HiddenString *name = NewHiddenString(indexName, strlen(indexName), false);
+  IndexSpecCache *definition = Indexes_GetDefinition(name);
+  HiddenString_Free(name, false);
+  return definition;
+}
+
+int SpellCheckCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+
+#define DICT_INITIAL_SIZE 5
+#define DEFAULT_LEV_DISTANCE 1
+
+  if (argc < 3) {
+    return RedisModule_WrongArity(ctx);
+  }
+
+  int argvOffset = 3;
+  unsigned int dialect = RSGlobalConfig.requestConfigParams.dialectVersion;
+  int dialectArgIndex = RMUtil_ArgExists("DIALECT", argv, argc, argvOffset);
+  if(dialectArgIndex > 0) {
+    dialectArgIndex++;
+    ArgsCursor ac;
+    ArgsCursor_InitRString(&ac, argv+dialectArgIndex, argc-dialectArgIndex);
+    QueryError status = QueryError_Default();
+    if(parseDialect(&dialect, &ac, &status) != REDISMODULE_OK) {
+      RedisModule_ReplyWithError(ctx, QueryError_GetUserError(&status));
+      QueryError_ClearError(&status);
+      return REDISMODULE_OK;
+    }
+  }
+
+  RedisSearchCtx *sctx =
+      NewSearchCtxCEx(ctx, RedisModule_StringPtrLen(argv[1], NULL), true, INDEXSPEC_LOAD_QUERY);
+  if (sctx == NULL) {
+    const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
+    return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
+  }
+  CurrentThread_SetIndexSpec(sctx->spec->own_ref);
+  QueryError status = QueryError_Default();
+  size_t len = 0;
+  const char *rawQuery = RedisModule_StringPtrLen(argv[2], &len);
+  const char **includeDict = NULL, **excludeDict = NULL;
+  RSSearchOptions opts = {0};
+  QueryAST qast = {0};
+  int distanceArgPos = 0;
+  long long distance = DEFAULT_LEV_DISTANCE;
+  int termsArgPos = argvOffset;
+  bool fullScoreInfo = false;
+  SpellCheckCtx scCtx;
+
+  // Parse PARAMS if present
+  int paramsArgIndex = RMUtil_ArgExists("PARAMS", argv, argc, argvOffset);
+  if (paramsArgIndex > 0) {
+    ArgsCursor ac;
+    ArgsCursor_InitRString(&ac, argv + paramsArgIndex + 1, argc - paramsArgIndex - 1);
+    if (parseParams(&opts.params, &ac, &status) != REDISMODULE_OK) {
+      RedisModule_ReplyWithError(ctx, QueryError_GetUserError(&status));
+      goto end;
+    }
+  }
+
+  if (QAST_Parse(&qast, sctx, &opts, rawQuery, len, dialect, &status) != REDISMODULE_OK) {
+    RedisModule_ReplyWithError(ctx, QueryError_GetUserError(&status));
+    goto end;
+  }
+
+  // Evaluate parameters in the parsed query AST
+  if (QAST_EvalParams(&qast, &opts, dialect, &status) != REDISMODULE_OK) {
+    RedisModule_ReplyWithError(ctx, QueryError_GetUserError(&status));
+    goto end;
+  }
+
+  // Terms shorter than MINPREFIX are rejected up front, before any reply is started.
+  if (SpellCheck_ValidateTermLengths(&qast, RSGlobalConfig.iteratorsConfigParams.minTermPrefix,
+                                     &status) != REDISMODULE_OK) {
+    RedisModule_ReplyWithError(ctx, QueryError_GetUserError(&status));
+    goto end;
+  }
+
+  includeDict = array_new(const char *, DICT_INITIAL_SIZE);
+  excludeDict = array_new(const char *, DICT_INITIAL_SIZE);
+
+  if ((distanceArgPos = RMUtil_ArgExists("DISTANCE", argv, argc, argvOffset))) {
+    if (distanceArgPos + 1 >= argc) {
+      RedisModule_ReplyWithError(ctx, "DISTANCE arg is given but no DISTANCE comes after");
+      goto end;
+    }
+    if (RedisModule_StringToLongLong(argv[distanceArgPos + 1], &distance) != REDISMODULE_OK ||
+        distance < 1 || distance > MAX_LEV_DISTANCE) {
+      RedisModule_ReplyWithError(
+          ctx, "bad distance given, distance must be a natural number between 1 to " STRINGIFY(
+                   MAX_LEV_DISTANCE));
+      goto end;
+    }
+  }  // LCOV_EXCL_LINE
+
+  while ((termsArgPos = RMUtil_ArgExists("TERMS", argv, argc, termsArgPos))) {
+    if (termsArgPos + 2 >= argc) {
+      RedisModule_ReplyWithError(ctx, "TERM arg is given but no TERM params comes after");
+      goto end;
+    }
+    const char *operation = RedisModule_StringPtrLen(argv[termsArgPos + 1], NULL);
+    const char *dictName = RedisModule_StringPtrLen(argv[termsArgPos + 2], NULL);
+    if (strcasecmp(operation, "INCLUDE") == 0) {
+      array_append(includeDict, (char *)dictName);
+    } else if (strcasecmp(operation, "EXCLUDE") == 0) {
+      array_append(excludeDict, (char *)dictName);
+    } else {
+      RedisModule_ReplyWithError(ctx, "bad format, exclude/include operation was not given");
+      goto end;
+    }
+    ++termsArgPos;
+  }
+
+  SET_DIALECT(sctx->spec->used_dialects, dialect);
+  SET_DIALECT(RSGlobalStats.totalStats.used_dialects, dialect);
+
+  if (RMUtil_ArgExists("FULLSCOREINFO", argv, argc, argvOffset)) {
+    fullScoreInfo = true;
+  }
+
+  scCtx = (SpellCheckCtx){.sctx = sctx,
+                          .includeDict = includeDict,
+                          .excludeDict = excludeDict,
+                          .distance = distance,
+                          .fullScoreInfo = fullScoreInfo};
+
+  SpellCheck_Reply(&scCtx, &qast);
+
+end:
+  QueryError_ClearError(&status);
+  if (opts.params) {
+    Param_DictFree(opts.params);
+  }
+  if (includeDict != NULL) {
+    array_free(includeDict);
+  }
+  if (excludeDict != NULL) {
+    array_free(excludeDict);
+  }
+  QAST_Destroy(&qast);
+  CurrentThread_ClearIndexSpec();
+  SearchCtx_Free(sctx);
+  return REDISMODULE_OK;
+}
+
+int RSSearchCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+  return RSExecuteAggregateOrSearch(ctx, argv, argc, COMMAND_SEARCH, EXEC_NO_FLAGS);
+}
 
 Version supportedVersion = {
     .majorVersion = 8,
@@ -229,6 +402,84 @@ static int RegisterCoordinatorOnlyDebugCommands(RedisModuleCtx *ctx, RedisModule
   return RegisterCoordDebugCommands(debugCommand);
 }
 
+int RSClientHybridCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+  return hybridCommandHandler(ctx, argv, argc, false, EXEC_NO_FLAGS, NULL);
+}
+
+#define PROFILE_1ST_PARAM 2
+
+RedisModuleString **_profileArgsDup(RedisModuleString **argv, int argc, int params) {
+  RedisModuleString **newArgv = rm_malloc(sizeof(*newArgv) * (argc- params));
+  // copy cmd & index
+  memcpy(newArgv, argv, PROFILE_1ST_PARAM * sizeof(*newArgv));
+  // copy non-profile commands
+  memcpy(newArgv + PROFILE_1ST_PARAM, argv + PROFILE_1ST_PARAM + params,
+         (argc - PROFILE_1ST_PARAM - params) * sizeof(*newArgv));
+  return newArgv;
+}
+
+// Forward declaration, taken from aggregate/aggregate_exec.c
+int DEBUG_execCommandCommon(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
+                             CommandType type, ProfileOptions profileOptions);
+int execCommandCommon(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
+                             CommandType type, ProfileOptions profileOptions);
+
+int RSProfileCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug) {
+  if (argc < 5) {
+    return RedisModule_WrongArity(ctx);
+  }
+
+  CommandType cmdType;
+  int curArg = PROFILE_1ST_PARAM;
+  int withProfile = EXEC_WITH_PROFILE;
+  execCommandCommonHandler execCommandHandlerFunc = execCommandCommon;
+
+  // Check if this is a debug command
+  if (isDebug) {
+    execCommandHandlerFunc = DEBUG_execCommandCommon;
+    withProfile |= EXEC_DEBUG;
+  }
+
+  // Check the command type
+  const char *cmd = RedisModule_StringPtrLen(argv[curArg++], NULL);
+  if (strcasecmp(cmd, "SEARCH") == 0) {
+    cmdType = COMMAND_SEARCH;
+  } else if (strcasecmp(cmd, "AGGREGATE") == 0) {
+    cmdType = COMMAND_AGGREGATE;
+  } else if (strcasecmp(cmd, "HYBRID") == 0) {
+    cmdType = COMMAND_HYBRID;
+  } else {
+    RedisModule_ReplyWithError(ctx, "No `SEARCH`, `AGGREGATE`, or `HYBRID` provided");
+    return REDISMODULE_OK;
+  }
+
+  cmd = RedisModule_StringPtrLen(argv[curArg++], NULL);
+  if (strcasecmp(cmd, "LIMITED") == 0) {
+    withProfile |= EXEC_WITH_PROFILE_LIMITED;
+    cmd = RedisModule_StringPtrLen(argv[curArg++], NULL);
+  }
+
+  if (strcasecmp(cmd, "QUERY") != 0) {
+    RedisModule_ReplyWithError(ctx, "The QUERY keyword is expected");
+    return REDISMODULE_OK;
+  }
+
+  int newArgc = argc - curArg + PROFILE_1ST_PARAM;
+  RedisModuleString **newArgv = _profileArgsDup(argv, argc, curArg - PROFILE_1ST_PARAM);
+
+  if (cmdType == COMMAND_HYBRID) {
+    RedisModuleString *command = argv[0];
+    bool internal = RedisModule_StringPtrLen(command, NULL)[0] == '_'; // _FT.PROFILE or FT.PROFILE
+    hybridCommandHandler(ctx, newArgv, newArgc, internal, withProfile, NULL);
+  } else {
+    // RSExecuteAggregateOrSearch(ctx, newArgv, newArgc, cmdType, withProfile);
+    execCommandHandlerFunc(ctx, newArgv, newArgc, cmdType, withProfile);
+  }
+
+  rm_free(newArgv);
+  return REDISMODULE_OK;
+}
+
 int RediSearch_InitModuleInternal(RedisModuleCtx *ctx, SearchRoles roles) {
   const bool indexerEnabled = roles & IndexShardRole;
   GetRedisVersion(ctx);
@@ -264,7 +515,7 @@ int RediSearch_InitModuleInternal(RedisModuleCtx *ctx, SearchRoles roles) {
   if (RediSearch_Init(ctx, roles) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  Coord_SetSearchRoles(roles);
+  searchRoles = roles;
 
   // register trie-dictionary type
   RM_TRY_F(DictRegister, ctx);
@@ -433,6 +684,113 @@ void RediSearch_CleanupModule(RedisModuleCtx *ctx) {
   Dictionary_Free();
 
   IndexError_GlobalCleanup();
+}
+
+int DistAggregateCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+  return Coord_DistAggregateCommandImpl(ctx, argv, argc, false, NULL, INVALID_STRONG_REF);
+}
+
+int Coord_DistAggregateCommandImpl(RedisModuleCtx *ctx, RedisModuleString **argv,
+                                   int argc, bool isDebug,
+                                   IndexSpecCache *profileDefinition, StrongRef spec_ref) {
+  // Capture start time for coordinator dispatch time tracking
+  rs_wall_clock_ns_t coordInitialTime = rs_wall_clock_now_ns();
+
+  const size_t numShards = GetNumShards_UnSafe();
+  if (numShards == 0) {
+    return RedisModule_ReplyWithError(ctx, CLUSTERDOWN_ERR);
+  } else if (argc < 3) {
+    return RedisModule_WrongArity(ctx);
+  }
+
+  // Memory guardrail
+  if (QueryMemoryGuard(ctx)) {
+    // If we are in a single shard cluster, we should fail the query if we are out of memory
+    if (RSGlobalConfig.requestConfigParams.oomPolicy == OomPolicy_Fail) {
+      QueryErrorsGlobalStats_UpdateError(QUERY_ERROR_CODE_OUT_OF_MEMORY, 1, COORD_ERR_WARN);
+      return QueryMemoryGuardFailure_WithReply(ctx);
+    }
+    // Assuming OOM policy is return since we didn't ignore the memory guardrail
+    RS_ASSERT(RSGlobalConfig.requestConfigParams.oomPolicy == OomPolicy_Return);
+    if (numShards > 1) {
+      // Handle OOM policy return in Coord, return empty results
+      return coord_aggregate_query_reply_empty(ctx, argv, argc, QUERY_ERROR_CODE_OUT_OF_MEMORY);
+    } else {
+      // Handle OOM policy return in single-shard, return empty results
+      return single_shard_common_query_reply_empty(ctx, argv, argc, 0, QUERY_ERROR_CODE_OUT_OF_MEMORY);
+    }
+  }
+
+  const char *debugPolicyError = Coord_DebugPolicyError(isDebug && numShards > 1);
+  if (debugPolicyError) {
+    return RedisModule_ReplyWithError(ctx, debugPolicyError);
+  }
+
+  const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
+  IndexSpecCache *definition = profileDefinition ? IndexSpecCache_Incref(profileDefinition)
+                                                : lookupIndexDefinitionAndLocal(idx, &spec_ref);
+  if (!definition) {
+    return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
+  }
+
+  // FT.PROFILE has already authorized this definition under the same GIL.
+  if (!profileDefinition && !ACLUserMayAccessDefinition(ctx, definition)) {
+    IndexSpecCache_Decref(definition);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
+
+  // Execution still uses the local spec for drop detection and cursor accounting.
+  if (!spec_ref.rm) {
+    IndexSpecCache_Decref(definition);
+    return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
+  }
+  refreshTemporaryIndex(spec_ref);
+
+  if (numShards == 1) {
+    IndexSpecCache_Decref(definition);
+    // There is only one shard in the cluster. We can handle the command locally.
+    if (isDebug) {
+      // argv still contains debug params; the non-debug handler would reject them as unknown args.
+      return DEBUG_RSAggregateCommand(ctx, argv, argc);
+    }
+    return RSAggregateCommand(ctx, argv, argc);
+  } else if (cannotBlockCtx(ctx)) {
+    IndexSpecCache_Decref(definition);
+    return ReplyBlockDeny(ctx, argv[0]);
+  }
+
+  // Early TIMEOUT argument parsing, required for block-client timeout.
+  size_t queryTimeoutMS;
+  bool timeoutWasCapped;
+  QueryError status = QueryError_Default();
+  if (initQueryTimeout(&queryTimeoutMS, &timeoutWasCapped, argv, argc, &status) !=
+      REDISMODULE_OK) {
+    QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(&status), 1, COORD_ERR_WARN);
+    IndexSpecCache_Decref(definition);
+    return QueryError_ReplyAndClear(ctx, &status);
+  }
+
+  // Allocate the request shell before blocking the client, so the full
+  // context is already installed (as the blocked client's
+  // privdata) once the client is blocked. Parsing happens on the BG thread.
+  AREQ *r;
+  if (isDebug) {
+    AREQ_Debug *debug_req = AREQ_Debug_New(argv, argc, &status);
+    if (!debug_req) {
+      // Malformed debug params: reply inline, nothing was dispatched.
+      QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(&status), 1, COORD_ERR_WARN);
+      IndexSpecCache_Decref(definition);
+      return QueryError_ReplyAndClear(ctx, &status);
+    }
+    r = &debug_req->r;
+  } else {
+    r = AREQ_New(argv, argc);
+  }
+  // BG parsing borrows the arguments held by the request.
+
+  r->profileClocks.coordStartTime = coordInitialTime;
+  return Coord_DispatchAggregate(ctx, r, spec_ref, definition, isDebug, queryTimeoutMS,
+                                 timeoutWasCapped);
 }
 
 /**

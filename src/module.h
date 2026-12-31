@@ -187,8 +187,16 @@ void SpecialCaseCtx_Free(specialCaseCtx* ctx);
 
 void processResultFormat(uint32_t *flags, MRReply *map);
 
+IndexSpecCache *lookupIndexDefinitionAndLocal(const char *indexName, StrongRef *localSpec);
+int DistAggregateCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
+// A supplied definition must already be authorized under the GIL.
+int Coord_DistAggregateCommandImpl(RedisModuleCtx *ctx, RedisModuleString **argv,
+                                   int argc, bool isDebug,
+                                   IndexSpecCache *profileDefinition, StrongRef spec_ref);
 int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug);
 int DistHybridCommandInternal(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug, bool isProfile);
+int RSSearchCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
+int RSClientHybridCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 int RSProfileCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug);
 int ProfileCommandHandlerImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug);
 
@@ -199,6 +207,9 @@ int QueryMemoryGuardFailure_WithReply(RedisModuleCtx *ctx);
 void sendSearchResults_EmptyResults(RedisModule_Reply *reply, searchRequestCtx *req);
 
 int rscParseProfile(searchRequestCtx *req, RedisModuleString **argv);
+
+int RSExecuteAggregateOrSearch(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
+                              CommandType type, ProfileOptions profileOptions);
 
 typedef int (*execCommandCommonHandler)(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
                              CommandType type, ProfileOptions profileOptions);

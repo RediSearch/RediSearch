@@ -14,7 +14,6 @@
 #include <strings.h>
 
 #include "aggregate/aggregate.h"
-#include "aggregate/aggregate_debug.h"
 #include "alias.h"
 #include "commands.h"
 #include "coord/index_list_command.h"
@@ -34,7 +33,6 @@
 #include "profile/options.h"
 #include "query_error_ffi.h"
 #include "query_internal.h"
-#include "query_param.h"
 #include "redis_index.h"
 #include "reply.h"
 #include "resp3.h"
@@ -44,10 +42,8 @@
 #include "rmutil/util.h"
 #include "rules.h"
 #include "search_disk.h"
-#include "spell_check.h"
 #include "synonym_map.h"
 #include "tag_index.h"
-#include "trie/levenshtein.h"
 #include "triemap_ffi.h"
 #include "util/arr/arr.h"
 #include "util/references.h"
@@ -132,145 +128,6 @@ int GetSingleDocumentCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int 
   return REDISMODULE_OK;
 }
 
-int SpellCheckCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
-
-#define DICT_INITIAL_SIZE 5
-#define DEFAULT_LEV_DISTANCE 1
-
-  if (argc < 3) {
-    return RedisModule_WrongArity(ctx);
-  }
-
-  int argvOffset = 3;
-  unsigned int dialect = RSGlobalConfig.requestConfigParams.dialectVersion;
-  int dialectArgIndex = RMUtil_ArgExists("DIALECT", argv, argc, argvOffset);
-  if(dialectArgIndex > 0) {
-    dialectArgIndex++;
-    ArgsCursor ac;
-    ArgsCursor_InitRString(&ac, argv+dialectArgIndex, argc-dialectArgIndex);
-    QueryError status = QueryError_Default();
-    if(parseDialect(&dialect, &ac, &status) != REDISMODULE_OK) {
-      RedisModule_ReplyWithError(ctx, QueryError_GetUserError(&status));
-      QueryError_ClearError(&status);
-      return REDISMODULE_OK;
-    }
-  }
-
-  RedisSearchCtx *sctx =
-      NewSearchCtxCEx(ctx, RedisModule_StringPtrLen(argv[1], NULL), true, INDEXSPEC_LOAD_QUERY);
-  if (sctx == NULL) {
-    const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
-    return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
-  }
-  CurrentThread_SetIndexSpec(sctx->spec->own_ref);
-  QueryError status = QueryError_Default();
-  size_t len = 0;
-  const char *rawQuery = RedisModule_StringPtrLen(argv[2], &len);
-  const char **includeDict = NULL, **excludeDict = NULL;
-  RSSearchOptions opts = {0};
-  QueryAST qast = {0};
-  int distanceArgPos = 0;
-  long long distance = DEFAULT_LEV_DISTANCE;
-  int termsArgPos = argvOffset;
-  bool fullScoreInfo = false;
-  SpellCheckCtx scCtx;
-
-  // Parse PARAMS if present
-  int paramsArgIndex = RMUtil_ArgExists("PARAMS", argv, argc, argvOffset);
-  if (paramsArgIndex > 0) {
-    ArgsCursor ac;
-    ArgsCursor_InitRString(&ac, argv + paramsArgIndex + 1, argc - paramsArgIndex - 1);
-    if (parseParams(&opts.params, &ac, &status) != REDISMODULE_OK) {
-      RedisModule_ReplyWithError(ctx, QueryError_GetUserError(&status));
-      goto end;
-    }
-  }
-
-  if (QAST_Parse(&qast, sctx, &opts, rawQuery, len, dialect, &status) != REDISMODULE_OK) {
-    RedisModule_ReplyWithError(ctx, QueryError_GetUserError(&status));
-    goto end;
-  }
-
-  // Evaluate parameters in the parsed query AST
-  if (QAST_EvalParams(&qast, &opts, dialect, &status) != REDISMODULE_OK) {
-    RedisModule_ReplyWithError(ctx, QueryError_GetUserError(&status));
-    goto end;
-  }
-
-  // Terms shorter than MINPREFIX are rejected up front, before any reply is started.
-  if (SpellCheck_ValidateTermLengths(&qast, RSGlobalConfig.iteratorsConfigParams.minTermPrefix,
-                                     &status) != REDISMODULE_OK) {
-    RedisModule_ReplyWithError(ctx, QueryError_GetUserError(&status));
-    goto end;
-  }
-
-  includeDict = array_new(const char *, DICT_INITIAL_SIZE);
-  excludeDict = array_new(const char *, DICT_INITIAL_SIZE);
-
-  if ((distanceArgPos = RMUtil_ArgExists("DISTANCE", argv, argc, argvOffset))) {
-    if (distanceArgPos + 1 >= argc) {
-      RedisModule_ReplyWithError(ctx, "DISTANCE arg is given but no DISTANCE comes after");
-      goto end;
-    }
-    if (RedisModule_StringToLongLong(argv[distanceArgPos + 1], &distance) != REDISMODULE_OK ||
-        distance < 1 || distance > MAX_LEV_DISTANCE) {
-      RedisModule_ReplyWithError(
-          ctx, "bad distance given, distance must be a natural number between 1 to " STRINGIFY(
-                   MAX_LEV_DISTANCE));
-      goto end;
-    }
-  }  // LCOV_EXCL_LINE
-
-  while ((termsArgPos = RMUtil_ArgExists("TERMS", argv, argc, termsArgPos))) {
-    if (termsArgPos + 2 >= argc) {
-      RedisModule_ReplyWithError(ctx, "TERM arg is given but no TERM params comes after");
-      goto end;
-    }
-    const char *operation = RedisModule_StringPtrLen(argv[termsArgPos + 1], NULL);
-    const char *dictName = RedisModule_StringPtrLen(argv[termsArgPos + 2], NULL);
-    if (strcasecmp(operation, "INCLUDE") == 0) {
-      array_append(includeDict, (char *)dictName);
-    } else if (strcasecmp(operation, "EXCLUDE") == 0) {
-      array_append(excludeDict, (char *)dictName);
-    } else {
-      RedisModule_ReplyWithError(ctx, "bad format, exclude/include operation was not given");
-      goto end;
-    }
-    ++termsArgPos;
-  }
-
-  SET_DIALECT(sctx->spec->used_dialects, dialect);
-  SET_DIALECT(RSGlobalStats.totalStats.used_dialects, dialect);
-
-  if (RMUtil_ArgExists("FULLSCOREINFO", argv, argc, argvOffset)) {
-    fullScoreInfo = true;
-  }
-
-  scCtx = (SpellCheckCtx){.sctx = sctx,
-                          .includeDict = includeDict,
-                          .excludeDict = excludeDict,
-                          .distance = distance,
-                          .fullScoreInfo = fullScoreInfo};
-
-  SpellCheck_Reply(&scCtx, &qast);
-
-end:
-  QueryError_ClearError(&status);
-  if (opts.params) {
-    Param_DictFree(opts.params);
-  }
-  if (includeDict != NULL) {
-    array_free(includeDict);
-  }
-  if (excludeDict != NULL) {
-    array_free(excludeDict);
-  }
-  QAST_Destroy(&qast);
-  CurrentThread_ClearIndexSpec();
-  SearchCtx_Free(sctx);
-  return REDISMODULE_OK;
-}
-
 char *RS_GetExplainOutput(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
                           QueryError *status);
 
@@ -314,14 +171,9 @@ int QueryExplainCLICommand(RedisModuleCtx *ctx, RedisModuleString **argv, int ar
   return queryExplainCommon(ctx, argv, argc, 1);
 }
 
-int RSExecuteAggregateOrSearch(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, CommandType type, ProfileOptions profileOptions);
 int RSAggregateCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   return RSExecuteAggregateOrSearch(ctx, argv, argc, COMMAND_AGGREGATE, EXEC_NO_FLAGS);
 }
-int RSSearchCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
-  return RSExecuteAggregateOrSearch(ctx, argv, argc, COMMAND_SEARCH, EXEC_NO_FLAGS);
-}
-
 /* FT.DEL {index} {doc_id}
  *  Delete a document from the index. Returns 1 if the document was in the index, or 0 if not.
  *
@@ -1190,87 +1042,8 @@ int RSShardedHybridCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int ar
 return hybridCommandHandler(ctx, argv, argc, true, EXEC_NO_FLAGS, NULL);
 }
 
-int RSClientHybridCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
-  return hybridCommandHandler(ctx, argv, argc, false, EXEC_NO_FLAGS, NULL);
-}
-
-#define PROFILE_1ST_PARAM 2
-
-RedisModuleString **_profileArgsDup(RedisModuleString **argv, int argc, int params) {
-  RedisModuleString **newArgv = rm_malloc(sizeof(*newArgv) * (argc- params));
-  // copy cmd & index
-  memcpy(newArgv, argv, PROFILE_1ST_PARAM * sizeof(*newArgv));
-  // copy non-profile commands
-  memcpy(newArgv + PROFILE_1ST_PARAM, argv + PROFILE_1ST_PARAM + params,
-         (argc - PROFILE_1ST_PARAM - params) * sizeof(*newArgv));
-  return newArgv;
-}
-
-// Forward declaration, taken from aggregate/aggregate_exec.c
-int DEBUG_execCommandCommon(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
-                             CommandType type, ProfileOptions profileOptions);
-int execCommandCommon(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
-                             CommandType type, ProfileOptions profileOptions);
-
-
 int RSProfileCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   return RSProfileCommandImp(ctx, argv, argc, false);
-}
-
-int RSProfileCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug) {
-  if (argc < 5) {
-    return RedisModule_WrongArity(ctx);
-  }
-
-  CommandType cmdType;
-  int curArg = PROFILE_1ST_PARAM;
-  int withProfile = EXEC_WITH_PROFILE;
-  execCommandCommonHandler execCommandHandlerFunc = execCommandCommon;
-
-  // Check if this is a debug command
-  if (isDebug) {
-    execCommandHandlerFunc = DEBUG_execCommandCommon;
-    withProfile |= EXEC_DEBUG;
-  }
-
-  // Check the command type
-  const char *cmd = RedisModule_StringPtrLen(argv[curArg++], NULL);
-  if (strcasecmp(cmd, "SEARCH") == 0) {
-    cmdType = COMMAND_SEARCH;
-  } else if (strcasecmp(cmd, "AGGREGATE") == 0) {
-    cmdType = COMMAND_AGGREGATE;
-  } else if (strcasecmp(cmd, "HYBRID") == 0) {
-    cmdType = COMMAND_HYBRID;
-  } else {
-    RedisModule_ReplyWithError(ctx, "No `SEARCH`, `AGGREGATE`, or `HYBRID` provided");
-    return REDISMODULE_OK;
-  }
-
-  cmd = RedisModule_StringPtrLen(argv[curArg++], NULL);
-  if (strcasecmp(cmd, "LIMITED") == 0) {
-    withProfile |= EXEC_WITH_PROFILE_LIMITED;
-    cmd = RedisModule_StringPtrLen(argv[curArg++], NULL);
-  }
-
-  if (strcasecmp(cmd, "QUERY") != 0) {
-    RedisModule_ReplyWithError(ctx, "The QUERY keyword is expected");
-    return REDISMODULE_OK;
-  }
-
-  int newArgc = argc - curArg + PROFILE_1ST_PARAM;
-  RedisModuleString **newArgv = _profileArgsDup(argv, argc, curArg - PROFILE_1ST_PARAM);
-
-  if (cmdType == COMMAND_HYBRID) {
-    RedisModuleString *command = argv[0];
-    bool internal = RedisModule_StringPtrLen(command, NULL)[0] == '_'; // _FT.PROFILE or FT.PROFILE
-    hybridCommandHandler(ctx, newArgv, newArgc, internal, withProfile, NULL);
-  } else {
-    // RSExecuteAggregateOrSearch(ctx, newArgv, newArgc, cmdType, withProfile);
-    execCommandHandlerFunc(ctx, newArgv, newArgc, cmdType, withProfile);
-  }
-
-  rm_free(newArgv);
-  return REDISMODULE_OK;
 }
 
 int IndexShard_RegisterCursorCommands(RedisModuleCtx* ctx, RedisModuleCommand *cursorCommand) {

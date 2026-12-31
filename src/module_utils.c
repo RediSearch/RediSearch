@@ -10,13 +10,17 @@
 #include "module_utils.h"
 
 #include <errno.h>
+#include <limits.h>
 
+#include "aggregate/aggregate.h"
 #include "commands.h"
 #include "config.h"
 #include "obfuscation/hidden_unicode.h"
 #include "query_memory.h"
 #include "reply.h"
 #include "rmalloc.h"
+#include "rmutil/args.h"
+#include "rmutil/util.h"
 #include "rules.h"
 #include "search_disk.h"
 #include "util/arr/arr.h"
@@ -105,6 +109,57 @@ bool QueryMemoryGuard(RedisModuleCtx *ctx) {
 int QueryMemoryGuardFailure_WithReply(RedisModuleCtx *ctx) {
   RedisModule_Log(ctx, "notice", "Not enough memory available to execute the query");
   return RedisModule_ReplyWithError(ctx, QueryError_Strerror(QUERY_ERROR_CODE_OUT_OF_MEMORY));
+}
+
+void refreshTemporaryIndex(StrongRef spec_ref) {
+  const IndexSpec *spec = StrongRef_Get(spec_ref);
+  if (spec && (spec->flags & Index_Temporary)) {
+    IndexLoadOptions options = {.flags = INDEXSPEC_LOAD_NOCOUNTERINC};
+    IndexSpec_OnAcquire(spec_ref, &options);
+  }
+}
+
+bool ACLUserMayAccessDefinition(RedisModuleCtx *ctx, const IndexSpecCache *definition) {
+  size_t count;
+  HiddenUnicodeString *const *prefixes = IndexDefinition_GetPrefixes(definition, &count);
+  return ACLUserMayAccessPrefixes(ctx, prefixes, count);
+}
+
+int ReplyBlockDeny(RedisModuleCtx *ctx, const RedisModuleString *cmd) {
+  return RMUtil_ReplyWithErrorFmt(ctx, "Cannot perform `%s`: Cannot block", RedisModule_StringPtrLen(cmd, NULL));
+}
+
+// Initialize query timeout from command args or global config.
+// Always assigns a non-negative timeout value to *timeout.
+// The value is also silently capped to search-_max-foreground-timeout-limit when the limit is
+// active. If wasCapped is provided, it records that decision so callers which seed request parsing
+// with the effective value can still surface the MAX_TIMEOUT_CAPPED warning.
+int initQueryTimeout(size_t *timeout, bool *wasCapped, RedisModuleString **argv, int argc,
+                     QueryError *status) {
+  RS_ASSERT(timeout != NULL);
+
+  *timeout = RSGlobalConfig.timeoutConfigParams.queryTimeoutMS;
+  if (wasCapped) {
+    *wasCapped = false;
+  }
+
+  int timeoutArgIdx = RMUtil_ArgIndex("TIMEOUT", argv, argc);
+  if (timeoutArgIdx >= 0) {
+    timeoutArgIdx++;
+    ArgsCursor ac;
+    ArgsCursor_InitRString(&ac, argv + timeoutArgIdx, argc - timeoutArgIdx);
+    // parseTimeout validates non-negative timeout and returns error if no argument is provided
+    if (parseTimeout(timeout, &ac, status) != REDISMODULE_OK) {
+      return REDISMODULE_ERR;
+    }
+  }
+  long long capped = (*timeout > (size_t)LLONG_MAX) ? LLONG_MAX : (long long)*timeout;
+  bool didCap = RSConfig_CapQueryTimeoutToForegroundLimit(&capped);
+  *timeout = (size_t)capped;
+  if (didCap && wasCapped) {
+    *wasCapped = true;
+  }
+  return REDISMODULE_OK;
 }
 
 int ConfigCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {

@@ -99,6 +99,16 @@ typedef struct {
 bool ACLUserMayAccessPrefixes(RedisModuleCtx *ctx, HiddenUnicodeString *const *prefixes,
                              size_t numPrefixes);
 bool ACLUserMayAccessIndex(RedisModuleCtx *ctx, IndexSpec *sp);
+bool ACLUserMayAccessDefinition(RedisModuleCtx *ctx, const IndexSpecCache *definition);
+void refreshTemporaryIndex(StrongRef spec_ref);
+
+static inline bool cannotBlockCtx(RedisModuleCtx *ctx) {
+  return RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_DENY_BLOCKING;
+}
+
+int ReplyBlockDeny(RedisModuleCtx *ctx, const RedisModuleString *cmd);
+int initQueryTimeout(size_t *timeout, bool *wasCapped, RedisModuleString **argv, int argc,
+                     QueryError *status);
 
 int ConfigCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 int SetDontCacheInfo(RedisModuleCommand *cmd);
