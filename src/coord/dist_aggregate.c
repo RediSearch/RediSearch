@@ -138,7 +138,6 @@ typedef struct {
   RedisModuleBlockedClient *bc;
   AREQ *areq;
   WeakRef spec_ref;                // weak ref; re-promoted in executeAggregateDeferred
-  IndexDefEntry *definitionEntry;
   specialCaseCtx *knnSpecialCtx;   // freed by executeAggregateDeferred
 } AggregateIteratorContext;
 
@@ -361,6 +360,10 @@ static int rpnetNext_Start(ResultProcessor *rp, SearchResult *r) {
       QueryRequestLimits_IsBlockedClientTimedOut(&nc->areq->base.limits)) {
     return RS_RESULT_STOPPED;
   }
+  if (IndexDefEntry_IsDropped(nc->areq->definitionEntry)) {
+    QueryError_SetCode(AREQ_QueryProcessingCtx(nc->areq)->err, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
+    return RS_RESULT_ERROR;
+  }
 
   // Lazy (non-deferred) path: create and immediately dispatch the iterator, then
   // pull the first reply. The async WITHCOUNT path creates the iterator eagerly
@@ -382,13 +385,12 @@ static void executeAggregateDeferred(void *arg) {
   AREQ *r = iterCtx->areq;
   RedisModuleBlockedClient *bc = iterCtx->bc;
   WeakRef weak_ref = iterCtx->spec_ref;
-  IndexDefEntry *definitionEntry = iterCtx->definitionEntry;
   specialCaseCtx *knnCtx = iterCtx->knnSpecialCtx;
 
   // Check the same index again after first-reply collection. A drop, RDB load, or server reset
   // may have removed it while the worker was waiting for shards.
   StrongRef spec_ref;
-  bool indexExists = acquireAggregateIndex(weak_ref, definitionEntry, &spec_ref);
+  bool indexExists = acquireAggregateIndex(weak_ref, r->definitionEntry, &spec_ref);
 
   // Capture totalResults before executePlan may free AREQ (and with it nc / iterCtx).
   RS_LOG_ASSERT(AREQ_QueryProcessingCtx(r)->rootProc->type == RP_NETWORK,
@@ -465,7 +467,6 @@ static void executeAggregateDeferred(void *arg) {
   if (weak_ref.rm) {
     WeakRef_Release(weak_ref);
   }
-  IndexDefEntry_Release(definitionEntry);
   RedisModule_BlockedClientMeasureTimeEnd(bc);
   void *privdata = RedisModule_BlockClientGetPrivateData(bc);
   RedisModule_UnblockClient(bc, privdata);
@@ -974,11 +975,9 @@ static int dispatchAggregateDeferred(AREQ *r, DistQueryDispatchCtx *dispatch,
       (AggregateIteratorContext *)MRIterator_GetPrivateData(nc->it);
   iterCtx->bc = dispatch->bc;
   iterCtx->areq = r;
-  // Transfer the lifetime reference before the I/O thread can schedule deferred execution.
+  // Transfer the weak spec reference before the I/O thread can schedule deferred execution.
   iterCtx->spec_ref = dispatch->spec_ref;
   dispatch->spec_ref = (WeakRef){0};
-  iterCtx->definitionEntry = dispatch->definitionEntry;
-  dispatch->definitionEntry = NULL;
   iterCtx->knnSpecialCtx = knnCtx;
 
   // Drop the dispatcher's ctx alias; executeAggregateDeferred creates its own
@@ -1024,7 +1023,7 @@ static void execDistAggregate(RedisModuleCtx *ctx, RedisModuleString **argv, int
 
   // Check if the index still exists, and promote the ref accordingly
   StrongRef strong_ref;
-  if (!acquireAggregateIndex(dispatch->spec_ref, dispatch->definitionEntry, &strong_ref)) {
+  if (!acquireAggregateIndex(dispatch->spec_ref, r->definitionEntry, &strong_ref)) {
     QueryError_SetCode(status, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
     goto err;
   }
@@ -1284,7 +1283,7 @@ static void DEBUG_execDistAggregate(RedisModuleCtx *ctx, RedisModuleString **arg
   numShards = dispatch->numShards;
   debug_params = debug_req->debug_params;
   // Check if the index still exists, and promote the ref accordingly
-  if (!acquireAggregateIndex(dispatch->spec_ref, dispatch->definitionEntry, &strong_ref)) {
+  if (!acquireAggregateIndex(dispatch->spec_ref, r->definitionEntry, &strong_ref)) {
     QueryError_SetCode(status, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
     goto err;
   }
@@ -1397,12 +1396,12 @@ int Coord_DispatchAggregate(RedisModuleCtx *ctx, AREQ *r, StrongRef spec_ref,
     }
   }
 
+  r->definitionEntry = definitionEntry ? IndexDefEntry_Retain(definitionEntry) : NULL;
   DistQueryDispatchCtx *dispatch = rm_new(DistQueryDispatchCtx);
   *dispatch = (DistQueryDispatchCtx){
       .request = &r->base,
       .spec_ref = spec_ref.rm ? StrongRef_Demote(spec_ref) : (WeakRef){0},
       .definition = definition,
-      .definitionEntry = definitionEntry ? IndexDefEntry_Retain(definitionEntry) : NULL,
       .numShards = GetNumShards_UnSafe(),
       .bc = BlockQueryClientWithTimeout(ctx, &r->base, reply_cb, timeout_cb, timeout_ms),
   };

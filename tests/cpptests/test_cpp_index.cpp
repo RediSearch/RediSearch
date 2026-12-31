@@ -1535,10 +1535,14 @@ TEST_F(IndexTest, testCoordinatorResolvesDefinitionWithoutLocalSpec) {
   ASSERT_NE(borrowedEntry, nullptr);
   std::unique_ptr<IndexDefEntry, decltype(&IndexDefEntry_Release)> inFlight(
       IndexDefEntry_Retain(borrowedEntry), IndexDefEntry_Release);
+  const char *missingError = "SEARCH_INDEX_NOT_FOUND Index not found: metadata";
   EXPECT_FALSE(IndexDefEntry_IsDropped(inFlight.get()));
+  EXPECT_FALSE(IndexDefEntry_MatchesMissingError(inFlight.get(), missingError));
 
   Indexes_RemoveDefinition(name.get());
   EXPECT_TRUE(IndexDefEntry_IsDropped(inFlight.get()));
+  EXPECT_TRUE(IndexDefEntry_MatchesMissingError(inFlight.get(), missingError));
+  EXPECT_FALSE(IndexDefEntry_MatchesMissingError(inFlight.get(), "ERR shard failure"));
   EXPECT_EQ(Indexes_GetDefinition(aliasName.get()), nullptr);
 
   // A restored definition can reuse both the canonical name and the saved generation.
@@ -1551,6 +1555,7 @@ TEST_F(IndexTest, testCoordinatorResolvesDefinitionWithoutLocalSpec) {
   ASSERT_NE(borrowedEntry, nullptr);
   EXPECT_TRUE(IndexDefEntry_IsDropped(inFlight.get()));
   EXPECT_FALSE(IndexDefEntry_IsDropped(borrowedEntry));
+  EXPECT_FALSE(IndexDefEntry_MatchesMissingError(borrowedEntry, missingError));
 }
 
 TEST_F(IndexTest, testCombinedIndexSharesDefinitionAndPublishesAlter) {

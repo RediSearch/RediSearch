@@ -1833,6 +1833,7 @@ void AREQ_Free(AREQ *req) {
       (req->iteratorTree != NULL && req->pipeline.qctx.rootProc == NULL);
   // First, free the pipeline
   Pipeline_Clean(&req->pipeline);
+  IndexDefEntry_Release(req->definitionEntry);
 
   // Free the iterator tree if it wasn't transferred to the pipeline.
   // The RPQueryIterator takes ownership of the tree's root when the pipeline is built,

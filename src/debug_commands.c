@@ -2352,11 +2352,6 @@ DEBUG_COMMAND(DistAggregateCommand_DebugWrapper) {
     return RedisModule_WrongArity(ctx);
   }
 
-  if (GetNumShards_UnSafe() == 1) {
-    // skip _FT.DEBUG
-    return DEBUG_RSAggregateCommand(ctx, ++argv, --argc);
-  }
-
   return DistAggregateCommandImpl(ctx, ++argv, --argc, true, NULL, INVALID_STRONG_REF, NULL);
 }
 

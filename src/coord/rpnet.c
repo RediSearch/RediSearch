@@ -733,7 +733,12 @@ int rpnetNext(ResultProcessor *self, SearchResult *r) {
 
     // If an error was returned, propagate it
     if (nc->current.root && MRReply_Type(nc->current.root) == MR_REPLY_ERROR) {
-      QueryErrorCode errCode = QueryError_GetCodeFromMessage(MRReply_String(nc->current.root, NULL));
+      const char *shardError = MRReply_String(nc->current.root, NULL);
+      if (IndexDefEntry_MatchesMissingError(areq->definitionEntry, shardError)) {
+        QueryError_SetCode(AREQ_QueryProcessingCtx(areq)->err, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
+        return RS_RESULT_ERROR;
+      }
+      QueryErrorCode errCode = QueryError_GetCodeFromMessage(shardError);
       if (errCode == QUERY_ERROR_CODE_TIMED_OUT &&
           nc->areq->base.limits.timeout.config.timeoutPolicy == TimeoutPolicy_Fail &&
           shardOomFails(nc)) {
@@ -753,8 +758,7 @@ int rpnetNext(ResultProcessor *self, SearchResult *r) {
         // phrasing (e.g. "Depleting timed out"); reply the canonical timeout
         // text instead, as the pre-arming-fan-out coordinator did.
         if (nc->hybridSubquery == RPNET_HYBRID_NONE || errCode != QUERY_ERROR_CODE_TIMED_OUT) {
-          QueryError_SetDetail(AREQ_QueryProcessingCtx(nc->areq)->err,
-                               MRReply_String(nc->current.root, NULL));
+          QueryError_SetDetail(AREQ_QueryProcessingCtx(nc->areq)->err, shardError);
         }
         return RS_RESULT_ERROR;
       } else {
@@ -774,8 +778,7 @@ int rpnetNext(ResultProcessor *self, SearchResult *r) {
             // pre-arming-fan-out coordinator; dropping it would silently
             // return incomplete results.
             QueryError_SetCode(AREQ_QueryProcessingCtx(nc->areq)->err, errCode);
-            QueryError_SetDetail(AREQ_QueryProcessingCtx(nc->areq)->err,
-                                 MRReply_String(nc->current.root, NULL));
+            QueryError_SetDetail(AREQ_QueryProcessingCtx(nc->areq)->err, shardError);
             return RS_RESULT_ERROR;
           }
         }
@@ -797,6 +800,10 @@ int rpnetNext(ResultProcessor *self, SearchResult *r) {
     // pipeline (popped from the channel, about to emit its rows).
     SyncPoint_WaitUntil(SYNC_POINT_RPNET_REPLY_ADMITTED, areq_timed_out, nc->areq);
 #endif
+    if (IndexDefEntry_IsDropped(areq->definitionEntry)) {
+      QueryError_SetCode(AREQ_QueryProcessingCtx(areq)->err, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
+      return RS_RESULT_ERROR;
+    }
     // The IO thread can stop after the pre-pop check yet before queueing this reply. Publish it
     // now: a satisfied LIMIT may never call rpnetNext again. The reply is kept, as for a stop
     // seen earlier, and the next read returns the stop. An elapsed deadline keeps its ON_TIMEOUT

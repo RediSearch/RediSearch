@@ -9,6 +9,9 @@
 
 #include "index_definition.h"
 
+#include <string.h>
+
+#include "query_error_ffi.h"
 #include "rmalloc.h"
 #include "util/arr/arr.h"
 #include "util/dict.h"
@@ -169,6 +172,14 @@ void IndexDefEntry_Release(IndexDefEntry *entry) {
 
 bool IndexDefEntry_IsDropped(const IndexDefEntry *entry) {
   return entry && __atomic_load_n(&entry->dropped, __ATOMIC_ACQUIRE);
+}
+
+bool IndexDefEntry_MatchesMissingError(const IndexDefEntry *entry, const char *message) {
+  if (!message || !IndexDefEntry_IsDropped(entry)) {
+    return false;
+  }
+  const char *prefix = QueryError_StrerrorPrefix(QUERY_ERROR_CODE_NO_INDEX);
+  return strncmp(message, prefix, strlen(prefix)) == 0;
 }
 
 static void dropEntry(IndexDefEntry *entry) {

@@ -716,6 +716,10 @@ int DistAggregateCommandImpl(RedisModuleCtx *ctx, RedisModuleString **argv, int 
   }
 
   const bool localSingleShard = numShards == 1 && (searchRoles & IndexShardRole);
+  if (localSingleShard && isDebug && !profileDefinition) {
+    return DEBUG_RSAggregateCommand(ctx, argv, argc);
+  }
+
   // Memory guardrail
   if (QueryMemoryGuard(ctx)) {
     // If we are in a single shard cluster, we should fail the query if we are out of memory

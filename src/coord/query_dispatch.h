@@ -16,13 +16,12 @@
 #include "util/references.h"
 
 /* Initial coordinator job only. The blocked-client cycle owns request and its
- * argv; deferred execution takes bc and the index lifetime reference before this
+ * argv; deferred execution takes bc (and, for WITHCOUNT, spec_ref) before this
  * job is destroyed. No request access is allowed after that handoff. */
 typedef struct {
   QueryRequest *request;
   RedisModuleBlockedClient *bc;
   WeakRef spec_ref;
-  IndexDefEntry *definitionEntry;
   IndexSpecCache *definition;  // Owned by the aggregate dispatch job.
   size_t numShards;
 } DistQueryDispatchCtx;
@@ -31,7 +30,6 @@ static inline void DistQueryDispatchCtx_Finish(DistQueryDispatchCtx *dispatch,
                                                RedisModuleCtx *ctx) {
   RedisModule_FreeThreadSafeContext(ctx);
   IndexSpecCache_Decref(dispatch->definition);
-  IndexDefEntry_Release(dispatch->definitionEntry);
   if (dispatch->spec_ref.rm) {
     WeakRef_Release(dispatch->spec_ref);
   }
