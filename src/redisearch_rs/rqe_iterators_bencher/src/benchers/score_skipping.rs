@@ -35,9 +35,11 @@ use rand::{RngExt, SeedableRng, rngs::StdRng};
 use rqe_core::DocId;
 use rqe_iterators::{
     Intersection, IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
-    SkipToOutcome, TypeErasedRQEIterator, UnionFullHeap,
+    SkipToOutcome, TypeErasedRQEIterator,
+    config::IteratorsConfig,
     profile_print::{ProfilePrint, ProfilePrintCtx},
     score_bound::{BlockBound, BoundComposition, MinCompetitiveScore, can_drop},
+    union_reducer::{NewUnionIterator, new_union_iterator},
 };
 
 /// Documents per block, as the disk term reader writes them.
@@ -338,10 +340,25 @@ impl Query {
                     .with_bound_composition(BoundComposition::WeightedSum),
             ),
             Self::Or(queries) => {
-                let mut union = TypeErasedRQEIterator::boxed(
-                    UnionFullHeap::new(children(queries))
-                        .with_bound_composition(BoundComposition::WeightedSum),
-                );
+                // The union the server builds: a heap above `min_union_iter_heap` children,
+                // at its default, and a flat union otherwise.
+                let min_union_iter_heap = IteratorsConfig::default().min_union_iter_heap as usize;
+                let composition = BoundComposition::WeightedSum;
+                let mut union =
+                    match new_union_iterator(children(queries), false, min_union_iter_heap) {
+                        NewUnionIterator::Flat(union) => {
+                            TypeErasedRQEIterator::boxed(union.with_bound_composition(composition))
+                        }
+                        NewUnionIterator::Heap(union) => {
+                            TypeErasedRQEIterator::boxed(union.with_bound_composition(composition))
+                        }
+                        NewUnionIterator::ReducedEmpty(_) | NewUnionIterator::ReducedSingle(_) => {
+                            unreachable!("every benchmark union has several non-empty children")
+                        }
+                        NewUnionIterator::FlatQuick(_) | NewUnionIterator::HeapQuick(_) => {
+                            unreachable!("a scored union does not exit early")
+                        }
+                    };
                 // The query builder sets every node's weight; a union's result starts at 0.
                 union
                     .current()
