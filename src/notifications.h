@@ -39,8 +39,8 @@ void KeySpaceNotificationWithSubkeysCallback(RedisModuleCtx *ctx, int type, cons
                                              RedisModuleString *key, RedisModuleString **subkeys,
                                              int count);
 void Initialize_KeyspaceNotifications();
-void Initialize_ServerEventNotifications(RedisModuleCtx *ctx);
-void Initialize_RdbNotifications(RedisModuleCtx *ctx);
+void Initialize_ServerEventNotifications(RedisModuleCtx *ctx, bool indexerEnabled);
+void Initialize_RdbNotifications(RedisModuleCtx *ctx, bool indexerEnabled);
 void Initialize_RoleChangeNotifications(RedisModuleCtx *ctx);
 void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subevent, void *data);
 void LoadingProgressCallback(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subevent, void *data);

@@ -244,7 +244,8 @@ setup_build_environment() {
   fi
 
   # Determine Rust toolchain
-  if [[ -n "$SAN" || "$COV" == "1" || "$RUN_MIRI" == "1" ]]; then
+  # SAN=thread instruments the C/C++ code only, so it keeps the stable Rust toolchain.
+  if [[ "$SAN" == "address" || "$COV" == "1" || "$RUN_MIRI" == "1" ]]; then
     # For coverage, we use the `nightly` compiler in order to include doc tests in the coverage computation.
     # See https://github.com/taiki-e/cargo-llvm-cov/issues/2 for more details.
     echo "Using nightly version: ${NIGHTLY_VERSION}"
@@ -257,6 +258,8 @@ setup_build_environment() {
     FLAVOR="debug-asan"
   elif [[ "$SAN" == "alignment" ]]; then
     FLAVOR="debug-alignment"
+  elif [[ "$SAN" == "thread" ]]; then
+    FLAVOR="debug-tsan"
   elif [[ "$RUN_MIRI" == "1" ]]; then
     FLAVOR="debug-miri"
   elif [[ "$DEBUG" == "1" ]]; then

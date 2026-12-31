@@ -26,6 +26,7 @@
 #include "aggregate_exec_common.h"
 #include "query_memory.h"
 #include "cursor.h"
+#include "index_result_async_read.h"
 #include "concurrent_ctx.h"
 #include "rmutil/util.h"
 #include "util/timeout.h"
@@ -1499,8 +1500,12 @@ cleanup:
   // itself is freed on other threads too.
   SyncPoint_Wait(SYNC_POINT_BEFORE_AREQ_SPEC_RELEASE);
 #endif
-  IndexSpecRef_Release(execution_ref);
+  // Freeing the pool waits for its reads, so it is freed once the client is unblocked, while
+  // the spec reference still keeps the index open.
+  RedisSearchDiskAsyncReadPool asyncPool = SearchCtx_TakeAsyncPool(sctx);
   blockedClientReqCtx_destroy(BCRctx);
+  IndexResultAsyncRead_DrainAndFreePool(asyncPool);
+  IndexSpecRef_Release(execution_ref);
 }
 
 // Memory checkpoint once the query is built, which also covers the wait for a worker. FT.EXPLAIN
@@ -1534,6 +1539,14 @@ static int prepareExecutionPlan(AREQ *req, QueryError *status) {
   // value and some of the execution begins in `QAST_Iterate`.
   // Setting the timeout context should be done in the same thread that executes the query.
   SearchCtx_UpdateCurrentTime(sctx);
+
+  // Run optimizer analysis under the spec read lock so data-dependent guards (such as JSON
+  // non-scalar / multivalue checks) match the exact index state that `QAST_Iterate` and
+  // `QueryIteratorTree_Optimize` execute against.
+  if (IsOptimized(req)) {
+    QOptimizer_Parse(req);
+    QOptimizer_QueryNodes(ast->root, req->optimizer);
+  }
 
   req->iteratorTree = QAST_Iterate(ast, opts, sctx, AREQ_RequestFlags(req), status);
   const bool timedOutWhileBuilding = AREQ_EmptyTreeOnBuildTimeout(req, status);
@@ -2449,6 +2462,11 @@ typedef struct {
 } CursorReadCtx;
 
 static void cursorRead_ctx(CursorReadCtx *cr_ctx) {
+  // Keeps the index open until the read's async pool is freed, after the client is unblocked.
+  StrongRef index_ref = {0};
+  if (cursor_HasSpecWeakRef(cr_ctx->cursor)) {
+    index_ref = WeakRef_Promote(cr_ctx->cursor->spec_ref);
+  }
   RedisModuleCtx *ctx = RedisModule_GetThreadSafeContext(cr_ctx->bc);
   // Optimization (mirrors AREQ_Execute_Callback): if the timer fired while
   // we were queued, FAIL already replied and can close the cursor immediately.
@@ -2469,10 +2487,17 @@ static void cursorRead_ctx(CursorReadCtx *cr_ctx) {
     AREQ_CursorEndOfCycle(req, cr_ctx->cursor, true);
   }
   RedisModule_FreeThreadSafeContext(ctx);
+  // The cycle only recorded the cursor's disposition, so the request outlives the unblock.
+  RedisSearchDiskAsyncReadPool asyncPool =
+      StrongRef_Get(index_ref) ? SearchCtx_TakeAsyncPool(AREQ_SearchCtx(req)) : NULL;
   RedisModule_BlockedClientMeasureTimeEnd(cr_ctx->bc);
   void *privdata = RedisModule_BlockClientGetPrivateData(cr_ctx->bc);
   RedisModule_UnblockClient(cr_ctx->bc, privdata);
   rm_free(cr_ctx);
+  IndexResultAsyncRead_DrainAndFreePool(asyncPool);
+  if (index_ref.rm) {
+    StrongRef_Release(index_ref);
+  }
 }
 
 /* Coordinator blocking FT.CURSOR READ job (every timeout policy). Mirrors

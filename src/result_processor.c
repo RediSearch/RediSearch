@@ -73,9 +73,10 @@ static bool blockedClientTimedOut(void *arg) {
 }
 #endif
 
-// Timeout for async disk poll when iterator is at EOF (in milliseconds)
-// When the iterator is exhausted, we wait for pending async reads to complete
-#define ASYNC_POLL_TIMEOUT_AT_EOF_MS 1000
+// Timeout for async disk poll when iterator is at EOF (in milliseconds), while the
+// last pending reads complete. Short, so a query that times out meanwhile stops within
+// one poll: a RETURN_STRICT timeout callback waits for it on the main thread.
+#define ASYNC_POLL_TIMEOUT_AT_EOF_MS 10
 
 // Poll timeout when the pipeline is saturated (in milliseconds). Short because it
 // only bounds an idle wait before looping back to re-check the query timeout.
@@ -153,14 +154,22 @@ static inline __attribute__((always_inline)) void recordCandidate(RPQueryIterato
 }
 
 /**
+ * How far below the threshold, relative to it, `CurrentMaxScore` may round. A composite's bound
+ * is a float sum of its children's, which the iterator that kept a document may fold in another
+ * order than `CurrentMaxScore` does, so the two can differ by a few ulps per child. This allows
+ * thousands of them, while a real bound error is many orders of magnitude larger.
+ */
+#define SCORE_BOUND_ROUNDING 1e-12
+
+/**
  * Advance `it`. `withThreshold` is a constant at every call site: without it this is the plain
  * `Read` the query has always made.
  *
  * With it, the threshold is `qctx->minCompetitiveScore`, read on every call because the score
  * sorter raises it between pulls; until it is positive there is none. Every candidate read with a
  * threshold is already competitive: `ReadWithThreshold` never yields a document whose
- * `CurrentMaxScore` is below it, so this only asserts it. Documents the iterators skip are never
- * seen here and are not counted in `totalResults`.
+ * `CurrentMaxScore` is below it, so this only asserts it, up to rounding. Documents the iterators
+ * skip are never seen here and are not counted in `totalResults`.
  */
 static inline __attribute__((always_inline)) IteratorStatus
 readCandidate(QueryIterator *it, bool withThreshold, const QueryProcessingCtx *qctx) {
@@ -173,7 +182,18 @@ readCandidate(QueryIterator *it, bool withThreshold, const QueryProcessingCtx *q
     return it->Read(it);
   }
   const IteratorStatus rc = it->ReadWithThreshold(it, minCompetitiveScore);
-  RS_ASSERT(rc != ITERATOR_OK || it->CurrentMaxScore(it) >= minCompetitiveScore);
+#ifdef ENABLE_ASSERT
+  if (rc == ITERATOR_OK) {
+    const double bound = it->CurrentMaxScore(it);
+    if (!(bound >= minCompetitiveScore)) {
+      RedisModule_Log(RSDummyContext, "warning",
+                      "Doc %llu read under threshold %.17g (%a) has bound %.17g (%a)",
+                      (unsigned long long)it->lastDocId, minCompetitiveScore, minCompetitiveScore,
+                      bound, bound);
+    }
+    RS_ASSERT(bound >= minCompetitiveScore * (1 - SCORE_BOUND_ROUNDING));
+  }
+#endif
   // TODO(MOD-21193): once the metadata of a candidate is read, compare its exact score with the
   // threshold to count reads caused by bound quantization.
   return rc;
@@ -559,6 +579,23 @@ static inline __attribute__((always_inline)) int rpQueryItNextImpl(ResultProcess
   }
 }
 
+// Read through the cycle's pool, opening it if this is the cycle's first read. An empty slot
+// means the job took the previous cycle's pool.
+static bool useCycleAsyncPool(RPQueryIterator *self) {
+  RedisSearchCtx *sctx = self->sctx;
+  const bool opening = !sctx->asyncPool;
+  if (opening) {
+    sctx->asyncPool = SearchDisk_CreateAsyncReadPool(
+        sctx->spec->diskSpec, sctx, self->async.poolSize, self->base.parent->isProfile);
+    RS_LOG_ASSERT(sctx->asyncPool, "the index and view were checked at configuration");
+    if (!sctx->asyncPool) {
+      return false;
+    }
+  }
+  IndexResultAsyncRead_SetupAsyncPool(&self->async, sctx->asyncPool, opening);
+  return true;
+}
+
 /* Next implementation for async disk flow with two-level buffering */
 static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(ResultProcessor *base,
                                                                             SearchResult *res,
@@ -592,6 +629,12 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
   while (1) {
     if (QueryRequestLimits_IsTimedOut(sctx->limits)) {
       return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_STOPPED);
+    }
+
+    if (!sctx->asyncPool || self->async.asyncPool != sctx->asyncPool) {
+      if (!useCycleAsyncPool(self)) {
+        return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_ERROR);
+      }
     }
 
     // Free the previous deep-copied IndexResult if any
@@ -749,29 +792,26 @@ void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp) {
   RPQueryIterator *self = (RPQueryIterator *)rp;
   RS_ASSERT(!self->async.asyncPool);
   RedisSearchCtx *sctx = self->sctx;
-  if (!sctx->spec->diskSpec || !SearchDisk_IsAsyncIOSupported() ||
+  if (!sctx->spec->diskSpec || !sctx->diskQueryView || !SearchDisk_IsAsyncIOSupported() ||
       !SearchDisk_GetAsyncIOEnabled()) {
     return;
   }
 
-  RedisSearchDiskAsyncReadPool pool = SearchDisk_CreateAsyncReadPool(
-      sctx->spec->diskSpec, sctx, self->async.poolSize, rp->parent->isProfile);
-  if (pool) {
-    IndexResultAsyncRead_SetupAsyncPool(&self->async, pool);
-    if (self->readsScoreThreshold) {
-      rp->Next = rp->parent->isProfile ? rpQueryItNextAsyncDiskWithThresholdProfiled
-                                       : rpQueryItNextAsyncDiskWithThreshold;
-    } else {
-      rp->Next = rp->parent->isProfile ? rpQueryItNextAsyncDiskProfiled : rpQueryItNextAsyncDisk;
-    }
+  if (self->readsScoreThreshold) {
+    rp->Next = rp->parent->isProfile ? rpQueryItNextAsyncDiskWithThresholdProfiled
+                                     : rpQueryItNextAsyncDiskWithThreshold;
+  } else {
+    rp->Next = rp->parent->isProfile ? rpQueryItNextAsyncDiskProfiled : rpQueryItNextAsyncDisk;
   }
 }
 
 bool RPQueryIterator_GetAsyncWaitTime(ResultProcessor *rp, uint64_t *out_ns) {
   RS_ASSERT(rp->type == RP_INDEX && rp->parent && rp->parent->isProfile);
-  RPQueryIterator *self = (RPQueryIterator *)rp;
-  if (!self->async.asyncPool) return false;
-  *out_ns = SearchDisk_AsyncReadPool_GetAsyncWaitTime(self->async.asyncPool);
+  const RPQueryIterator *self = (RPQueryIterator *)rp;
+  const RedisSearchCtx *sctx = self->sctx;
+  if (!self->async.readyResults) return false;
+  *out_ns = sctx->asyncWaitNs +
+            (sctx->asyncPool ? SearchDisk_AsyncReadPool_GetAsyncWaitTime(sctx->asyncPool) : 0);
   return true;
 }
 

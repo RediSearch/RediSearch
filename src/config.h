@@ -93,10 +93,12 @@ typedef struct {
   // GCPolicy_Thread's own, so settings tuned for the fork's cost do not carry over to it.
   size_t threadGcRunIntervalSec;
   size_t threadGcCleanThreshold;
-  // Under GCPolicy_Thread, the clean threshold also grows with the index: a cycle waits for this
-  // many deletions per million live documents, and for at least threadGcCleanThreshold. The share
-  // is of the live documents, so its maximum waits until as many are deleted as remain.
+  // Each policy's clean ratio, which an index can override: a scheduled cycle also waits for this
+  // many deletions per million live documents (see IndexGCCleanBar). The share is of the live
+  // documents, so its maximum waits until as many are deleted as remain. GCPolicy_Thread's has the
+  // older, unqualified name.
   size_t gcCleanRatioPpm;
+  size_t forkGcCleanRatioPpm;
   size_t forkGcRetryInterval;
   size_t forkGcSleepBeforeExit;
   int forkGCCleanNumericEmptyNodes;
@@ -239,6 +241,11 @@ typedef struct {
   // Set how much time after OOM is detected we should wait to enable the resource manager to
   // allocate more memory. In Flex, how much time after OOM is detected to enable some RAM to be recovered
   uint32_t bgIndexingOomPauseTimeBeforeRetry;
+  // Percent above a full memory limit at which queries are stopped for OOM.
+  uint32_t queryOomHeadroomPct;
+  // Percent of the Redis Enterprise per-node process memory cap (`max-process-mem`) at which
+  // queries are stopped for OOM.
+  uint32_t queryOomProcessMemPct;
   // Minimum delay before checking trimming state after slot migration (in milliseconds)
   uint32_t minTrimDelayMS;
   // Maximum delay before enabling trimming after slot migration (in milliseconds)
@@ -405,7 +412,8 @@ long long getRedisConfigNumeric(RedisModuleCtx *ctx, const char *confName, long 
 #define DEFAULT_THREAD_GC_CLEAN_THRESHOLD 100
 #define MAX_THREAD_GC_RUN_INTERVAL GC_MAX_INTERVAL_SEC  // gc/gc.h
 #define DEFAULT_GC_CLEAN_RATIO_PPM 1000
-// search-gc-clean-ratio-ppm is in parts per million of the live documents.
+#define DEFAULT_FORK_GC_CLEAN_RATIO_PPM 0  // off, so FORK keeps collecting on its threshold alone
+// The clean ratios are in parts per million of the live documents.
 #define GC_CLEAN_RATIO_PPM_SCALE 1000000
 #define MAX_GC_CLEAN_RATIO_PPM GC_CLEAN_RATIO_PPM_SCALE
 #define MAX_GC_THREADS 64
@@ -460,6 +468,14 @@ static_assert(MAX_GC_THREADS <= UINT8_MAX, "search-gc-threads is kept in a byte"
 #define BM25STD_TANH_FACTOR_MAX 10000
 #define BM25STD_TANH_FACTOR_MIN 1
 #define DEFAULT_BG_OOM_PAUSE_TIME_BEFOR_RETRY 5
+// A shard that evicts (RoF: whose RAM tier is full) sits at or slightly above a ratio of 1.0 while
+// healthy, so a query guard at exactly 1.0 fails queries on healthy shards.
+#define DEFAULT_QUERY_OOM_HEADROOM_PCT 50
+// 11x the limit: far past it the process is gone before the guard matters, so this is "off".
+#define MAX_QUERY_OOM_HEADROOM_PCT 1000
+// Redis Enterprise sets max-process-mem to what the node can give the shard while keeping its own
+// reserve back, so queries stop at the cap itself. Lower it to stop earlier.
+#define DEFAULT_QUERY_OOM_PROCESS_MEM_PCT 100
 #define DEFAULT_INDEXER_YIELD_EVERY_OPS 1000
 #define DEFAULT_BG_INDEX_SLEEP_DURATION_US 1
 #define DEFAULT_SHARD_WINDOW_RATIO 1.0
@@ -517,6 +533,7 @@ static_assert(DISK_ASYNC_READ_POOL_SIZE_MAX * DISK_ASYNC_READ_QUEUE_FACTOR_MAX <
     .gcConfigParams.gcSettings.forkGcRetryInterval = DEFAULT_FORK_GC_RETRY_INTERVAL,\
     .gcConfigParams.gcSettings.forkGcCleanThreshold = DEFAULT_FORK_GC_CLEAN_THRESHOLD,\
     .gcConfigParams.gcSettings.gcCleanRatioPpm = DEFAULT_GC_CLEAN_RATIO_PPM,   \
+    .gcConfigParams.gcSettings.forkGcCleanRatioPpm = DEFAULT_FORK_GC_CLEAN_RATIO_PPM,\
     .noMemPool = 0,                                                            \
     .filterCommands = 0,                                                       \
     .maxSearchResults = DEFAULT_MAX_SEARCH_REQUEST_RESULTS,                    \
@@ -541,6 +558,8 @@ static_assert(DISK_ASYNC_READ_POOL_SIZE_MAX * DISK_ASYNC_READ_QUEUE_FACTOR_MAX <
     .indexingMemoryLimit = DEFAULT_INDEXING_MEMORY_LIMIT,                      \
     .requestConfigParams.BM25STD_TanhFactor = DEFAULT_BM25STD_TANH_FACTOR,     \
     .bgIndexingOomPauseTimeBeforeRetry = DEFAULT_BG_OOM_PAUSE_TIME_BEFOR_RETRY,\
+    .queryOomHeadroomPct = DEFAULT_QUERY_OOM_HEADROOM_PCT,                     \
+    .queryOomProcessMemPct = DEFAULT_QUERY_OOM_PROCESS_MEM_PCT,                \
     .indexerYieldEveryOpsWhileLoading = DEFAULT_INDEXER_YIELD_EVERY_OPS,       \
     .bgIndexingSleepDurationMicroseconds = DEFAULT_BG_INDEX_SLEEP_DURATION_US, \
     .requestConfigParams.oomPolicy = DEFAULT_OOM_POLICY,                       \

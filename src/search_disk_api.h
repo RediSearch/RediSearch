@@ -819,19 +819,17 @@ typedef struct DocTableDiskAPI {
    * Every read issued through this pool (via `addAsyncRead` / `pollAsyncReads`) observes
    * the documents the iterators built from the same `view` can return.
    *
-   * The view must outlive every async read issued through the pool, not just the pool
-   * handle itself: the storage layer may hold on to it until the I/O completion fires,
-   * and `freeAsyncReadPool` does not cancel or wait for in-flight reads. The caller must
-   * therefore drain the pool (poll until pending == 0) before calling `freeAsyncReadPool`,
-   * so the view stays valid until every in-flight callback has run.
+   * The pool borrows the index: the index must stay open until the pool is freed, and
+   * `freeAsyncReadPool` does not cancel or wait for in-flight reads, so the caller must
+   * drain the pool (poll until pending == 0) before freeing it.
    *
    * @param handle Handle to the index
    * @param max_concurrent Maximum number of concurrent pending reads
    * @param isProfiled Select completion-wait measurement at pool creation
    * @param view Per-query read view the pool reads through. Must have been returned by
    *                 `IndexDiskAPI.createQueryView(index)` (where `index` is the same index
-   *                 this `handle` belongs to) and must remain valid for the lifetime of
-   *                 every in-flight read, as described above. A NULL handle is rejected:
+   *                 this `handle` belongs to) and must remain valid for this call; the
+   *                 pool copies what it needs. A NULL handle is rejected:
    *                 the function returns NULL and no pool is created (the caller is expected
    *                 to fall back to synchronous reads).
    * @return Opaque handle to the pool, or NULL on error or when `view` is NULL. Must be
@@ -879,8 +877,7 @@ typedef struct DocTableDiskAPI {
    * @brief Frees the async read pool.
    *
    * Does NOT cancel or wait for in-flight reads (see `createAsyncReadPool`): the
-   * caller must have drained the pool (polled until pending == 0) before calling
-   * this, or otherwise guaranteed the read view outlives every in-flight read.
+   * caller must have drained the pool (polled until pending == 0) before calling this.
    *
    * @param pool Pool handle from createAsyncReadPool
    */

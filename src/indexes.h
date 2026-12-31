@@ -11,8 +11,8 @@
 
 // indexes.h -- the global index registry and keyspace dispatch API.
 //
-// Owns the global spec dictionaries (specDict_g / specIdDict_g), defined in
-// indexes.c and declared here. The shared SpecOp* / TimerOp types live in
+// Owns the global index registry: specDict_g, defined in indexes.c and declared
+// here, and the spec-id registry. The shared SpecOp* / TimerOp types live in
 // spec.h, which this header includes.
 
 #include "spec.h"
@@ -21,9 +21,17 @@
 extern "C" {
 #endif
 
-// The global index registry, keyed by name and by spec id (defined in indexes.c).
+// The global index registry by name (defined in indexes.c). The spec-id registry
+// (spec_id_registry_ffi.h) maps each specId to the same RefManager*.
 extern dict *specDict_g;
-extern dict *specIdDict_g;  // Maps specId (uint64_t) -> RefManager* (same as specDict_g values)
+
+// Definition registration works without local index storage. The registry
+// retains the definition and copies the alias keys. These operations require the GIL.
+bool Indexes_RegisterDefinition(IndexSpecCache *definition,
+                               const HiddenString *const *aliases, size_t numAliases);
+// Use Indexes_RemoveSpecFromGlobals for a definition attached to a local spec.
+void Indexes_RemoveDefinition(const HiddenString *name);
+IndexSpecCache *Indexes_GetDefinition(const HiddenString *name);
 
 //---------------------------------------------------------------------------------------------
 
@@ -38,12 +46,19 @@ IndexSpec *Indexes_CreateNewSpec(RedisModuleCtx *ctx, RedisModuleString **argv, 
                              QueryError *status);
 
 /**
+ * Add the spec to the global registry (specDict_g and the spec-id registry), or to neither:
+ * returns false, leaving both unchanged, if its name or spec id is already registered. On
+ * success the registry owns the reference passed in, until Indexes_RemoveSpecFromGlobals.
+ */
+bool Indexes_RegisterSpec(StrongRef spec_ref);
+
+/**
  * Add an already-built spec to the global registry directly. For testing only.
  */
 void Spec_AddToDict(RefManager *w_spec);
 
 /**
- * @brief Remove the spec from the global registry (specDict_g/specIdDict_g) and
+ * @brief Remove the spec from the global registry (specDict_g and the spec-id registry) and
  * tear down its remaining global state. Delegates the non-registry teardown to
  * IndexSpec_Unlink. This function consumes the strong reference it gets.
  *
@@ -67,6 +82,8 @@ StrongRef Indexes_LoadIndexSpecUnsafeEx(IndexLoadOptions *options);
 // callbacks together with the per-spec callbacks defined in spec.c).
 int Indexes_RegisterType(RedisModuleCtx *ctx);
 
+// Subscribe to FLUSHDB for shared dictionaries and any initialized index storage.
+void Indexes_SubscribeToFlush(RedisModuleCtx *ctx);
 void Indexes_Init(RedisModuleCtx *ctx);
 /*
  * Free all indexes.
@@ -145,7 +162,7 @@ void Indexes_ReqCapsAuxSave2(RedisModuleIO *rdb, int when);
 int Indexes_ReqCapsAuxLoad(RedisModuleIO *rdb, int encver, int when);
 
 // Finalize a spec just loaded from RDB by publishing it into the global registry
-// (specDict_g/specIdDict_g) and starting its GC, or discarding it if a spec with
+// (specDict_g and the spec-id registry) and starting its GC, or discarding it if a spec with
 // the same name already exists. Consumes the spec's reference on the duplicate
 // path. Accepts NULL (returns REDISMODULE_ERR). Callers obtain the spec from the
 // IndexSpec core (e.g. IndexSpec_RdbLoad / IndexSpec_Deserialize) and pass it here.
