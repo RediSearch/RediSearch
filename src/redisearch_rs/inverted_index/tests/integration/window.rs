@@ -248,40 +248,44 @@ fn peeking_and_reading_share_one_physical_posting_budget() {
 #[test]
 fn a_short_block_moves_the_next_poll_inside_its_successor() {
     let interval = DocId::from(QUERY_REQUEST_TIMEOUT_COUNTER_LIMIT);
-    // The gap forces a split. Peeking leaves two matches in the block but only one decode
-    // before the next poll, so filling the window has to stop within the same block.
-    let start = 1 + (1_u64 << 32);
-    let first_match = start + interval - 3;
+    // The gap forces a short successor block. Peeking leaves one decode before the next poll.
+    let first_match = 1 + (1_u64 << 33);
     let matches = [(first_match, 0), (first_match + 1, 3), (first_match + 2, 4)];
     let index = index(
-        [(1, 2, 1)]
-            .into_iter()
-            .chain((start..first_match).map(|id| (id, 2, 1)))
+        (1..(interval - 1))
+            .map(|id| (id, 2, 1))
             .chain(matches.map(|(id, freq)| (id, 1, freq))),
     );
-    assert_eq!(index.number_of_blocks(), 2);
-    assert_eq!(index.block_ref(1).unwrap().first_block_id(), start);
+    let last_block = index.number_of_blocks() - 1;
+    assert_eq!(
+        index.block_ref(last_block).unwrap().first_block_id(),
+        first_match
+    );
     assert_eq!(compare_with_scalar(&index, 1), matches);
 
     let source = FilterMaskReader::new(1, index.reader());
     let mut reader = source.full_window_reader().unwrap();
-    let mut polls = 0;
+    let polls = Cell::new(0);
     let mut stop = || {
-        polls += 1;
-        polls == 2
+        polls.set(polls.get() + 1);
+        polls.get() == 2
     };
 
-    assert_eq!(reader.next_window_start(&mut stop).unwrap(), Some(start));
+    assert_eq!(
+        reader.next_window_start(&mut stop).unwrap(),
+        Some(first_match)
+    );
+    assert_eq!(polls.get(), 1);
     let error = reader
         .read_window(
-            start,
+            first_match,
             &mut [0; WINDOW_WORDS],
             &mut [0; WINDOW_SIZE],
             &mut stop,
         )
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Interrupted);
-    assert_eq!(polls, 2);
+    assert_eq!(polls.get(), 2);
     assert_eq!(reader.next_window_start(&mut || false).unwrap(), None);
 }
 
