@@ -373,9 +373,7 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
   size_t offset_vec_records = isDisk ? 0 : sp->stats.offsetVecRecords;
 
   REPLY_KVINT("num_records", num_records);
-  // Reported for RAM and disk indexes alike. The name predates RAM support and is kept so that
-  // existing readers of the field and its coordinator merge keep working.
-  REPLY_KVINT("disk_score_skipping", !!(sp->flags & Index_ScoreSkipping));
+  REPLY_KVINT("score_skipping", !!(sp->flags & Index_ScoreSkipping));
   REPLY_KVNUM("inverted_sz_mb", inverted_size / (float)0x100000);
   REPLY_KVNUM("vector_index_sz_mb", vector_indexes_size / (float)0x100000);
   REPLY_KVINT("total_inverted_index_blocks", total_ii_blocks);
