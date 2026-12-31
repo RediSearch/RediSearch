@@ -98,6 +98,18 @@ QueryIterator *QITR_GetRootFilter(QueryProcessingCtx *it);
  * next unlock will not release the lock.
  */
 void QITR_SuspendRootIterator(QueryProcessingCtx *qctx);
+
+/**
+ * Make `res` own its document metadata so it can outlive the spec read lock.
+ *
+ * The root hands RAM rows out with borrowed metadata, valid only while the lock is held. A
+ * processor that keeps a row across a call to its upstream (a buffer) or a collector that keeps it
+ * after the pipeline returns calls this first: it takes one reference, released when the row is
+ * cleared or destroyed. A row that already owns its metadata, or has none, is left as it is, so the
+ * call is idempotent. Must run on the thread that holds the lock the row was produced under. See
+ * the ownership invariant in search_result.h.
+ */
+void SearchResult_AdmitDocumentMetadata(SearchResult *res);
 void QITR_PushRP(QueryProcessingCtx *it, struct ResultProcessor *rp);
 void QITR_FreeChain(QueryProcessingCtx *qitr);
 

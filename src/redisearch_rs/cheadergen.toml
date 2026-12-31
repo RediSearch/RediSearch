@@ -389,11 +389,11 @@ after_includes = """
 static const uint8_t Result_ExpiredDoc = 1 << 0;
 static const uint8_t Result_OwnsIndexResult = 1 << 1;
 
-/* Forward decl + reference-counted pointer to a const RSDocumentMetadata.
- * Declared directly here (rather than auto-generated from the document_metadata
- * crate) to preserve the `const` qualifier that C callers rely on. */
+/* The metadata word of a row: none (0), ID-only (1), unowned (pointer | 2) or owned (pointer).
+ * Declared directly here, because the document_metadata crate's types are skipped. The inline
+ * accessors in search_result.h decode it. */
 typedef struct RSDocumentMetadata_s RSDocumentMetadata;
-typedef const RSDocumentMetadata *OwnedDocumentMetadata;
+typedef uintptr_t RowDocumentMetadata;
 """
 
 [header.term_dictionary_ffi]

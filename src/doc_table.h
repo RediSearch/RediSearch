@@ -164,6 +164,10 @@ static inline int DocTable_ValidateDocId(const DocTable *t, t_docId docId) {
  * Returns NULL if docId is not inside the table or is hidden by a pending slot deletion */
 const RSDocumentMetadata *DocTable_Borrow(const DocTable *t, t_docId docId);
 
+/* The metadata of a live, visible document without taking a reference, or NULL: missing, deleted
+ * or covered by a pending slot deletion. Valid only while the caller holds the spec lock. */
+RSDocumentMetadata *DocTable_GetVisible(const DocTable *t, t_docId docId);
+
 /* Whether DocTable_Borrow would return metadata, without acquiring a reference.
  * Caller holds the spec read or write lock. */
 bool DocTable_IsVisible(const DocTable *t, t_docId docId);
@@ -364,6 +368,9 @@ bool DocTable_IsDocPendingDeletionForSlot(const DocTable *t, t_docId docId, uint
 
 /* don't use this function directly. Use DMD_Return */
 void DMD_Free(const RSDocumentMetadata *);
+
+/** Read the source type without borrowing an optional payload slot. */
+DocumentType DMD_GetType(const RSDocumentMetadata *md);
 
 // Release publishes completed readers to the metadata writer's acquire uniqueness check;
 // acquire also orders the final free after earlier owners' accesses.

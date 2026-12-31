@@ -976,6 +976,9 @@ void IndexSpec_LockWrite(IndexSpec *sp);
 void IndexSpec_Unlock(IndexSpec *sp);
 bool IndexSpec_IsLocked(const IndexSpec *sp);
 bool IndexSpec_IsReadLocked(const IndexSpec *sp);
+// Whether this thread holds a lock on any spec. Debug assertions use it where the spec is not at
+// hand.
+bool IndexSpec_ThreadHoldsLock(void);
 // Whether the next Unlock on this thread releases `sp`'s lock: held and not suppressed.
 bool IndexSpec_UnlockWillRelease(const IndexSpec *sp);
 // Debug-only check at worker-cycle boundaries, independent of request/context lifetime.
