@@ -117,6 +117,8 @@ set(SVS_CXX_STANDARD 20)
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=gnu++20")
 
 add_subdirectory(spaces)
+# Keep the allocator in the same archive as the FP16 normalizer for static linking.
+target_sources(VectorSimilaritySpaces PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/memory/vecsim_malloc.cpp)
 
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Werror -Wall")
 
@@ -139,7 +141,6 @@ add_library(VectorSimilarity ${VECSIM_LIBTYPE}
     utils/vec_utils.cpp
     containers/data_block.cpp
     containers/data_blocks_container.cpp
-    memory/vecsim_malloc.cpp
     memory/vecsim_base.cpp
     ${HEADER_LIST}
 )
