@@ -332,19 +332,19 @@ extern "C" size_t VecSimIndex_EstimateElementSize(const VecSimParams *params) {
 
 extern "C" void VecSim_Normalize(void *blob, size_t dim, VecSimType type) {
     if (type == VecSimType_FLOAT32) {
-        spaces::GetNormalizeFunc<float>()(blob, dim);
+        spaces::GetNormalizeFunc<float>()(blob, dim, nullptr);
     } else if (type == VecSimType_FLOAT64) {
-        spaces::GetNormalizeFunc<double>()(blob, dim);
+        spaces::GetNormalizeFunc<double>()(blob, dim, nullptr);
     } else if (type == VecSimType_BFLOAT16) {
-        spaces::GetNormalizeFunc<vecsim_types::bfloat16>()(blob, dim);
+        spaces::GetNormalizeFunc<vecsim_types::bfloat16>()(blob, dim, nullptr);
     } else if (type == VecSimType_FLOAT16) {
-        spaces::GetNormalizeFunc<vecsim_types::float16>()(blob, dim);
+        spaces::GetNormalizeFunc<vecsim_types::float16>()(blob, dim, nullptr);
     } else if (type == VecSimType_INT8) {
         // assuming blob is large enough to store the norm at the end of the vector
-        spaces::GetNormalizeFunc<int8_t>()(blob, dim);
+        spaces::GetNormalizeFunc<int8_t>()(blob, dim, nullptr);
     } else if (type == VecSimType_UINT8) {
         // assuming blob is large enough to store the norm at the end of the vector
-        spaces::GetNormalizeFunc<uint8_t>()(blob, dim);
+        spaces::GetNormalizeFunc<uint8_t>()(blob, dim, nullptr);
     }
 }
 

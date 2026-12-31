@@ -235,7 +235,7 @@ static void populate_sq8_fp32_query(float *v, size_t dim, bool should_normalize 
                                     int seed = 1234, float min = -1.0f, float max = 1.0f) {
     populate_float_vec(v, dim, seed, min, max);
     if (should_normalize) {
-        spaces::GetNormalizeFunc<float>()(v, dim);
+        spaces::GetNormalizeFunc<float>()(v, dim, nullptr);
     }
     preprocess_sq8_fp32_query(v, dim);
 }
@@ -379,7 +379,7 @@ static void populate_sq8_fp16_query(void *buf, size_t dim, bool should_normalize
     std::vector<float> tmp(dim);
     populate_float_vec(tmp.data(), dim, seed, min, max);
     if (should_normalize) {
-        spaces::GetNormalizeFunc<float>()(tmp.data(), dim);
+        spaces::GetNormalizeFunc<float>()(tmp.data(), dim, nullptr);
     }
     auto *bytes = static_cast<uint8_t *>(buf);
     for (size_t i = 0; i < dim; i++) {
@@ -400,7 +400,7 @@ static void populate_float_vec_to_sq8_with_metadata(uint8_t *v, size_t dim,
     std::vector<float> vec(dim);
     populate_float_vec(vec.data(), dim, seed, min, max);
     if (should_normalize) {
-        spaces::GetNormalizeFunc<float>()(vec.data(), dim);
+        spaces::GetNormalizeFunc<float>()(vec.data(), dim, nullptr);
     }
     quantize_float_vec_to_sq8_with_metadata(vec.data(), dim, v);
 }

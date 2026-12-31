@@ -1061,7 +1061,7 @@ TEST_F(INT8TieredTest, CosineBlobCorrectness) {
 
     int8_t normalized_vec[dim + sizeof(float)];
     memcpy(normalized_vec, vector, dim);
-    spaces::integer_normalizeVector<int8_t>(normalized_vec, dim);
+    spaces::integer_normalizeVector<int8_t>(normalized_vec, dim, nullptr);
     ASSERT_NO_FATAL_FAILURE(verify_norm(normalized_vec, vector_norm));
 
     int8_t query[dim + sizeof(float)];

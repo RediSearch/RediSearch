@@ -14,7 +14,6 @@
 #include "compute_norm.h"
 #include <cmath>
 #include <cstring>
-#include <memory>
 
 using bfloat16 = vecsim_types::bfloat16;
 using float16 = vecsim_types::float16;
@@ -22,7 +21,7 @@ using float16 = vecsim_types::float16;
 namespace spaces {
 
 template <typename DataType>
-static inline void normalizeVector_imp(void *vec, const size_t dim) {
+static inline void normalizeVector_imp(void *vec, const size_t dim, VecSimAllocator *) {
     DataType *input_vector = (DataType *)vec;
     // Stay in double: squaring overflows large floats, and a float norm loses subnormal precision.
     double sum = 0;
@@ -38,7 +37,7 @@ static inline void normalizeVector_imp(void *vec, const size_t dim) {
 }
 
 template <bool is_little>
-static inline void bfloat16_normalizeVector(void *vec, const size_t dim) {
+static inline void bfloat16_normalizeVector(void *vec, const size_t dim, VecSimAllocator *) {
     bfloat16 *input_vector = (bfloat16 *)vec;
 
     // Squares of small bfloat16 values underflow in float.
@@ -57,38 +56,39 @@ static inline void bfloat16_normalizeVector(void *vec, const size_t dim) {
     }
 }
 
-static inline void float16_normalizeVector(void *vec, size_t dim, VecSimAllocator *owner) {
-    auto *input = static_cast<float16 *>(vec);
+static inline void float16_normalizeVector(void *vec, const size_t dim,
+                                           VecSimAllocator *allocator) {
+    float16 *input_vector = (float16 *)vec;
+
     if (dim == 0 || dim > PTRDIFF_MAX / sizeof(float)) {
         return;
     }
-
-    // VecSim_Normalize has no owning index. Use the configured backend directly in that case.
+    // Standalone VecSim_Normalize has no index to charge.
     const size_t bytes = dim * sizeof(float);
-    auto release = [owner](void *p) { owner ? owner->free_allocation(p) : vecsim_free(p); };
-    std::unique_ptr<void, decltype(release)> buffer(
-        owner ? owner->allocate(bytes) : vecsim_malloc(bytes), release);
-    // If allocation fails, convert again in the second pass.
-    auto *cache = static_cast<float *>(buffer.get());
+    auto *f32_tmp =
+        static_cast<float *>(allocator ? allocator->allocate(bytes) : vecsim_malloc(bytes));
 
     float sum = 0;
-    for (size_t i = 0; i < dim; ++i) {
-        float val = vecsim_types::FP16_to_FP32(input[i]);
-        if (cache) {
-            cache[i] = val;
+
+    for (size_t i = 0; i < dim; i++) {
+        float val = vecsim_types::FP16_to_FP32(input_vector[i]);
+        if (f32_tmp) {
+            f32_tmp[i] = val;
         }
         sum += val * val;
     }
 
     float norm = sqrt(sum);
-    for (size_t i = 0; i < dim; ++i) {
-        float val = cache ? cache[i] : vecsim_types::FP16_to_FP32(input[i]);
-        input[i] = vecsim_types::FP32_to_FP16(val / norm);
+
+    for (size_t i = 0; i < dim; i++) {
+        float val = f32_tmp ? f32_tmp[i] : vecsim_types::FP16_to_FP32(input_vector[i]);
+        input_vector[i] = vecsim_types::FP32_to_FP16(val / norm);
     }
+    allocator ? allocator->free_allocation(f32_tmp) : vecsim_free(f32_tmp);
 }
 
 template <typename DataType>
-static inline void integer_normalizeVector(void *vec, const size_t dim) {
+static inline void integer_normalizeVector(void *vec, const size_t dim, VecSimAllocator *) {
     DataType *input_vector = static_cast<DataType *>(vec);
 
     float norm = IntegralType_ComputeNorm<DataType>(input_vector, dim);

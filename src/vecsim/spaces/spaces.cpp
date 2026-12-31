@@ -329,7 +329,7 @@ normalizeVector_f<vecsim_types::bfloat16> GetNormalizeFunc<vecsim_types::bfloat1
 
 template <>
 normalizeVector_f<vecsim_types::float16> GetNormalizeFunc<vecsim_types::float16>(void) {
-    return [](void *vec, size_t dim) { float16_normalizeVector(vec, dim, nullptr); };
+    return float16_normalizeVector;
 }
 
 /** The returned function computes the norm and stores it at the end of the given vector */
