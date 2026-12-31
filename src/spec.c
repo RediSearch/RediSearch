@@ -1370,7 +1370,8 @@ static int parseVectorField_validate_disk_flat(const BFParams *bfParams, QueryEr
   if (bfParams->type != VecSimType_FLOAT32 && bfParams->type != VecSimType_FLOAT16 &&
       bfParams->type != VecSimType_FLOAT64) {
     QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
-      "Disk FLAT index does not support %s vector type", VecSimType_ToString(bfParams->type));
+                                     SEARCH_DISK_UNSUPPORTED_PREFIX " %s vector type",
+                                     VecSimType_ToString(bfParams->type));
     return 0;
   }
   return 1;
@@ -1885,8 +1886,7 @@ static bool validateDiskJsonPath(const IndexSpec *sp, const FieldSpec *fs, Query
 
   bool isSingle = japi->pathIsSingle(fs->compiledPath);
   if (!isSingle) {
-    QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
-                                     "Disk JSON index supports only single-value JSONPath fields");
+    SearchDisk_SetUnsupportedError(status, QUERY_ERROR_CODE_INVAL, "multi-value JSONPath fields");
     return false;
   }
 
@@ -1946,8 +1946,7 @@ static int validateDiskVectorAdmission(RedisModuleCtx *ctx, const FieldSpec *fs,
   const HNSWParams *params = &primary->algoParams.hnswParams;
   // Checked on replay too: this node's engine would fail the first insert anyway.
   if (!SearchDisk_SupportsVectorQuantization(params->quantType)) {
-    QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
-                        "Vector compression is not supported by the disk engine");
+    SearchDisk_SetUnsupportedError(status, QUERY_ERROR_CODE_INVAL, "this vector compression");
     return 0;
   }
 

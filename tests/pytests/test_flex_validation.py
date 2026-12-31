@@ -1336,8 +1336,8 @@ def test_flex_disk_flat_create_validation(env):
     for data_type in ('BFLOAT16', 'INT8', 'UINT8'):
         params = ['TYPE', data_type, *base]
         env.expect('FT.CREATE', 'flat', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
-                   'v', 'VECTOR', 'FLAT', len(params), *params).error().contains(
-                       'Disk FLAT index does not support')
+                   'v', 'VECTOR', 'FLAT', len(params), *params).error().equal(
+                       f'SEARCH_QUERY_BAD Disk index does not support {data_type} vector type')
     # FLAT has no RERANK and no COMPRESSION; the disk gate must not add either.
     for extra in (['RERANK', 'TRUE'], ['COMPRESSION', 'SQ8']):
         params = ['TYPE', 'FLOAT32', *base, *extra]
