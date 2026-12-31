@@ -47,6 +47,7 @@
 #include "asm_state_machine.h"
 #include "index_result_async_read.h"
 #include "doc_table.h"
+#include "doc_pages_ffi.h"
 #include "document.h"
 #include "hiredis/sds.h"
 #include "buffer/buffer.h"
@@ -113,6 +114,19 @@ static int UnlockSpec_and_ReturnRPResult(QueryIterator *it, RedisSearchCtx *sctx
   return result_status;
 }
 
+// Which candidates of a RAM index the root may hand on as ID-only rows, decided as the pipeline is
+// built (see `QITR_NoteProcessor`).
+typedef enum {
+  // No stage after the root has decided yet. Reads as `RootRows_Metadata`: the reply serializer,
+  // which reads the metadata of every row it gets, is not a processor and never decides.
+  RootRows_Undecided = 0,
+  // Every candidate reads its metadata, as the root did before the page store.
+  RootRows_Metadata,
+  // A candidate the page store answers for leaves the root ID-only. The first stage that is not
+  // transparent completes rows (`SearchResult_AdmitDocumentMetadata`) or discards them.
+  RootRows_IdOnly,
+} RootRows;
+
 typedef struct {
   ResultProcessor base;
   QueryIterator *iterator;
@@ -125,6 +139,20 @@ typedef struct {
   bool failOnRevalidateAbort;
   // Whether reads take the pipeline's `minCompetitiveScore`: set when the root reports bounds.
   bool readsScoreThreshold;
+  // The request's `search-_doc-table-hot-bypass`, taken on the main thread when the request was
+  // created: without it `rows` stays `RootRows_Metadata`.
+  bool hotBypass;
+  RootRows rows;
+  // The metadata view of a hot-only scorer between the root and the first stage that completes
+  // rows, or NULL. The root writes the id and scalars of each ID-only row it hands on into it.
+  RSDocumentMetadata *scorerView;
+  // The page of the last candidate looked up in the page store. A loop-carried shortcut past the
+  // store's directory, zeroed whenever the root takes the spec lock.
+  DocPagesCurrentPage currentPage;
+  // Rows handed on ID-only so far, and how many of them were already added to the process-wide
+  // `hotBypassRows`. Plain fields: the root is used by one thread at a time.
+  uint64_t idOnlyRows;
+  uint64_t idOnlyRowsReported;
 
   // Async disk I/O state (only used when async disk I/O is enabled)
   IndexResultAsyncReadState async;
@@ -132,6 +160,22 @@ typedef struct {
   bool firstRead;  // Debug only: tracks if this is the first read for sync point testing
 #endif
 } RPQueryIterator;
+
+// Rows every root has handed on ID-only, summed when a root reaches EOF or is freed. Observable
+// through `FT.DEBUG HOT_BYPASS_ROWS`, so tests can tell the page store served a query.
+static _Atomic uint64_t hotBypassRows;
+
+uint64_t RPQueryIterator_HotBypassRows(void) {
+  return atomic_load_explicit(&hotBypassRows, memory_order_relaxed);
+}
+
+static void reportIdOnlyRows(RPQueryIterator *self) {
+  if (self->idOnlyRows != self->idOnlyRowsReported) {
+    atomic_fetch_add_explicit(&hotBypassRows, self->idOnlyRows - self->idOnlyRowsReported,
+                              memory_order_relaxed);
+    self->idOnlyRowsReported = self->idOnlyRows;
+  }
+}
 
 typedef struct {
   RPQueryIterator base;
@@ -216,13 +260,30 @@ void QITR_SuspendRootIterator(QueryProcessingCtx *qctx) {
   root->iterator->Suspend(root->iterator);
 }
 
+// Whether a candidate's slot must be checked against its metadata's key or cached slot (see
+// `validateDmdSlot`): during trimming, and once the query's slot ranges changed.
+static inline bool slotCheckNeedsMetadata(const RPQueryIterator *self) {
+  return (isTrimming && RedisModule_ShardingGetKeySlot) ||
+         (self->querySlots &&
+          __atomic_load_n(&key_space_version, __ATOMIC_RELAXED) != self->keySpaceVersion);
+}
+
+// Write the id and scalars of the row the root hands on into a hot-only scorer's view.
+static inline void fillScorerView(RSDocumentMetadata *view, t_docId id, const DocScalars *scalars) {
+  view->id = id;
+  view->score = scalars->score;
+  view->docLen = scalars->doc_len;
+  view->maxTermFreq = scalars->max_term_freq;
+}
+
 /****
  * getDocumentMetadata - get the document metadata for the current document from the iterator.
  * If the document is deleted or expired, return false.
  * If the document is not deleted or expired, return true.
  * If the document is not deleted or expired, and dmd is not NULL, set *dmd to the document
  * metadata. A disk document is a new allocation the caller owns one reference to; a RAM
- * document is borrowed under the spec read lock and carries no reference.
+ * document is borrowed under the spec read lock and carries no reference. A RAM document the
+ * page store answers for sets *dmd to NULL: its row leaves the root ID-only.
  * @param spec The index spec
  * @param docs The document table
  * @param sctx The search context
@@ -257,6 +318,28 @@ static inline __attribute__((always_inline)) bool getDocumentMetadata(
     RS_LOG_ASSERT(!it->current->dmd, "a RAM index result carries no document metadata");
     if (!SearchCtx_IsDocVisible(sctx, it->lastDocId)) {
       return false;
+    }
+    // The page store has a row for each document in the table and nothing else, so it answers
+    // whether a document is live. It does not know about pending slot deletions, slots or
+    // deadlines: those candidates read their metadata below.
+    if (self->rows == RootRows_IdOnly && !DocTable_HasPendingDeletions(docs) &&
+        !slotCheckNeedsMetadata(self)) {
+      DocScalars scalars;
+      const bool live =
+          DocPages_GetOnPage(docs->pages, &self->currentPage, it->lastDocId, &scalars);
+      if (!live) {
+        recordCandidate(self, true, isProfiled);
+        return false;
+      }
+      if (scalars.expiration == DocExpiration_None) {
+        recordCandidate(self, false, isProfiled);
+        if (self->scorerView) {
+          fillScorerView(self->scorerView, it->lastDocId, &scalars);
+        }
+        *dmd = NULL;
+        return true;
+      }
+      // The deadline is in the metadata.
     }
     // In a wildcard scan the ids just ahead are the next rows. Prefetching their metadata
     // overlaps the cache misses of consecutive rows, which otherwise stall the scan one after
@@ -394,10 +477,45 @@ static void setSearchResult(ResultProcessor *base, SearchResult *res, RSIndexRes
   RLookupRow_SetSortingVector(SearchResult_GetRowDataMut(res), &dmd->sortVector);
 }
 
-void SearchResult_AdmitDocumentMetadata(SearchResult *res) {
+/**
+ * Fill a row the page store answered for: its id and index result, and no metadata yet. The first
+ * stage that keeps or completes the row fetches it (`SearchResult_AdmitDocumentMetadata`).
+ */
+static void setIdOnlySearchResult(ResultProcessor *base, SearchResult *res,
+                                  RSIndexResult *indexResult, t_docId id) {
+  RS_LOG_ASSERT(SearchResult_GetDocumentMetadata(res) == NULL,
+                "SearchResult already has associated document metadata");
+  base->parent->totalResults++;
+  ((RPQueryIterator *)base)->idOnlyRows++;
+  SearchResult_SetDocId(res, id);
+  SearchResult_SetBorrowedIndexResult(res, indexResult);
+  SearchResult_SetScore(res, 0);
+  SearchResult_SetIdOnlyDocumentMetadata(res);
+}
+
+/**
+ * Fetch the metadata of an ID-only row and set its sorting vector, as `setSearchResult` does for
+ * a row whose metadata the root read. The row came from the RAM root of `qctx` under the spec lock
+ * this thread still holds, and the page store and the table change together under the write lock,
+ * so the document is still visible.
+ */
+static void completeIdOnlyRow(SearchResult *res, const QueryProcessingCtx *qctx) {
+  RS_LOG_ASSERT(qctx && qctx->rootProc && qctx->rootProc->type == RP_INDEX,
+                "an ID-only row comes from an index root");
+  RS_LOG_ASSERT(IndexSpec_ThreadHoldsLock(), "ID-only row completed without the spec lock");
+  const RPQueryIterator *root = (const RPQueryIterator *)qctx->rootProc;
+  const RSDocumentMetadata *dmd =
+      DocTable_GetVisible(&root->sctx->spec->docs, SearchResult_GetDocId(res));
+  RS_LOG_ASSERT(dmd, "a document the page store holds is visible in the document table");
+  SearchResult_SetUnownedDocumentMetadata(res, dmd);
+  RLookupRow_SetSortingVector(SearchResult_GetRowDataMut(res), &dmd->sortVector);
+}
+
+void SearchResult_AdmitDocumentMetadata(SearchResult *res, const QueryProcessingCtx *qctx) {
+  if (SearchResult_DocumentMetadataIsIdOnly(res)) {
+    completeIdOnlyRow(res, qctx);
+  }
   if (!SearchResult_DocumentMetadataIsUnowned(res)) {
-    // No processor produces ID-only rows yet, and admission does not fetch metadata.
-    RS_LOG_ASSERT(!SearchResult_DocumentMetadataIsIdOnly(res), "ID-only row reached admission");
     return;
   }
   // The pointer is valid only while the spec read lock that produced the row is held.
@@ -420,9 +538,9 @@ void SearchResult_AdmitDocumentMetadata(SearchResult *res) {
  * the copy.
  */
 static inline void SearchResult_BufferIndexResult(ResultProcessor *rp, SearchResult *res) {
-  // The row outlives the spec read lock, and its metadata was only borrowed under it: take the
-  // reference the row keeps from here on.
-  SearchResult_AdmitDocumentMetadata(res);
+  // The row outlives the spec read lock, and its metadata was only borrowed under it, or not read
+  // yet: take the reference the row keeps from here on.
+  SearchResult_AdmitDocumentMetadata(res, rp->parent);
   if (rp->parent->skipIndexResultDeepCopy) {
     SearchResult_SetBorrowedIndexResult(res, NULL);
   } else {
@@ -516,6 +634,8 @@ static RevalidateOutcome handleSpecLockAndRevalidate(RPQueryIterator *self) {
   }
 
   IndexSpec_LockRead(sctx->spec);
+  // Writers may have changed or replaced the page store since this root last held the lock.
+  self->currentPage = (DocPagesCurrentPage){0};
 
   ValidateStatus rc = it->Revalidate(it, sctx->spec);
 
@@ -577,6 +697,7 @@ static inline __attribute__((always_inline)) int rpQueryItNextImpl(ResultProcess
       IteratorStatus rc = readCandidate(it, withThreshold, base->parent);
       switch (rc) {
         case ITERATOR_EOF:
+          reportIdOnlyRows(self);
           return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_EOF);
         case ITERATOR_STOPPED:
           return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_STOPPED);
@@ -592,6 +713,11 @@ static inline __attribute__((always_inline)) int rpQueryItNextImpl(ResultProcess
     if (!getDocumentMetadata(spec, &spec->docs, sctx, it, self->prefetchDmd, &dmd, self,
                              isProfiled)) {
       continue;
+    }
+
+    if (!dmd) {
+      setIdOnlySearchResult(base, res, it->current, it->lastDocId);
+      return RS_RESULT_OK;
     }
 
     if (!validateDmdSlot(self, dmd)) {
@@ -757,6 +883,7 @@ static int rpQueryItNextAsyncDiskWithThresholdProfiled(ResultProcessor *base, Se
 
 static void rpQueryItFree(ResultProcessor *iter) {
   RPQueryIterator *self = (RPQueryIterator *)iter;
+  reportIdOnlyRows(self);
   self->iterator->Free(self->iterator);
   rm_free((void *)self->querySlots);
 
@@ -870,8 +997,15 @@ QueryIterator *QITR_GetRootFilter(QueryProcessingCtx *it) {
   return NULL;
 }
 
+void RPQueryIterator_SetHotBypass(ResultProcessor *rp, bool enabled) {
+  RS_ASSERT(rp->type == RP_INDEX && rp->Free == rpQueryItFree);
+  RPQueryIterator *self = (RPQueryIterator *)rp;
+  self->hotBypass = enabled && !self->sctx->spec->diskSpec;
+}
+
 void QITR_PushRP(QueryProcessingCtx *it, ResultProcessor *rp) {
   rp->parent = it;
+  QITR_NoteProcessor(it, rp);
   if (!it->rootProc) {
     it->endProc = it->rootProc = rp;
     rp->upstream = NULL;
@@ -904,6 +1038,11 @@ typedef struct {
   RSFreeFunction scorerFree;
   ScoringFunctionArgs scorerCtx;
   const RLookupKey *scoreKey;
+  // The scorer reads only the id, score, docLen and maxTermFreq of its metadata.
+  bool hotOnly;
+  // What a hot-only scorer reads for an ID-only row: the root writes those four fields for each
+  // such row it hands on (see `QITR_NoteProcessor`). The other fields are never read.
+  RSDocumentMetadata hotView;
 } RPScorer;
 
 static int rpscoreNext(ResultProcessor *base, SearchResult *res) {
@@ -916,8 +1055,18 @@ static int rpscoreNext(ResultProcessor *base, SearchResult *res) {
       return rc;
     }
 
+    const RSDocumentMetadata *dmd;
+    if (SearchResult_DocumentMetadataIsIdOnly(res)) {
+      // Only transparent stages separate this scorer from the root, so the view holds this row.
+      RS_LOG_ASSERT(self->hotOnly && self->hotView.id == SearchResult_GetDocId(res),
+                    "an ID-only row reaches a scorer through its view");
+      dmd = &self->hotView;
+    } else {
+      dmd = SearchResult_GetDocumentMetadata(res);
+    }
     // Apply the scoring function
-    SearchResult_SetScore(res, self->scorer(&self->scorerCtx, SearchResult_GetIndexResult(res), SearchResult_GetDocumentMetadata(res), base->parent->minScore));
+    SearchResult_SetScore(res, self->scorer(&self->scorerCtx, SearchResult_GetIndexResult(res), dmd,
+                                            base->parent->minScore));
     if (self->scorerCtx.scrExp) {
       SearchResult_SetScoreExplain(res, (RSScoreExplain *)self->scorerCtx.scrExp);
       self->scorerCtx.scrExp = rm_calloc(1, sizeof(RSScoreExplain));
@@ -959,6 +1108,11 @@ ResultProcessor *RPScorer_New(const ExtScoringFunctionCtx *funcs,
                               const RLookupKey *rlk) {
   RPScorer *ret = rm_calloc(1, sizeof(*ret));
   ret->scorer = funcs->sf;
+  ret->hotOnly = funcs->hotOnly;
+#ifdef ENABLE_ASSERT
+  // A hot-only scorer that reads another field of its view gets garbage, and faults on a pointer.
+  memset(&ret->hotView, 0xA5, sizeof(ret->hotView));
+#endif
   ret->scorerFree = funcs->ff;
   ret->scorerCtx = *fnargs;
   ret->scoreKey = rlk;
@@ -1398,6 +1552,70 @@ static int cmpByFields(const void *e1, const void *e2, const void *udata) {
   return SearchResult_CmpByFields(
       self->fieldcmp.keys, self->fieldcmp.nkeys,
       h1, h2, self->fieldcmp.ascendMap, qerr);
+}
+
+// Whether the sorter reads a row's sortables before it keeps the row: its keys or its score
+// tie-break key come from the sorting vector.
+static bool sorterReadsSortingVector(const ResultProcessor *rp) {
+  const RPSorter *self = (const RPSorter *)rp;
+  if (self->scoreTieBreakKey && (RLookupKey_GetFlags(self->scoreTieBreakKey) & RLOOKUP_F_SVSRC)) {
+    return true;
+  }
+  for (size_t i = 0; i < self->fieldcmp.nkeys; ++i) {
+    if (RLookupKey_GetFlags(self->fieldcmp.keys[i]) & RLOOKUP_F_SVSRC) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void QITR_NoteProcessor(QueryProcessingCtx *it, ResultProcessor *rp) {
+  // A generic row source can carry the zero-valued RP_INDEX tag: check the constructor too.
+  if (!it->rootProc || rp == it->rootProc || it->rootProc->type != RP_INDEX ||
+      it->rootProc->Free != rpQueryItFree) {
+    return;
+  }
+  RPQueryIterator *root = (RPQueryIterator *)it->rootProc;
+  if (root->rows != RootRows_Undecided) {
+    return;
+  }
+  if (!root->hotBypass) {
+    root->rows = RootRows_Metadata;
+    return;
+  }
+  switch (rp->type) {
+    case RP_YIELDED_VALUES_LOADER:
+    case RP_PAGER_LIMITER:
+    case RP_PROFILE:
+      // Transparent: hand each row on as it comes.
+      return;
+    case RP_SCORER:
+      if (rp->Free == rpscoreFree && ((RPScorer *)rp)->hotOnly) {
+        root->scorerView = &((RPScorer *)rp)->hotView;
+        return;
+      }
+      root->rows = RootRows_Metadata;
+      return;
+    case RP_SORTER:
+      root->rows = rp->Free == rpsortFree && !sorterReadsSortingVector(rp) ? RootRows_IdOnly
+                                                                           : RootRows_Metadata;
+      return;
+    case RP_MAX_SCORE_NORMALIZER:
+    case RP_SAFE_DEPLETER:
+    case RP_DEPLETER:
+      // Complete each row they keep, in `SearchResult_BufferIndexResult`.
+    case RP_COUNTER:
+      // Discards every row.
+      root->rows = RootRows_IdOnly;
+      return;
+    case RP_LOADER:
+    case RP_SAFE_LOADER:
+    case RP_KEY_NAME_LOADER:
+    case RP_HIGHLIGHTER:
+    default:
+      root->rows = RootRows_Metadata;
+      return;
+  }
 }
 
 // Caps the up-front heap allocation: `maxresults` comes from the user's LIMIT or SORTBY MAX and

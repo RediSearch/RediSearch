@@ -126,6 +126,9 @@ typedef struct {
   unsigned int BM25STD_TanhFactor;
   // OOM policy
   RSOomPolicy oomPolicy;
+  // Whether the RAM query root may read a candidate's scalars from the page store instead of its
+  // metadata (`search-_doc-table-hot-bypass`). Off, every candidate reads its metadata.
+  bool docTableHotBypass;
 } RequestConfig;
 
 typedef struct {
@@ -563,6 +566,7 @@ static_assert(DISK_ASYNC_READ_POOL_SIZE_MAX * DISK_ASYNC_READ_QUEUE_FACTOR_MAX <
     .indexerYieldEveryOpsWhileLoading = DEFAULT_INDEXER_YIELD_EVERY_OPS,       \
     .bgIndexingSleepDurationMicroseconds = DEFAULT_BG_INDEX_SLEEP_DURATION_US, \
     .requestConfigParams.oomPolicy = DEFAULT_OOM_POLICY,                       \
+    .requestConfigParams.docTableHotBypass = true,                             \
     .minTrimDelayMS = DEFAULT_MIN_TRIM_DELAY,                                  \
     .maxTrimDelayMS = DEFAULT_MAX_TRIM_DELAY,                                  \
     .trimmingStateCheckDelayMS = DEFAULT_TRIMMING_STATE_CHECK_DELAY,           \

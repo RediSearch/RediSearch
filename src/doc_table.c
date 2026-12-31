@@ -9,6 +9,7 @@
 #include "doc_table.h"
 #include "byte_offsets_ffi.h"
 #include "doc_key_map_ffi.h"
+#include "doc_pages_ffi.h"
 #include "deleted_docs_ffi.h"
 #include "rmutil/rm_assert.h"
 
@@ -39,6 +40,7 @@ DocTable NewDocTable(size_t cap, size_t max_size, bool track_deleted) {
       .sortablesSize = 0,
       .maxSize = max_size,
       .deletedDocs = track_deleted ? DeletedDocs_New() : NULL,
+      .pages = DocPages_New(),
   };
   ret.buckets = rm_calloc(cap, sizeof(*ret.buckets));
   ret.memsize = cap * sizeof(*ret.buckets) + sizeof(DocTable);
@@ -204,6 +206,27 @@ bool DocTable_BuildKeyMapBatch(DocTable *t, DocTableKeyMapIterator *iter, size_t
   return false;
 }
 
+// Where a reader of the row finds the expiration of `dmd`.
+static inline DocExpiration expirationOf(int64_t expirationTimeNs) {
+  return expirationTimeNs ? DocExpiration_InMetadata : DocExpiration_None;
+}
+
+// The row of `dmd` in `DocTable.pages`.
+static inline DocScalars scalarsOf(const RSDocumentMetadata *dmd) {
+  return (DocScalars){
+      .score = dmd->score,
+      .doc_len = dmd->docLen,
+      .max_term_freq = dmd->maxTermFreq,
+      .expiration = expirationOf(__atomic_load_n(&dmd->expirationTimeNs, __ATOMIC_RELAXED)),
+  };
+}
+
+void DocTable_SyncScalars(DocTable *t, const RSDocumentMetadata *dmd) {
+  const bool updated = DocPages_Update(t->pages, dmd->id, scalarsOf(dmd));
+  RS_LOG_ASSERT(updated, "a live document has a row in the page store");
+  (void)updated;
+}
+
 static inline void DocTable_Set(DocTable *t, t_docId docId, RSDocumentMetadata *dmd) {
   uint32_t bucket = DocTable_GetBucket(t, docId);
   if (bucket >= t->cap && t->cap < t->maxSize) {
@@ -327,8 +350,13 @@ static inline int64_t expirationTimePointToNs(t_expirationTimePoint t) {
   return (int64_t)t.tv_sec * 1000000000LL + (int64_t)t.tv_nsec;
 }
 
-void DocTable_SetDocExpiration(RSDocumentMetadata *dmd, t_expirationTimePoint ttl) {
-  __atomic_store_n(&dmd->expirationTimeNs, expirationTimePointToNs(ttl), __ATOMIC_RELAXED);
+void DocTable_SetDocExpiration(const DocTable *t, RSDocumentMetadata *dmd,
+                               t_expirationTimePoint ttl) {
+  const int64_t ns = expirationTimePointToNs(ttl);
+  __atomic_store_n(&dmd->expirationTimeNs, ns, __ATOMIC_RELAXED);
+  // A reader may see the flag and the deadline in either order. Without the flag it skips the
+  // deadline, which reads as the state before this call; with it, it reads the deadline.
+  DocPages_SetExpiration(t->pages, dmd->id, expirationOf(ns));
 }
 
 // Sets the doc-level TTL on the DMD and delegates the per-field entry to
@@ -337,7 +365,7 @@ void DocTable_SetDocExpiration(RSDocumentMetadata *dmd, t_expirationTimePoint tt
 // strictly an HFE store, which lets iterators use `t->ttl == NULL` as their
 // per-spec gate. Takes ownership of `sortedFieldWithExpiration`.
 void DocTable_UpdateExpiration(DocTable *t, RSDocumentMetadata* dmd, t_expirationTimePoint ttl, FieldExpirations sortedFieldWithExpiration) {
-  DocTable_SetDocExpiration(dmd, ttl);
+  DocTable_SetDocExpiration(t, dmd, ttl);
   DocTable_UpdateFieldExpiration(t, dmd, sortedFieldWithExpiration);
 }
 
@@ -378,6 +406,7 @@ void DocTable_ClearExpirationData(DocTable *t) {
   // simplest correct path. Caller holds the write lock (see header), but use
   // the relaxed atomic store to match the access pattern everywhere else.
   DOCTABLE_FOREACH(t, __atomic_store_n(&dmd->expirationTimeNs, 0, __ATOMIC_RELAXED));
+  DocPages_ClearExpirations(t->pages);
   TimeToLiveTable_Destroy(&t->ttl);
 }
 
@@ -425,6 +454,9 @@ RSDocumentMetadata *DocTable_Put(DocTable *t, const char *s, size_t n, double sc
   }
 
   DocTable_Set(t, docId, dmd);
+  const bool inserted = DocPages_Insert(t->pages, docId, scalarsOf(dmd));
+  RS_LOG_ASSERT(inserted, "a new docId has no row in the page store");
+  (void)inserted;
   ++t->size;
   t->memsize += sdsAllocSize(keyPtr);
   DMD_Incref(dmd); // Reference for the caller
@@ -502,6 +534,8 @@ void DocTable_Free(DocTable *t) {
   while (t->pendingSlotDeletions) {
     DocTable_RemovePendingDeletion(t, t->pendingSlotDeletions);
   }
+  DocPages_Free(t->pages);
+  t->pages = NULL;
 }
 
 // Remove a document from the table by its internal docId (unified unlink-driven
@@ -518,6 +552,9 @@ RSDocumentMetadata *DocTable_DeleteById(DocTable *t, t_docId docId) {
   if (t->deletedDocs) {
     DeletedDocs_Record(t->deletedDocs, docId);
   }
+  const bool removed = DocPages_Remove(t->pages, docId, NULL);
+  RS_LOG_ASSERT(removed, "a document in the table has a row in the page store");
+  (void)removed;
 
   if (t->keyMap) {
     bool removed = DocKeyMap_Remove(t->keyMap, (const uint8_t *)md->keyPtr, sdslen(md->keyPtr), docId);
@@ -695,6 +732,7 @@ int DocTable_LegacyRdbLoad(DocTable *t, RedisModuleIO *rdb, int encver) {
       ++deletedElements;
       DMD_Free(dmd);
     } else {
+      // No row in the page store: the ids come from the file, and nothing queries this table.
       DocTable_Set(t, dmd->id, dmd);
       t->memsize += sizeof(RSDocumentMetadata) + len;
     }
@@ -775,6 +813,10 @@ t_docId DocTable_GetIdByKey(const DocTable *t, const char *key, size_t len) {
 
 size_t DocTable_KeyMapMemoryUsage(const DocTable *t) {
   return DocKeyMap_MemoryUsage(t->keyMap);
+}
+
+size_t DocTable_PagesMemoryUsage(const DocTable *t) {
+  return DocPages_MemoryUsage(t->pages);
 }
 
 size_t DocTable_DeletedDocsMemoryUsage(const DocTable *t) {

@@ -18,6 +18,8 @@
 #include "ttl_table.h"
 #include "slots_tracker_ffi.h"
 typedef struct DocKeyMap DocKeyMap;
+// Defined in doc_pages_ffi.h.
+struct DocPageStore;
 
 #ifdef __cplusplus
 extern "C" {
@@ -92,6 +94,13 @@ typedef struct {
   // owned by the table, fed under the spec write lock. NULL unless the table was created to
   // track deletions (the THREAD GC policy). See `deleted_docs_ffi.h`.
   struct DeletedDocs *deletedDocs;
+  // A copy of every live document's score, `docLen`, `maxTermFreq` and whether it has a
+  // document-level expiration, by docId, for the RAM query root. The metadata stays the source of
+  // truth: every writer of those fields, and every insert and delete, updates the copy under the
+  // spec write lock (`DocTable_SyncScalars`), except the expiration flag, which EXPIRE and PERSIST
+  // set under the read lock. Allocated with the table and freed only with it, so a query's
+  // `DocPagesCurrentPage` never outlives it while the query holds the spec lock.
+  struct DocPageStore *pages;
 } DocTable;
 
 #define DOCTABLE_FOREACH(dt, code)                                           \
@@ -140,6 +149,9 @@ bool DocTable_KeyEquals(const DocTable *t, t_docId id, const char *key, size_t l
 
 /* Key-map allocation, including unused capacity; zero when disabled. */
 size_t DocTable_KeyMapMemoryUsage(const DocTable *t);
+
+/* The page store's allocation; the copy of the scalars is part of the table's footprint. */
+size_t DocTable_PagesMemoryUsage(const DocTable *t);
 
 /* An estimate of the `deletedDocs` set's memory; zero when the table tracks no deletions. */
 size_t DocTable_DeletedDocsMemoryUsage(const DocTable *t);
@@ -237,12 +249,15 @@ void DocTable_SetByteOffsets(RSDocumentMetadata *dmd, RSByteOffsets *offsets);
 void DocTable_UpdateExpiration(DocTable *t, RSDocumentMetadata* dmd, t_expirationTimePoint ttl, FieldExpirations allFieldSorted);
 
 // Sets only the doc-level TTL on `dmd` (relaxed atomic store on
-// `expirationTimeNs`) without touching the per-field TTL table. Safe to call
-// under the spec read lock: the only mutation is the atomic store, paired
-// with the relaxed atomic load in DocTable_IsDocExpired. Used by the
+// `expirationTimeNs`) without touching the per-field TTL table, and the
+// matching expiration flag of its row in `t->pages`. Safe to call under the
+// spec read lock: the only mutations are the atomic store, paired with the
+// relaxed atomic load in DocTable_IsDocExpired, and the flag, which
+// DocPages_SetExpiration flips with a relaxed atomic. Used by the
 // EXPIRE/PERSIST keyspace-notification fast path, which must leave HFE
 // state intact.
-void DocTable_SetDocExpiration(RSDocumentMetadata *dmd, t_expirationTimePoint ttl);
+void DocTable_SetDocExpiration(const DocTable *t, RSDocumentMetadata *dmd,
+                               t_expirationTimePoint ttl);
 
 // Replaces the per-field expiration entry for `dmd` without touching
 // `dmd->expirationTimeNs`. Takes ownership of `sortedFieldWithExpiration`:
@@ -262,6 +277,11 @@ static inline FieldExpirations DocTable_TakeFieldExpirations(FieldExpirations *s
 }
 
 bool DocTable_IsDocExpired(DocTable* t, const RSDocumentMetadata* dmd, struct timespec* expirationPoint);
+
+// Copy the score, `docLen` and `maxTermFreq` of `dmd`, and whether it has a document-level
+// expiration, to its row in `t->pages`. Call it after writing any of them on a live document.
+// Caller holds the spec write lock.
+void DocTable_SyncScalars(DocTable *t, const RSDocumentMetadata *dmd);
 
 // Clear all expiration data from this doc table.
 // Resets `expirationTimeNs` on every DMD and destroys the TTL table.
@@ -388,7 +408,8 @@ static inline void DMD_Return(const RSDocumentMetadata *cdmd) {
  * The loaded table only lives until loading ends: Indexes_UpgradeLegacyIndexes then drops the
  * legacy index keys, replaces this table with a new one and the index is rebuilt from the
  * keyspace. Nothing loaded here, deleted docs and their postings included, ever reaches the GC,
- * so it needs no record of them.
+ * so it needs no record of them. Queries are refused while loading, so the loaded documents get
+ * no rows in `pages`: the replacement table fills its own as the keyspace is indexed again.
  */
 int DocTable_LegacyRdbLoad(DocTable *t, RedisModuleIO *rdb, int encver);
 

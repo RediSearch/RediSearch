@@ -20,6 +20,7 @@
 #include "synonym_map.h"
 #include "snowball/include/libstemmer.h"
 #include "default.h"
+#include "extension.h"
 #include "tokenize.h"
 #include "tokenize_cn.h"
 #include "rmutil/vector.h"
@@ -783,38 +784,44 @@ void DefaultExpanderFree(void *p) {
   StemmerExpanderFree(p);
 }
 
-/* Register the default extension */
+/* Register the default extension. The scorers registered as hot-only read nothing from the
+ * metadata but its id, score, docLen and maxTermFreq; HAMMING (payload), SPARSE and DOCSCORE get
+ * the full metadata. */
 int DefaultExtensionInit(RSExtensionCtx *ctx) {
 
   /* TF-IDF scorer */
-  if (ctx->RegisterScoringFunction(TFIDF_SCORER_NAME, TFIDFScorer, NULL, NULL) ==
-      REDISEARCH_ERR) {
+  if (Ext_RegisterBuiltinScoringFunction(TFIDF_SCORER_NAME, TFIDFScorer, NULL, NULL,
+                                         /*hotOnly=*/true) == REDISEARCH_ERR) {
     return REDISEARCH_ERR;
   }
 
   /* DisMax-alike scorer */
-  if (ctx->RegisterScoringFunction(DISMAX_SCORER_NAME, DisMaxScorer, NULL, NULL) ==
-      REDISEARCH_ERR) {
+  if (Ext_RegisterBuiltinScoringFunction(DISMAX_SCORER_NAME, DisMaxScorer, NULL, NULL,
+                                         /*hotOnly=*/true) == REDISEARCH_ERR) {
     return REDISEARCH_ERR;
   }
 
   /* Register BM25 scorer - DEPRECATED NON-STANDARD VARIATION */
-  if (ctx->RegisterScoringFunction(BM25_SCORER_NAME, BM25Scorer, NULL, NULL) == REDISEARCH_ERR) {
+  if (Ext_RegisterBuiltinScoringFunction(BM25_SCORER_NAME, BM25Scorer, NULL, NULL,
+                                         /*hotOnly=*/true) == REDISEARCH_ERR) {
     return REDISEARCH_ERR;
   }
 
   /* Register BM25 scorer - STANDARD VARIATION */
-  if (ctx->RegisterScoringFunction(BM25_STD_SCORER_NAME, BM25StdScorer, NULL, NULL) == REDISEARCH_ERR) {
+  if (Ext_RegisterBuiltinScoringFunction(BM25_STD_SCORER_NAME, BM25StdScorer, NULL, NULL,
+                                         /*hotOnly=*/true) == REDISEARCH_ERR) {
     return REDISEARCH_ERR;
   }
 
   /* Register BM25 scorer - NORMALIZED STANDARD VARIATION - TANH */
-  if (ctx->RegisterScoringFunction(BM25_STD_NORMALIZED_TANH_SCORER_NAME, BM25StdTanhScorer, NULL, NULL) == REDISEARCH_ERR) {
+  if (Ext_RegisterBuiltinScoringFunction(BM25_STD_NORMALIZED_TANH_SCORER_NAME, BM25StdTanhScorer,
+                                         NULL, NULL, /*hotOnly=*/true) == REDISEARCH_ERR) {
     return REDISEARCH_ERR;
   }
 
   /* Register BM25 scorer - NORMALIZED STANDARD VARIATION - MAX */
-  if (ctx->RegisterScoringFunction(BM25_STD_NORMALIZED_MAX_SCORER_NAME, BM25StdScorer, NULL, NULL) == REDISEARCH_ERR) {
+  if (Ext_RegisterBuiltinScoringFunction(BM25_STD_NORMALIZED_MAX_SCORER_NAME, BM25StdScorer, NULL,
+                                         NULL, /*hotOnly=*/true) == REDISEARCH_ERR) {
     return REDISEARCH_ERR;
   }
 
@@ -824,8 +831,8 @@ int DefaultExtensionInit(RSExtensionCtx *ctx) {
     return REDISEARCH_ERR;
   }
   /* Register TFIDF.DOCNORM */
-  if (ctx->RegisterScoringFunction(TFIDF_DOCNORM_SCORER_NAME, TFIDFNormDocLenScorer, NULL, NULL) ==
-      REDISEARCH_ERR) {
+  if (Ext_RegisterBuiltinScoringFunction(TFIDF_DOCNORM_SCORER_NAME, TFIDFNormDocLenScorer, NULL,
+                                         NULL, /*hotOnly=*/true) == REDISEARCH_ERR) {
     return REDISEARCH_ERR;
   }
 

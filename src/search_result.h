@@ -120,7 +120,9 @@ static inline void SearchResult_SetScoreExplain(SearchResult *res, RSScoreExplai
  *
  *   0             none: no metadata (coordinator rows, tombstones, cleared rows).
  *   1             ID-only: the doc id is known and the metadata has not been fetched. Its
- *                 metadata must not be read. No processor produces it yet.
+ *                 metadata must not be read. The RAM query root produces it for a candidate the
+ *                 page store answers for, when no stage before the first one that completes rows
+ *                 reads metadata (`QITR_NoteProcessor`).
  *   pointer | 2   unowned: the query root borrowed it from the RAM document table under the spec
  *                 read lock. The row holds no reference and never releases it.
  *   pointer       owned: the row holds one reference, released when the row is cleared or
@@ -149,6 +151,20 @@ static inline void SearchResult_SetScoreExplain(SearchResult *res, RSScoreExplai
 
 // Defined in spec.c: whether this thread holds a spec lock.
 bool IndexSpec_ThreadHoldsLock(void);
+
+/**
+ * Marks `res`, which holds no metadata, as ID-only: its doc id is set and its metadata is fetched
+ * later, under the same spec lock (`SearchResult_AdmitDocumentMetadata`).
+ *
+ * # Safety
+ *
+ * 1. `res` must be a [valid], non-null pointer to a [`SearchResult`] holding no metadata.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+static inline void SearchResult_SetIdOnlyDocumentMetadata(SearchResult *res) {
+  res->_document_metadata = SEARCH_RESULT_DMD_ID_ONLY;
+}
 
 static inline bool SearchResult_DocumentMetadataIsIdOnly(const SearchResult *res) {
   return res->_document_metadata == SEARCH_RESULT_DMD_ID_ONLY;

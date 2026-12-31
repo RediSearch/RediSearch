@@ -2776,6 +2776,12 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
   )
 
   // Boolean parameters
+  RM_TRY(RedisModule_RegisterBoolConfig(
+      ctx, "search-_doc-table-hot-bypass", 1,
+      REDISMODULE_CONFIG_DEFAULT | REDISMODULE_CONFIG_HIDDEN | REDISMODULE_CONFIG_UNPREFIXED,
+      get_bool_config, set_bool_config, NULL,
+      (void *)&(RSGlobalConfig.requestConfigParams.docTableHotBypass)))
+
   RM_TRY(
     RedisModule_RegisterBoolConfig(
       ctx, "search-_free-resource-on-thread", 1,

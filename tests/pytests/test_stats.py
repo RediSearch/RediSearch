@@ -331,12 +331,19 @@ def testDocTableInfo(env):
     n = env.shardsCount
 
     # Initial size = sizeof(DocTable) + (INITIAL_DOC_TABLE_SIZE * sizeof(DMDChain *))
-    #              = 96 + (1000 * 8) = 8096 bytes
-    doc_table_size_mb = 8096 / (1024 * 1024)
+    #              = 104 + (1000 * 8) = 8104 bytes
+
+    # The doc table's page store, a copy of the scalars of every live document, is part of the doc
+    # table's size. Its size follows the page growth, so it is read from the shards.
+    def page_store_bytes():
+        return sum(dict(zip(*[iter(res)] * 2))['bytes'] for res in
+                   run_command_on_all_shards(env, debug_cmd(), 'DOC_PAGES_INFO', 'idx'))
 
     d = index_info(env)
     env.assertEqual(int(d['num_docs']), 0)
-    env.assertEqual(float(d['doc_table_size_mb']), n * doc_table_size_mb)
+    env.assertGreater(page_store_bytes(), 0)
+    env.assertEqual(float(d['doc_table_size_mb']),
+                    (n * 8104 + page_store_bytes()) / (1024 * 1024))
     env.assertEqual(int(d['sortable_values_size_mb']), 0)
 
     conn.execute_command('HSET', 'a', 'txt', 'hello')
@@ -353,7 +360,8 @@ def testDocTableInfo(env):
     #   + (strlen(key) + 2)
     # = (72 - 8) + 3 = 67
     # 2 docs * 67 = 134
-    exp_doc_table_size = (n * doc_table_size_mb) + (134 / (1024 * 1024))
+    # Plus the page store.
+    exp_doc_table_size = (n * 8104 + 134 + page_store_bytes()) / (1024 * 1024)
     env.assertEqual(doctable_size1, exp_doc_table_size)
     sortable_size1 = float(d['sortable_values_size_mb'])
     env.assertGreater(sortable_size1, 0)
@@ -366,6 +374,7 @@ def testDocTableInfo(env):
     env.assertEqual(int(d['num_docs']), 2)
     doctable_size2 = float(d['doc_table_size_mb'])
     env.assertEqual(doctable_size1, doctable_size2)
+    env.assertEqual(doctable_size2, (n * 8104 + 134 + page_store_bytes()) / (1024 * 1024))
     sortable_size2 = float(d['sortable_values_size_mb'])
     env.assertLess(sortable_size1, sortable_size2)
 
@@ -385,7 +394,8 @@ def testDocTableInfo(env):
     run_command_on_all_shards(env, debug_cmd(), 'GC_FORCEINVOKE', 'idx')
     d = index_info(env)
     env.assertEqual(int(d['num_docs']), 0)
-    env.assertEqual(float(d['doc_table_size_mb']), n * doc_table_size_mb)
+    env.assertEqual(float(d['doc_table_size_mb']),
+                    (n * 8104 + page_store_bytes()) / (1024 * 1024))
     env.assertEqual(int(d['sortable_values_size_mb']), 0)
 
 @skip(cluster=True)

@@ -69,6 +69,15 @@ def testRDBCompatibility(env):
         env.assertEqual(res['index_definition'], ['key_type', 'HASH', 'prefixes', ['tt'], 'default_language', 'french', 'language_field', 'MyLang', 'default_score', '0.5', 'score_field', 'MyScore', 'payload_field', 'MyPayload', 'indexes_all', 'false'])
         env.assertEqual(res['num_docs'], 1000)
         env.expect('FT.SEARCH', 'idx', 'Short', 'LIMIT', '0', '0').equal([943])
+        # The upgrade replaced the loaded doc table and indexed the keyspace again, filling the
+        # new table's page store: the root reads the same with the store and without it.
+        for query in (('FT.SEARCH', 'idx', 'Short', 'WITHSCORES', 'NOCONTENT', 'LIMIT', 0, 50),
+                      ('FT.SEARCH', 'idx', '*', 'NOCONTENT', 'LIMIT', 0, 50),
+                      ('FT.SEARCH', 'idx', '*', 'LIMIT', 0, 0)):
+            env.expect('CONFIG', 'SET', 'search-_doc-table-hot-bypass', 'no').ok()
+            withoutStore = env.cmd(*query)
+            env.expect('CONFIG', 'SET', 'search-_doc-table-hot-bypass', 'yes').ok()
+            env.assertEqual(env.cmd(*query), withoutStore, message=(fileName, query))
         if fileName == 'redisearch_1.6.13_with_synonyms.rdb':
             res = env.cmd('FT.SYNDUMP idx')
             res = {res[i]: res[i + 1] for i in range(0, len(res), 2)}

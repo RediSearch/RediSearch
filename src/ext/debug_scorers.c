@@ -119,19 +119,24 @@ static double TestSumBm25IdfScorer(const ScoringFunctionArgs *ctx, const RSIndex
 int Ext_RegisterTestScorers(void) {
   int result = REDISEARCH_OK;
 
-  if (Ext_RegisterScoringFunction(TEST_NUM_DOCS_SCORER_NAME, TestNumDocsScorer, NULL, NULL) != REDISEARCH_OK) {
+  if (Ext_RegisterBuiltinScoringFunction(TEST_NUM_DOCS_SCORER_NAME, TestNumDocsScorer, NULL, NULL,
+                                         /*hotOnly=*/true) != REDISEARCH_OK) {
     result = REDISEARCH_ERR;
   }
-  if (Ext_RegisterScoringFunction(TEST_NUM_TERMS_SCORER_NAME, TestNumTermsScorer, NULL, NULL) != REDISEARCH_OK) {
+  if (Ext_RegisterBuiltinScoringFunction(TEST_NUM_TERMS_SCORER_NAME, TestNumTermsScorer, NULL, NULL,
+                                         /*hotOnly=*/true) != REDISEARCH_OK) {
     result = REDISEARCH_ERR;
   }
-  if (Ext_RegisterScoringFunction(TEST_AVG_DOC_LEN_SCORER_NAME, TestAvgDocLenScorer, NULL, NULL) != REDISEARCH_OK) {
+  if (Ext_RegisterBuiltinScoringFunction(TEST_AVG_DOC_LEN_SCORER_NAME, TestAvgDocLenScorer, NULL,
+                                         NULL, /*hotOnly=*/true) != REDISEARCH_OK) {
     result = REDISEARCH_ERR;
   }
-  if (Ext_RegisterScoringFunction(TEST_SUM_IDF_SCORER_NAME, TestSumIdfScorer, NULL, NULL) != REDISEARCH_OK) {
+  if (Ext_RegisterBuiltinScoringFunction(TEST_SUM_IDF_SCORER_NAME, TestSumIdfScorer, NULL, NULL,
+                                         /*hotOnly=*/true) != REDISEARCH_OK) {
     result = REDISEARCH_ERR;
   }
-  if (Ext_RegisterScoringFunction(TEST_SUM_BM25_IDF_SCORER_NAME, TestSumBm25IdfScorer, NULL, NULL) != REDISEARCH_OK) {
+  if (Ext_RegisterBuiltinScoringFunction(TEST_SUM_BM25_IDF_SCORER_NAME, TestSumBm25IdfScorer, NULL,
+                                         NULL, /*hotOnly=*/true) != REDISEARCH_OK) {
     result = REDISEARCH_ERR;
   }
 

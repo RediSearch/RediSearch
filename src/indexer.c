@@ -366,8 +366,10 @@ static void assignDocId(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx) {
       return;
     }
 
+    // Also on the metadata of an already indexed document that a write without REPLACE reuses.
     md->maxTermFreq = aCtx->fwIdx->maxTermFreq;
     md->docLen = aCtx->fwIdx->totalFreq;
+    DocTable_SyncScalars(&spec->docs, md);
     Indexer_AddNewDocStats(spec, md->docLen);
 
     if (RSSortingVector_Length(&aCtx->sv)) {

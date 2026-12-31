@@ -7,6 +7,8 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
+#include "doc_pages_ffi.h"
+#include "result_processor.h"
 #include "op_block_client.h"
 #include <math.h>
 #include <stdint.h>
@@ -1950,6 +1952,45 @@ static void replySortVector(const char *name, const RSDocumentMetadata *dmd,
     RedisModule_Reply_ArrayEnd(reply);
   }
   RedisModule_Reply_ArrayEnd(reply);
+}
+
+/**
+ * FT.DEBUG DOC_PAGES_INFO <index>
+ * The doc table's page store: allocated bytes (the part of `doc_table_size_mb` it accounts for),
+ * live rows and nonempty pages.
+ */
+DEBUG_COMMAND(DocPagesInfo) {
+  if (!debugCommandsEnabled(ctx)) {
+    return RedisModule_ReplyWithError(ctx, NODEBUG_ERR);
+  }
+  if (argc != 3) {
+    return RedisModule_WrongArity(ctx);
+  }
+  GET_SEARCH_CTX(argv[2]);
+  const DocPageStats stats = DocPages_Stats(sctx->spec->docs.pages, 0);
+  RedisModule_ReplyWithArray(ctx, 6);
+  RedisModule_ReplyWithCString(ctx, "bytes");
+  RedisModule_ReplyWithLongLong(ctx, DocTable_PagesMemoryUsage(&sctx->spec->docs));
+  RedisModule_ReplyWithCString(ctx, "records");
+  RedisModule_ReplyWithLongLong(ctx, stats.records);
+  RedisModule_ReplyWithCString(ctx, "pages");
+  RedisModule_ReplyWithLongLong(ctx, stats.pages);
+  SearchCtx_Release(sctx);
+  return REDISMODULE_OK;
+}
+
+/**
+ * FT.DEBUG HOT_BYPASS_ROWS
+ * Rows this process's RAM query roots answered from the page store, a running total.
+ */
+DEBUG_COMMAND(HotBypassRows) {
+  if (!debugCommandsEnabled(ctx)) {
+    return RedisModule_ReplyWithError(ctx, NODEBUG_ERR);
+  }
+  if (argc != 2) {
+    return RedisModule_WrongArity(ctx);
+  }
+  return RedisModule_ReplyWithLongLong(ctx, (long long)RPQueryIterator_HotBypassRows());
 }
 
 /**
@@ -4282,6 +4323,8 @@ DebugCommandType commands[] = {{"DUMP_INVIDX", DumpInvertedIndex}, // Print all 
                                {"IDTODOCID", IdToDocId},
                                {"DOCIDTOID", DocIdToId},
                                {"DOCINFO", DocInfo},
+                               {"DOC_PAGES_INFO", DocPagesInfo},
+                               {"HOT_BYPASS_ROWS", HotBypassRows},
                                {"DUMP_PHONETIC_HASH", DumpPhoneticHash},
                                {"DUMP_SUFFIX_TRIE", DumpSuffix},
                                {"DUMP_TERMS", DumpTerms},
