@@ -11,6 +11,7 @@
 #include <cstring>
 #include <random>
 #include <vector>
+#include "vecsim/memory/vecsim_malloc.h"
 #include "vecsim/spaces/normalize/compute_norm.h"
 #include "vecsim/spaces/spaces.h"
 #include "vecsim/types/float16.h"
@@ -20,6 +21,11 @@
 using sq8 = vecsim_types::sq8;
 
 namespace test_utils {
+
+template <typename T>
+inline void normalize(void *blob, size_t dim) {
+    spaces::GetNormalizeFunc<T>()(blob, dim, *VecSimAllocator::newVecsimAllocator());
+}
 
 // Assuming v is a memory allocation of size dim * sizeof(float)
 static void populate_int8_vec(int8_t *v, size_t dim, int seed = 1234) {
@@ -235,7 +241,7 @@ static void populate_sq8_fp32_query(float *v, size_t dim, bool should_normalize 
                                     int seed = 1234, float min = -1.0f, float max = 1.0f) {
     populate_float_vec(v, dim, seed, min, max);
     if (should_normalize) {
-        spaces::GetNormalizeFunc<float>()(v, dim);
+        test_utils::normalize<float>(v, dim);
     }
     preprocess_sq8_fp32_query(v, dim);
 }
@@ -379,7 +385,7 @@ static void populate_sq8_fp16_query(void *buf, size_t dim, bool should_normalize
     std::vector<float> tmp(dim);
     populate_float_vec(tmp.data(), dim, seed, min, max);
     if (should_normalize) {
-        spaces::GetNormalizeFunc<float>()(tmp.data(), dim);
+        test_utils::normalize<float>(tmp.data(), dim);
     }
     auto *bytes = static_cast<uint8_t *>(buf);
     for (size_t i = 0; i < dim; i++) {
@@ -400,7 +406,7 @@ static void populate_float_vec_to_sq8_with_metadata(uint8_t *v, size_t dim,
     std::vector<float> vec(dim);
     populate_float_vec(vec.data(), dim, seed, min, max);
     if (should_normalize) {
-        spaces::GetNormalizeFunc<float>()(vec.data(), dim);
+        test_utils::normalize<float>(vec.data(), dim);
     }
     quantize_float_vec_to_sq8_with_metadata(vec.data(), dim, v);
 }

@@ -385,7 +385,7 @@ TYPED_TEST(UtilsTests, VecSim_Normalize_Vector) {
     v[dim - 1] = exp(44);
 
     // Normalize the vector
-    spaces::GetNormalizeFunc<TypeParam>()(v, dim);
+    test_utils::normalize<TypeParam>(v, dim);
 
     // Check that the normelized vector norm is 1
     TypeParam norm = 0;
@@ -723,7 +723,7 @@ TEST(CommonAPITest, NormalizeBfloat16) {
         v[i] = vecsim_types::float_to_bf16(random_number);
     }
 
-    VecSim_Normalize(v, dim, VecSimType_BFLOAT16);
+    VecSim_Normalize(nullptr, v, dim, VecSimType_BFLOAT16);
 
     // Check that the normalized vector norm is 1.
     float norm = 0;
@@ -748,7 +748,7 @@ TEST(CommonAPITest, NormalizeFloat16) {
         v[i] = vecsim_types::FP32_to_FP16(random_number);
     }
 
-    VecSim_Normalize(v, dim, VecSimType_FLOAT16);
+    VecSim_Normalize(nullptr, v, dim, VecSimType_FLOAT16);
 
     // Check that the normalized vector norm is 1.
     float norm = 0;
@@ -767,7 +767,7 @@ TEST(CommonAPITest, NormalizeInt8) {
 
     test_utils::populate_int8_vec(v, dim);
 
-    VecSim_Normalize(v, dim, VecSimType_INT8);
+    VecSim_Normalize(nullptr, v, dim, VecSimType_INT8);
 
     float res_norm = *(reinterpret_cast<float *>(v + dim));
     // Check that the normalized vector norm is 1.
@@ -786,7 +786,7 @@ TEST(CommonAPITest, NormalizeUint8) {
 
     test_utils::populate_uint8_vec(v, dim);
 
-    VecSim_Normalize(v, dim, VecSimType_UINT8);
+    VecSim_Normalize(nullptr, v, dim, VecSimType_UINT8);
 
     float res_norm = *(reinterpret_cast<float *>(v + dim));
     // Check that the normalized vector norm is 1.
@@ -813,7 +813,7 @@ TEST(CommonAPITest, NormalizeUint8LargeDimension) {
     for (const size_t dim : {size_t{33025}, size_t{33026}, size_t{65537}, size_t{66052}}) {
         std::vector<uint8_t> v(dim + sizeof(float), 255);
 
-        VecSim_Normalize(v.data(), dim, VecSimType_UINT8);
+        VecSim_Normalize(nullptr, v.data(), dim, VecSimType_UINT8);
 
         float res_norm;
         memcpy(&res_norm, v.data() + dim, sizeof(res_norm));
@@ -857,7 +857,7 @@ TEST(CommonAPITest, NormalizeBfloat16Subnormal) {
     const bfloat16 t(0x0001);
     bfloat16 v[] = {t, t};
 
-    VecSim_Normalize(v, 2, VecSimType_BFLOAT16);
+    VecSim_Normalize(nullptr, v, 2, VecSimType_BFLOAT16);
 
     for (const bfloat16 &elem : v) {
         const float val = vecsim_types::bfloat16_to_float32(elem);

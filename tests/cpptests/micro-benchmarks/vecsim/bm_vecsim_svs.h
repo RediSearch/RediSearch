@@ -445,7 +445,7 @@ void BM_VecSimSVS<index_type_t>::InitializeSearchReference() {
     std::vector<data_t> query(dim);
     while (input.read(reinterpret_cast<char *>(query.data()), dim * sizeof(data_t))) {
         // Match the shared normalized query inputs used by the SQ8 basics fixture.
-        VecSim_Normalize(query.data(), dim, index_type_t::get_index_type());
+        VecSim_Normalize(nullptr, query.data(), dim, index_type_t::get_index_type());
         search_queries.push_back(query);
     }
     if (search_queries.empty() || input.gcount() != 0 || !input.eof()) {

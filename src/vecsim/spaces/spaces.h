@@ -15,6 +15,8 @@
 #include <cstdint>
 #include <limits>
 
+struct VecSimAllocator;
+
 namespace spaces {
 
 template <typename RET_TYPE>
@@ -50,7 +52,7 @@ static inline unsigned char combineAlignments(unsigned char a, unsigned char b) 
 }
 
 template <typename DataType>
-using normalizeVector_f = void (*)(void *input_vector, const size_t dim);
+using normalizeVector_f = void (*)(void *input_vector, size_t dim, VecSimAllocator &allocator);
 
 template <typename DataType>
 normalizeVector_f<DataType> GetNormalizeFunc();

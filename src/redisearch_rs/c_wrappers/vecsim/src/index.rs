@@ -423,11 +423,10 @@ impl<'index> IndexRef<'index> {
         let mut blob = vec![0u8; blob_len];
         blob[..query_vector.len()].copy_from_slice(query_vector);
         // SAFETY:
-        // 1. `blob` is `blob_len` bytes, the size VecSim requires for a normalized
-        //    query of this `dim`/`type`, so the in-place normalization (and any
-        //    appended norm) stays in bounds.
-        // 2. `info.dim` and `info.type_` come from this index's own metadata.
-        unsafe { VecSim_Normalize(blob.as_mut_ptr().cast::<c_void>(), info.dim, info.type_) };
+        // 1. `blob` is initialized, exclusively owned and sized for this index,
+        //    including any appended norm. The module allocator provides malloc alignment.
+        // 2. `self` keeps the index valid for the call. Its metadata supplies dim and type.
+        unsafe { VecSim_Normalize(ptr.as_ptr(), blob.as_mut_ptr().cast(), info.dim, info.type_) };
         PreparedAdhocQueryBlob::Normalized(blob)
     }
 }
