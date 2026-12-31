@@ -411,7 +411,7 @@ LOAD of every candidate was inconclusive in that round (all builds 0.87 to
   when long runs of pages are empty (one survivor per 16 pages: about 1,050 B per
   live doc down to 260 to 320 B). The empty descriptors inside a leaf are the
   remaining weakness; skipping long empty runs inside a leaf would address it
-  without hashing.
+  without hashing. That is a follow-up, MOD-22516.
 - **Archive of sparse old leaves.** A second lookup path, generation bumps and a
   debug budget for a pathological span. The direct array's growth, 32 B per
   65,536 ids of live span, is accepted and documented instead.
@@ -458,9 +458,3 @@ Both are in `tasks.md` as follow-ups.
 
 1. Is about 16 B more per document acceptable until the DMD slimming follow-up
    lands, or must the two land in one release?
-2. On an index where most documents have a TTL, each candidate reads the row and
-   then the DMD. If that guard regresses, should the root switch to the metadata
-   path for the whole read once expiring documents are the majority?
-
-Settled: the store is reported inside `doc_table_size_mb`, not as its own
-`FT.INFO` field.
