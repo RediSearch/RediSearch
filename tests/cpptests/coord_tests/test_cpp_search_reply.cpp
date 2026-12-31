@@ -13,12 +13,17 @@ extern "C" {
 #include "module.h"
 extern "C" {
 #include "coord/search_reducer.h"
+// debug_commands.h uses C11 atomic types unavailable in C++.
+bool CoordReduceDebugCtx_IsPaused(void);
+void CoordReduceDebugCtx_SetPauseBeforeN(int n);
 }
 #include "hiredis/hiredis.h"
 #include "hiredis/read.h"
 #include "util/arr/arr.h"
 
+#include <chrono>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef ENABLE_ASSERT
@@ -102,17 +107,64 @@ TEST(SearchReply, ParseErrorStopsAndOverridesPartialResultsAndShardTimeout) {
   }
 }
 
+TEST(SearchReply, EmptySortKeyRequiresWirePrefix) {
+  for (bool resp3 : {false, true}) {
+    for (const std::string key : {"", "$"}) {
+      Request request;
+      request.req.noContent = true;
+      request.req.withSortingKeys = true;
+      if (resp3) {
+        auto row = sequence(
+            '%', {str("id"), str("doc"), str("score"), ",1\r\n", str("sortkey"), str(key)});
+        request.add(
+            sequence('%', {str("format"), str("STRING"), str("total_results"), ":1\r\n",
+                           str("warning"), "*0\r\n", str("results"), sequence('*', {row})}));
+      } else {
+        request.add(sequence('*', {":1\r\n", str("doc"), str("1"), str(key)}));
+      }
+      CoordSearchReducer_DebugReduce(&request.req);
+      EXPECT_EQ(request.req.base.reply.rc, key.empty() ? RS_RESULT_ERROR : RS_RESULT_EOF);
+      EXPECT_EQ(array_len(request.req.base.reply.results), key.empty() ? 0u : 1u);
+    }
+  }
+}
+
+TEST(SearchReply, FanoutMemoryStopKeepsAllAcceptedShards) {
+  for (bool resp3 : {false, true}) {
+    Request request;
+    request.req.noContent = true;
+    request.add(chunk(resp3, str("1")));
+    request.add(chunk(resp3, str("2")));
+    QueryRequestLimits_RequestMemoryStop(&request.req.base.limits);
+    QueryRequestLimits_MarkTimedOut(&request.req.base.limits);
+    CoordSearchReducer_DebugReduce(&request.req);
+    EXPECT_FALSE(QueryError_HasError(&request.req.base.reply.err));
+    EXPECT_EQ(request.req.base.reply.rc, RS_RESULT_EOF);
+    EXPECT_EQ(array_len(request.req.base.reply.results), 6u);
+  }
+}
+
 TEST(SearchReply, MemoryStopEndsStrictReductionAtShardBoundary) {
   for (bool resp3 : {false, true}) {
     Request request;
     request.req.noContent = true;
     request.add(chunk(resp3, str("1")));
     request.add(chunk(resp3, str("not-a-score")));
-    QueryRequestLimits_RequestMemoryStop(&request.req.base.limits);
-    // The timeout-owned reducer still stops at the first completed shard. Parsing
-    // the second shard would expose its malformed score and discard partial rows.
-    QueryRequestLimits_MarkTimedOut(&request.req.base.limits);
+    // DebugReduce selects timeout ownership. Set the timeout flag only after the
+    // first row reaches the pause point, since that flag releases the pause.
+    CoordReduceDebugCtx_SetPauseBeforeN(1);
+    std::thread stop([&] {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (!CoordReduceDebugCtx_IsPaused() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+      }
+      EXPECT_TRUE(CoordReduceDebugCtx_IsPaused());
+      QueryRequestLimits_RequestMemoryStop(&request.req.base.limits);
+      QueryRequestLimits_MarkTimedOut(&request.req.base.limits);
+    });
     CoordSearchReducer_DebugReduce(&request.req);
+    stop.join();
+    CoordReduceDebugCtx_SetPauseBeforeN(0);
     EXPECT_FALSE(QueryError_HasError(&request.req.base.reply.err));
     EXPECT_EQ(request.req.base.reply.rc, RS_RESULT_EOF);
     ASSERT_EQ(array_len(request.req.base.reply.results), 3);
