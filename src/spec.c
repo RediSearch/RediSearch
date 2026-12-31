@@ -4838,10 +4838,8 @@ int IndexSpec_UpdateDocForAlter(IndexSpec *spec, RedisModuleCtx *ctx, RedisModul
 // IndexSpec_DeleteDocById_Unsafe).
 static void indexSpec_OnDocDeleted(IndexSpec *spec, t_docId docId, uint32_t docLen) {
   // Update the stats
-  RS_LOG_ASSERT(spec->stats.scoring.totalDocsLen >= docLen, "totalDocsLen is smaller than docLen");
-  spec->stats.scoring.totalDocsLen -= docLen;
-  RS_LOG_ASSERT(spec->stats.scoring.numDocuments > 0, "numDocuments cannot be negative");
-  spec->stats.scoring.numDocuments--;
+  IndexSpec_SubtractScoringStat(&spec->stats.scoring.totalDocsLen, docLen, "totalDocsLen");
+  IndexSpec_SubtractScoringStat(&spec->stats.scoring.numDocuments, 1, "numDocuments");
 
   IndexSpec_RemoveDocFromMemoryIndexes(spec, docId);
 }
@@ -5175,6 +5173,15 @@ void IndexSpec_DecrementNumTerms(IndexSpec* sp, uint64_t num_terms_removed) {
     return;
   }
 
-  RS_ASSERT(num_terms_removed <= sp->stats.scoring.numTerms);
-  sp->stats.scoring.numTerms -= num_terms_removed;
+  IndexSpec_SubtractScoringStat(&sp->stats.scoring.numTerms, num_terms_removed, "numTerms");
+}
+
+void IndexSpec_SubtractScoringStat(size_t *stat, size_t delta, const char *name) {
+  RS_LOG_ASSERT_FMT(*stat >= delta, "%s underflow: %zu - %zu", name, *stat, delta);
+  if (*stat < delta) {
+    RedisModule_Log(RSDummyContext, "warning", "%s underflow: %zu - %zu, clamping to 0", name,
+                    *stat, delta);
+    delta = *stat;
+  }
+  *stat -= delta;
 }

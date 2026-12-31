@@ -219,7 +219,9 @@ int KeySpaceNotificationCallback(RedisModuleCtx *ctx, int type, const char *even
   if (ShouldDeferKeyspaceNotification(redisCommand)) {
     int rc = RedisModule_AddPostNotificationJobForKey(ctx, HandlePerKeyJobFunc, key,
                                                      (void *)(uintptr_t)redisCommand, NULL);
-    RS_LOG_ASSERT(rc == REDISMODULE_OK, "Failed to add post-notification job for key");
+    // Redis refuses only on API misuse. Handling the event inline instead would run
+    // while the command still holds its key handles open.
+    RS_LOG_ASSERT_ALWAYS(rc == REDISMODULE_OK, "Failed to add post-notification job for key");
     return REDISMODULE_OK;
   }
   return HandleKeyspaceNotification(ctx, redisCommand, key, NULL, 0);
@@ -266,11 +268,8 @@ void KeySpaceNotificationWithSubkeysCallback(RedisModuleCtx *ctx, int type, cons
 
   int rc = RedisModule_AddPostNotificationJobForKey(ctx, HandleSubkeyPerKeyJobFunc, key, jobCtx,
                                                    freeSubkeyJobCtx);
-  if (rc != REDISMODULE_OK) {
-    // The job never runs, so nothing else will release the payload.
-    freeSubkeyJobCtx(jobCtx);
-    RS_LOG_ASSERT(false, "Failed to add post-notification job for key");
-  }
+  // See KeySpaceNotificationCallback.
+  RS_LOG_ASSERT_ALWAYS(rc == REDISMODULE_OK, "Failed to add post-notification job for key");
 }
 
 int HandleKeyspaceNotification(RedisModuleCtx *ctx, enum RedisCmd redisCommand,

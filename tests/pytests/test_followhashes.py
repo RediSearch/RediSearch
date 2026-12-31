@@ -202,6 +202,31 @@ def testRename(env):
     env.cmd('RENAME foo fubu')
 
 @skip(cluster=True)
+def testRenameAcrossOverlappingPrefixes(env):
+    """A rename reaches every index matching the new key name.
+
+    Two of the indexes match both names and one matches only the new name. The order
+    in which the matching indexes are visited is not part of the contract, so every
+    creation order is tried.
+    """
+    conn = getConnectionByEnv(env)
+    prefixes = {
+        'allDocs': ['doc:'],
+        'liveDocs': ['doc:live:'],
+        'both': ['doc:draft:', 'doc:live:'],
+    }
+    for order in itertools.permutations(prefixes):
+        for name in order:
+            env.expect('FT.CREATE', name, 'PREFIX', len(prefixes[name]), *prefixes[name],
+                       'SCHEMA', 't', 'TEXT').ok()
+        conn.execute_command('HSET', 'doc:draft:x', 't', 'amber')
+        conn.execute_command('RENAME', 'doc:draft:x', 'doc:live:x')
+        for name in order:
+            env.assertEqual(env.cmd('FT.SEARCH', name, 'amber', 'NOCONTENT'), [1, 'doc:live:x'],
+                            message=f'index {name}, creation order {order}')
+        env.flush()
+
+@skip(cluster=True)
 def testCopy(env):
     if not server_version_at_least(env, "6.2.0"):
         env.skip()

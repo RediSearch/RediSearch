@@ -75,6 +75,9 @@ void RMCK_Bootstrap(RMCKModuleLoadFunction fn, const char **s, size_t n);
 
 void RMCK_Notify(const char *action, int events, const char *key);
 
+// While set, post-notification jobs for a key are refused, as Redis does on API misuse.
+void RMCK_RefusePostNotificationJobsForKey(bool refuse);
+
 // Calls every callback subscribed to `event`.
 void RMCK_FireServerEvent(RedisModuleCtx *ctx, RedisModuleEvent event, uint64_t subevent, void *data);
 
