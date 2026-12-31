@@ -133,6 +133,16 @@ fn repeated_terms_contribute_twice_and_reused_decisions_read_fresh_masks() {
     );
 }
 
+#[test]
+fn exhausted_branch_budget_keeps_only_the_unresolved_match() {
+    // Each tiny bound rounds away when added to the first. Their sum can lift it to the floor.
+    // Equal branches collapse, exhausting the expansion budget before the node budget.
+    let mut terms: Vec<_> = (0..MAX_TERMS).map(|_| term(1e-16, 0b11)).collect();
+    terms[0] = term(1.0, 0b01);
+    let floor = MinCompetitiveScore::new(f64::from(SATURATION.next_up()).next_up());
+    assert_eq!(bind(&terms).competitive(&terms, floor), [0b01; WINDOW_WORDS]);
+}
+
 /// A half-full subset threshold needs more decisions than the bounded program
 /// can represent exactly. Enumerate all memberships in consecutive windows.
 #[test]
