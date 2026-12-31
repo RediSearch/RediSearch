@@ -7,6 +7,8 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
+#include "dist_aggregate.h"
+
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -32,6 +34,7 @@
 #include "rpnet.h"
 #include "coord/dist_utils.h"
 #include "info/global_stats.h"
+#include "info/info_redis/block_client.h"
 #include "search_disk.h"
 #include "search_disk_utils.h"
 #include "debug_commands.h"
@@ -1096,7 +1099,7 @@ static void drainPartialResultsAfterTimeout(AREQ *req) {
 
 // Timeout callback for Coordinator AREQ execution
 // Called on the main thread when the blocking client times out (RETURN-STRICT policy only).
-int DistAggregateTimeoutReturnStrictCallback(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+static int DistAggregateTimeoutReturnStrictCallback(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
 
   QueryRequest *request = RedisModule_GetBlockedClientPrivateData(ctx);
   // Installed by BeginCycle on the main thread before the command returned,
@@ -1333,10 +1336,58 @@ static void runDistAggregate(DistQueryDispatchCtx *dispatch, bool isDebug) {
   DistQueryDispatchCtx_Finish(dispatch, ctx);
 }
 
-void RSExecDistAggregate(void *arg) {
+static void RSExecDistAggregate(void *arg) {
   runDistAggregate(arg, false);
 }
 
-void DEBUG_RSExecDistAggregate(void *arg) {
+static void DEBUG_RSExecDistAggregate(void *arg) {
   runDistAggregate(arg, true);
+}
+
+int Coord_DispatchAggregate(RedisModuleCtx *ctx, AREQ *r, StrongRef spec_ref,
+                            IndexSpecCache *definition, bool isDebug, size_t queryTimeoutMS,
+                            bool timeoutWasCapped) {
+  // Coord callback
+  void (*dist_callback)(void *) = RSExecDistAggregate;
+
+  if (isDebug) {
+    dist_callback = DEBUG_RSExecDistAggregate;
+  }
+
+  // Arm RETURN before dispatch so time spent in the coordinator queue is part of the deadline.
+  // initQueryTimeout already resolved the command override and foreground cap.
+  r->base.limits.timeout.config.queryTimeoutMS = (long long)queryTimeoutMS;
+  if (timeoutWasCapped) {
+    r->stateflags |= QEXEC_S_MAX_TIMEOUT_CAPPED;
+  }
+  if (r->base.limits.timeout.config.timeoutPolicy == TimeoutPolicy_Return) {
+    QueryRequestLimits_BeginCycle(&r->base.limits,
+                                   QUERY_REQUEST_TIMEOUT_CLOCK_DEADLINE);
+  }
+
+  RedisModuleCmdFunc reply_cb = NULL, timeout_cb = NULL;
+  rs_wall_clock_ms_t timeout_ms = 0;
+
+  RSTimeoutPolicy policy = r->base.limits.timeout.config.timeoutPolicy;
+  if (policy == TimeoutPolicy_Fail || policy == TimeoutPolicy_ReturnStrict) {
+    r->encodeReplyInBackground = policy == TimeoutPolicy_Fail;
+    reply_cb = policy == TimeoutPolicy_ReturnStrict ? DistAggregateReplyCallback : NULL;
+    timeout_cb = (policy == TimeoutPolicy_Fail) ? DistAggregateTimeoutFailCallback
+                                                : DistAggregateTimeoutReturnStrictCallback;
+    timeout_ms = queryTimeoutMS;
+    if (policy == TimeoutPolicy_ReturnStrict) {
+      r->base.async.requiresAggregateResultsSync = true;
+    }
+  }
+
+  DistQueryDispatchCtx *dispatch = rm_new(DistQueryDispatchCtx);
+  *dispatch = (DistQueryDispatchCtx){
+      .request = &r->base,
+      .spec_ref = StrongRef_Demote(spec_ref),
+      .definition = definition,
+      .numShards = GetNumShards_UnSafe(),
+      .bc = BlockQueryClientWithTimeout(ctx, &r->base, reply_cb, timeout_cb, timeout_ms),
+  };
+  ConcurrentSearch_ThreadPoolRun(dist_callback, dispatch);
+  return REDISMODULE_OK;
 }
