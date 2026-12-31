@@ -22,16 +22,17 @@ and batching an intersection must never turn a seek into a linear scan.
 
 ## One position and one owner
 
-Extend the Rust `RQEIterator` interface with `read_batch`. The caller supplies
-a reusable `MatchBatch` with positive capacity. The iterator fills it and
-returns the boundary. The first projection is a slice of document IDs.
-The text projection adds a presence mask and frequencies per child. A caller
-that needs those contributions must bind a producer that supplies them.
-Type erasure must forward the producer's implementation.
+Use one Rust operation, `BatchReader<Output>::read_batch`. The type of the
+reusable output determines what the reader supplies. Every `RQEIterator`
+can fill a `MatchBatch` of document IDs with positive capacity. It delegates
+to the iterator's `read_ids` implementation through any type erasure.
+A caller that needs term contributions binds a producer for a different
+output type, with a presence mask and frequencies per child.
 
 A bounded read returns the valid prefix of its output and one of three
 boundaries. More work is possible, the source ended, or a specific error
-stopped the read. A short read alone says nothing about completion. Deliver
+stopped the read. Continuing requires at least one match. A short read
+alone says nothing about completion. Deliver
 the prefix even when it accompanies a terminal boundary. The request's stop
 policy decides what the client receives.
 

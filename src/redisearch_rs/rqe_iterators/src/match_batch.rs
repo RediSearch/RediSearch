@@ -7,13 +7,29 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-//! Caller-owned output for [`read_batch`](crate::RQEIterator::read_batch).
+//! Caller-owned output for [`BatchReader::read_batch`].
 
 use rqe_core::DocId;
 
-use crate::RQEIteratorError;
+use crate::{RQEIterator, RQEIteratorError};
 
-/// Why a bounded read ended. [`MatchBatch::ids`] holds the valid prefix in every case.
+/// A source of bounded reads in the representation selected by the caller.
+pub trait BatchReader<Output> {
+    /// Replace `output` with the next prefix of matches, up to its capacity.
+    ///
+    /// Consume the prefix even on [`BatchEnd::Eof`] or [`BatchEnd::Failed`].
+    /// A short read alone says nothing about completion.
+    fn read_batch(&mut self, output: &mut Output) -> BatchEnd;
+}
+
+impl<'index, I: RQEIterator<'index> + ?Sized> BatchReader<MatchBatch<'_>> for I {
+    #[inline]
+    fn read_batch(&mut self, output: &mut MatchBatch<'_>) -> BatchEnd {
+        self.read_ids(output)
+    }
+}
+
+/// Why a [bounded read](BatchReader::read_batch) ended.
 #[derive(Debug)]
 #[must_use = "even a nonempty batch can end in an error"]
 pub enum BatchEnd {
@@ -25,7 +41,7 @@ pub enum BatchEnd {
     Failed(RQEIteratorError),
 }
 
-/// Reusable document ID storage for [`read_batch`](crate::RQEIterator::read_batch).
+/// Reusable document ID storage for [`BatchReader::read_batch`].
 pub struct MatchBatch<'a> {
     /// Space for at least one match, borrowed from the caller.
     slots: &'a mut [DocId],

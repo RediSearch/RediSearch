@@ -12,7 +12,8 @@ use std::{collections::BTreeSet, io::ErrorKind};
 use proptest::prelude::*;
 use rqe_core::DocId;
 use rqe_iterators::{
-    BatchEnd, MatchBatch, RQEIterator, RQEIteratorError, SkipToOutcome, TypeErasedRQEIterator,
+    BatchEnd, BatchReader, MatchBatch, RQEIterator, RQEIteratorError, SkipToOutcome,
+    TypeErasedRQEIterator,
     id_list::{IdListSorted, IdListUnsorted},
 };
 use rqe_iterators_test_utils::{MockContext, ResumeOutcomeExt, revalidate_via_resume};
@@ -110,13 +111,16 @@ fn single_slot_shares_position_with_seeks_scalar_reads_and_resume() {
 fn type_erasure_forwards_short_nonterminal_reads() {
     let leaf = Blocked::single([1, 2], 1.0);
     let log = leaf.log();
-    let mut it = TypeErasedRQEIterator::boxed(leaf);
+    let mut it: TypeErasedRQEIterator<'static> = TypeErasedRQEIterator::boxed(leaf);
     let mut storage = [0; 2];
     let mut batch = MatchBatch::new(&mut storage).unwrap();
-    for id in [1, 2] {
-        assert!(matches!(it.read_batch(&mut batch), BatchEnd::More));
-        assert_eq!(batch.ids(), [id]);
-    }
+    assert!(matches!(it.read_batch(&mut batch), BatchEnd::More));
+    assert_eq!(batch.ids(), [1]);
+    assert!(matches!(
+        it.0.as_mut().read_batch(&mut batch),
+        BatchEnd::More
+    ));
+    assert_eq!(batch.ids(), [2]);
     assert!(matches!(it.read_batch(&mut batch), BatchEnd::Eof));
     assert!(batch.ids().is_empty());
     assert_eq!(log.borrow().reads, 0);

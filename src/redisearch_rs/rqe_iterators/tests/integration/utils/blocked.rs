@@ -224,7 +224,7 @@ impl<'index> RQEIterator<'index> for Blocked<'index> {
     }
 
     /// Yield after one match so a caller can detect a fallback to scalar reads.
-    fn read_batch(&mut self, output: &mut MatchBatch<'_>) -> BatchEnd {
+    fn read_ids(&mut self, output: &mut MatchBatch<'_>) -> BatchEnd {
         let id = self.land(self.next);
         output.copy_prefix(id.as_slice());
         if id.is_some() {

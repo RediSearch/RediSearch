@@ -310,7 +310,7 @@ impl<'index, const SORTED_BY_ID: bool> RQEIterator<'index> for IdList<'index, SO
         Ok(self.read_and_get_offset()?.map(|t| t.0))
     }
 
-    fn read_batch(&mut self, output: &mut MatchBatch<'_>) -> BatchEnd {
+    fn read_ids(&mut self, output: &mut MatchBatch<'_>) -> BatchEnd {
         output.copy_prefix(self.ids.get(self.offset..).unwrap_or_default());
         let ids = output.ids();
         if let Some(&last) = ids.last() {
