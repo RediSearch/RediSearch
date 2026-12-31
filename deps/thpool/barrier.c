@@ -40,6 +40,7 @@ int pthread_barrier_init(pthread_barrier_t *barrier, void *attr, int count) {
     barrier->threads_required = count;
     barrier->threads_left = count;
     barrier->cycle = 0;
+    atomic_init(&barrier->received, 0);
     barrier->creator_id = pthread_self();
     pthread_mutex_init(&barrier->mutex, NULL);
     pthread_cond_init(&barrier->condition_variable, NULL);
