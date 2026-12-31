@@ -317,8 +317,8 @@ int Coord_DispatchSearch(RedisModuleCtx *ctx, searchRequestCtx *req, bool isDebu
   req->base.async.requiresAggregateResultsSync = true;
 
   // MRCtx borrows req, which is owned by the blocked-client cycle.
-  // NumShards is used as a hint for reply capacity - unsafe read is fine.
-  struct MRCtx *mrctx = MR_CreateCtx(ctx, NULL, req, GetNumShards_UnSafe());
+  // Allocate the reply array once the IO thread knows the fanout.
+  struct MRCtx *mrctx = MR_CreateCtx(ctx, NULL, req, 0);
   if (useBlockedClientTimeout) {
     MRCtx_SetAbortFlag(mrctx, QueryRequestLimits_GetBlockedClientFlag(&req->base.limits));
   }
