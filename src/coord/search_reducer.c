@@ -519,6 +519,9 @@ static int searchReplyNext(ResultProcessor *base, SearchResult *row) {
         RLookup_WriteOwnKey(ctx->sortKeys[1], values,
                             RSValue_NewBorrowedString(view.id, view.idLen));
         if (view.sortKey) {
+          // Even an empty string has a '$' prefix on the wire.
+          if (!view.sortKeyLen) return searchReplyParseError(ctx);
+          RS_ASSERT(view.sortKey[0] == '#' || view.sortKey[0] == '$');
           RSValue *sortValue = view.sortKey[0] == '#' ? RSValue_NewNumber(view.sortKeyNum)
                                                       : RSValue_NewBorrowedString(
                                                             view.sortKey + 1, view.sortKeyLen - 1);
