@@ -140,7 +140,10 @@ fn exhausted_branch_budget_keeps_only_the_unresolved_match() {
     let mut terms: Vec<_> = (0..MAX_TERMS).map(|_| term(1e-16, 0b11)).collect();
     terms[0] = term(1.0, 0b01);
     let floor = MinCompetitiveScore::new(f64::from(SATURATION.next_up()).next_up());
-    assert_eq!(bind(&terms).competitive(&terms, floor), [0b01; WINDOW_WORDS]);
+    assert_eq!(
+        bind(&terms).competitive(&terms, floor),
+        [0b01; WINDOW_WORDS]
+    );
 }
 
 /// A half-full subset threshold needs more decisions than the bounded program
