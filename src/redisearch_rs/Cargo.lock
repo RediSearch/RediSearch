@@ -2236,6 +2236,7 @@ dependencies = [
  "field",
  "geo",
  "hidden_string",
+ "idf",
  "index_result",
  "inverted_index",
  "inverted_index_ffi",

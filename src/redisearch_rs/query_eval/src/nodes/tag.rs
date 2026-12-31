@@ -38,7 +38,7 @@ use crate::{
     constant_leaf_bound::ConstantLeaf,
     expansion::memory_stop,
     index_load, into_child_iterator,
-    leaf_bound::{constant_bound_for, with_constant_bound_c},
+    leaf_bound::{TagValueBound, constant_bound_for, in_memory_tag_bound, with_constant_bound_c},
 };
 
 /// Run a TAG walk with a stop callback that cannot outlive the evaluation context.
@@ -127,7 +127,12 @@ pub(crate) fn eval<'index>(
     // SAFETY: the tag index belongs to the field; the query's spec read lock keeps
     // it alive and excludes writers, so it is not restructured during evaluation.
     let index = unsafe { TagIndexRef::new(index, yield_request_idx) };
-    let index = index.with_leaf_bound(constant_bound_for(ctx, config, ConstantLeaf::Tag));
+    let leaf_bound = if index.is_on_disk() {
+        TagLeafBound::Constant(constant_bound_for(ctx, config, ConstantLeaf::Tag))
+    } else {
+        TagLeafBound::PerValue(in_memory_tag_bound(ctx, config))
+    };
+    let index = index.with_leaf_bound(leaf_bound);
 
     let weight = node.opts().weight;
     let min_term_prefix = ctx.config().min_term_prefix as usize;
@@ -835,9 +840,25 @@ fn open_reader(
             ctx.status_ptr(),
         )
     })?;
+    let leaf_bound = match index.leaf_bound {
+        TagLeafBound::Constant(bound) => bound,
+        TagLeafBound::PerValue(bound) => bound.and_then(|bound| {
+            let entry = if trie_value.is_null() {
+                *index.values().find(value)?
+            } else {
+                trie_value
+            };
+            // SAFETY: an in-memory tag index maps each value to its inverted index, and the
+            // reader opened on it shows the value is there; the query's spec read lock keeps
+            // the index alive.
+            let value_docs =
+                unsafe { inverted_index_ffi::InvertedIndex_NumDocs(entry.cast_const().cast()) };
+            bound.bound(value_docs as usize, weight)
+        }),
+    };
     // SAFETY: `TagIndex_OpenReader` returns an owning query iterator with all
     // the callbacks `CRQEIterator` requires.
-    Some(unsafe { with_constant_bound_c(reader, index.leaf_bound) })
+    Some(unsafe { with_constant_bound_c(reader, leaf_bound) })
 }
 
 /// Open an expansion's reader over one tag value as a union child.
@@ -868,15 +889,25 @@ fn next_yield_target(ctx: &mut QueryEvalContext, index: TagIndexRef) -> Option<Y
     })
 }
 
+/// How the readers of a tag index bound their scores.
+#[derive(Clone, Copy)]
+enum TagLeafBound {
+    /// Every reader reports the same bound, from [`constant_bound_for`], or none. A disk tag
+    /// hit has frequency 0, so the bound does not depend on the value.
+    Constant(Option<f64>),
+    /// Each reader reports the bound of its value, or none when the index reports no score
+    /// bounds or the scorer is a custom one.
+    PerValue(Option<TagValueBound>),
+}
+
 /// A tag index that stays alive for the whole query evaluation, as one clause
 /// reads it.
 #[derive(Clone, Copy)]
 struct TagIndexRef {
     index: NonNull<ffi::TagIndex>,
     yield_request_idx: Option<u32>,
-    /// The bound every reader opened on the index reports, from
-    /// [`constant_bound_for`], or `None` for readers that report none.
-    leaf_bound: Option<f64>,
+    /// How the readers opened on the index bound their scores.
+    leaf_bound: TagLeafBound,
 }
 
 impl TagIndexRef {
@@ -891,13 +922,21 @@ impl TagIndexRef {
         Self {
             index,
             yield_request_idx,
-            leaf_bound: None,
+            leaf_bound: TagLeafBound::Constant(None),
         }
     }
 
     /// The same index, whose readers report `leaf_bound`.
-    const fn with_leaf_bound(self, leaf_bound: Option<f64>) -> Self {
+    const fn with_leaf_bound(self, leaf_bound: TagLeafBound) -> Self {
         Self { leaf_bound, ..self }
+    }
+
+    /// Whether the index lives on disk, where its trie maps each value to a document count
+    /// rather than to an inverted index.
+    fn is_on_disk(self) -> bool {
+        // SAFETY: the index is live by the type invariant. Reading the field through the raw
+        // pointer creates no reference to the C struct.
+        !unsafe { (*self.as_ptr()).diskSpec }.is_null()
     }
 
     /// The raw pointer to the tag index.

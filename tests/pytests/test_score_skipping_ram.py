@@ -130,3 +130,24 @@ def test_a_frequency_past_the_norms_limit_scores_as_one_within_its_norm(env):
         heavy = env.cmd('FT.SEARCH', 'heavy', 'word', 'WITHSCORES', 'NOCONTENT', 'SCORER', scorer)
         light = env.cmd('FT.SEARCH', 'light', 'word', 'WITHSCORES', 'NOCONTENT', 'SCORER', scorer)
         env.assertEqual(float(heavy[2]), float(light[2]), message=scorer)
+
+
+@skip(cluster=True)
+def test_an_in_memory_tag_adds_its_share_to_an_intersection(env):
+    # An in-memory tag posting scores as a term of frequency 1, under every scorer that sums its
+    # terms. Here a rare tag decides the top results: its share lifts documents of a common term,
+    # whose own bound falls below the threshold once the top K holds the rare term's documents.
+    for name, args in (('skip', []), ('ref', ['SCORE_SKIPPING', 'NO'])):
+        env.expect('FT.CREATE', name, 'ON', 'HASH', 'PREFIX', 1, 'doc:', 'SCORE_FIELD', '__score',
+                   *args, 'SCHEMA', 'body', 'TEXT', 't', 'TAG').ok()
+    conn = getConnectionByEnv(env)
+    for i in range(5):
+        conn.execute_command('HSET', f'doc:a{i}', 'body', 'rare', 't', 'z')
+    # Later documents score higher, so the top results hold the last of them.
+    for i in range(20):
+        conn.execute_command('HSET', f'doc:b{i:02}', 'body', 'common', 't', 'z',
+                             '__score', 1 + i / 10)
+    for i in range(1000):
+        conn.execute_command('HSET', f'doc:c{i}', 'body', 'common', 't', 'y')
+    for scorer in ('BM25STD', 'BM25', 'TFIDF', 'TFIDF.DOCNORM', 'DOCSCORE'):
+        assert_same_top(env, '@t:{z} (rare|common)', 'SCORER', scorer)

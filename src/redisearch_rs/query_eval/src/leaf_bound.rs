@@ -52,6 +52,46 @@ pub(crate) fn constant_bound_for(
     )
 }
 
+/// What bounds the readers of an in-memory tag index, under the query's scorer; `None` when the
+/// index reports no score bounds or the scorer is a custom one.
+///
+/// Read once per tag node, as [`constant_bound_for`] is.
+pub(crate) fn in_memory_tag_bound(ctx: &QueryEvalContext, config: Config) -> Option<TagValueBound> {
+    if ctx.spec().flags & ffi::IndexFlags_Index_ScoreSkipping == 0 {
+        return None;
+    }
+    Some(TagValueBound {
+        scorer: effective_scorer(ctx, config)?,
+        max_doc_score: ctx.spec().docs.maxDocScore,
+        total_docs: ctx.spec().stats.scoring.numDocuments,
+    })
+}
+
+/// The bound of each reader of an in-memory tag index. Unlike a disk one, whose hits have
+/// frequency 0 and add nothing to a summing scorer, an in-memory tag posting scores as a term
+/// of frequency 1 with the IDF of its value, so each value is bounded as such a term.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TagValueBound {
+    scorer: BuiltInScorer,
+    max_doc_score: f64,
+    /// The index's document count, which the tag reader's IDFs are computed against.
+    total_docs: usize,
+}
+
+impl TagValueBound {
+    /// The bound of a reader over a value held by `value_docs` documents, whose results carry
+    /// `weight`.
+    pub(crate) fn bound(self, value_docs: usize, weight: f64) -> Option<f64> {
+        // The IDFs the tag reader gives its query term.
+        let idf = if self.scorer.uses_bm25_idf() {
+            idf::calculate_idf_bm25(self.total_docs, value_docs)
+        } else {
+            idf::calculate_idf(self.total_docs, value_docs)
+        };
+        term_list_bound(self.scorer, idf, weight, self.max_doc_score)
+    }
+}
+
 /// The bound of [`constant_bound_for`], from the index's `flags`, the query's `scorer` (`None` for
 /// a custom one) and `stats`, the index's maximum document score and average document length,
 /// read only when the index reports score bounds and the scorer is built in.
