@@ -169,6 +169,8 @@ redisearch_thpool_t *depleterPool = NULL;
 // Number of shards in the cluster. Hint we can read and modify from the main thread
 size_t NumShards = 0;
 
+static SearchRoles searchRoles;
+
 // Strings returned by CONFIG GET functions
 RedisModuleString *config_ext_load = NULL;
 RedisModuleString *config_friso_ini = NULL;
@@ -186,7 +188,8 @@ size_t GetNumShards_UnSafe() {
   return NumShards;
 }
 
-bool ACLUserMayAccessIndex(RedisModuleCtx *ctx, IndexSpec *sp) {
+static bool ACLUserMayAccessPrefixes(RedisModuleCtx *ctx,
+                                    HiddenUnicodeString *const *prefixes, size_t numPrefixes) {
   if (RedisModule_ACLCheckKeyPrefixPermissions == NULL) {
     // API not supported -> allow access (ACL will not be enforced).
     return true;
@@ -210,9 +213,8 @@ bool ACLUserMayAccessIndex(RedisModuleCtx *ctx, IndexSpec *sp) {
   }
 
   bool ret = true;
-  HiddenUnicodeString **prefixes = sp->rule->prefixes;
   RedisModuleString *prefix;
-  for (uint i = 0; i < array_len(prefixes); i++) {
+  for (size_t i = 0; i < numPrefixes; i++) {
     prefix = HiddenUnicodeString_CreateRedisModuleString(prefixes[i], ctx);
     if (RedisModule_ACLCheckKeyPrefixPermissions(user, prefix, REDISMODULE_CMD_KEY_ACCESS) != REDISMODULE_OK) {
       ret = false;
@@ -225,6 +227,43 @@ bool ACLUserMayAccessIndex(RedisModuleCtx *ctx, IndexSpec *sp) {
   RedisModule_FreeModuleUser(user);
   RedisModule_FreeString(ctx, user_name);
   return ret;
+}
+
+// Resolve under the GIL. The definition is retained and the local spec reference is borrowed.
+static IndexSpecCache *lookupIndexDefinitionAndLocal(const char *indexName, StrongRef *localSpec) {
+  if (searchRoles & IndexShardRole) {
+    IndexLoadOptions options = {
+        .nameC = indexName,
+        .flags = INDEXSPEC_LOAD_NOCOUNTERINC | INDEXSPEC_LOAD_NOTIMERUPDATE,
+    };
+    *localSpec = Indexes_LoadIndexSpecUnsafeEx(&options);
+    const IndexSpec *spec = StrongRef_Get(*localSpec);
+    return spec && spec->spcache ? IndexSpec_GetSpecCache(spec) : NULL;
+  }
+
+  *localSpec = INVALID_STRONG_REF;
+  HiddenString *name = NewHiddenString(indexName, strlen(indexName), false);
+  IndexSpecCache *definition = Indexes_GetDefinition(name);
+  HiddenString_Free(name, false);
+  return definition;
+}
+
+static void refreshTemporaryIndex(StrongRef spec_ref) {
+  const IndexSpec *spec = StrongRef_Get(spec_ref);
+  if (spec && (spec->flags & Index_Temporary)) {
+    IndexLoadOptions options = {.flags = INDEXSPEC_LOAD_NOCOUNTERINC};
+    IndexSpec_OnAcquire(spec_ref, &options);
+  }
+}
+
+bool ACLUserMayAccessIndex(RedisModuleCtx *ctx, IndexSpec *sp) {
+  return ACLUserMayAccessPrefixes(ctx, sp->rule->prefixes, array_len(sp->rule->prefixes));
+}
+
+static bool ACLUserMayAccessDefinition(RedisModuleCtx *ctx, const IndexSpecCache *definition) {
+  size_t count;
+  HiddenUnicodeString *const *prefixes = IndexDefinition_GetPrefixes(definition, &count);
+  return ACLUserMayAccessPrefixes(ctx, prefixes, count);
 }
 
 // Validates ACL key-space permissions w.r.t the given index spec for Redis
@@ -1716,6 +1755,14 @@ static int RegisterAllDebugCommands(RedisModuleCtx* ctx, RedisModuleCommand *deb
   return RegisterCoordDebugCommands(debugCommand);
 }
 
+static int RegisterCoordinatorOnlyDebugCommands(RedisModuleCtx *ctx, RedisModuleCommand *debugCommand) {
+  int rc = RegisterDebugCommandsForCoordinator(debugCommand);
+  if (rc != REDISMODULE_OK) {
+    return rc;
+  }
+  return RegisterCoordDebugCommands(debugCommand);
+}
+
 static int RegisterCursorCommands(RedisModuleCtx* ctx, RedisModuleCommand *cursorCommand);
 
 static int CreateSearchCommands(RedisModuleCtx *ctx, const SearchCommand *commands, size_t count) {
@@ -1855,7 +1902,25 @@ int RSProfileCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
   return REDISMODULE_OK;
 }
 
-int RediSearch_InitModuleInternal(RedisModuleCtx *ctx) {
+static void coordinatorLoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent event,
+                                    uint64_t subevent, void *data) {
+  switch (subevent) {
+    case REDISMODULE_SUBEVENT_LOADING_RDB_START:
+    case REDISMODULE_SUBEVENT_LOADING_AOF_START:
+    case REDISMODULE_SUBEVENT_LOADING_REPL_START:
+      CursorList_Empty(&g_CursorsListCoord);
+      // Refresh the query memory limit when Redis enters its loading grace period.
+      QueryMemory_UpdateOomThreshold();
+      break;
+    case REDISMODULE_SUBEVENT_LOADING_ENDED:
+    case REDISMODULE_SUBEVENT_LOADING_FAILED:
+      QueryMemory_UpdateOomThreshold();
+      break;
+  }
+}
+
+int RediSearch_InitModuleInternal(RedisModuleCtx *ctx, SearchRoles roles) {
+  const bool indexerEnabled = roles & IndexShardRole;
   GetRedisVersion(ctx);
 
   // Prepare thread local storage for storing active queries/cursors
@@ -1886,9 +1951,10 @@ int RediSearch_InitModuleInternal(RedisModuleCtx *ctx) {
     }
   }
 
-  if (RediSearch_Init(ctx) != REDISMODULE_OK) {
+  if (RediSearch_Init(ctx, roles) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
+  searchRoles = roles;
 
   // register trie-dictionary type
   RM_TRY_F(DictRegister, ctx);
@@ -1896,12 +1962,14 @@ int RediSearch_InitModuleInternal(RedisModuleCtx *ctx) {
   // register the trie type (half-legacy, still used by `FT.SUG*` commands)
   RM_TRY_F(TrieType_Register, ctx);
 
-  RM_TRY_F(Indexes_RegisterType, ctx);
-
-  RM_TRY_F(RegisterLegacyTypes, ctx);
-
-  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Loading, RDB_LoadingEvent);
-  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_LoadingProgress, LoadingProgressCallback);
+  if (indexerEnabled) {
+    RM_TRY_F(Indexes_RegisterType, ctx);
+    RM_TRY_F(RegisterLegacyTypes, ctx);
+    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Loading, RDB_LoadingEvent);
+    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_LoadingProgress, LoadingProgressCallback);
+  } else {
+    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Loading, coordinatorLoadingEvent);
+  }
 
   // Create the `search` ACL command category
   if (RedisModule_AddACLCategory(ctx, SEARCH_ACL_CATEGORY) == REDISMODULE_ERR) {
@@ -1923,27 +1991,27 @@ int RediSearch_InitModuleInternal(RedisModuleCtx *ctx) {
     // to be able to replicate from an old RediSearch version.
     // If this is the light version then the _ft.safeadd/_ft.del does not exist
     // and we will get the normal ft.safeadd/ft.del command.
-    DEFINE_COMMAND(RS_ADD_CMD,            DiskDisabledCmd(RSAddDocumentCommand), "write deny-oom",  NULL, NONE, "write",       true,                 indexDocCmdArgs, false),
-    DEFINE_COMMAND(RS_DEL_CMD,            DiskDisabledCmd(DeleteCommand),        "write",           NULL, NONE, "write",       true,                 indexDocCmdArgs, false),
-    DEFINE_COMMAND(RS_SAFEADD_CMD,        DiskDisabledCmd(RSAddDocumentCommand), "write deny-oom",  NULL, NONE, "write",       true,                 indexDocCmdArgs, false),
-    DEFINE_COMMAND(LEGACY_RS_SAFEADD_CMD, DiskDisabledCmd(RSAddDocumentCommand), "write deny-oom",  NULL, NONE, "write",       enterprise,       indexDocCmdArgs, true),
-    DEFINE_COMMAND(LEGACY_RS_DEL_CMD,     DiskDisabledCmd(DeleteCommand),        "write",           NULL, NONE, "write",       enterprise,       indexDocCmdArgs, true),
+    DEFINE_COMMAND(RS_ADD_CMD,            DiskDisabledCmd(RSAddDocumentCommand), "write deny-oom",  NULL, NONE, "write",       indexerEnabled,                 indexDocCmdArgs, false),
+    DEFINE_COMMAND(RS_DEL_CMD,            DiskDisabledCmd(DeleteCommand),        "write",           NULL, NONE, "write",       indexerEnabled,                 indexDocCmdArgs, false),
+    DEFINE_COMMAND(RS_SAFEADD_CMD,        DiskDisabledCmd(RSAddDocumentCommand), "write deny-oom",  NULL, NONE, "write",       indexerEnabled,                 indexDocCmdArgs, false),
+    DEFINE_COMMAND(LEGACY_RS_SAFEADD_CMD, DiskDisabledCmd(RSAddDocumentCommand), "write deny-oom",  NULL, NONE, "write",       indexerEnabled && enterprise,       indexDocCmdArgs, true),
+    DEFINE_COMMAND(LEGACY_RS_DEL_CMD,     DiskDisabledCmd(DeleteCommand),        "write",           NULL, NONE, "write",       indexerEnabled && enterprise,       indexDocCmdArgs, true),
 
     // Local metadata receivers; public fan-out commands are registered separately.
-    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_CREATE_CMD),         CreateIndexCommand,            "write deny-oom",   NULL,                         NONE,                   "",  true, indexOnlyCmdArgs, !proxy_coord),
-    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_CREATE_IF_NX_CMD),   CreateIndexIfNotExistsCommand, "write deny-oom",   NULL,                         NONE,                   "",  true, indexOnlyCmdArgs, !proxy_coord),
-    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_RESTORE_IF_NX),      NULL,                          "write",            RegisterRestoreIfNxCommands,  SUBSCRIBE_SUBCOMMANDS,  "",  true, indexOnlyCmdArgs, !proxy_coord),
-    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_SYNUPDATE_CMD),      DiskDisabledCmd(SynUpdateCommand),              "write deny-oom",   SetFtSynupdateInfo,           SET_COMMAND_INFO,       "",  true, indexOnlyCmdArgs, !proxy_coord),
-    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_ALTER_CMD),          DiskDisabledCmd(AlterIndexCommand),             "write deny-oom",   SetFtAlterInfo,               SET_COMMAND_INFO,       "",  true, indexOnlyCmdArgs, !proxy_coord),
-    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_ALTER_IF_NX_CMD),    DiskDisabledCmd(AlterIndexIfNXCommand),             "write deny-oom",   SetFtAlterInfo,               SET_COMMAND_INFO,       "",  true, indexOnlyCmdArgs, !proxy_coord),
+    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_CREATE_CMD),         CreateIndexCommand,            "write deny-oom",   NULL,                         NONE,                   "",  indexerEnabled, indexOnlyCmdArgs, !proxy_coord),
+    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_CREATE_IF_NX_CMD),   CreateIndexIfNotExistsCommand, "write deny-oom",   NULL,                         NONE,                   "",  indexerEnabled, indexOnlyCmdArgs, !proxy_coord),
+    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_RESTORE_IF_NX),      NULL,                          "write",            RegisterRestoreIfNxCommands,  SUBSCRIBE_SUBCOMMANDS,  "",  indexerEnabled, indexOnlyCmdArgs, !proxy_coord),
+    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_SYNUPDATE_CMD),      DiskDisabledCmd(SynUpdateCommand),              "write deny-oom",   SetFtSynupdateInfo,           SET_COMMAND_INFO,       "",  indexerEnabled, indexOnlyCmdArgs, !proxy_coord),
+    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_ALTER_CMD),          DiskDisabledCmd(AlterIndexCommand),             "write deny-oom",   SetFtAlterInfo,               SET_COMMAND_INFO,       "",  indexerEnabled, indexOnlyCmdArgs, !proxy_coord),
+    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_ALTER_IF_NX_CMD),    DiskDisabledCmd(AlterIndexIfNXCommand),             "write deny-oom",   SetFtAlterInfo,               SET_COMMAND_INFO,       "",  indexerEnabled, indexOnlyCmdArgs, !proxy_coord),
     DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_DICT_ADD),           DiskDisabledCmd(DictAddCommand),  "write deny-oom",   SetFtDictaddInfo,             SET_COMMAND_INFO,       "",  true, indexOnlyCmdArgs, !proxy_coord),
     DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_DICT_DEL),           DiskDisabledCmd(DictDelCommand),  "write",            SetFtDictdelInfo,             SET_COMMAND_INFO,       "",  true, indexOnlyCmdArgs, !proxy_coord),
-    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_ALIASADD),           AliasAddCommand,               "write deny-oom",   SetFtAliasaddInfo,            SET_COMMAND_INFO,       "",  true, indexOnlyCmdArgs, !proxy_coord),
-    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_ALIASADD_IF_NX),     AliasAddCommandIfNX,           "write deny-oom",   SetFtAliasaddInfo,            SET_COMMAND_INFO,       "",  true, indexOnlyCmdArgs, !proxy_coord),
-    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_ALIASUPDATE),        AliasUpdateCommand,            "write deny-oom",   SetFtAliasupdateInfo,         SET_COMMAND_INFO,       "",  true, indexOnlyCmdArgs, !proxy_coord),
-    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_ALIASDEL),           AliasDelCommand,               "write",            SetFtAliasdelInfo,            SET_COMMAND_INFO,       "",  true, indexOnlyCmdArgs, !proxy_coord),
-    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_ALIASDEL_IF_X),      AliasDelIfExCommand,           "write",            SetFtAliasdelInfo,            SET_COMMAND_INFO,       "",  true, indexOnlyCmdArgs, !proxy_coord),
-    DEFINE_COMMAND(RS_ALIASLIST_CMD,                   AliasListCommand,              "readonly",         SetFtAliaslistInfo,           SET_COMMAND_INFO,       "",  true, indexOnlyCmdArgs, false),
+    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_ALIASADD),           AliasAddCommand,               "write deny-oom",   SetFtAliasaddInfo,            SET_COMMAND_INFO,       "",  indexerEnabled, indexOnlyCmdArgs, !proxy_coord),
+    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_ALIASADD_IF_NX),     AliasAddCommandIfNX,           "write deny-oom",   SetFtAliasaddInfo,            SET_COMMAND_INFO,       "",  indexerEnabled, indexOnlyCmdArgs, !proxy_coord),
+    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_ALIASUPDATE),        AliasUpdateCommand,            "write deny-oom",   SetFtAliasupdateInfo,         SET_COMMAND_INFO,       "",  indexerEnabled, indexOnlyCmdArgs, !proxy_coord),
+    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_ALIASDEL),           AliasDelCommand,               "write",            SetFtAliasdelInfo,            SET_COMMAND_INFO,       "",  indexerEnabled, indexOnlyCmdArgs, !proxy_coord),
+    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_ALIASDEL_IF_X),      AliasDelIfExCommand,           "write",            SetFtAliasdelInfo,            SET_COMMAND_INFO,       "",  indexerEnabled, indexOnlyCmdArgs, !proxy_coord),
+    DEFINE_COMMAND(RS_ALIASLIST_CMD,                   AliasListCommand,              "readonly",         SetFtAliaslistInfo,           SET_COMMAND_INFO,       "",  indexerEnabled, indexOnlyCmdArgs, false),
 
     // Suggestion commands key specs should be 1, 1, 1
     DEFINE_COMMAND(RS_SUGADD_CMD,     DiskDisabledCmd(RSSuggestAddCommand), "write deny-oom", SetFtSugaddInfo, SET_COMMAND_INFO, "write", true, indexSugCmdArgs, false),
@@ -1951,24 +2019,24 @@ int RediSearch_InitModuleInternal(RedisModuleCtx *ctx) {
     DEFINE_COMMAND(RS_SUGDEL_CMD,     DiskDisabledCmd(RSSuggestDelCommand), "write",          SetFtSugdelInfo, SET_COMMAND_INFO, "write", true, indexSugCmdArgs, false),
     DEFINE_COMMAND(RS_SUGLEN_CMD,     DiskDisabledCmd(RSSuggestLenCommand), "readonly",       SetFtSuglenInfo, SET_COMMAND_INFO, "read",  true, indexSugCmdArgs, false),
     // Local commands
-    DEFINE_COMMAND(RS_EXPLAIN_CMD,    QueryExplainCommand,    "readonly",       SetFtExplainInfo,    SET_COMMAND_INFO, "",           true, indexOnlyCmdArgs, false),
-    DEFINE_COMMAND(RS_EXPLAINCLI_CMD, QueryExplainCLICommand, "readonly",       SetFtExplaincliInfo, SET_COMMAND_INFO, "",           true, indexOnlyCmdArgs, false),
+    DEFINE_COMMAND(RS_EXPLAIN_CMD,    QueryExplainCommand,    "readonly",       SetFtExplainInfo,    SET_COMMAND_INFO, "",           indexerEnabled, indexOnlyCmdArgs, false),
+    DEFINE_COMMAND(RS_EXPLAINCLI_CMD, QueryExplainCLICommand, "readonly",       SetFtExplaincliInfo, SET_COMMAND_INFO, "",           indexerEnabled, indexOnlyCmdArgs, false),
     DEFINE_COMMAND(RS_DICT_DUMP,      DiskDisabledCmd(DictDumpCommand), "readonly",       SetFtDictdumpInfo,   SET_COMMAND_INFO, "",           true, indexOnlyCmdArgs, false),
-    DEFINE_COMMAND(RS_SYNDUMP_CMD,    DiskDisabledCmd(SynDumpCommand),         "readonly",       SetFtSyndumpInfo,    SET_COMMAND_INFO, "",           true, indexOnlyCmdArgs, false),
-    DEFINE_COMMAND(RS_INDEX_LIST_CMD_INTERNAL, IndexListInternal, "readonly",   SetDontCacheInfo,    SET_COMMAND_INFO, "",           true, indexOnlyCmdArgs, true),
-    DEFINE_COMMAND(RS_SYNADD_CMD,     DiskDisabledCmd(SynAddCommand),          "write deny-oom", NULL,                NONE,             "",           true, indexOnlyCmdArgs, false),
+    DEFINE_COMMAND(RS_SYNDUMP_CMD,    DiskDisabledCmd(SynDumpCommand),         "readonly",       SetFtSyndumpInfo,    SET_COMMAND_INFO, "",           indexerEnabled, indexOnlyCmdArgs, false),
+    DEFINE_COMMAND(RS_INDEX_LIST_CMD_INTERNAL, IndexListInternal, "readonly",   SetDontCacheInfo,    SET_COMMAND_INFO, "",           indexerEnabled, indexOnlyCmdArgs, true),
+    DEFINE_COMMAND(RS_SYNADD_CMD,     DiskDisabledCmd(SynAddCommand),          "write deny-oom", NULL,                NONE,             "",           indexerEnabled, indexOnlyCmdArgs, false),
     // read only commands
-    DEFINE_COMMAND(RS_INFO_CMD,      IndexInfoCommand,         "readonly"                , SetDontCacheInfo,          SET_COMMAND_INFO,      "",                     true,             indexOnlyCmdArgs, true),
-    DEFINE_COMMAND(RS_SEARCH_CMD,    RSSearchCommand,          "readonly"                , SetFtSearchInfo,           SET_COMMAND_INFO,      "",                     true,             indexOnlyCmdArgs, true),
-    DEFINE_COMMAND(RS_GET_CMD,       DiskDisabledCmd(GetSingleDocumentCommand), "readonly"                , SetDontCacheInfo,          SET_COMMAND_INFO,      "read",                 true,             indexDocCmdArgs,  false),
-    DEFINE_COMMAND(RS_HYBRID_CMD,    RSShardedHybridCommand,   "readonly"                , SetFtHybridInfo,           SET_COMMAND_INFO,      "",                     true,             indexOnlyCmdArgs, true),
-    DEFINE_COMMAND(RS_AGGREGATE_CMD, RSAggregateCommand,       "readonly"                , SetFtAggregateInfo,        SET_COMMAND_INFO,      "read",                 true,             indexOnlyCmdArgs, true),
-    DEFINE_COMMAND(RS_PROFILE_CMD,   RSProfileCommand,         "readonly"                , SetFtProfileInfo,          SET_COMMAND_INFO,      "read",                 true,             indexOnlyCmdArgs, true),
-    DEFINE_COMMAND(RS_MGET_CMD,      DiskDisabledCmd(GetDocumentsCommand),      "readonly"                , SetDontCacheInfo,          SET_COMMAND_INFO,      "read",                 true,             indexOnlyCmdArgs, true),
-    DEFINE_COMMAND(RS_TAGVALS_CMD,   TagValsCommand,                            "readonly"                , SetFtTagvalsInfo,          SET_COMMAND_INFO,      "read slow dangerous",  true,             indexOnlyCmdArgs, true),
-    DEFINE_COMMAND(RS_CURSOR_CMD,    NULL,                     "readonly"                , RegisterCursorCommands,    SUBSCRIBE_SUBCOMMANDS, "read",                 true,             indexOnlyCmdArgs, true),
-    DEFINE_COMMAND(RS_DEBUG,         NULL,                     RS_READ_ONLY_FLAGS_DEFAULT, RegisterAllDebugCommands,  SUBSCRIBE_SUBCOMMANDS, "admin slow dangerous",                true,             indexOnlyCmdArgs, false),
-    DEFINE_COMMAND(RS_SPELL_CHECK,   DiskDisabledCmd(SpellCheckCommand),        "readonly"                , SetFtSpellcheckInfo,       SET_COMMAND_INFO,      "",                     true,             indexOnlyCmdArgs, true),
+    DEFINE_COMMAND(RS_INFO_CMD,      IndexInfoCommand,         "readonly"                , SetDontCacheInfo,          SET_COMMAND_INFO,      "",                     indexerEnabled,             indexOnlyCmdArgs, true),
+    DEFINE_COMMAND(RS_SEARCH_CMD,    RSSearchCommand,          "readonly"                , SetFtSearchInfo,           SET_COMMAND_INFO,      "",                     indexerEnabled,             indexOnlyCmdArgs, true),
+    DEFINE_COMMAND(RS_GET_CMD,       DiskDisabledCmd(GetSingleDocumentCommand), "readonly"                , SetDontCacheInfo,          SET_COMMAND_INFO,      "read",                 indexerEnabled,             indexDocCmdArgs,  false),
+    DEFINE_COMMAND(RS_HYBRID_CMD,    RSShardedHybridCommand,   "readonly"                , SetFtHybridInfo,           SET_COMMAND_INFO,      "",                     indexerEnabled,             indexOnlyCmdArgs, true),
+    DEFINE_COMMAND(RS_AGGREGATE_CMD, RSAggregateCommand,       "readonly"                , SetFtAggregateInfo,        SET_COMMAND_INFO,      "read",                 indexerEnabled,             indexOnlyCmdArgs, true),
+    DEFINE_COMMAND(RS_PROFILE_CMD,   RSProfileCommand,         "readonly"                , SetFtProfileInfo,          SET_COMMAND_INFO,      "read",                 indexerEnabled,             indexOnlyCmdArgs, true),
+    DEFINE_COMMAND(RS_MGET_CMD,      DiskDisabledCmd(GetDocumentsCommand),      "readonly"                , SetDontCacheInfo,          SET_COMMAND_INFO,      "read",                 indexerEnabled,             indexOnlyCmdArgs, true),
+    DEFINE_COMMAND(RS_TAGVALS_CMD,   TagValsCommand,                            "readonly"                , SetFtTagvalsInfo,          SET_COMMAND_INFO,      "read slow dangerous",  indexerEnabled,             indexOnlyCmdArgs, true),
+    DEFINE_COMMAND(RS_CURSOR_CMD,    NULL,                     "readonly"                , RegisterCursorCommands,    SUBSCRIBE_SUBCOMMANDS, "read",                 indexerEnabled,             indexOnlyCmdArgs, true),
+    DEFINE_COMMAND(RS_DEBUG,         NULL,                     RS_READ_ONLY_FLAGS_DEFAULT, indexerEnabled ? RegisterAllDebugCommands : RegisterCoordinatorOnlyDebugCommands,  SUBSCRIBE_SUBCOMMANDS, "admin slow dangerous",                true,             indexOnlyCmdArgs, false),
+    DEFINE_COMMAND(RS_SPELL_CHECK,   DiskDisabledCmd(SpellCheckCommand),        "readonly"                , SetFtSpellcheckInfo,       SET_COMMAND_INFO,      "",                     indexerEnabled,             indexOnlyCmdArgs, true),
     DEFINE_COMMAND(RS_CONFIG,        NULL,                     RS_READ_ONLY_FLAGS_DEFAULT, RegisterConfigSubCommands, SUBSCRIBE_SUBCOMMANDS, "admin",                true,             indexOnlyCmdArgs, false),
   };
 
@@ -1977,10 +2045,10 @@ int RediSearch_InitModuleInternal(RedisModuleCtx *ctx) {
   }
   // Special cases: Register drop commands which write to arbitrary keys
   SearchCommand arbitraryWriteCommands[] = {
-    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_DROP_CMD),            DropIndexCommand,         "write", NULL,                NONE,             "write slow dangerous", true, indexOnlyCmdArgs, !proxy_coord),
-    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_DROP_INDEX_CMD),      DropIndexCommand,         "write", SetFtDropindexInfo,  SET_COMMAND_INFO, "write slow dangerous", true, indexOnlyCmdArgs, !proxy_coord),
-    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_DROP_IF_X_CMD),       DropIfExistsIndexCommand, "write", NULL,                NONE,             "write slow dangerous", true, indexOnlyCmdArgs, !proxy_coord),
-    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_DROP_INDEX_IF_X_CMD), DropIfExistsIndexCommand, "write", NULL,                NONE,             "write slow dangerous", true, indexOnlyCmdArgs, !proxy_coord),
+    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_DROP_CMD),            DropIndexCommand,         "write", NULL,                NONE,             "write slow dangerous", indexerEnabled, indexOnlyCmdArgs, !proxy_coord),
+    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_DROP_INDEX_CMD),      DropIndexCommand,         "write", SetFtDropindexInfo,  SET_COMMAND_INFO, "write slow dangerous", indexerEnabled, indexOnlyCmdArgs, !proxy_coord),
+    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_DROP_IF_X_CMD),       DropIfExistsIndexCommand, "write", NULL,                NONE,             "write slow dangerous", indexerEnabled, indexOnlyCmdArgs, !proxy_coord),
+    DEFINE_COMMAND(CMD_FOR_COORDINATOR(RS_DROP_INDEX_IF_X_CMD), DropIfExistsIndexCommand, "write", NULL,                NONE,             "write slow dangerous", indexerEnabled, indexOnlyCmdArgs, !proxy_coord),
   };
 
   if (CreateArbitraryWriteSearchCommands(ctx, arbitraryWriteCommands, sizeof(arbitraryWriteCommands) / sizeof(arbitraryWriteCommands[0])) != REDISMODULE_OK) {
@@ -1999,15 +2067,20 @@ void RediSearch_CleanupModule(RedisModuleCtx *ctx) {
   }
   invoked = 1;
 
-  if (SearchDisk_IsEnabled()) {
+  const bool indexerInitialized = specDict_g != NULL;
+  if (indexerInitialized && SearchDisk_IsEnabled()) {
     SlotCleanup_StopDiskJobs();
   }
   SearchDisk_StopMetrics();
 
   // First free all indexes
-  Indexes_Free(ctx, specDict_g, false);
-  dictRelease(specDict_g);
-  specDict_g = NULL;
+  if (specDict_g) {
+    Indexes_Free(ctx, specDict_g, false);
+    dictRelease(specDict_g);
+    specDict_g = NULL;
+  } else {
+    CursorList_Empty(&g_CursorsListCoord);
+  }
 
   // Let the workers finish BEFORE we call CursorList_Destroy, since it frees a global
   // data structure that is accessed upon releasing the spec (and running thread might hold
@@ -2026,7 +2099,9 @@ void RediSearch_CleanupModule(RedisModuleCtx *ctx) {
   // free thread pools
   GC_ThreadPoolDestroy();
   // Destroy the disk GC lock now that the GC pool is gone (no GC thread can take it).
-  DiskGC_Cleanup();
+  if (indexerInitialized) {
+    DiskGC_Cleanup();
+  }
   // Reindex backfills may release the last spec reference into the cleanup pool.
   ReindexPool_ThreadPoolDestroy();
   CleanPool_ThreadPoolDestroy();
@@ -2266,6 +2341,7 @@ void searchRequestCtx_Free(searchRequestCtx *r) {
   if(r->requiredFields) {
     array_free(r->requiredFields);
   }
+  IndexSpecCache_Decref(r->definition);
   if (r->spec_ref.rm) {
     WeakRef_Release(r->spec_ref);
   }
@@ -2842,7 +2918,17 @@ int DistAggregateCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
   return DistAggregateCommandImp(ctx, argv, argc, false);
 }
 
+static int distAggregateCommandWithDefinition(RedisModuleCtx *ctx, RedisModuleString **argv,
+                                          int argc, bool isDebug,
+                                          IndexSpecCache *profileDefinition, StrongRef spec_ref);
+
 int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug) {
+  return distAggregateCommandWithDefinition(ctx, argv, argc, isDebug, NULL, INVALID_STRONG_REF);
+}
+
+static int distAggregateCommandWithDefinition(RedisModuleCtx *ctx, RedisModuleString **argv,
+                                          int argc, bool isDebug,
+                                          IndexSpecCache *profileDefinition, StrongRef spec_ref) {
   // Capture start time for coordinator dispatch time tracking
   rs_wall_clock_ns_t coordInitialTime = rs_wall_clock_now_ns();
 
@@ -2882,25 +2968,28 @@ int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int a
     dist_callback = DEBUG_RSExecDistAggregate;
   }
 
-  // Prepare the spec ref for the background thread
   const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
-  IndexLoadOptions lopts = {.nameC = idx, .flags = INDEXSPEC_LOAD_NOCOUNTERINC};
-  StrongRef spec_ref = Indexes_LoadIndexSpecUnsafeEx(&lopts);
-  IndexSpec *sp = StrongRef_Get(spec_ref);
-  if (!sp) {
-    // Reply with error
+  IndexSpecCache *definition = profileDefinition ? IndexSpecCache_Incref(profileDefinition)
+                                                : lookupIndexDefinitionAndLocal(idx, &spec_ref);
+  if (!definition) {
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
   }
 
-
-  bool isProfile = (RMUtil_ArgIndex("FT.PROFILE", argv, 1) != -1);
-  // Check the ACL key permissions of the user w.r.t the queried index (only if
-  // not profiling, as it was already checked earlier).
-  if (!isProfile && !ACLUserMayAccessIndex(ctx, sp)) {
+  // FT.PROFILE has already authorized this definition under the same GIL.
+  if (!profileDefinition && !ACLUserMayAccessDefinition(ctx, definition)) {
+    IndexSpecCache_Decref(definition);
     return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
   }
 
+  // Execution still uses the local spec for drop detection and cursor accounting.
+  if (!spec_ref.rm) {
+    IndexSpecCache_Decref(definition);
+    return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
+  }
+  refreshTemporaryIndex(spec_ref);
+
   if (NumShards == 1) {
+    IndexSpecCache_Decref(definition);
     // There is only one shard in the cluster. We can handle the command locally.
     if (isDebug) {
       // argv still contains debug params; the non-debug handler would reject them as unknown args.
@@ -2908,6 +2997,7 @@ int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int a
     }
     return RSAggregateCommand(ctx, argv, argc);
   } else if (cannotBlockCtx(ctx)) {
+    IndexSpecCache_Decref(definition);
     return ReplyBlockDeny(ctx, argv[0]);
   }
 
@@ -2918,6 +3008,7 @@ int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int a
   if (initQueryTimeout(&queryTimeoutMS, &timeoutWasCapped, argv, argc, &status) !=
       REDISMODULE_OK) {
     QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(&status), 1, COORD_ERR_WARN);
+    IndexSpecCache_Decref(definition);
     return QueryError_ReplyAndClear(ctx, &status);
   }
 
@@ -2930,6 +3021,7 @@ int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int a
     if (!debug_req) {
       // Malformed debug params: reply inline, nothing was dispatched.
       QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(&status), 1, COORD_ERR_WARN);
+      IndexSpecCache_Decref(definition);
       return QueryError_ReplyAndClear(ctx, &status);
     }
     r = &debug_req->r;
@@ -2964,18 +3056,6 @@ int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int a
     if (policy == TimeoutPolicy_ReturnStrict) {
       r->base.async.requiresAggregateResultsSync = true;
     }
-  }
-
-  // Request construction holds and trims argv strings, which can move their storage.
-  idx = RedisModule_StringPtrLen(argv[1], NULL);
-  HiddenString *name = NewHiddenString(idx, strlen(idx), false);
-  IndexSpecCache *definition = Indexes_GetDefinition(name);
-  HiddenString_Free(name, false);
-  if (!definition) {
-    int rc = RedisModule_ReplyWithErrorFormat(
-        ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
-    AREQ_Free(r);
-    return rc;
   }
 
   DistQueryDispatchCtx *dispatch = rm_new(DistQueryDispatchCtx);
@@ -3303,8 +3383,7 @@ static void bailOut(RedisModuleBlockedClient *bc, QueryError *status) {
 }
 
 static int prepareCommand(MRCommand *cmd, const searchRequestCtx *req, RedisModuleString **argv,
-                          int argc, WeakRef spec_ref, QueryError *status) {
-
+                          int argc, QueryError *status) {
   cmd->protocol = MRCtx_GetCommandProtocol(req->mrctx);
 
   // Handle KNN with shard ratio optimization for both multi-shard and standalone
@@ -3366,28 +3445,18 @@ static int prepareCommand(MRCommand *cmd, const searchRequestCtx *req, RedisModu
   // Append required fields if any
   sendRequiredFields(req, cmd);
 
-  // Append the prefixes of the index to the command
-  StrongRef strong_ref = IndexSpecRef_Promote(spec_ref);
-  IndexSpec *sp = StrongRef_Get(strong_ref);
-  if (!sp) {
-    MRCommand_Free(cmd);
-    QueryError_SetCode(status, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
-    return REDISMODULE_ERR;
+  StrongRef localSpec = INVALID_STRONG_REF;
+  if (req->spec_ref.rm) {
+    localSpec = IndexSpecRef_Promote(req->spec_ref);
+    if (!localSpec.rm) {
+      MRCommand_Free(cmd);
+      QueryError_SetCode(status, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
+      return REDISMODULE_ERR;
+    }
   }
-
-  uint16_t arg_pos = 3 + req->profileArgs;
-  MRCommand_Insert(cmd, arg_pos++, "_INDEX_PREFIXES", sizeof("_INDEX_PREFIXES") - 1);
-  arrayof(HiddenUnicodeString*) prefixes = sp->rule->prefixes;
-  char *n_prefixes;
-  int string_len = rm_asprintf(&n_prefixes, "%u", array_len(prefixes));
-  MRCommand_Insert(cmd, arg_pos++, n_prefixes, string_len);
-  rm_free(n_prefixes);
-
-  for (uint32_t i = 0; i < array_len(prefixes); i++) {
-    size_t len;
-    const char* prefix = HiddenUnicodeString_GetUnsafe(prefixes[i], &len);
-    MRCommand_Insert(cmd, arg_pos++, prefix, len);
-  }
+  size_t count;
+  HiddenUnicodeString *const *prefixes = IndexDefinition_GetPrefixes(req->definition, &count);
+  uint32_t arg_pos = MRCommand_InsertIndexPrefixes(cmd, 3 + req->profileArgs, prefixes, count);
 
   // Prepare command for slot info (Cluster mode)
   MRCommand_PrepareForSlotInfo(cmd, arg_pos);
@@ -3397,8 +3466,9 @@ static int prepareCommand(MRCommand *cmd, const searchRequestCtx *req, RedisModu
   MRCommand_PrepareForDispatchTime(cmd, arg_pos);
   arg_pos += 2;
 
-  IndexSpecRef_Release(strong_ref);
-
+  if (localSpec.rm) {
+    IndexSpecRef_Release(localSpec);
+  }
   return REDISMODULE_OK;
 }
 
@@ -3421,7 +3491,7 @@ static int FlatSearchCommandHandler(searchRequestCtx *req) {
 
   // Set coordinator start time for dispatch time tracking
   cmd.coordStartTime = req->coordStartTime;
-  int rc = prepareCommand(&cmd, req, argv, argc, req->spec_ref, &status);
+  int rc = prepareCommand(&cmd, req, argv, argc, &status);
   if (!(rc == REDISMODULE_OK)) {
     bailOut(bc, &status);
     return REDISMODULE_OK;
@@ -3520,72 +3590,10 @@ int DistSearchCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   return DistSearchCommandImp(ctx, argv, argc, false);
 }
 
-int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug) {
-  // Capture start time for coordinator dispatch time tracking
-  rs_wall_clock_ns_t coordInitialTime = rs_wall_clock_now_ns();
-
-  if (NumShards == 0) {
-    return RedisModule_ReplyWithError(ctx, CLUSTERDOWN_ERR);
-  } else if (argc < 3) {
-    return RedisModule_WrongArity(ctx);
-  }
-
-  // Memory guardrail
-  if (QueryMemoryGuard(ctx)) {
-    if (RSGlobalConfig.requestConfigParams.oomPolicy == OomPolicy_Fail) {
-      QueryErrorsGlobalStats_UpdateError(QUERY_ERROR_CODE_OUT_OF_MEMORY, 1, COORD_ERR_WARN);
-      return QueryMemoryGuardFailure_WithReply(ctx);
-    }
-    // Assuming policy is return, since we didn't ignore the memory guardrail
-    RS_ASSERT(RSGlobalConfig.requestConfigParams.oomPolicy == OomPolicy_Return);
-    if (NumShards > 1) {
-      // Handle OOM policy return in Coord, return empty results
-      return coord_search_query_reply_empty(ctx, argv, argc, QUERY_ERROR_CODE_OUT_OF_MEMORY);
-    } else {
-      // Handle OOM policy return in single-shard, return empty results
-      return single_shard_common_query_reply_empty(ctx, argv, argc, 0, QUERY_ERROR_CODE_OUT_OF_MEMORY);
-    }
-  }
-
-  const char *debugPolicyError = coordinatorDebugPolicyError(isDebug && NumShards > 1);
-  if (debugPolicyError) {
-    return RedisModule_ReplyWithError(ctx, debugPolicyError);
-  }
-
-  // Coord callback
-  void (*dist_callback)(void *) = DistSearchCommandHandler;
-
-  if (isDebug) {
-    dist_callback = DEBUG_DistSearchCommandHandler;
-  }
-
-  // Prepare spec ref for the background thread
-  const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
-  IndexLoadOptions lopts = {.nameC = idx, .flags = INDEXSPEC_LOAD_NOCOUNTERINC};
-  StrongRef spec_ref = Indexes_LoadIndexSpecUnsafeEx(&lopts);
-  IndexSpec *sp = StrongRef_Get(spec_ref);
-  if (!sp) {
-    // Reply with error
-    return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
-  }
-
-  bool isProfile = (RMUtil_ArgIndex("FT.PROFILE", argv, 1) != -1);
-  // Check the ACL key permissions of the user w.r.t the queried index (only if
-  // not profiling, as it was already checked).
-  if (!isProfile && !ACLUserMayAccessIndex(ctx, sp)) {
-    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
-  }
-
-  if (NumShards == 1) {
-    // There is only one shard in the cluster. We can handle the command locally.
-    if (isDebug) {
-      // argv still contains debug params; the non-debug handler would reject them as unknown args.
-      return DEBUG_RSSearchCommand(ctx, argv, argc);
-    }
-    return RSSearchCommand(ctx, argv, argc);
-  } else if (cannotBlockCtx(ctx)) {
-    return ReplyBlockDeny(ctx, argv[0]);
-  }
+static int dispatchDistSearch(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
+                              bool isDebug, rs_wall_clock_ns_t coordInitialTime,
+                              IndexSpecCache **definition, StrongRef localSpec) {
+  void (*dist_callback)(void *) = isDebug ? DEBUG_DistSearchCommandHandler : DistSearchCommandHandler;
 
   // Early TIMEOUT argument parsing, required for DistSearchBlockClientWithTimeout.
   size_t queryTimeoutMS;
@@ -3617,7 +3625,11 @@ int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
     return QueryError_ReplyAndClear(ctx, &status);
   }
 
-  req->spec_ref = StrongRef_Demote(spec_ref);
+  req->definition = *definition;
+  *definition = NULL;
+  if (localSpec.rm) {
+    req->spec_ref = StrongRef_Demote(localSpec);
+  }
   req->coordStartTime = coordInitialTime;
   const bool useBlockedClientTimeout = req->base.limits.timeout.config.timeoutPolicy != TimeoutPolicy_Return;
   QueryRequestLimits_BeginCycle(&req->base.limits, useBlockedClientTimeout
@@ -3645,6 +3657,87 @@ int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
   return REDISMODULE_OK;
 }
 
+// Returns false after replying, with the command's return status in replyStatus.
+static bool checkDistSearchCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
+                                   bool isDebug, int *replyStatus) {
+  if (NumShards == 0) {
+    *replyStatus = RedisModule_ReplyWithError(ctx, CLUSTERDOWN_ERR);
+    return false;
+  } else if (argc < 3) {
+    *replyStatus = RedisModule_WrongArity(ctx);
+    return false;
+  }
+
+  // Memory guardrail
+  if (QueryMemoryGuard(ctx)) {
+    if (RSGlobalConfig.requestConfigParams.oomPolicy == OomPolicy_Fail) {
+      QueryErrorsGlobalStats_UpdateError(QUERY_ERROR_CODE_OUT_OF_MEMORY, 1, COORD_ERR_WARN);
+      *replyStatus = QueryMemoryGuardFailure_WithReply(ctx);
+    } else {
+      // Assuming policy is return, since we didn't ignore the memory guardrail
+      RS_ASSERT(RSGlobalConfig.requestConfigParams.oomPolicy == OomPolicy_Return);
+      if (NumShards > 1) {
+        // Handle OOM policy return in Coord, return empty results
+        *replyStatus = coord_search_query_reply_empty(ctx, argv, argc, QUERY_ERROR_CODE_OUT_OF_MEMORY);
+      } else {
+        // Handle OOM policy return in single-shard, return empty results
+        *replyStatus = single_shard_common_query_reply_empty(ctx, argv, argc, 0, QUERY_ERROR_CODE_OUT_OF_MEMORY);
+      }
+    }
+    return false;
+  }
+
+  const char *debugPolicyError = coordinatorDebugPolicyError(isDebug && NumShards > 1);
+  if (debugPolicyError) {
+    *replyStatus = RedisModule_ReplyWithError(ctx, debugPolicyError);
+    return false;
+  }
+  return true;
+}
+
+// The caller owns the authorized definition until dispatch transfers it to the request.
+static int runDistSearch(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
+                         bool isDebug, rs_wall_clock_ns_t coordInitialTime,
+                         IndexSpecCache **definition, StrongRef localSpec) {
+  refreshTemporaryIndex(localSpec);
+  if (NumShards == 1 && localSpec.rm) {
+    return isDebug ? DEBUG_RSSearchCommand(ctx, argv, argc) : RSSearchCommand(ctx, argv, argc);
+  }
+  const char *debugPolicyError = coordinatorDebugPolicyError(isDebug && NumShards == 1);
+  if (debugPolicyError) {
+    return RedisModule_ReplyWithError(ctx, debugPolicyError);
+  }
+  if (cannotBlockCtx(ctx)) {
+    return ReplyBlockDeny(ctx, argv[0]);
+  }
+  return dispatchDistSearch(ctx, argv, argc, isDebug, coordInitialTime, definition, localSpec);
+}
+
+int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug) {
+  // Capture start time for coordinator dispatch time tracking
+  rs_wall_clock_ns_t coordInitialTime = rs_wall_clock_now_ns();
+
+  int rc;
+  if (!checkDistSearchCommand(ctx, argv, argc, isDebug, &rc)) {
+    return rc;
+  }
+
+  const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
+  StrongRef localSpec;
+  IndexSpecCache *definition = lookupIndexDefinitionAndLocal(idx, &localSpec);
+  if (!definition) {
+    return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
+  }
+  if (!ACLUserMayAccessDefinition(ctx, definition)) {
+    IndexSpecCache_Decref(definition);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
+
+  rc = runDistSearch(ctx, argv, argc, isDebug, coordInitialTime, &definition, localSpec);
+  IndexSpecCache_Decref(definition);
+  return rc;
+}
+
 int ProfileCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   return ProfileCommandHandlerImp(ctx, argv, argc, false);
 }
@@ -3663,7 +3756,37 @@ int ProfileCommandHandlerImp(RedisModuleCtx *ctx, RedisModuleString **argv, int 
     return RedisModule_ReplyWithError(ctx, debugPolicyError);
   }
 
-  VERIFY_ACL(ctx, argv[1])
+  const bool searchProfile = RMUtil_ArgExists("SEARCH", argv, 3, 2);
+  const bool aggregateProfile = RMUtil_ArgExists("AGGREGATE", argv, 3, 2);
+  if (searchProfile || aggregateProfile) {
+    const char *idx = RedisModule_StringPtrLen(argv[1], NULL);
+    StrongRef localSpec;
+    IndexSpecCache *definition = lookupIndexDefinitionAndLocal(idx, &localSpec);
+    if (!definition) {
+      return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
+    }
+    if (!ACLUserMayAccessDefinition(ctx, definition)) {
+      IndexSpecCache_Decref(definition);
+      return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+    }
+    if (NumShards != 1 || !localSpec.rm) {
+      int rc;
+      if (searchProfile) {
+        rs_wall_clock_ns_t coordInitialTime = rs_wall_clock_now_ns();
+        if (checkDistSearchCommand(ctx, argv, argc, isDebug, &rc)) {
+          rc = runDistSearch(ctx, argv, argc, isDebug, coordInitialTime, &definition, localSpec);
+        }
+      } else {
+        rc = distAggregateCommandWithDefinition(ctx, argv, argc, isDebug, definition, localSpec);
+      }
+      IndexSpecCache_Decref(definition);
+      return rc;
+    }
+    refreshTemporaryIndex(localSpec);
+    IndexSpecCache_Decref(definition);
+  } else {
+    VERIFY_ACL(ctx, argv[1])
+  }
 
   if (NumShards == 1) {
     // There is only one shard in the cluster. We can handle the command locally.
@@ -3672,17 +3795,11 @@ int ProfileCommandHandlerImp(RedisModuleCtx *ctx, RedisModuleString **argv, int 
     return RSProfileCommandImp(ctx, argv, argc, isDebug);
   }
 
-  // For SEARCH and AGGREGATE, pass isDebug through: their debug param format
-  // (TIMEOUT_AFTER_N, INTERNAL_ONLY) matches the profile debug params.
   // For HYBRID, always pass false: hybrid uses command-specific debug params
   // (TIMEOUT_AFTER_N_SEARCH, TIMEOUT_AFTER_N_VSIM, TIMEOUT_AFTER_N_TAIL) that
   // differ from profile debug params. Passing isDebug=true would select
   // DEBUG_RSExecDistHybrid, which would fail to parse the profile debug params.
-  if (RMUtil_ArgExists("SEARCH", argv, 3, 2)) {
-    return DistSearchCommandImp(ctx, argv, argc, isDebug);
-  } else if (RMUtil_ArgExists("AGGREGATE", argv, 3, 2)) {
-    return DistAggregateCommandImp(ctx, argv, argc, isDebug);
-  } else if (RMUtil_ArgExists("HYBRID", argv, 3, 2)) {
+  if (RMUtil_ArgExists("HYBRID", argv, 3, 2)) {
     return DistHybridCommandInternal(ctx, argv, argc, false, true /* isProfile */);
   }
   return RedisModule_ReplyWithError(ctx, "No `SEARCH`, `AGGREGATE`, or `HYBRID` provided");
@@ -3731,7 +3848,7 @@ int SetClusterCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
 }
 
 /* Perform basic configurations and init all threads and global structures */
-static int initSearchCluster(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isClusterEnabled) {
+static int initSearchCluster(RedisModuleCtx *ctx, bool isClusterEnabled) {
   RedisModule_Log(ctx, "notice",
                   "Cluster configuration: AUTO partitions, type: %d, coordinator timeout: %dms",
                   clusterConfig.type, clusterConfig.timeoutMS);
@@ -3846,6 +3963,8 @@ static int RediSearch_InitModuleConfig(RedisModuleCtx *ctx, RedisModuleString **
   return REDISMODULE_OK;
 }
 
+static int registerPublicCommands(RedisModuleCtx *ctx, bool isClusterEnabled);
+
 int __attribute__((visibility("default")))
 RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
 
@@ -3874,42 +3993,45 @@ RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   RSConfigOptions_AddConfigs(&RSGlobalConfigOptions, GetClusterConfigOptions());
   ClusterConfig_RegisterTriggers();
 
+  const SearchRoles roles = SearchCombinedRoles;
+
   // Disk-based indexes cannot be enabled after server startup
-  if (SearchDisk_IsEnabled() &&
+  if ((roles & IndexShardRole) && SearchDisk_IsEnabled() &&
       !(RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_SERVER_STARTUP)) {
     RedisModule_Log(ctx, "warning", "Cannot load module with disk indexes after server startup");
-    return REDISMODULE_ERR;
-  }
-
-  // key->docId is stored as Redis key-metadata in both modes; RDB callbacks are
-  // gated to disk mode inside DocIdMeta_Init. Must run during OnLoad.
-  if (!DocIdMeta_Init(ctx)) {
     return REDISMODULE_ERR;
   }
 
   // Check if we are actually in cluster mode
   const bool isClusterEnabled = checkClusterEnabled(ctx);
 
-  legacySpecRules = dictCreate(&dictTypeHeapHiddenStrings, NULL);
+  // The legacy UPGRADE_INDEX module argument stores its rules during config parsing.
+  if (roles & IndexShardRole) {
+    legacySpecRules = dictCreate(&dictTypeHeapHiddenStrings, NULL);
+  }
 
   if (RediSearch_InitModuleConfig(ctx, argv, argc, isClusterEnabled) == REDISMODULE_ERR) {
     return REDISMODULE_ERR;
   }
 
-  // Init RediSearch internal search
-  if (RediSearch_InitModuleInternal(ctx) == REDISMODULE_ERR) {
+  if ((roles & IndexShardRole) && !DocIdMeta_Init(ctx)) {
+    return REDISMODULE_ERR;
+  }
+
+  if (RediSearch_InitModuleInternal(ctx, roles) == REDISMODULE_ERR) {
     RedisModule_Log(ctx, "warning", "Could not init search library...");
     return REDISMODULE_ERR;
   }
 
   // Init the global cluster structs
-  if (initSearchCluster(ctx, argv, argc, isClusterEnabled) == REDISMODULE_ERR) {
+  if (initSearchCluster(ctx, isClusterEnabled) == REDISMODULE_ERR) {
     RedisModule_Log(ctx, "warning", "Could not init MR search cluster");
     return REDISMODULE_ERR;
   }
 
-  // Init the aggregation thread pool
-  ConcurrentSearch_CreatePool(clusterConfig.coordinatorPoolSize);
+  if (roles & SearchCoordinatorRole) {
+    ConcurrentSearch_CreatePool(clusterConfig.coordinatorPoolSize);
+  }
 
   Initialize_CoordKeyspaceNotifications(ctx);
 
@@ -3918,6 +4040,10 @@ RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     RedisModule_Log(ctx, "warning", "Redis version does not support ACL API necessary for index protection");
   }
 
+  return registerPublicCommands(ctx, isClusterEnabled);
+}
+
+static int registerPublicCommands(RedisModuleCtx *ctx, bool isClusterEnabled) {
   // read commands
   // Commands that don't operate on Redis keys use (0, 0, 0).
   // The proxy gets key-spec from the RAMP file (pack/ramp-enterprise.yml).
@@ -4051,7 +4177,7 @@ static int DEBUG_FlatSearchCommandHandler(searchRequestCtx *req) {
 
   MRCommand cmd = MR_NewCommandFromRedisStrings(base_argc, argv);
   cmd.coordStartTime = req->coordStartTime;
-  int rc = prepareCommand(&cmd, req, argv, argc, req->spec_ref, &status);
+  int rc = prepareCommand(&cmd, req, argv, argc, &status);
   if (!(rc == REDISMODULE_OK)) {
     bailOut(bc, &status);
     return REDISMODULE_OK;

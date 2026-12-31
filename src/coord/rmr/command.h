@@ -10,6 +10,7 @@
 #pragma once
 
 #include "hiredis/sds.h"
+#include "obfuscation/hidden_unicode.h"
 #include "redismodule.h"
 #include "rs_wall_clock.h"
 
@@ -139,6 +140,10 @@ void MRCommand_Append(MRCommand *cmd, const char *s, size_t len);
 #define MRCommand_AppendLiteral(cmd, lit) MRCommand_Append((cmd), (lit), sizeof("" lit "") - 1)
 void MRCommand_AppendRstr(MRCommand *cmd, RedisModuleString *rmstr);
 void MRCommand_Insert(MRCommand *cmd, int pos, const char *s, size_t n);
+
+// Insert _INDEX_PREFIXES, the count, and the ordered prefixes. Returns the next argument position.
+uint32_t MRCommand_InsertIndexPrefixes(MRCommand *cmd, uint32_t pos,
+                                       HiddenUnicodeString *const *prefixes, size_t count);
 
 /** Set the prefix of the command (i.e {prefix}.{command}) to a given prefix. If the command has a
  * module style prefix it gets replaced with the new prefix. If it doesn't, we prepend the prefix to

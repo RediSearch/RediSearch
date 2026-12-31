@@ -95,9 +95,10 @@ void RS_moduleInfoFunc(RedisModuleInfoCtx *ctx, int for_crash_report) {
     RedisModule_InfoAddFieldCString(ctx, "redis_enterprise_version", ver);
   }
 
-  // On normal INFO runs, optionally suppress RediSearch metrics when there are no indexes.
-  // (We never suppress crash-report info.)
-  if (!for_crash_report && !RSGlobalConfig.infoEmitOnZeroIndexes && Indexes_Count() == 0) {
+  // On indexers, optionally suppress normal INFO metrics when there are no indexes.
+  // A coordinator without local storage may still be serving queries for remote indexes.
+  if (specDict_g && !for_crash_report && !RSGlobalConfig.infoEmitOnZeroIndexes &&
+      Indexes_Count() == 0) {
     // Still emit the number of indexes and runtime configuration so operators can understand
     // why metrics are suppressed.
     AddToInfo_IndexesEmpty(ctx);
@@ -149,9 +150,8 @@ void RS_moduleInfoFunc(RedisModuleInfoCtx *ctx, int for_crash_report) {
     AddToInfo_RSConfig(ctx);
   }
 
-  if (SearchDisk_IsEnabled() &&
+  if (SearchDisk_IsEnabled() && SearchDisk_IsInitialized() &&
       AddSectionWithIndexStats(ctx, "disk", &total_info, &collected, for_crash_report)) {
-    RS_ASSERT(SearchDisk_IsInitialized());
     const IndexInfoTotals totals = {
         .text_ram_metadata_bytes = total_info.text_ram_metadata_bytes,
         .tag_ram_metadata_bytes = total_info.tag_ram_metadata_bytes,
@@ -338,7 +338,7 @@ void AddToInfo_Memory(RedisModuleInfoCtx *ctx, TotalIndexesInfo *total_info) {
   RedisModule_InfoAddFieldULongLong(ctx, "largest_memory_index", total_info->max_mem);
   RedisModule_InfoAddFieldDouble(ctx, "largest_memory_index_human", MEMORY_MB(total_info->max_mem));
 
-  if (SearchDisk_IsEnabled()) {
+  if (SearchDisk_IsEnabled() && SearchDisk_IsInitialized()) {
     RedisModule_InfoAddFieldULongLong(ctx, "indexes_ram_bytes", total_info->disk_resources.ram_bytes);
     RedisModule_InfoAddFieldULongLong(ctx, "largest_index_ram_bytes",
                                     total_info->disk_resources.largest_ram_bytes);

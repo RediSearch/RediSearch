@@ -4301,51 +4301,51 @@ DebugCommandType commands[] = {{"DUMP_INVIDX", DumpInvertedIndex}, // Print all 
                                {"GC_CONTINUE_SCHEDULE", GCContinueFutureRuns},
                                {"GC_WAIT_FOR_JOBS", GCWaitForAllJobs},
                                {"GC_THREADS_ALIVE", GCThreadsAlive},
-                               {"GIT_SHA", GitSha},
+                               {"GIT_SHA", GitSha, .availableWithoutIndexer = true},
                                {"TTL", ttl},
                                {"TTL_PAUSE", ttlPause},
                                {"TTL_EXPIRE", ttlExpire},
                                {"VECSIM_INFO", VecsimInfo},
                                {"VECSIM_RELABEL_SUPPORTED", VecsimRelabelSupported},
                                {"DELETE_LOCAL_CURSORS", DeleteCursors},
-                               {"DELETE_LOCAL_COORD_CURSORS", DeleteCoordCursors},
+                               {"DELETE_LOCAL_COORD_CURSORS", DeleteCoordCursors, .availableWithoutIndexer = true},
                                {"DUMP_HNSW", dumpHNSWData},
                                {"SET_MONITOR_EXPIRATION", setMonitorExpiration},
                                {"WORKERS", WorkerThreadsSwitch},
-                               {"COORD_THREADS", CoordThreadsSwitch},
+                               {"COORD_THREADS", CoordThreadsSwitch, .availableWithoutIndexer = true},
                                {"BG_SCAN_CONTROLLER", bgScanController},
                                {"INDEXES", ListIndexesSwitch},
                                {"INFO", IndexObfuscatedInfo},
-                               {"GET_HIDE_USER_DATA_FROM_LOGS", getHideUserDataFromLogs},
+                               {"GET_HIDE_USER_DATA_FROM_LOGS", getHideUserDataFromLogs, .availableWithoutIndexer = true},
                                {"HASH_SUBKEY_NOTIFICATIONS", hashSubkeyNotifications},
                                {"FORCE_PLAIN_HASH_NOTIFICATIONS", forcePlainHashNotifications},
                                {"YIELDS_COUNTER", YieldCounter},
                                {"GC_TIMER_ARMS", GCTimerArms},
                                {"GC_TIMER_INFO", GCTimerInfo},
                                {"INDEXER_SLEEP_BEFORE_YIELD_MICROS", IndexerSleepBeforeYieldMicros},
-                               {"QUERY_CONTROLLER", queryController},
+                               {"QUERY_CONTROLLER", queryController, .availableWithoutIndexer = true},
                                {"DUMP_SCHEMA", DumpSchema},
                                {"VECSIM_MOCK_TIMEOUT", VecSimMockTimeout},
-                               {"MEMORY_PRESSURE", MemoryPressure},
-                               {"FORCE_TIMEOUT", ForceTimeout},
+                               {"MEMORY_PRESSURE", MemoryPressure, .availableWithoutIndexer = true},
+                               {"FORCE_TIMEOUT", ForceTimeout, .availableWithoutIndexer = true},
                                {"MOCK_REVALIDATE_TIMEOUT", MockRevalidateTimeout},
                                {"GET_MAX_DOC_ID", GetMaxDocId},
                                {"DUMP_DELETED_IDS", DumpDeletedIds},
                                {"NUMERIC_BUCKET_MAP", NumericBucketMap},
                                {"DISK_STATS", DiskStats},
                                {"DISK_IO_CONTROL", DiskIOControl},
-                               {"REGISTER_TEST_SCORERS", RegisterTestScorers},
+                               {"REGISTER_TEST_SCORERS", RegisterTestScorers, .availableWithoutIndexer = true},
                                {"SET_MAX_INDEXES", SetMaxIndexes},
                                /**
                                 * The following commands are for debugging distributed search/aggregation.
                                 */
-                               {"FT.AGGREGATE", DistAggregateCommand_DebugWrapper},
+                               {"FT.AGGREGATE", DistAggregateCommand_DebugWrapper, .availableWithoutIndexer = true},
                                {"_FT.AGGREGATE", RSAggregateCommandShard}, // internal use only, in SA use FT.AGGREGATE
-                               {"FT.SEARCH", DistSearchCommand_DebugWrapper},
+                               {"FT.SEARCH", DistSearchCommand_DebugWrapper, .availableWithoutIndexer = true},
                                {"_FT.SEARCH", RSSearchCommandShard}, // internal use only, in SA use FT.SEARCH
-                               {"FT.HYBRID", HybridCommand_DebugWrapper},
+                               {"FT.HYBRID", HybridCommand_DebugWrapper, .availableWithoutIndexer = true},
                                {"_FT.HYBRID", RSShardedHybridCommand_Debug},
-                               {"FT.PROFILE", ProfileCommandCommand_DebugWrapper},
+                               {"FT.PROFILE", ProfileCommandCommand_DebugWrapper, .availableWithoutIndexer = true},
                                {"_FT.PROFILE", RSProfileCommandShard},
                                /* IMPORTANT NOTE: Every debug command starts with
                                 * checking if redis allows this context to execute
@@ -4358,20 +4358,22 @@ DebugCommandType commands[] = {{"DUMP_INVIDX", DumpInvertedIndex}, // Print all 
 // Debug commands only available with ENABLE_ASSERT (debug/test builds)
 // Add new assert-only commands to this array instead of hard-coding #ifdef blocks
 static DebugCommandType assertOnlyCommands[] = {
-    {"SYNC_POINT", syncPoint},
-    {"BG_PENDING_REPLIES", bgPendingReplies},
-    {"IO_RUNTIME_PENDING_REQUESTS", ioRuntimePendingRequests},
-    {"SEND_ERROR", sendError},
+    {"SYNC_POINT", syncPoint, .availableWithoutIndexer = true},
+    {"BG_PENDING_REPLIES", bgPendingReplies, .availableWithoutIndexer = true},
+    {"IO_RUNTIME_PENDING_REQUESTS", ioRuntimePendingRequests, .availableWithoutIndexer = true},
+    {"SEND_ERROR", sendError, .availableWithoutIndexer = true},
     {"REPL_COMPACTION_COORDINATOR", replCompactionCoordinator},
     {NULL, NULL}};
 #endif
 
-int DebugHelpCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+static int debugHelp(RedisModuleCtx *ctx, bool indexerEnabled) {
   RedisModule_ReplyWithArray(ctx, REDISMODULE_POSTPONED_ARRAY_LEN);
   size_t len = 0;
   for (DebugCommandType *c = &commands[0]; c->name != NULL; c++) {
-    RedisModule_ReplyWithCString(ctx, c->name);
-    ++len;
+    if (indexerEnabled || c->availableWithoutIndexer) {
+      RedisModule_ReplyWithCString(ctx, c->name);
+      ++len;
+    }
   }
   for (size_t i = 0; coordCommandsNames[i]; i++) {
     RedisModule_ReplyWithCString(ctx, coordCommandsNames[i]);
@@ -4379,32 +4381,61 @@ int DebugHelpCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   }
 #ifdef ENABLE_ASSERT
   for (DebugCommandType *c = &assertOnlyCommands[0]; c->name != NULL; c++) {
-    RedisModule_ReplyWithCString(ctx, c->name);
-    ++len;
+    if (indexerEnabled || c->availableWithoutIndexer) {
+      RedisModule_ReplyWithCString(ctx, c->name);
+      ++len;
+    }
   }
 #endif
   RedisModule_ReplySetArrayLength(ctx, len);
   return REDISMODULE_OK;
 }
 
-int RegisterDebugCommands(RedisModuleCommand *debugCommand) {
-  for (DebugCommandType *c = &commands[0]; c->name != NULL; c++) {
-    int rc = RedisModule_CreateSubcommand(debugCommand, c->name, c->callback,
-              RS_IsEnterpriseServer() ? "readonly " CMD_PROXY_FILTERED : "readonly",
-              RS_DEBUG_FLAGS);
-    if (rc != REDISMODULE_OK) return rc;
+static int debugHelpCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+  return debugHelp(ctx, true);
+}
+
+static int debugHelpCommandForCoordinator(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+  return debugHelp(ctx, false);
+}
+
+static int registerDebugCommandList(RedisModuleCommand *parent, const DebugCommandType *commands,
+                                    bool indexerEnabled) {
+  for (const DebugCommandType *c = commands; c->name != NULL; ++c) {
+    if (indexerEnabled || c->availableWithoutIndexer) {
+      int rc = RedisModule_CreateSubcommand(parent, c->name, c->callback,
+                RS_IsEnterpriseServer() ? "readonly " CMD_PROXY_FILTERED : "readonly",
+                RS_DEBUG_FLAGS);
+      if (rc != REDISMODULE_OK) {
+        return rc;
+      }
+    }
+  }
+  return REDISMODULE_OK;
+}
+
+static int registerDebugCommands(RedisModuleCommand *parent, bool indexerEnabled) {
+  int rc = registerDebugCommandList(parent, commands, indexerEnabled);
+  if (rc != REDISMODULE_OK) {
+    return rc;
   }
 #ifdef ENABLE_ASSERT
-  for (DebugCommandType *c = &assertOnlyCommands[0]; c->name != NULL; c++) {
-    int rc = RedisModule_CreateSubcommand(debugCommand, c->name, c->callback,
-              RS_IsEnterpriseServer() ? "readonly " CMD_PROXY_FILTERED : "readonly",
-              RS_DEBUG_FLAGS);
-    if (rc != REDISMODULE_OK) return rc;
+  rc = registerDebugCommandList(parent, assertOnlyCommands, indexerEnabled);
+  if (rc != REDISMODULE_OK) {
+    return rc;
   }
 #endif
-  return RedisModule_CreateSubcommand(debugCommand, "HELP", DebugHelpCommand,
-          RS_IsEnterpriseServer() ? "readonly " CMD_PROXY_FILTERED : "readonly",
-          RS_DEBUG_FLAGS);
+  return RedisModule_CreateSubcommand(parent, "HELP",
+          indexerEnabled ? debugHelpCommand : debugHelpCommandForCoordinator,
+          RS_IsEnterpriseServer() ? "readonly " CMD_PROXY_FILTERED : "readonly", RS_DEBUG_FLAGS);
+}
+
+int RegisterDebugCommands(RedisModuleCommand *debugCommand) {
+  return registerDebugCommands(debugCommand, true);
+}
+
+int RegisterDebugCommandsForCoordinator(RedisModuleCommand *debugCommand) {
+  return registerDebugCommands(debugCommand, false);
 }
 
 #if (defined(DEBUG) || defined(_DEBUG)) && !defined(NDEBUG)

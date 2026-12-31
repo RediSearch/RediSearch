@@ -41,7 +41,6 @@
 #include "vecsim/vec_sim_common.h"
 #include "aggregate/aggregate_plan.h"
 #include "concurrent_ctx.h"
-#include "obfuscation/hidden_unicode.h"
 #include "pipeline/pipeline.h"
 #include "profile/options.h"
 #include "query_error.h"
@@ -549,19 +548,7 @@ static void buildMRCommand(RedisModuleString **argv, int argc, ProfileOptions pr
     APPEND_LITERAL("WITHOUTCOUNT");
   }
 
-  // Add the index prefixes to the command, for validation in the shard
-  APPEND_LITERAL("_INDEX_PREFIXES");
-  char *n_prefixes;
-  int n_prefixes_len = rm_asprintf(&n_prefixes, "%zu", definition->num_prefixes);
-  APPEND_ARG(n_prefixes, (size_t)n_prefixes_len);
-  for (size_t i = 0; i < definition->num_prefixes; i++) {
-    size_t prefix_len;
-    const char *prefix = HiddenUnicodeString_GetUnsafe(definition->prefixes[i], &prefix_len);
-    APPEND_ARG(prefix, prefix_len);
-  }
-
-  // Slots info will be added here
-  uint32_t slotsInfoPos = array_len(tmparr);
+  uint32_t indexPrefixesPos = array_len(tmparr);
 
   argOffset = RMUtil_ArgIndex("DIALECT", argv + 3 + profileArgs, argc - 3 - profileArgs);
   if (argOffset != -1 && argOffset + 3 + 1 + profileArgs < argc) {
@@ -615,6 +602,10 @@ static void buildMRCommand(RedisModuleString **argv, int argc, ProfileOptions pr
 
   *xcmd = MR_NewCommandArgvLen(array_len(tmparr), tmparr, tmplens);
 
+  size_t count;
+  HiddenUnicodeString *const *prefixes = IndexDefinition_GetPrefixes(definition, &count);
+  uint32_t slotsInfoPos = MRCommand_InsertIndexPrefixes(xcmd, indexPrefixesPos, prefixes, count);
+
   // Prepare command for slot info (Cluster mode)
   MRCommand_PrepareForSlotInfo(xcmd, slotsInfoPos);
 
@@ -650,7 +641,6 @@ static void buildMRCommand(RedisModuleString **argv, int argc, ProfileOptions pr
 
   MRCommand_SetPrefix(xcmd, "_FT");
 
-  rm_free(n_prefixes);
   rm_free(slop);
   array_free(tmparr);
   array_free(tmplens);
