@@ -4178,6 +4178,28 @@ DEBUG_COMMAND(NumericBucketMap) {
   return REDISMODULE_OK;
 }
 
+// FT.DEBUG RESIDENT_DOC_METADATA_BYTES <index>
+// Return this shard's resident DocTable heap estimate, already included in FT.INFO ram_usage_bytes.
+DEBUG_COMMAND(ResidentDocMetadataBytes) {
+  if (!debugCommandsEnabled(ctx)) {
+    return RedisModule_ReplyWithError(ctx, NODEBUG_ERR);
+  }
+  if (argc != 3) {
+    return RedisModule_WrongArity(ctx);
+  }
+  GET_SEARCH_CTX(argv[2])
+
+  if (!sctx->spec->diskSpec) {
+    RedisModule_ReplyWithError(ctx,
+                               "RESIDENT_DOC_METADATA_BYTES is only supported on disk indexes");
+  } else {
+    const CachedIndexMetrics metrics = SearchDisk_CollectInfoIndexMetrics(sctx->spec->diskSpec);
+    RedisModule_ReplyWithLongLong(ctx, metrics.doc_table.resident_doc_metadata_bytes);
+  }
+  SearchCtx_Release(sctx);
+  return REDISMODULE_OK;
+}
+
 // FT.DEBUG DISK_STATS <index> [VERBOSE]
 // Storage-engine level and block-cache stats for every column family of a disk
 // index. VERBOSE appends the sections shared by every index, so callers pass it
@@ -4332,6 +4354,7 @@ DebugCommandType commands[] = {{"DUMP_INVIDX", DumpInvertedIndex}, // Print all 
                                {"GET_MAX_DOC_ID", GetMaxDocId},
                                {"DUMP_DELETED_IDS", DumpDeletedIds},
                                {"NUMERIC_BUCKET_MAP", NumericBucketMap},
+                               {"RESIDENT_DOC_METADATA_BYTES", ResidentDocMetadataBytes},
                                {"DISK_STATS", DiskStats},
                                {"DISK_IO_CONTROL", DiskIOControl},
                                {"REGISTER_TEST_SCORERS", RegisterTestScorers},
