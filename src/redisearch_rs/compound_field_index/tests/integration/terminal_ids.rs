@@ -244,3 +244,14 @@ fn restoring_accepts_the_counter_ingest_leaves_after_the_last_id() {
     assert_eq!(index.next_terminal_id(), id(u64::MAX));
     assert_eq!(id_at(&index, &["red", "m"]), id(u64::MAX - 1));
 }
+
+#[test]
+fn drained_terminals_are_taken_once_in_id_order() {
+    let mut index = priced();
+    index.mark_numeric_terminal_drained(id(9));
+    index.mark_numeric_terminal_drained(id(2));
+    index.mark_numeric_terminal_drained(id(9));
+
+    assert_eq!(index.take_drained_numeric_terminals(), [id(2), id(9)]);
+    assert_eq!(index.take_drained_numeric_terminals(), []);
+}

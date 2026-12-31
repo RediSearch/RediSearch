@@ -20,7 +20,9 @@ pub(crate) mod blocked;
 mod mock_enterprise_iterators;
 mod mock_iterator;
 mod wildcard_helper;
-pub(crate) use mock_enterprise_iterators::{MOCK_DISK_WILDCARD_TOP_ID, init_enterprise_iterators};
+pub(crate) use mock_enterprise_iterators::{
+    MOCK_DISK_WILDCARD_TOP_ID, MockEnterpriseIterators, init_enterprise_iterators,
+};
 pub(crate) use mock_iterator::{
     Mock, MockData, MockIteratorError, MockResumeResult, MockVec, ResumeFault,
 };

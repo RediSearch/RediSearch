@@ -15,11 +15,12 @@ use inverted_index::opaque::InvertedIndex;
 
 use compound_field_index_ffi::{
     CompoundFieldIndex_ForEachTerminalById, CompoundFieldIndex_Free,
-    CompoundFieldIndex_IndexDocument, CompoundFieldIndex_New, CompoundFieldIndex_NextTerminalId,
-    CompoundFieldIndex_NumTerminals, CompoundFieldIndex_RestoreNextTerminalId,
-    CompoundFieldIndex_RestoreTerminal, CompoundIndexOutcome, NestedRows_Check,
-    NestedRows_DiscardElement, NestedRows_FinishNumeric, NestedRows_FinishTag, NestedRows_Free,
-    NestedRows_New, NestedRows_PushTagKey, NestedTerminalKind,
+    CompoundFieldIndex_IndexDocument, CompoundFieldIndex_MarkNumericTerminalDrained,
+    CompoundFieldIndex_New, CompoundFieldIndex_NextTerminalId, CompoundFieldIndex_NumTerminals,
+    CompoundFieldIndex_RestoreNextTerminalId, CompoundFieldIndex_RestoreTerminal,
+    CompoundIndexOutcome, NestedRows_Check, NestedRows_DiscardElement, NestedRows_FinishNumeric,
+    NestedRows_FinishTag, NestedRows_Free, NestedRows_New, NestedRows_PushTagKey,
+    NestedTerminalKind,
 };
 
 extern crate redisearch_rs;
@@ -511,5 +512,16 @@ fn a_saved_next_id_below_one_in_use_is_rejected() {
     assert!(error_text(&err).contains("below 4"), "{}", error_text(&err));
     // SAFETY: `index` is live.
     assert_eq!(unsafe { CompoundFieldIndex_NextTerminalId(index) }, 4);
+    free_index(index);
+}
+
+#[test]
+fn a_drained_numeric_terminal_is_recorded_for_the_collector() {
+    let index = new_index(NestedTerminalKind::Numeric);
+    // SAFETY: `index` is live and not accessed concurrently.
+    unsafe { CompoundFieldIndex_MarkNumericTerminalDrained(index, 4) };
+    // SAFETY: `index` is live and not accessed concurrently.
+    let drained = unsafe { &mut *index }.take_drained_numeric_terminals();
+    assert_eq!(drained, [compound_field_index::TerminalId::new(4)]);
     free_index(index);
 }

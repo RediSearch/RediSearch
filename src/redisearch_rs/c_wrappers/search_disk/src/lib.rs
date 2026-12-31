@@ -111,6 +111,42 @@ impl SearchDiskHandle {
         api.new_numeric_on_disk(disk_spec, filter, field_index, view)
     }
 
+    /// Build an iterator over one numeric terminal of a NESTED field backed by this on-disk
+    /// index.
+    ///
+    /// Consumes the handle and delegates to the registered enterprise
+    /// [`new_nested_numeric_on_disk`](rqe_iterators::SearchEnterpriseIterators::new_nested_numeric_on_disk),
+    /// which yields one entry per document whose value in terminal `terminal_id` matches `filter`.
+    ///
+    /// # Safety
+    ///
+    /// 1. The wrapped disk index spec must remain valid for `'index`.
+    /// 2. [`SEARCH_ENTERPRISE_ITERATORS`] must be initialized (always the case
+    ///    when the spec is backed by a disk index).
+    /// 3. `view` must be a
+    ///    [`RedisSearchDiskQueryView`](ffi::RedisSearchDiskQueryView) handle for
+    ///    this disk spec that remains valid for `'index`.
+    /// 4. There must be no other live reference to the wrapped spec for `'index`.
+    pub unsafe fn new_nested_numeric_iterator<'index>(
+        self,
+        filter: &NumericFilter,
+        field_index: FieldIndex,
+        terminal_id: u64,
+        view: NonNull<ffi::RedisSearchDiskQueryView>,
+    ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>> {
+        // Initialized by precondition 2.
+        let api = SEARCH_ENTERPRISE_ITERATORS
+            .get()
+            .expect("SEARCH_ENTERPRISE_ITERATORS not initialized");
+
+        // SAFETY: `new`'s invariant guarantees `self.0` points to a valid
+        // `RedisSearchDiskIndexSpec`; preconditions 1 and 4 uphold the `'index`
+        // lifetime and exclusive access of the returned reference.
+        let disk_spec = unsafe { &mut *self.0.as_ptr() };
+
+        api.new_nested_numeric_on_disk(disk_spec, filter, field_index, terminal_id, view)
+    }
+
     /// Value-ordered access to a numeric field of this on-disk index, for the
     /// numeric top-k optimizer.
     ///
