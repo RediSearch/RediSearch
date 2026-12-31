@@ -58,9 +58,22 @@ extern RedisModuleCtx *RSDummyContext;
 #include <stdint.h>
 #include <string.h>
 
+// What the doc table keeps of a document's forward index and score, as it keeps them: the norms
+// saturate rather than wrap, and the score is stored as a float. Written into the document's
+// metadata and with each of its term postings, so the bounds of a posting block cover the scores
+// computed from the metadata.
+static DocStats docStatsOf(const RSAddDocumentCtx *aCtx) {
+  return (DocStats){
+      .doc_len = MIN(aCtx->fwIdx->totalFreq, RS_DOC_NORM_MAX),
+      .max_term_freq = MIN(aCtx->fwIdx->maxTermFreq, RS_DOC_NORM_MAX),
+      .score = (float)aCtx->doc->score,
+  };
+}
+
 static void writeIndexEntry(IndexSpec *spec, InvertedIndex *idx, ForwardIndexEntry *entry,
-                            bool hasFieldExpiration) {
-  AddRecordOutcome r = InvertedIndex_WriteForwardIndexEntry(idx, entry, hasFieldExpiration);
+                            bool hasFieldExpiration, const DocStats *docStats) {
+  AddRecordOutcome r =
+      InvertedIndex_WriteForwardIndexEntry(idx, entry, hasFieldExpiration, docStats);
 
   // Update index statistics:
 
@@ -115,6 +128,7 @@ static void indexText(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx) {
   // from the doc table because `assignDocId` moved `doc->fieldExpirations` there.
   const t_fieldMask expiringTextFields = docExpiringTextFieldMask(spec, aCtx->doc->docId);
   size_t prevNumTerms = spec->stats.scoring.numTerms;
+  const DocStats docStats = docStatsOf(aCtx);
   ForwardIndexIterator it = ForwardIndex_Iterate(aCtx->fwIdx);
   for (ForwardIndexEntry *entry = ForwardIndexIterator_Next(&it); entry;
        entry = ForwardIndexIterator_Next(&it)) {
@@ -123,7 +137,8 @@ static void indexText(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx) {
     if (invidx) {
       entry->docId = aCtx->doc->docId;
       RS_LOG_ASSERT(entry->docId, "docId should not be 0");
-      writeIndexEntry(spec, invidx, entry, (entry->fieldMask & expiringTextFields) != 0);
+      writeIndexEntry(spec, invidx, entry, (entry->fieldMask & expiringTextFields) != 0,
+                      &docStats);
     }
     if (isNew && strlen(entry->term) != 0) {
       IndexSpec_AddTerm(spec, entry->term, entry->len);
@@ -366,8 +381,9 @@ static void assignDocId(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx) {
       return;
     }
 
-    md->maxTermFreq = MIN(aCtx->fwIdx->maxTermFreq, RS_DOC_NORM_MAX);
-    md->docLen = MIN(aCtx->fwIdx->totalFreq, RS_DOC_NORM_MAX);
+    const DocStats docStats = docStatsOf(aCtx);
+    md->maxTermFreq = docStats.max_term_freq;
+    md->docLen = docStats.doc_len;
     Indexer_AddNewDocStats(spec, md->docLen);
 
     if (RSSortingVector_Length(&aCtx->sv)) {

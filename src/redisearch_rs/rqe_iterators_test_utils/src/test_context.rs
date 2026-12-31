@@ -1006,7 +1006,7 @@ impl TestContext {
 
         // Write the entry to the inverted index
         unsafe {
-            ffi::InvertedIndex_WriteForwardIndexEntry(idx, &mut entry, false);
+            ffi::InvertedIndex_WriteForwardIndexEntry(idx, &mut entry, false, ptr::null());
         }
 
         // SAFETY: `vw` comes from `NewVarintVectorWriter`, is exclusively owned here,
