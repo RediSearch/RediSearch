@@ -723,9 +723,71 @@ def test_withcount_index_dropped_during_collection():
         env.assertEqual(len(res), 1, message="query should have completed (no hang)")
         env.assertTrue(isinstance(res[0], redis.exceptions.ResponseError),
                        message=f"expected DROPPED_BACKGROUND error, got: {res[0]}")
-        env.assertContains('dropped', str(res[0]).lower())
+        env.assertEqual(str(res[0]),
+                        'SEARCH_INDEX_DROPPED_BG The index was dropped before the query could be executed')
     finally:
         try:
             blocked.execute_command(debug_cmd(), 'SYNC_POINT', 'CLEAR')
         except Exception:
             pass
+
+
+def _test_queued_aggregate_index_recreated(env):
+    """An aggregate must report the original index drop before either execution path starts."""
+    skipIfNoEnableAssert(env)
+    verify_shard_init(env)
+    config = env.cmd('CONFIG', 'GET', 'search-on-timeout')
+    original_policy = config['search-on-timeout'] if isinstance(config, dict) else config[1]
+    index = 'queued_drop_idx'
+    prefix = '{queued_drop}:'
+    create = ('FT.CREATE', index, 'ON', 'HASH', 'PREFIX', 1, prefix, 'SCHEMA', 't', 'TEXT')
+    dropped_error = 'SEARCH_INDEX_DROPPED_BG The index was dropped before the query could be executed'
+    try:
+        for policy in ('return', 'fail', 'return-strict'):
+            env.expect('CONFIG', 'SET', 'search-on-timeout', policy).ok()
+            for count_mode in ('WITHCOUNT', 'WITHOUTCOUNT'):
+                env.expect(*create).ok()
+                pending = getCoordThpoolStats(env)['totalPendingJobs']
+                cmd = ('FT.AGGREGATE', index, '*', count_mode, 'TIMEOUT', 0)
+                results = []
+                thread = threading.Thread(target=_run_query_store_result,
+                                          args=(env.getConnection(), cmd, results), daemon=True)
+                env.expect(debug_cmd(), 'COORD_THREADS', 'PAUSE').ok()
+                try:
+                    wait_for_condition(
+                        lambda: (env.cmd(debug_cmd(), 'COORD_THREADS', 'IS_PAUSED') == 1, {}),
+                        'Coordinator did not pause', timeout=5)
+                    thread.start()
+                    wait_for_condition(
+                        lambda: (getCoordThpoolStats(env)['totalPendingJobs'] == pending + 1,
+                                 {'results': results, 'policy': policy, 'count': count_mode}),
+                        'Aggregate did not enter the coordinator queue', timeout=5)
+                    env.expect('FT.DROPINDEX', index).ok()
+                    env.expect(*create).ok()
+                finally:
+                    env.expect(debug_cmd(), 'COORD_THREADS', 'RESUME').ok()
+                    if thread.ident is not None:
+                        thread.join(timeout=10)
+
+                env.assertFalse(thread.is_alive())
+                env.assertEqual(len(results), 1, message=results)
+                env.assertTrue(isinstance(results[0], redis.exceptions.ResponseError), message=results)
+                env.assertEqual(str(results[0]), dropped_error, message=(policy, count_mode, results))
+                getConnectionByEnv(env).execute_command('HSET', prefix + 'new', 't', 'replacement')
+                fresh = env.cmd(*cmd)
+                env.assertEqual(_get_total_results(fresh), 1, message=fresh)
+                env.expect('FT.DROPINDEX', index, 'DD').ok()
+    finally:
+        env.expect('CONFIG', 'SET', 'search-on-timeout', original_policy).ok()
+
+
+@skip(cluster=False, min_shards=2)
+@env_spec(protocol=2)
+def test_queued_aggregate_index_recreated_resp2(env):
+    _test_queued_aggregate_index_recreated(env)
+
+
+@skip(cluster=False, min_shards=2)
+@env_spec(protocol=3)
+def test_queued_aggregate_index_recreated_resp3(env):
+    _test_queued_aggregate_index_recreated(env)
