@@ -214,6 +214,8 @@ typedef struct QueryIterator {
 
   /* Rust-only hook for borrowing the evaluated tree under the spec read lock.
    * Pass the original pointer to the full wrapper with its own callback.
+   * Wrappers that override Read or otherwise change result semantics must clear ProjectBatch.
+   * Other callbacks unused by the projection may be replaced before binding.
    * NULL or false declines without consuming a match.
    * A suspended wrapper may be probed only while the original read lock is still held.
    * It returns false without accessing index data.

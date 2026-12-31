@@ -146,6 +146,10 @@ impl<'tree> TextDrain<'tree> {
     /// Borrow an evaluated C iterator without taking ownership of its header.
     /// A suspended wrapper declines the probe without dereferencing index data.
     ///
+    /// Projection bypasses `Read`. Wrappers that override `Read` or otherwise
+    /// change result semantics must clear `ProjectBatch`. Other callbacks unused
+    /// by the projection may be replaced before binding.
+    ///
     /// # Safety
     ///
     /// 1. `root` and all C descendants point to [valid], aligned, initialized

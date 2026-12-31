@@ -408,6 +408,33 @@ fn filtered_out_leaves_report_eof_without_an_empty_nonterminal_batch() {
 }
 
 #[test]
+fn a_malformed_filtered_first_posting_clears_the_reused_batch() {
+    let ctx = MockContext::new(0, 2);
+    let guard = ctx.spec_read();
+    let good = index([(2, 1, 7)]);
+    let mut filtered = index([(1, 2, 8)]);
+    let mut keep_going = || false;
+    let mut batch = TextBatch::default();
+    {
+        let root = union(vec![term(&ctx, &filtered, 1, 0), term(&ctx, &good, 1, 1)]);
+        let mut drain = TextDrain::bind(&root, &guard, &mut keep_going).unwrap();
+        assert!(matches!(drain.read_batch(&mut batch), BatchEnd::Eof));
+        assert_eq!(batch.window().unwrap().ids().collect::<Vec<_>>(), [2]);
+    }
+
+    // The rejected posting now claims one missing offset byte.
+    overwrite_block_buffer(&mut filtered, 0, &[0, 0, 8, 2, 1]);
+    let root = union(vec![term(&ctx, &filtered, 1, 0), term(&ctx, &good, 1, 1)]);
+    let mut drain = TextDrain::bind(&root, &guard, &mut keep_going).unwrap();
+    assert!(matches!(drain.read_batch(&mut batch),
+        BatchEnd::Failed(RQEIteratorError::IoError(error)) if error.kind() == ErrorKind::UnexpectedEof
+    ));
+    assert!(batch.window().is_none());
+    assert!(matches!(drain.read_batch(&mut batch), BatchEnd::Eof));
+    assert!(batch.window().is_none());
+}
+
+#[test]
 fn a_decode_failure_discards_only_the_unfinished_window() {
     let ctx = MockContext::new(0, 5);
     let guard = ctx.spec_read();
