@@ -327,6 +327,70 @@ fn a_resumed_union_forgets_the_list_bound_it_kept() {
     }
 }
 
+/// A MaxScore walk that fails after moving a child leaves the union on the document it last
+/// yielded, with only a weak child still standing on it. A resume settles the union there,
+/// backed by that child, and the drain goes on without repeating or losing a document.
+#[test]
+fn a_union_resumed_after_a_failed_max_score_walk_keeps_its_drain() {
+    let ctx = MockContext::new(0, 0);
+    let guard = ctx.spec_read();
+    let theta = min_competitive(3.0);
+    for case in FULL_UNIONS {
+        // Under 3 `weak` is weak and `strong` essential; both match 1 and 3.
+        let (strong, _) = leaf(vec![Block::uniform([1, 3], 5.0)]);
+        let (weak, weak_log) = leaf(vec![Block::uniform([1, 3], 1.0)]);
+        let mut it = Box::new((case.build)(vec![strong, weak]));
+        let first = it
+            .read_with_threshold(theta)
+            .expect("read failed")
+            .map(|r| r.doc_id);
+        assert_eq!(first, Some(1), "{}", case.name);
+
+        // The walk moves `strong` onto 3, then fails moving `weak`, which stays on 1.
+        weak_log.borrow_mut().fail_next_skip = true;
+        assert!(it.read_with_threshold(theta).is_err(), "{}", case.name);
+        assert_eq!(visited(&weak_log), [1], "{}", case.name);
+
+        let ResumeOutcome::Ok(mut it) = it.suspend().resume(&guard).expect("resume failed") else {
+            panic!("{}: the union should stay on document 1", case.name);
+        };
+        let current = it.current().map(|r| r.doc_id);
+        assert_eq!(current, Some(1), "{}", case.name);
+        assert_eq!(drain_above(&mut *it, theta), [3], "{}", case.name);
+    }
+}
+
+/// A flat union swaps its last live child into the slot of one that ran out. While enough children
+/// stay live it keeps its MaxScore lanes, pointed at the children's new slots, so the child moved
+/// into the slot moves with its own residual threshold, not with that of the child that left.
+#[test]
+fn a_flat_union_keeps_each_childs_residual_after_a_slot_swap() {
+    // Under 8, `first` and `third` are weak and `second` essential. `first` runs out on the
+    // first read, so `third` takes its slot 0 while two of the three children are still live.
+    // `third`'s residual is 8 minus the other list bounds, 1 and 6: 1. Every later move of
+    // `third` is onto the next document, a thresholded read that records it.
+    let (first, _) = leaf(vec![Block::uniform([1], 1.0)]);
+    let (second, _) = leaf(vec![Block::uniform(2..=20, 6.0)]);
+    let (third, third_log) = leaf(vec![Block::uniform(1..=20, 3.0)]);
+    let mut it = UnionFullFlat::new(vec![first, second, third]);
+    let theta = min_competitive(8.0);
+
+    let first_doc = it
+        .read_with_threshold(theta)
+        .expect("read failed")
+        .map(|r| r.doc_id);
+    assert_eq!(first_doc, Some(2));
+    third_log.borrow_mut().last_threshold = None;
+
+    // Every document from 2 on, where `second` and `third` both score, reaches 8.
+    let rest: Vec<DocId> = (3..=20).collect();
+    assert_eq!(drain_above(&mut it, theta), rest);
+    assert_eq!(
+        third_log.borrow().last_threshold,
+        Some(min_competitive(1.0))
+    );
+}
+
 /****************************** lagging children ******************************/
 
 #[test]
