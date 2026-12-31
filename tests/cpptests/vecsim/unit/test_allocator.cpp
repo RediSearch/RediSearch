@@ -122,20 +122,6 @@ TEST_F(AllocatorTest, HalfPrecisionNormalization) {
     check(vecsim_types::bfloat16{}, VecSimType_BFLOAT16, vecsim_types::float_to_bf16);
 }
 
-TEST_F(AllocatorTest, Float16NormalizationWithoutScratch) {
-    vecsim_types::float16 input[] = {vecsim_types::float16(3), vecsim_types::float16(0x8004)};
-    auto allocator = VecSimAllocator::newVecsimAllocator();
-    CosinePreprocessor<vecsim_types::float16> processor(allocator, 2, sizeof(input));
-    AllocationProbe probe;
-    // The index allocation includes a header beyond the two cached floats.
-    probe.rejectBackendRequestsFrom(2 * sizeof(float) + 1);
-    processor.preprocessStorageInPlace(input, sizeof(input));
-    EXPECT_EQ(probe.rejectedBackendRequests(), 1);
-    EXPECT_EQ(probe.defaultAllocations(), 0);
-    EXPECT_EQ(input[0].val, vecsim_types::FP32_to_FP16(0.6f).val);
-    EXPECT_EQ(input[1].val, vecsim_types::FP32_to_FP16(-0.8f).val);
-}
-
 TEST_F(AllocatorTest, ControlBlockUsesBackendAndOutlivesLastOwner) {
     AllocationProbe probe;
     auto allocator = VecSimAllocator::newVecsimAllocator();

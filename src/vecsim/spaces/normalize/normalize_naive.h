@@ -60,9 +60,6 @@ static inline void float16_normalizeVector(void *vec, const size_t dim,
                                            VecSimAllocator *allocator) {
     float16 *input_vector = (float16 *)vec;
 
-    if (dim == 0 || dim > PTRDIFF_MAX / sizeof(float)) {
-        return;
-    }
     // Standalone VecSim_Normalize has no index to charge.
     const size_t bytes = dim * sizeof(float);
     auto *f32_tmp =
@@ -72,17 +69,14 @@ static inline void float16_normalizeVector(void *vec, const size_t dim,
 
     for (size_t i = 0; i < dim; i++) {
         float val = vecsim_types::FP16_to_FP32(input_vector[i]);
-        if (f32_tmp) {
-            f32_tmp[i] = val;
-        }
+        f32_tmp[i] = val;
         sum += val * val;
     }
 
     float norm = sqrt(sum);
 
     for (size_t i = 0; i < dim; i++) {
-        float val = f32_tmp ? f32_tmp[i] : vecsim_types::FP16_to_FP32(input_vector[i]);
-        input_vector[i] = vecsim_types::FP32_to_FP16(val / norm);
+        input_vector[i] = vecsim_types::FP32_to_FP16(f32_tmp[i] / norm);
     }
     allocator ? allocator->free_allocation(f32_tmp) : vecsim_free(f32_tmp);
 }
