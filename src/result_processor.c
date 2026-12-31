@@ -1386,36 +1386,23 @@ static void srDtor(void *p) {
   }
 }
 
-static RPSorter *rpsortNew(void) {
+ResultProcessor *RPSorter_NewByFields(size_t maxresults, const RLookupKey **keys, size_t nkeys, uint64_t ascmap) {
+
   RPSorter *ret = rm_calloc(1, sizeof(*ret));
+  ret->cmp = nkeys ? cmpByFields : cmpByScore;
+  ret->cmpCtx = ret;
+  ret->fieldcmp.ascendMap = ascmap;
+  ret->fieldcmp.keys = keys;
+  ret->fieldcmp.nkeys = nkeys;
+
+  ret->maxResults = maxresults;
+  ret->pq = mmh_init_with_size(MIN(maxresults, SORTER_HEAP_INITIAL_CAPACITY), ret->cmp, ret->cmpCtx,
+                               srDtor);
   ret->pooledResult = rm_calloc(1, sizeof(*ret->pooledResult));
   *ret->pooledResult = SearchResult_New();
   ret->base.Next = rpsortNext_Accum;
   ret->base.Free = rpsortFree;
   ret->base.type = RP_SORTER;
-  return ret;
-}
-
-ResultProcessor *RPSorter_NewByFields(size_t maxresults, const RLookupKey **keys, size_t nkeys,
-                                      uint64_t ascmap) {
-  RPSorter *ret = rpsortNew();
-  ret->cmp = nkeys ? cmpByFields : cmpByScore;
-  ret->cmpCtx = ret;
-  ret->maxResults = maxresults;
-  ret->pq = mmh_init_with_size(MIN(maxresults, SORTER_HEAP_INITIAL_CAPACITY), ret->cmp, ret->cmpCtx, srDtor);
-  ret->fieldcmp.keys = keys;
-  ret->fieldcmp.nkeys = nkeys;
-  ret->fieldcmp.ascendMap = ascmap;
-  return &ret->base;
-}
-
-ResultProcessor *RPSorter_NewByComparator(size_t maxresults, RPSorterCompareFunc compare,
-                                          void *context) {
-  RPSorter *ret = rpsortNew();
-  ret->cmp = compare;
-  ret->cmpCtx = context;
-  ret->maxResults = maxresults;
-  ret->pq = mmh_init_with_size(MIN(maxresults, SORTER_HEAP_INITIAL_CAPACITY), compare, context, srDtor);
   return &ret->base;
 }
 
