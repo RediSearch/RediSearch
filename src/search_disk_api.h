@@ -58,6 +58,8 @@ typedef struct BasicDiskAPI {
    * @param flags The index's `IndexSpec::flags`. Selects which per-posting data TEXT
    *              postings store (`Index_StoreTermOffsets`, `Index_StoreFieldFlags`), and
    *              whether term blocks keep score bounds (`Index_DiskScoreSkipping`).
+   *              DocTable placement uses `Index_DiskDocTableRamSlim`.
+   *              Clear placement bits select DISK.
    * @param fields Borrowed schema declarations, used to open CFs with their final options.
    * @param numFields Number of declarations in fields.
    * @param callbacks Callback table for applying compaction delta updates during GC.
@@ -728,9 +730,8 @@ typedef struct DocTableDiskAPI {
    * The new document ID is assigned synchronously and returned; even if the batch is
    * later aborted, the ID is not reused.
    *
-   * Returns 0 on failure (input rejected, internal staging error). The caller
-   * is expected to mark the add-document context errored so the batch is later
-   * aborted by the OSS indexing flow.
+   * Returns 0 on an internal staging failure. The caller must stop the process
+   * because the keyspace write may already be visible and cleanup can also fail.
    *
    * @param handle Handle to the document table
    * @param batch Open write batch to append the write to (must have been returned by `createWriteBatch(handle)`)

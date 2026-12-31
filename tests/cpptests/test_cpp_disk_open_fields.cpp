@@ -304,6 +304,14 @@ TEST_F(DiskSchemaOpenTest, CreateForwardsIndexFlags) {
   EXPECT_FALSE(sp->flags & Index_StoreFieldFlags);
 }
 
+TEST_F(DiskSchemaOpenTest, FlexDefaultsToRamSlim) {
+  QueryError err = QueryError_Default();
+  ASSERT_NE(create("default_slim", {"title", "TEXT"}, &err), nullptr);
+  EXPECT_EQ(IndexFlags_DocTableMode(flagsAtOpen.back()), DocTableMode_RamSlim);
+  ASSERT_NE(create("explicit_disk", {"title", "TEXT"}, &err, {"DOCTABLE-MODE", "DISK"}), nullptr);
+  EXPECT_EQ(IndexFlags_DocTableMode(flagsAtOpen.back()), DocTableMode_Disk);
+}
+
 class DiskTurboQuantReplayTest : public DiskSchemaOpenTest,
                                  public ::testing::WithParamInterface<VecSimQuantType> {};
 
@@ -665,6 +673,11 @@ const std::vector<Desc> kLoadedFields = {
     {2, INDEXFLD_T_VECTOR},
 };
 
+TEST_F(DiskSchemaOpenLoadTest, PlainRebuildPreservesExplicitSlim) {
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad("slim_mode", {"title", "TEXT"}, {"DOCTABLE-MODE", "RAM_SLIM"}));
+  EXPECT_EQ(IndexFlags_DocTableMode(loaded->flags), DocTableMode_RamSlim);
+}
+
 TEST_F(DiskSchemaOpenLoadTest, LegacyHnswSchemaUsesHistoricalPruning) {
   // The previous schema encoding ended the HNSW options immediately after RERANK.
   constexpr double alpha = 1.125;
@@ -768,6 +781,11 @@ TEST_F(DiskSchemaOpenLoadTest, RdbLoadFailsWhenOpeningFieldsFails) {
 
   EXPECT_EQ(openCalls.size(), 1u);
   EXPECT_EQ(closeOnMainThreadCalls, 0);
+}
+
+TEST_F(DiskSchemaOpenLoadTest, SavedDiskModeOverridesNewDefault) {
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad("disk_mode", {"title", "TEXT"}, {"DOCTABLE-MODE", "DISK"}));
+  EXPECT_EQ(IndexFlags_DocTableMode(loaded->flags), DocTableMode_Disk);
 }
 
 TEST_F(DiskSchemaOpenLoadTest, RdbLoadForwardsIndexFlags) {
@@ -1387,9 +1405,10 @@ class DiskTagPersistenceTest : public DiskSchemaOpenTest {
     io = RMCK_CreateRdbIO();
   }
 
-  IndexSpec *saveSource(int contextFlags = REDISMODULE_CTX_FLAGS_SST_RDB) {
+  IndexSpec *saveSource(int contextFlags = REDISMODULE_CTX_FLAGS_SST_RDB,
+                        std::vector<const char *> options = {}) {
     QueryError err = QueryError_Default();
-    IndexSpec *sp = create("tag_sst_counts", {"first", "TAG", "second", "TAG"}, &err);
+    IndexSpec *sp = create("tag_sst_counts", {"first", "TAG", "second", "TAG"}, &err, options);
     EXPECT_NE(sp, nullptr) << QueryError_GetUserError(&err);
     if (!sp) return nullptr;
     const char *tags[] = {"hello", "world", ""};
@@ -1505,14 +1524,24 @@ TEST_F(DiskTagPersistenceTest, RestoredTagQueriesAcceptMultiTermValues) {
 
 TEST_F(DiskTagPersistenceTest, SstTagIndexWithoutDictionariesFailsTheSpecLoad) {
   // A plain RDB has the same field records as the SST encoding before TAG dictionaries.
-  ASSERT_NE(saveSource(0), nullptr);
+  ASSERT_NE(saveSource(0, {"DOCTABLE-MODE", "DISK"}), nullptr);
   discardSource();
   expectLoadError(INDEX_SST_TAG_VALUES_VERSION - 1, "SST RDB is missing the TAG dictionary");
 }
 
+TEST_F(DiskTagPersistenceTest, SstRestorePreservesExplicitDisk) {
+  ASSERT_NE(saveSource(REDISMODULE_CTX_FLAGS_SST_RDB, {"DOCTABLE-MODE", "DISK"}), nullptr);
+  discardSource();
+  load(INDEX_CURRENT_VERSION);
+  ASSERT_NE(loaded, nullptr);
+  EXPECT_EQ(IndexFlags_DocTableMode(loaded->flags), DocTableMode_Disk);
+  EXPECT_TRUE(IndexSpec_SSTRdbOpenAndApply(RSDummyContext, loaded));
+}
+
 TEST_F(DiskTagPersistenceTest, LegacySstWithoutTagFieldsCanLoad) {
   QueryError err = QueryError_Default();
-  IndexSpec *sp = create("legacy_sst_without_tag", {"number", "NUMERIC"}, &err);
+  IndexSpec *sp = create("legacy_sst_without_tag", {"number", "NUMERIC"}, &err,
+                         {"DOCTABLE-MODE", "DISK"});
   ASSERT_NE(sp, nullptr);
   IndexSpec_RdbSave(io, sp, REDISMODULE_CTX_FLAGS_SST_RDB);
   discardSource();
@@ -1522,7 +1551,7 @@ TEST_F(DiskTagPersistenceTest, LegacySstWithoutTagFieldsCanLoad) {
 }
 
 TEST_F(DiskTagPersistenceTest, LegacyPlainRdbTagIndexCanLoadWithoutDictionaries) {
-  ASSERT_NE(saveSource(0), nullptr);
+  ASSERT_NE(saveSource(0, {"DOCTABLE-MODE", "DISK"}), nullptr);
   discardSource();
   QueryError err = QueryError_Default();
   loaded = IndexSpec_RdbLoad(io, INDEX_SST_TAG_VALUES_VERSION - 1, false, &err);

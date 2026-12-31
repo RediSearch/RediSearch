@@ -294,6 +294,33 @@ TEST_F(RdbMockTest, testIndexSpecRdbLoadNormalizesInvalidStorageFlags) {
     EXPECT_FALSE(loadedSpec->flags & Index_StoreFieldFlags);
 }
 
+TEST_F(RdbMockTest, testIndexSpecRdbDocTableMode) {
+  const auto pendingBefore = CleanInProgressOrPending();
+  const char *args[] = {"SCHEMA", "title", "TEXT"};
+  QueryError status = QueryError_Default();
+  auto originalRef = IndexSpec_ParseC(nullptr, "doc_table_mode", args, std::size(args), &status);
+  auto *original = static_cast<IndexSpec *>(StrongRef_Get(originalRef));
+  ASSERT_NE(original, nullptr) << QueryError_GetUserError(&status);
+  std::unique_ptr<IndexSpec, std::function<void(IndexSpec *)>> originalPtr(
+      original, [](IndexSpec *spec) { IndexSpec_Unlink(spec->own_ref, false); });
+  original->flags = static_cast<IndexFlags>(original->flags | Index_DiskDocTableRamSlim);
+  std::unique_ptr<RedisModuleIO, decltype(&RMCK_FreeRdbIO)> io(RMCK_CreateRdbIO(), RMCK_FreeRdbIO);
+  IndexSpec_RdbSave(io.get(), original, 0);
+  ASSERT_EQ(RMCK_IsIOError(io.get()), 0);
+
+  io->read_pos = 0;
+  IndexSpec *loaded = IndexSpec_RdbLoad(io.get(), INDEX_CURRENT_VERSION, false, &status);
+  ASSERT_NE(nullptr, loaded) << QueryError_GetUserError(&status);
+  EXPECT_EQ(nullptr, loaded->diskSpec);
+  EXPECT_TRUE(loaded->flags & Index_DiskDocTableRamSlim);
+
+  // Direct loads bypass the registry's pending-drop accounting for discarded specs.
+  addPendingIndexDrop();
+  IndexSpec_RdbLoadDiscard(loaded->own_ref);
+  originalPtr.reset();
+  EXPECT_EQ(CleanInProgressOrPending(), pendingBefore);
+}
+
 TEST_F(RdbMockTest, testIndexSpecRdbLoadRejectsNumericStorageFlag) {
   const char *args[] = {"SCHEMA", "title", "TEXT", "price", "NUMERIC"};
   QueryError status = QueryError_Default();

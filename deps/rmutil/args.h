@@ -153,6 +153,8 @@ typedef enum {
    * Like bitflag, except the value is _removed_ from the target. Accepts U32 target
    */
   AC_ARGTYPE_UNFLAG,
+  /** Like AC_ARGTYPE_STRING, but reject a second value. Initialize the target to NULL. */
+  AC_ARGTYPE_STRING_ONCE,
 } ACArgType;
 
 /**

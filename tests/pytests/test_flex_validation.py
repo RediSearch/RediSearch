@@ -6,6 +6,7 @@
 # GNU Affero General Public License v3 (AGPLv3).
 
 from common import *
+from itertools import combinations
 import json
 import threading
 
@@ -1371,6 +1372,54 @@ def test_ram_float64_ignores_disk_admission(env):
     env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'no').ok()
     env.expect('FT.CREATE', 'ram_fp64', 'SCHEMA', 'v', 'VECTOR', 'HNSW', '6',
                'TYPE', 'FLOAT64', 'DIM', '4', 'DISTANCE_METRIC', 'L2').ok()
+
+
+@with_simulate_in_flex(True)
+def test_doc_table_mode_keyword_is_length_checked(env):
+    # Redis arguments are binary. A NUL must not hide a suffix on either token.
+    env.expect('FT.CREATE', 'idx', b'DOCTABLE-MODE\x00extra', 'DISK',
+               'SCHEMA', 'value', 'TEXT').error().contains('Unknown argument')
+    env.expect('FT.CREATE', 'idx', 'DOCTABLE-MODE', b'DISK\x00extra',
+               'SCHEMA', 'value', 'TEXT').error().contains('DOCTABLE-MODE requires')
+    env.expect('FT.CREATE', 'idx', 'doctable-mode', 'DISK', 'SCHEMA', 'value', 'TEXT').ok()
+
+
+_DOC_TABLE_MODES = ('DISK', 'RAM_SLIM')
+
+
+@with_simulate_in_flex(True)
+def test_simulated_flex_accepts_doc_table_modes(env):
+    """The simulated Flex parser accepts the mode while Redis indexes real documents in RAM."""
+    env.expect('FT.CREATE', 'obsolete', 'DOCTABLE', 'DISK',
+               'SCHEMA', 'value', 'TEXT').error().contains('Unknown argument')
+    env.expect('FT.CREATE', 'default', 'SCHEMA', 'value', 'TEXT').ok()
+    for mode in _DOC_TABLE_MODES:
+        env.expect('FT.CREATE', mode, 'DOCTABLE-MODE', mode, 'SCHEMA', 'value', 'TEXT').ok()
+
+    getConnectionByEnv(env).hset('doc:1', 'value', 'hello')
+    for _ in env.reloadingIterator():
+        for index in ('default', *_DOC_TABLE_MODES):
+            waitForIndex(env, index)
+            env.expect('FT.SEARCH', index, 'hello', 'NOCONTENT').equal([1, 'doc:1'])
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True)
+def test_simulated_flex_preserves_doc_table_mode_in_schema(env):
+    """Search results alone cannot distinguish modes when the disk backend is simulated."""
+    schemas = {}
+    # The schema includes the index name. Reuse it to isolate the placement flags.
+    for mode in (None, *_DOC_TABLE_MODES):
+        args = [] if mode is None else ['DOCTABLE-MODE', mode]
+        env.expect('FT.CREATE', 'idx', *args, 'SCHEMA', 'value', 'TEXT').ok()
+        schemas[mode] = env.cmd(debug_cmd(), 'DUMP_SCHEMA', 'idx', NEVER_DECODE=True)
+        env.dumpAndReload()
+        env.assertEqual(env.cmd(debug_cmd(), 'DUMP_SCHEMA', 'idx', NEVER_DECODE=True), schemas[mode])
+        env.expect('FT.DROPINDEX', 'idx').ok()
+
+    env.assertEqual(schemas[None], schemas['RAM_SLIM'])
+    for mode, other in combinations(_DOC_TABLE_MODES, 2):
+        env.assertNotEqual(schemas[mode], schemas[other], message=f'{mode} and {other}')
 
 
 @skip(cluster=True)

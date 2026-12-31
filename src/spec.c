@@ -2331,6 +2331,9 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
   int rc = AC_OK;
   ACArgSpec *errarg = NULL;
   const char *scoreSkipping = NULL;
+  const char *modeError = "DOCTABLE-MODE requires DISK or RAM_SLIM";
+  const char *docTableMode = NULL;
+  size_t docTableModeLen = 0;
   ACArgSpec flex_argopts[] = {
     {.name = "ON", .target = &options->rule.type, .len = &dummy2, .type = AC_ARGTYPE_STRING},
     {.name = "PREFIX", .target = &options->prefixes, .type = AC_ARGTYPE_SUBARGS},
@@ -2344,6 +2347,7 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
     {AC_MKUNFLAG(SPEC_NOOFFSETS_STR, &options->flags,
                 Index_StoreTermOffsets | Index_StoreByteOffsets)},
     {AC_MKUNFLAG(SPEC_NOFIELDS_STR, &options->flags, Index_StoreFieldFlags)},
+    {.name = SPEC_DOCTABLE_MODE_STR, .target = &docTableMode, .len = &docTableModeLen, .type = AC_ARGTYPE_STRING_ONCE},
     {.name = SPEC_SCORE_SKIPPING_STR, .target = &scoreSkipping, .len = &dummy2, .type = AC_ARGTYPE_STRING},
     {.name = NULL}
   };
@@ -2367,6 +2371,14 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
   };
   ACArgSpec *argopts = flex ? flex_argopts : non_flex_argopts;
   rc = AC_ParseArgSpec(ac, argopts, &errarg);
+  if (errarg && errarg->target == &docTableMode) {
+    if (rc == AC_ERR_ELIMIT) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_INVAL, "DOCTABLE-MODE may only be specified once");
+    } else {
+      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, modeError);
+    }
+    return REDISMODULE_ERR;
+  }
   if (rc == AC_ERR_ENOENT && flex) {
     const char *arg;
     AC_GetString(ac, &arg, NULL, AC_F_NOADVANCE);
@@ -2377,6 +2389,18 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
       QERR_MKBADARGS_AC(status, errarg->name, rc);
       return REDISMODULE_ERR;
     }
+  }
+  if (flex) {
+    DocTableMode mode = DocTableMode_RamSlim;
+    if (docTableMode) {
+      if (STR_EQCASE(docTableMode, docTableModeLen, "DISK")) {
+        mode = DocTableMode_Disk;
+      } else if (!STR_EQCASE(docTableMode, docTableModeLen, "RAM_SLIM")) {
+        QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, modeError);
+        return REDISMODULE_ERR;
+      }
+    }
+    IndexFlags_SetDocTableMode(&options->flags, mode);
   }
   if (scoreSkipping) {
     if (!strcasecmp(scoreSkipping, "YES")) {
