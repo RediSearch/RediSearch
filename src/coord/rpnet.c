@@ -638,6 +638,13 @@ bool RPNet_MemoryShouldStop(RPNet *nc) {
   return true;
 }
 
+static int rejectDroppedAggregateIndex(RPNet *nc) {
+  QueryError_SetCode(AREQ_QueryProcessingCtx(nc->areq)->err, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
+  // RETURN-STRICT can drain the pipeline again after the worker stores this error.
+  nc->base.Next = rpnetNext_EOF;
+  return RS_RESULT_ERROR;
+}
+
 int rpnetNext(ResultProcessor *self, SearchResult *r) {
   RPNet *nc = (RPNet *)self;
   AREQ *areq = nc->areq;
@@ -735,8 +742,7 @@ int rpnetNext(ResultProcessor *self, SearchResult *r) {
     if (nc->current.root && MRReply_Type(nc->current.root) == MR_REPLY_ERROR) {
       const char *shardError = MRReply_String(nc->current.root, NULL);
       if (IndexDefEntry_MatchesMissingError(areq->definitionEntry, shardError)) {
-        QueryError_SetCode(AREQ_QueryProcessingCtx(areq)->err, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
-        return RS_RESULT_ERROR;
+        return rejectDroppedAggregateIndex(nc);
       }
       QueryErrorCode errCode = QueryError_GetCodeFromMessage(shardError);
       if (errCode == QUERY_ERROR_CODE_TIMED_OUT &&
@@ -801,8 +807,7 @@ int rpnetNext(ResultProcessor *self, SearchResult *r) {
     SyncPoint_WaitUntil(SYNC_POINT_RPNET_REPLY_ADMITTED, areq_timed_out, nc->areq);
 #endif
     if (IndexDefEntry_IsDropped(areq->definitionEntry)) {
-      QueryError_SetCode(AREQ_QueryProcessingCtx(areq)->err, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
-      return RS_RESULT_ERROR;
+      return rejectDroppedAggregateIndex(nc);
     }
     // The IO thread can stop after the pre-pop check yet before queueing this reply. Publish it
     // now: a satisfied LIMIT may never call rpnetNext again. The reply is kept, as for a stop
