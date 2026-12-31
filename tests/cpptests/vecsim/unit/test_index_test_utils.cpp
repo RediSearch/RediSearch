@@ -134,7 +134,7 @@ protected:
         VecSimMetric metric = std::get<1>(GetParam());
 
         if (metric == VecSimMetric_Cosine)
-            VecSim_Normalize(v.data(), dim, VecSimType_FLOAT32);
+            VecSim_Normalize(index, v.data());
 
         vectors.emplace_back(v);
     }

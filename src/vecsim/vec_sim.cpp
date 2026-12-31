@@ -330,27 +330,22 @@ extern "C" size_t VecSimIndex_EstimateElementSize(const VecSimParams *params) {
     return VecSimFactory::EstimateElementSize(params);
 }
 
-void spaces::Normalize(void *blob, size_t dim, VecSimType type, VecSimAllocator &allocator) {
-    if (type == VecSimType_FLOAT32) {
-        spaces::GetNormalizeFunc<float>()(blob, dim, allocator);
-    } else if (type == VecSimType_FLOAT64) {
-        spaces::GetNormalizeFunc<double>()(blob, dim, allocator);
-    } else if (type == VecSimType_BFLOAT16) {
-        spaces::GetNormalizeFunc<vecsim_types::bfloat16>()(blob, dim, allocator);
-    } else if (type == VecSimType_FLOAT16) {
-        spaces::GetNormalizeFunc<vecsim_types::float16>()(blob, dim, allocator);
-    } else if (type == VecSimType_INT8) {
-        // assuming blob is large enough to store the norm at the end of the vector
-        spaces::GetNormalizeFunc<int8_t>()(blob, dim, allocator);
-    } else if (type == VecSimType_UINT8) {
-        // assuming blob is large enough to store the norm at the end of the vector
-        spaces::GetNormalizeFunc<uint8_t>()(blob, dim, allocator);
-    }
-}
-
 extern "C" void VecSim_Normalize(const VecSimIndex *index, void *blob) {
     const auto info = index->basicInfo();
-    spaces::Normalize(blob, info.dim, info.type, *index->getAllocator());
+    auto allocator = index->getAllocator();
+    if (info.type == VecSimType_FLOAT32) {
+        spaces::GetNormalizeFunc<float>()(blob, info.dim, *allocator);
+    } else if (info.type == VecSimType_FLOAT64) {
+        spaces::GetNormalizeFunc<double>()(blob, info.dim, *allocator);
+    } else if (info.type == VecSimType_BFLOAT16) {
+        spaces::GetNormalizeFunc<vecsim_types::bfloat16>()(blob, info.dim, *allocator);
+    } else if (info.type == VecSimType_FLOAT16) {
+        spaces::GetNormalizeFunc<vecsim_types::float16>()(blob, info.dim, *allocator);
+    } else if (info.type == VecSimType_INT8) {
+        spaces::GetNormalizeFunc<int8_t>()(blob, info.dim, *allocator);
+    } else if (info.type == VecSimType_UINT8) {
+        spaces::GetNormalizeFunc<uint8_t>()(blob, info.dim, *allocator);
+    }
 }
 
 extern "C" size_t VecSimParams_GetQueryBlobSize(VecSimType type, size_t dim, VecSimMetric metric) {

@@ -667,7 +667,7 @@ TYPED_TEST(SVSMultiTest, svs_get_distance) {
 
     TEST_DATA_T *query = v1_0;
     TEST_DATA_T *norm = v2_0;                 // {e, e}
-    VecSim_Normalize(norm, dim, params.type); // now {1/sqrt(2), 1/sqrt(2)}
+    VecSim_Normalize(index[VecSimMetric_Cosine], norm); // now {1/sqrt(2), 1/sqrt(2)}
     ASSERT_FLOAT_EQ(norm[0], 1.0f / sqrt(2.0));
     ASSERT_FLOAT_EQ(norm[1], 1.0f / sqrt(2.0));
     double dist;
@@ -1123,7 +1123,7 @@ TYPED_TEST(SVSMultiTest, testCosine) {
     // avoid normalizing twice.
     TEST_DATA_T normalized_query[dim];
     memcpy(normalized_query, query, dim * sizeof(TEST_DATA_T));
-    VecSim_Normalize(normalized_query, dim, params.type);
+    VecSim_Normalize(index, normalized_query);
 
     auto verify_res = [&](size_t id, double score, size_t result_rank) {
         ASSERT_EQ(id, (n - result_rank));
@@ -1184,7 +1184,7 @@ TYPED_TEST(SVSMultiTest, testCosineBatchIterator) {
     // avoid normalizing twice.
     TEST_DATA_T normalized_query[dim];
     memcpy(normalized_query, query, dim * sizeof(TEST_DATA_T));
-    VecSim_Normalize(normalized_query, dim, params.type);
+    VecSim_Normalize(index, normalized_query);
 
     // Test with batch iterator.
     VecSimBatchIterator *batchIterator = VecSimBatchIterator_New(index, query, nullptr);

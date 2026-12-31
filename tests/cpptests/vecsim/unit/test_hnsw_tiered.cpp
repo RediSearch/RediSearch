@@ -3890,7 +3890,7 @@ TYPED_TEST(HNSWTieredIndexTestBasic, RangeSearchCosine) {
         normalized_query[i] = 1.0;
     }
 
-    VecSim_Normalize(normalized_query, dim, params.type);
+    VecSim_Normalize(tiered_index, normalized_query);
     auto verify_res = [&](size_t id, double score, size_t result_rank) {
         ASSERT_EQ(id, result_rank + 1);
         double expected_score = tiered_index->getDistanceFrom_Unsafe(id, normalized_query);
@@ -3956,7 +3956,7 @@ TYPED_TEST(HNSWTieredIndexTestBasic, TopKCosine) {
     // avoid normalizing twice.
     TEST_DATA_T normalized_query[dim];
     memcpy(normalized_query, query, dim * sizeof(TEST_DATA_T));
-    VecSim_Normalize(normalized_query, dim, params.type);
+    VecSim_Normalize(tiered_index, normalized_query);
 
     auto verify_res = [&](size_t id, double score, size_t result_rank) {
         ASSERT_EQ(id, (n - result_rank));
@@ -4012,7 +4012,7 @@ TYPED_TEST(HNSWTieredIndexTestBasic, BatchIteratorCosine) {
     // avoid normalizing twice.
     TEST_DATA_T normalized_query[dim];
     memcpy(normalized_query, query, dim * sizeof(TEST_DATA_T));
-    VecSim_Normalize(normalized_query, dim, params.type);
+    VecSim_Normalize(tiered_index, normalized_query);
 
     // Test with batch iterator.
     VecSimBatchIterator *batchIterator = VecSimBatchIterator_New(tiered_index, query, nullptr);
@@ -4070,7 +4070,7 @@ TYPED_TEST(HNSWTieredIndexTestBasic, BatchIteratorCosineMidIngestDuplicate) {
     // query, the shared copy must therefore have exactly the same score in both tiers.
     TEST_DATA_T normalized_query[dim];
     memcpy(normalized_query, query, sizeof(query));
-    VecSim_Normalize(normalized_query, dim, params.type);
+    VecSim_Normalize(tiered_index, normalized_query);
     auto flat_res = VecSimIndex_TopKQuery(frontend_index, query, 2, nullptr, BY_SCORE);
     auto hnsw_res = VecSimIndex_TopKQuery(hnsw_index, normalized_query, 2, nullptr, BY_SCORE);
     ASSERT_EQ(VecSimQueryReply_Len(flat_res), 2);
@@ -4855,7 +4855,7 @@ TYPED_TEST(HNSWTieredIndexTestBasic, CosineTest) {
     // Add the same vector to the flat index.
     VecSimIndex_AddVector(frontend_index, vector, 0);
     // Verify that the stored vector is normalized.
-    VecSim_Normalize(vector, dim, TypeParam::get_index_type());
+    VecSim_Normalize(tiered_index, vector);
     ASSERT_NO_FATAL_FAILURE(CompareVectors(
         reinterpret_cast<const TEST_DATA_T *>(frontend_index->getDataByInternalId(0)), vector,
         dim));
@@ -4881,7 +4881,7 @@ TYPED_TEST(HNSWTieredIndexTestBasic, AddVectorCosine) {
     TEST_DATA_T vector[dim];
     GenerateVector<TEST_DATA_T>(vector, dim, value);
     GenerateVector<TEST_DATA_T>(normalized_vec, dim, value);
-    VecSim_Normalize(normalized_vec, dim, TypeParam::get_index_type());
+    VecSim_Normalize(tiered_index, normalized_vec);
 
     // Add a vector to the flat buffer
     VecSimIndex_AddVector(tiered_index, vector, 0);
@@ -5024,10 +5024,10 @@ TYPED_TEST(HNSWTieredIndexTestBasic, HNSWWithPreprocessor) {
     TEST_DATA_T vector[dim];
     GenerateVector<TEST_DATA_T>(vector, dim, value);
     GenerateVector<TEST_DATA_T>(normalized_vec, dim, value);
-    VecSim_Normalize(normalized_vec, dim, TypeParam::get_index_type());
+    VecSim_Normalize(tiered_index, normalized_vec);
     TEST_DATA_T query[dim] = {0.1, 0.2, 0.3, 0.4};
     TEST_DATA_T normalized_query[dim] = {0.1, 0.2, 0.3, 0.4};
-    VecSim_Normalize(normalized_query, dim, TypeParam::get_index_type());
+    VecSim_Normalize(tiered_index, normalized_query);
 
     // the backend index (HNSW) was created with a basic PP container, so we need to replace it with
     // a preprocessor container that is able to hold a preprocessor array.

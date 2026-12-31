@@ -88,7 +88,7 @@ TYPED_TEST(BruteForceTest, append_stored_duplicate_rejects_without_mutation) {
 
     VecSimIndex_AddVector(index, replacement.data(), 10);
     std::array<TEST_DATA_T, dim> normalized = {2, 0, 0};
-    VecSim_Normalize(normalized.data(), dim, TypeParam::get_index_type());
+    VecSim_Normalize(index, normalized.data());
     ASSERT_EQ(bf_index->indexSize(), 1);
     ASSERT_EQ(memcmp(bf_index->getDataByInternalId(0), normalized.data(), vector_bytes), 0);
     VecSimIndex_AddVector(index, replacement.data(), 20);
@@ -259,7 +259,7 @@ TYPED_TEST(BruteForceTest, brute_force_cosine_vector_overwrite_is_normalized) {
     TEST_DATA_T replacement_vector[] = {2, 2, 2, 2};
     TEST_DATA_T normalized_replacement[dim];
     memcpy(normalized_replacement, replacement_vector, sizeof(replacement_vector));
-    VecSim_Normalize(normalized_replacement, dim, TypeParam::get_index_type());
+    VecSim_Normalize(index, normalized_replacement);
 
     VecSimIndex_AddVector(index, initial_vector, label);
     VecSimIndex_AddVector(index, replacement_vector, label);
@@ -1443,7 +1443,7 @@ TYPED_TEST(BruteForceTest, brute_get_distance) {
 
     TEST_DATA_T *query = v1;
     TEST_DATA_T *norm = v2;                   // {e, e}
-    VecSim_Normalize(norm, dim, params.type); // now {1/sqrt(2), 1/sqrt(2)}
+    VecSim_Normalize(index[VecSimMetric_Cosine], norm); // now {1/sqrt(2), 1/sqrt(2)}
 
     ASSERT_TYPE_EQ(norm[0], TEST_DATA_T(1.0 / sqrt(2.0)));
     ASSERT_TYPE_EQ(norm[1], TEST_DATA_T(1.0 / sqrt(2.0)));
@@ -1615,7 +1615,7 @@ TYPED_TEST(BruteForceTest, testCosine) {
     // avoid normalizing twice.
     TEST_DATA_T normalized_query[dim];
     memcpy(normalized_query, query, dim * sizeof(TEST_DATA_T));
-    VecSim_Normalize(normalized_query, dim, params.type);
+    VecSim_Normalize(index, normalized_query);
 
     auto verify_res = [&](size_t id, double score, size_t result_rank) {
         ASSERT_EQ(id, (n - result_rank));
@@ -1852,7 +1852,7 @@ TYPED_TEST(BruteForceTest, rangeQueryCosine) {
     uint expected_num_results = 31;
     // Calculate the score of the 31st distant vector from the query vector (whose id should be 30)
     // to get the radius.
-    VecSim_Normalize(normalized_query, dim, params.type);
+    VecSim_Normalize(index, normalized_query);
     double radius = index->getDistanceFrom_Unsafe(31, normalized_query);
     runRangeQueryTest(index, query, radius, verify_res, expected_num_results, BY_SCORE);
     // Return results BY_ID should give the same results.

@@ -473,8 +473,8 @@ TEST_P(TurboQuantTest, CosineRequiresNormalizedInputOptIn) {
     ASSERT_NE(backend, nullptr);
     std::vector<float> row(dim), query(dim);
     row[0] = 3, row[1] = 4, query[0] = 4, query[1] = 3;
-    VecSim_Normalize(row.data(), dim, VecSimType_FLOAT32);
-    VecSim_Normalize(query.data(), dim, VecSimType_FLOAT32);
+    VecSim_Normalize(index.get(), row.data());
+    VecSim_Normalize(index.get(), query.data());
     ASSERT_EQ(VecSimIndex_AddVector(index.get(), row.data(), 0), 1);
     EXPECT_NEAR(VecSimIndex_GetDistanceFrom_Unsafe(index.get(), 0, query.data()),
                 queryReference(codecOf(backend), backend->getDataByInternalId(0), query), 3e-6);
@@ -620,7 +620,7 @@ TEST_P(TurboQuantTest, TieredLiveMeanTrainingRetriesAndMigratesInBothWriteModes)
             for (size_t i : {size_t(1), size_t(2), size_t(3), size_t(4)}) {
                 auto row = rows[i];
                 if (metric == VecSimMetric_Cosine)
-                    VecSim_Normalize(row.data(), dim, VecSimType_FLOAT32);
+                    VecSim_Normalize(base, row.data());
                 for (size_t j = 0; j < dim; ++j)
                     expected_mean[j] += double(row[j]) / 4;
             }

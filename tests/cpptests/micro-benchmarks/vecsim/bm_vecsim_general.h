@@ -26,7 +26,6 @@
 #include "bm_definitions.h"
 #include "bm_macros.h"
 #include "utils/mock_thread_pool.h"
-#include "utils/normalize.h"
 #include "utils/timeout_guard.h"
 
 // This class includes every static data member that is:
