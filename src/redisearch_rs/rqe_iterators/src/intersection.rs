@@ -20,7 +20,7 @@ use crate::{
     boxed::{ResumeSlotOutcome, resume_child_slot_in_place, suspend_child_slot_in_place},
     composite::{
         BoundFold, FreeSuspendedShell, Matching, combined_block_bound, combined_max_score,
-        repush_borrowed_entries,
+        read_child, repush_borrowed_entries, residual_threshold, skip_child,
     },
     profile_print::{ProfilePrint, ProfilePrintCtx},
     score_bound::{self, BlockBound, MinCompetitiveScore},
@@ -72,6 +72,33 @@ pub struct RawIntersection<'query, Rf: Ref, I> {
     result: RawIndexResult<'query, Rf>,
     /// How this composite combines its children's bounds; see [`BoundComposition`].
     bound_composition: BoundComposition,
+    /// Scratch for [`take_residuals`](Intersection::take_residuals): the sums of the children's
+    /// list bounds before and after each child.
+    others: Vec<[f64; 2]>,
+    /// Each child's [`child_threshold`](Intersection::child_threshold) for the thresholded call
+    /// running, from [`take_residuals`](Intersection::take_residuals).
+    residuals: Vec<Option<MinCompetitiveScore>>,
+    /// What thresholded calls worked out about the children's bounds, kept between calls; see
+    /// [`ThresholdWork`].
+    threshold_work: ThresholdWork,
+}
+
+/// What a thresholded call of an [`Intersection`] works out about its children's bounds, kept for
+/// the next calls: the threshold only changes between calls, and the bounds behind these values
+/// never rise during a query.
+///
+/// Cleared by a rewind and a resume, which may change the children.
+#[derive(Debug, Clone, Copy, Default)]
+struct ThresholdWork {
+    /// Whether every child's bound is a constant, as
+    /// [`bound_is_constant`](RQEIterator::bound_is_constant) reports it; `None` until a
+    /// thresholded call asks.
+    constant_bound: Option<bool>,
+    /// The threshold [`residuals`](RawIntersection::residuals) were taken for, with the
+    /// intersection's [`max_score`](RQEIterator::max_score) then. A child's list bound only
+    /// falls, so both stay safe while the threshold is the same: the list bound at or above the
+    /// current one, the residuals at or below.
+    residuals_for: Option<(MinCompetitiveScore, f64)>,
 }
 
 /// Alias for an [`Active`] [`RawIntersection`] — the only instantiation
@@ -97,7 +124,10 @@ const _: () = {
     assert!(offset_of!(A, max_slop) == offset_of!(S, max_slop));
     assert!(offset_of!(A, in_order) == offset_of!(S, in_order));
     assert!(offset_of!(A, result) == offset_of!(S, result));
+    assert!(offset_of!(A, others) == offset_of!(S, others));
+    assert!(offset_of!(A, residuals) == offset_of!(S, residuals));
     assert!(offset_of!(A, bound_composition) == offset_of!(S, bound_composition));
+    assert!(offset_of!(A, threshold_work) == offset_of!(S, threshold_work));
     assert!(size_of::<A>() == size_of::<S>());
     assert!(align_of::<A>() == align_of::<S>());
 };
@@ -258,6 +288,9 @@ where
                 in_order,
                 result: RSIndexResult::build_intersect(0).weight(weight).build(),
                 bound_composition: BoundComposition::Conservative,
+                others: Vec::new(),
+                residuals: Vec::new(),
+                threshold_work: ThresholdWork::default(),
             };
         };
         let num_children = children.len();
@@ -272,6 +305,9 @@ where
                 .weight(weight)
                 .build(),
             bound_composition: BoundComposition::Conservative,
+            others: Vec::new(),
+            residuals: Vec::new(),
+            threshold_work: ThresholdWork::default(),
         }
     }
 
@@ -345,15 +381,95 @@ where
         }
     }
 
-    /// Tries to get all children to agree on the target doc_id.
-    fn agree_on_doc_id(&mut self, target: DocId) -> Result<AgreeResult, RQEIteratorError> {
-        for child in &mut self.children {
+    /// Readies a thresholded call under `min_competitive_score`: `false` when the
+    /// intersection's [`max_score`](RQEIterator::max_score) cannot reach it, else the
+    /// [residuals](Self::take_residuals) are taken. Both are reused from the last call when its
+    /// threshold was the same.
+    fn prepare_threshold(&mut self, min_competitive_score: MinCompetitiveScore) -> bool {
+        let list_bound = match self.threshold_work.residuals_for {
+            Some((threshold, list_bound)) if threshold == min_competitive_score => list_bound,
+            _ => {
+                let list_bound = self.max_score();
+                if !score_bound::can_drop(list_bound, min_competitive_score) {
+                    self.take_residuals(min_competitive_score);
+                    self.threshold_work.residuals_for = Some((min_competitive_score, list_bound));
+                }
+                list_bound
+            }
+        };
+        !score_bound::can_drop(list_bound, min_competitive_score)
+    }
+
+    /// Whether every child's bound is a constant, worked out on the first thresholded call.
+    fn constant_bound(&mut self) -> bool {
+        if let Some(constant) = self.threshold_work.constant_bound {
+            return constant;
+        }
+        let constant = self.children.iter().all(|child| child.bound_is_constant());
+        self.threshold_work.constant_bound = Some(constant);
+        constant
+    }
+
+    /// Works out, once per thresholded call, the threshold each child moves with for the
+    /// intersection to reach `min_competitive_score`: its [`residual_threshold`] against the
+    /// other children's [`max_score`](RQEIterator::max_score)s, which
+    /// [`child_threshold`](Self::child_threshold) then looks up.
+    ///
+    /// The others' bounds are summed before and after each child, not subtracted from a total,
+    /// which an infinite bound would turn into NaN. The children's list bounds only fall while
+    /// the call runs, so residuals taken at its start stay at or below the ones it could take
+    /// later.
+    fn take_residuals(&mut self, min_competitive_score: MinCompetitiveScore) {
+        self.others.clear();
+        let mut before = 0.0;
+        for child in &self.children {
+            let bound = child.max_score();
+            let bound = if bound.is_nan() { f64::INFINITY } else { bound };
+            // The child's own bound waits in the second slot for the pass back.
+            self.others.push([before, bound]);
+            before += bound;
+        }
+        let mut after = 0.0;
+        for others in self.others.iter_mut().rev() {
+            let bound = others[1];
+            others[1] = after;
+            after += bound;
+        }
+        let (composition, weight) = (self.bound_composition, self.result.weight);
+        self.residuals.clear();
+        self.residuals.extend(
+            self.others.iter().map(|&others| {
+                residual_threshold(composition, weight, min_competitive_score, others)
+            }),
+        );
+    }
+
+    /// The threshold child `idx` moves with in the thresholded call running, as
+    /// [`take_residuals`](Self::take_residuals) worked it out, or `None` for a plain move.
+    fn child_threshold(
+        &self,
+        idx: usize,
+        min_competitive_score: Option<MinCompetitiveScore>,
+    ) -> Option<MinCompetitiveScore> {
+        min_competitive_score?;
+        self.residuals.get(idx).copied().flatten()
+    }
+
+    /// Tries to get all children to agree on the target doc_id, each passing over the documents
+    /// below its [`child_threshold`](Self::child_threshold) when `min_competitive_score` is set.
+    fn agree_on_doc_id(
+        &mut self,
+        target: DocId,
+        min_competitive_score: Option<MinCompetitiveScore>,
+    ) -> Result<AgreeResult, RQEIteratorError> {
+        for idx in 0..self.children.len() {
             // Use child's cached last_doc_id instead of maintaining a parallel array
-            if child.last_doc_id() == target {
+            if self.children[idx].last_doc_id() == target {
                 continue;
             }
 
-            match child.skip_to(target)? {
+            let threshold = self.child_threshold(idx, min_competitive_score);
+            match skip_child(&mut self.children[idx], target, threshold)? {
                 None => {
                     self.is_eof = true;
                     return Ok(AgreeResult::Eof);
@@ -372,7 +488,7 @@ where
     /// Loops until all children agree on a doc_id, or EOF is reached.
     fn find_consensus(&mut self, mut target: DocId) -> Result<Option<DocId>, RQEIteratorError> {
         loop {
-            match self.agree_on_doc_id(target)? {
+            match self.agree_on_doc_id(target, None)? {
                 AgreeResult::Agreed => return Ok(Some(target)),
                 AgreeResult::Ahead(new_target) => target = new_target,
                 AgreeResult::Eof => return Ok(None),
@@ -435,11 +551,64 @@ where
         fold.bound(self.result.weight)
     }
 
+    /// Moves the first child, passing over the documents below its
+    /// [`child_threshold`](Self::child_threshold): to `target`, or with a read when `target` is
+    /// `None`. Returns where it lands, ending the intersection when the child ends.
+    fn move_first_child(
+        &mut self,
+        target: Option<DocId>,
+        min_competitive_score: MinCompetitiveScore,
+    ) -> Result<Option<DocId>, RQEIteratorError> {
+        let threshold = self.child_threshold(0, Some(min_competitive_score));
+        let child = &mut self.children[0];
+        let landed = match target {
+            None => read_child(child, threshold)?.map(|result| result.doc_id),
+            Some(target) => skip_child(child, target, threshold)?.map(|outcome| match outcome {
+                SkipToOutcome::Found(result) | SkipToOutcome::NotFound(result) => result.doc_id,
+            }),
+        };
+        if landed.is_none() {
+            self.is_eof = true;
+        }
+        Ok(landed)
+    }
+
     /// Reads the next document that can reach `min_competitive_score`, as
-    /// [`read_with_threshold`](RQEIterator::read_with_threshold) does.
-    ///
-    /// Aligns the children as [`find_consensus`](Self::find_consensus) does, except that before
-    /// each step it runs two checks, each of which moves only the first child:
+    /// [`read_with_threshold`](RQEIterator::read_with_threshold) does: past where the first
+    /// child stands.
+    fn read_above_threshold(
+        &mut self,
+        min_competitive_score: MinCompetitiveScore,
+    ) -> Result<Option<DocId>, RQEIteratorError> {
+        // Checked once per call: the threshold only changes between calls.
+        if !self.prepare_threshold(min_competitive_score) {
+            self.is_eof = true;
+            return Ok(None);
+        }
+        let Some(target) = self.move_first_child(None, min_competitive_score)? else {
+            return Ok(None);
+        };
+        self.align_above_threshold(target, min_competitive_score)
+    }
+
+    /// The first document from `doc_id` on that can reach `min_competitive_score`, as
+    /// [`skip_to_with_threshold`](RQEIterator::skip_to_with_threshold) finds it.
+    fn skip_above_threshold(
+        &mut self,
+        doc_id: DocId,
+        min_competitive_score: MinCompetitiveScore,
+    ) -> Result<Option<DocId>, RQEIteratorError> {
+        if !self.prepare_threshold(min_competitive_score) {
+            self.is_eof = true;
+            return Ok(None);
+        }
+        self.align_above_threshold(doc_id, min_competitive_score)
+    }
+
+    /// Aligns the children from `target` on the first document that can reach
+    /// `min_competitive_score`, as [`find_consensus`](Self::find_consensus) does, except that
+    /// every child passes over the documents below its [`child_threshold`](Self::child_threshold),
+    /// and before each step two checks run, each of which moves only the first child:
     /// - The window from the alignment target up to the earliest end among the children's blocks
     ///   that reach it, by [`window_bound`](Self::window_bound): when it cannot reach the
     ///   threshold the first child jumps past the window, and the intersection ends if no block
@@ -448,20 +617,14 @@ where
     ///   it and the blocks or list bounds of the others cannot reach the threshold, the first child
     ///   moves past it and the others are not moved onto it.
     ///
-    /// An agreed document whose own bound cannot reach the threshold is dropped, and the whole
-    /// intersection ends when its [`max_score`](RQEIterator::max_score) cannot.
-    fn read_above_threshold(
+    /// An agreed document whose own bound cannot reach the threshold is dropped.
+    ///
+    /// `target` must be the furthest any child stands.
+    fn align_above_threshold(
         &mut self,
+        mut target: DocId,
         min_competitive_score: MinCompetitiveScore,
     ) -> Result<Option<DocId>, RQEIteratorError> {
-        // Checked once per call: the threshold only changes between calls.
-        if score_bound::can_drop(self.max_score(), min_competitive_score) {
-            self.is_eof = true;
-            return Ok(None);
-        }
-        let Some(mut target) = self.read_from_first_child()? else {
-            return Ok(None);
-        };
         loop {
             let window = self.window_bound(target);
             if score_bound::can_drop(window.max_score, min_competitive_score) {
@@ -469,14 +632,9 @@ where
                     self.is_eof = true;
                     return Ok(None);
                 };
-                match self.children[0].skip_to(past_window)? {
-                    Some(SkipToOutcome::Found(r) | SkipToOutcome::NotFound(r)) => {
-                        target = r.doc_id;
-                    }
-                    None => {
-                        self.is_eof = true;
-                        return Ok(None);
-                    }
+                match self.move_first_child(Some(past_window), min_competitive_score)? {
+                    Some(landed) => target = landed,
+                    None => return Ok(None),
                 }
                 continue;
             }
@@ -485,18 +643,13 @@ where
                     self.is_eof = true;
                     return Ok(None);
                 };
-                match self.children[0].skip_to(past_target)? {
-                    Some(SkipToOutcome::Found(r) | SkipToOutcome::NotFound(r)) => {
-                        target = r.doc_id;
-                    }
-                    None => {
-                        self.is_eof = true;
-                        return Ok(None);
-                    }
+                match self.move_first_child(Some(past_target), min_competitive_score)? {
+                    Some(landed) => target = landed,
+                    None => return Ok(None),
                 }
                 continue;
             }
-            match self.agree_on_doc_id(target)? {
+            match self.agree_on_doc_id(target, Some(min_competitive_score))? {
                 AgreeResult::Ahead(new_target) => target = new_target,
                 AgreeResult::Eof => return Ok(None),
                 AgreeResult::Agreed => {
@@ -512,10 +665,10 @@ where
                             return Ok(Some(target));
                         }
                     }
-                    let Some(next) = self.read_from_first_child()? else {
-                        return Ok(None);
-                    };
-                    target = next;
+                    match self.move_first_child(None, min_competitive_score)? {
+                        Some(next) => target = next,
+                        None => return Ok(None),
+                    }
                 }
             }
         }
@@ -772,6 +925,7 @@ where
     fn rewind(&mut self) {
         self.last_doc_id = 0;
         self.result.doc_id = 0;
+        self.threshold_work = ThresholdWork::default();
         self.is_eof = self.children.is_empty();
         if let Some(agg) = self.result.as_aggregate_mut() {
             agg.reset();
@@ -835,6 +989,10 @@ where
         )
     }
 
+    fn bound_is_constant(&self) -> bool {
+        self.children.iter().all(|child| child.bound_is_constant())
+    }
+
     fn read_with_threshold(
         &mut self,
         min_competitive_score: MinCompetitiveScore,
@@ -842,9 +1000,43 @@ where
         if self.is_eof {
             return Ok(None);
         }
+        if self.constant_bound() {
+            // Every bound below is this sum of constants, which the check here clears.
+            if score_bound::can_drop(self.max_score(), min_competitive_score) {
+                self.is_eof = true;
+                return Ok(None);
+            }
+            return self.read();
+        }
         Ok(self
             .read_above_threshold(min_competitive_score)?
             .map(|_| &mut self.result))
+    }
+
+    fn skip_to_with_threshold(
+        &mut self,
+        doc_id: DocId,
+        min_competitive_score: MinCompetitiveScore,
+    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
+        if self.is_eof {
+            return Ok(None);
+        }
+        if self.constant_bound() {
+            if score_bound::can_drop(self.max_score(), min_competitive_score) {
+                self.is_eof = true;
+                return Ok(None);
+            }
+            return self.skip_to(doc_id);
+        }
+        Ok(self
+            .skip_above_threshold(doc_id, min_competitive_score)?
+            .map(|found| {
+                if found == doc_id {
+                    SkipToOutcome::Found(&mut self.result)
+                } else {
+                    SkipToOutcome::NotFound(&mut self.result)
+                }
+            }))
     }
 }
 
@@ -1077,6 +1269,8 @@ where
         // allocation keeps the FFI's cached `header.current` and any parent's
         // pointer into `result` valid.
         let mut active = unsafe { Box::from_raw(raw.cast::<Intersection<'a, S::Resumed<'a>>>()) };
+        // A child may have changed while suspended.
+        active.threshold_work = ThresholdWork::default();
 
         match verdict {
             SettleVerdict::Idle | SettleVerdict::Refreshed => Ok(ResumeOutcome::Ok(active)),
@@ -1121,6 +1315,9 @@ impl<'index> crate::interop::ProfileChildren<'index>
             in_order: self.in_order,
             result: self.result,
             bound_composition: self.bound_composition,
+            others: Vec::new(),
+            residuals: Vec::new(),
+            threshold_work: ThresholdWork::default(),
         }
     }
 }

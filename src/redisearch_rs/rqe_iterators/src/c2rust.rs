@@ -65,7 +65,8 @@ pub struct CRQEIterator {
     ///    allocated heap data.
     /// 3. All callbacks are defined (i.e. the function pointers are not NULL),
     ///    with the exception of `SkipTo`, `ProfileChildren`,
-    ///    `IntersectionSortWeight` and `MaxScore`, which are optional.
+    ///    `IntersectionSortWeight`, `MaxScore`, `BoundIsConstant` and
+    ///    `SkipToWithThreshold`, which are optional.
     /// 4. All callbacks can be safely called, when the right aliasing conditions are
     ///    in place
     header: NonNull<QueryIterator>,
@@ -150,7 +151,8 @@ impl CRQEIterator {
     ///    allocated heap data.
     /// 3. All callbacks are defined (i.e. the function pointers are not NULL),
     ///    with the exception of `SkipTo`, `ProfileChildren`,
-    ///    `IntersectionSortWeight` and `MaxScore`, which are optional.
+    ///    `IntersectionSortWeight`, `MaxScore`, `BoundIsConstant` and
+    ///    `SkipToWithThreshold`, which are optional.
     /// 4. All callbacks can be safely called, when the right aliasing conditions are
     ///    in place
     pub unsafe fn new(header: NonNull<QueryIterator>) -> Self {
@@ -227,6 +229,41 @@ impl CRQEIterator {
 }
 
 impl CRQEIterator {
+    /// Map the status of a `SkipTo` or `SkipToWithThreshold` callback to the Rust result.
+    fn skip_outcome<'index>(
+        &mut self,
+        status: IteratorStatus,
+    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
+        #[expect(non_upper_case_globals)]
+        match status {
+            IteratorStatus_ITERATOR_EOF => Ok(None),
+            IteratorStatus_ITERATOR_STOPPED => Err(RQEIteratorError::Stopped),
+            IteratorStatus_ITERATOR_OK => {
+                let data = self.current as *mut RSIndexResult;
+                // SAFETY:
+                // - We have a unique handle over this iterator.
+                let data = unsafe {
+                    data.as_mut()
+                        .expect("`current` is a NULL pointer after `SkipTo` returned OK")
+                };
+                Ok(Some(SkipToOutcome::Found(data)))
+            }
+            IteratorStatus_ITERATOR_NOTFOUND => {
+                let data = self.current as *mut RSIndexResult;
+                // SAFETY:
+                // - We have a unique handle over this iterator.
+                let data = unsafe {
+                    data.as_mut()
+                        .expect("`current` is a NULL pointer after `SkipTo` returned NOT_FOUND")
+                };
+                Ok(Some(SkipToOutcome::NotFound(data)))
+            }
+            _ => {
+                unreachable!("`SkipTo` returned an unexpected iterator status, {status}")
+            }
+        }
+    }
+
     /// Map the status of a `Read` or `ReadWithThreshold` callback to the Rust result.
     fn read_outcome<'index>(
         &mut self,
@@ -299,34 +336,7 @@ impl<'index> RQEIterator<'index> for CRQEIterator {
         // - The C code must guarantee, by constructor, that callbacks
         //   can be called on types that implement its C iterator API.
         let status = unsafe { callback(self.header.as_ptr(), doc_id) };
-        #[expect(non_upper_case_globals)]
-        match status {
-            IteratorStatus_ITERATOR_EOF => Ok(None),
-            IteratorStatus_ITERATOR_STOPPED => Err(RQEIteratorError::Stopped),
-            IteratorStatus_ITERATOR_OK => {
-                let data = self.current as *mut RSIndexResult;
-                // SAFETY:
-                // - We have a unique handle over this iterator.
-                let data = unsafe {
-                    data.as_mut()
-                        .expect("`current` is a NULL pointer after `SkipTo` returned OK")
-                };
-                Ok(Some(SkipToOutcome::Found(data)))
-            }
-            IteratorStatus_ITERATOR_NOTFOUND => {
-                let data = self.current as *mut RSIndexResult;
-                // SAFETY:
-                // - We have a unique handle over this iterator.
-                let data = unsafe {
-                    data.as_mut()
-                        .expect("`current` is a NULL pointer after `SkipTo` returned NOT_FOUND")
-                };
-                Ok(Some(SkipToOutcome::NotFound(data)))
-            }
-            _ => {
-                unreachable!("`SkipTo` returned an unexpected iterator status, {status}")
-            }
-        }
+        self.skip_outcome(status)
     }
 
     fn rewind(&mut self) {
@@ -433,6 +443,27 @@ impl<'index> RQEIterator<'index> for CRQEIterator {
         let status = unsafe { callback(self.header.as_ptr(), min_competitive_score.get()) };
         self.read_outcome(status)
     }
+
+    fn bound_is_constant(&self) -> bool {
+        let Some(callback) = self.BoundIsConstant else {
+            return false;
+        };
+        // SAFETY: As in `reports_score_bounds`.
+        unsafe { callback(self.header.as_ptr()) }
+    }
+
+    fn skip_to_with_threshold(
+        &mut self,
+        doc_id: DocId,
+        min_competitive_score: MinCompetitiveScore,
+    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
+        let Some(callback) = self.SkipToWithThreshold else {
+            return crate::skip_then_read_with_threshold(self, doc_id, min_competitive_score);
+        };
+        // SAFETY: As in `skip_to`.
+        let status = unsafe { callback(self.header.as_ptr(), doc_id, min_competitive_score.get()) };
+        self.skip_outcome(status)
+    }
 }
 
 impl CRQEIterator {
@@ -483,7 +514,12 @@ impl CRQEIterator {
             // Preserve a root-only iterator's cleared `SkipTo` (top_k is the only
             // user today) across the outer `Profile` rebox.
             // SAFETY: `result` was just constructed above and has no other alias yet.
-            unsafe { crate::interop::patch_vtable(result.as_raw(), |h| h.SkipTo = None) };
+            unsafe {
+                crate::interop::patch_vtable(result.as_raw(), |h| {
+                    h.SkipTo = None;
+                    h.SkipToWithThreshold = None;
+                })
+            };
         }
         result
     }

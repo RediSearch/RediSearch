@@ -278,6 +278,10 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for Profile<'index, I> 
         self.child.max_score()
     }
 
+    fn bound_is_constant(&self) -> bool {
+        self.child.bound_is_constant()
+    }
+
     fn read_with_threshold(
         &mut self,
         min_competitive_score: crate::score_bound::MinCompetitiveScore,
@@ -287,6 +291,24 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for Profile<'index, I> 
         self.wall_time += start.elapsed();
 
         self.counters.read += 1;
+        if matches!(&result, Ok(None)) {
+            self.counters.eof = true;
+        }
+        result
+    }
+
+    fn skip_to_with_threshold(
+        &mut self,
+        doc_id: DocId,
+        min_competitive_score: crate::score_bound::MinCompetitiveScore,
+    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
+        let start = Instant::now();
+        let result = self
+            .child
+            .skip_to_with_threshold(doc_id, min_competitive_score);
+        self.wall_time += start.elapsed();
+
+        self.counters.skip_to += 1;
         if matches!(&result, Ok(None)) {
             self.counters.eof = true;
         }
