@@ -34,9 +34,6 @@ typedef struct {
   char *id;
   size_t idLen;
   double score;
-  MRReply *explainScores;
-  MRReply *fields;
-  MRReply *payload;
   const char *sortKey;
   size_t sortKeyLen;
   double sortKeyNum;
@@ -52,10 +49,8 @@ typedef struct {
 
 typedef struct searchReducerCtx {
   MRReply *fieldNames;
-  MRReply *lastError;
   searchRequestCtx *searchCtx;
   size_t totalReplies;
-  bool errorOccurred;
   searchReplyOffsets offsets;
 
   specialCaseCtx *reduceSpecialCaseCtxKnn;
@@ -73,7 +68,6 @@ typedef struct searchReducerCtx {
   RLookup lookup;
   const RLookupKey *sortKeys[2];
   const RLookupKey *knnKeys[2];
-  arrayof(SearchResult *) results;
   MRReply **replies;
   bool stoppedBeforeReducing;
 } searchReducerCtx;
@@ -84,32 +78,12 @@ static bool mergeRowShouldStop(searchReducerCtx *rCtx) {
   return rCtx->rowStopChecks && QueryMemory_Checkpoint(&rCtx->searchCtx->base.limits);
 }
 
-static int searchResultReducer(searchRequestCtx *req, int count, MRReply **replies,
-                               bool fromTimeout);
+static int searchResultReducer(searchRequestCtx *req, bool fromTimeout);
 
-void CoordSearchReducer_Free(searchRequestCtx *r) {
-  searchReducerCtx *rctx = r->rctx;
-  if (rctx) {
-    QITR_FreeChain(&rctx->qctx);
-    RLookup_Cleanup(&rctx->lookup);
-    if (rctx->results) {
-      for (size_t i = 0; i < array_len(rctx->results); ++i) {
-        SearchResult_Destroy(rctx->results[i]);
-        rm_free(rctx->results[i]);
-      }
-      array_free(rctx->results);
-    }
-    rm_free(rctx);
-  }
-}
-
-searchResult *newResult_resp2(searchResult *cached, MRReply *arr, size_t j,
-                              searchReplyOffsets *offsets, int explainScores) {
+static searchResult *newResult_resp2(searchResult *res, MRReply *arr, size_t j,
+                                     searchReplyOffsets *offsets, int explainScores) {
   int scoreOffset = offsets->score;
-  int fieldsOffset = offsets->firstField;
-  int payloadOffset = offsets->payload;
   int sortKeyOffset = offsets->sortKey;
-  searchResult *res = cached ? cached : rm_malloc(sizeof *res);
   res->sortKey = NULL;
   res->sortKeyNum = HUGE_VAL;
   if (MRReply_Type(MRReply_ArrayElement(arr, j)) != MR_REPLY_STRING) {
@@ -135,17 +109,12 @@ searchResult *newResult_resp2(searchResult *cached, MRReply *arr, size_t j,
       res->id = NULL;
       return res;
     }
-    res->explainScores = MRReply_ArrayElement(scoreReply, 1);
     // Parse scores only if they were are part of the shard's response.
   } else if (scoreOffset > 0 &&
              !MRReply_ToDouble(MRReply_ArrayElement(arr, j + scoreOffset), &res->score)) {
     res->id = NULL;
     return res;
   }
-  // get fields
-  res->fields = fieldsOffset > 0 ? MRReply_ArrayElement(arr, j + fieldsOffset) : NULL;
-  // get payloads
-  res->payload = payloadOffset > 0 ? MRReply_ArrayElement(arr, j + payloadOffset) : NULL;
   if (sortKeyOffset > 0) {
     res->sortKey = MRReply_String(MRReply_ArrayElement(arr, j + sortKeyOffset), &res->sortKeyLen);
   }
@@ -159,10 +128,9 @@ searchResult *newResult_resp2(searchResult *cached, MRReply *arr, size_t j,
   return res;
 }
 
-searchResult *newResult_resp3(searchResult *cached, MRReply *results, size_t j,
-                              searchReplyOffsets *offsets, bool explainScores,
-                              specialCaseCtx *reduceSpecialCaseCtxSortBy) {
-  searchResult *res = cached ? cached : rm_malloc(sizeof *res);
+static searchResult *newResult_resp3(searchResult *res, MRReply *results, size_t j,
+                                     searchReplyOffsets *offsets, bool explainScores,
+                                     specialCaseCtx *reduceSpecialCaseCtxSortBy) {
   res->sortKey = NULL;
   res->sortKeyNum = HUGE_VAL;
 
@@ -196,18 +164,11 @@ searchResult *newResult_resp3(searchResult *cached, MRReply *results, size_t j,
       res->id = NULL;
       return res;
     }
-    res->explainScores = MRReply_ArrayElement(score, 1);
 
   } else if (offsets->score > 0 && !MRReply_ToDouble(score, &res->score)) {
     res->id = NULL;
     return res;
   }
-
-  // get fields
-  res->fields = MRReply_MapElement(result_j, "extra_attributes");
-
-  // get payloads
-  res->payload = MRReply_MapElement(result_j, "payload");
 
   if (offsets->sortKey > 0) {
     MRReply *sortkey = NULL;
@@ -360,14 +321,13 @@ static void debugCheckAndPauseBeforeReduce(searchReducerCtx *rCtx) {
 }
 #endif
 
-/* MRCtx owns the immutable reply backing until request cleanup. A coordinator
- * docId is a (reply index, row ordinal) locator, never a local document-table id.
- * This keeps payloads, explanations and nested RESP values lossless without
- * copying every candidate's output fields into a second representation. */
-typedef struct {
+typedef struct RPSearchReply {
   ResultProcessor base;
   searchReducerCtx *ctx;
-  uint32_t count;
+  _Atomic int publishedCount;
+  size_t capacity;
+  MRReply **replies;
+  int snapshotCount;
   uint32_t shard;
   size_t row;
   MRReply *current;
@@ -376,32 +336,16 @@ typedef struct {
 
 static MRReply *searchReplyBody(const searchRequestCtx *req, MRReply *reply) {
   if (!reply || MRReply_Type(reply) == MR_REPLY_ERROR || !req->profileArgs) return reply;
-  return MRCtx_GetCommandProtocol(req->mrctx) == 3 ? MRReply_MapElement(reply, "Results")
-                                                   : MRReply_ArrayElement(reply, 0);
-}
-
-static void searchResultView(searchReducerCtx *ctx, const SearchResult *row, searchResult *view) {
-  uint64_t locator = SearchResult_GetDocId(row);
-  MRReply *body = searchReplyBody(ctx->searchCtx, ctx->replies[locator >> 32]);
-  uint32_t offset = (uint32_t)locator;
-  *view = (searchResult){0};
-  if (MRReply_Type(body) == MR_REPLY_MAP) {
-    newResult_resp3(view, MRReply_MapElement(body, "results"), offset, &ctx->offsets,
-                    ctx->searchCtx->withExplainScores, ctx->reduceSpecialCaseCtxSortby);
-  } else {
-    newResult_resp2(view, body, 1 + (size_t)offset * ctx->offsets.step, &ctx->offsets,
-                    ctx->searchCtx->withExplainScores);
-  }
+  return MRSearchCtx_GetCommandProtocol(req->fanout) == 3 ? MRReply_MapElement(reply, "Results")
+                                                          : MRReply_ArrayElement(reply, 0);
 }
 
 static bool needsKnnSelection(const searchReducerCtx *ctx) {
   return ctx->reduceSpecialCaseCtxKnn && ctx->reduceSpecialCaseCtxKnn->knn.shouldSort;
 }
 
-static bool searchRowDistance(searchReducerCtx *ctx, const SearchResult *row,
+static bool searchRowDistance(searchReducerCtx *ctx, MRReply *body, size_t ordinal,
                               const searchResult *view, double *distance) {
-  uint64_t locator = SearchResult_GetDocId(row);
-  MRReply *body = searchReplyBody(ctx->searchCtx, ctx->replies[locator >> 32]);
   MRReply *value;
   knnContext *knn = &ctx->reduceSpecialCaseCtxKnn->knn;
   // WITHSORTKEYS can move the shared distance field out of required_fields.
@@ -413,12 +357,10 @@ static bool searchRowDistance(searchReducerCtx *ctx, const SearchResult *row,
   }
   if (MRReply_Type(body) == MR_REPLY_MAP) {
     MRReply *fields = MRReply_MapElement(
-        MRReply_ArrayElement(MRReply_MapElement(body, "results"), (uint32_t)locator),
-        "required_fields");
+        MRReply_ArrayElement(MRReply_MapElement(body, "results"), ordinal), "required_fields");
     if (!fields || !(value = MRReply_MapElement(fields, knn->fieldName))) return false;
   } else {
-    value =
-        MRReply_ArrayElement(body, 1 + (size_t)(uint32_t)locator * ctx->offsets.step + knn->offset);
+    value = MRReply_ArrayElement(body, 1 + ordinal * ctx->offsets.step + knn->offset);
   }
   *distance = parseNumeric(MRReply_String(value, NULL));
   return true;
@@ -441,10 +383,16 @@ static inline bool replyMergeShouldStop(searchRequestCtx *req, bool stoppedBefor
          (!stoppedBeforeReducing && !lastReply && QueryMemory_CheckpointExact(limits));
 }
 
+static int searchReplyParseError(searchReducerCtx *ctx) {
+  QueryError_SetError(ctx->qctx.err, QUERY_ERROR_CODE_GENERIC,
+                      "could not parse redisearch results");
+  return RS_RESULT_ERROR;
+}
+
 static int searchReplyNext(ResultProcessor *base, SearchResult *row) {
   RPSearchReply *source = (RPSearchReply *)base;
   searchReducerCtx *ctx = source->ctx;
-  while (source->shard < source->count) {
+  while (source->shard < (uint32_t)source->snapshotCount) {
     {
       if (!source->current) {
         if (ctx->searchCtx->profileArgs &&
@@ -466,8 +414,7 @@ static int searchReplyNext(ResultProcessor *base, SearchResult *row) {
           collectShardWarnings(ctx, warning);
           MRReply *total = MRReply_MapElement(body, "total_results");
           if ((!total && !needsKnnSelection(ctx)) || !MRReply_MapElement(body, "results")) {
-            ctx->errorOccurred = true;
-            goto next_shard;
+            return searchReplyParseError(ctx);
           }
           if (!needsKnnSelection(ctx)) ctx->totalReplies += MRReply_Integer(total);
           source->row = 0;
@@ -485,46 +432,40 @@ static int searchReplyNext(ResultProcessor *base, SearchResult *row) {
       size_t offset = resp3 ? source->row : 1 + source->row * step;
       if (offset < len) {
         if (mergeRowShouldStop(ctx)) return RS_RESULT_EOF;
-        // Shard row counts are bounded by MAX_SEARCH_REQUEST_RESULTS.
-        if (source->row > UINT32_MAX) {
-          ctx->errorOccurred = true;
-          goto next_shard;
+        if (source->row > UINT32_MAX || step > len - offset) return searchReplyParseError(ctx);
+        searchResult view = {0};
+        if (resp3) {
+          newResult_resp3(&view, rows, source->row, &ctx->offsets,
+                          ctx->searchCtx->withExplainScores, ctx->reduceSpecialCaseCtxSortby);
+        } else {
+          newResult_resp2(&view, body, offset, &ctx->offsets, ctx->searchCtx->withExplainScores);
         }
-        if (step > len - offset) {
-          ctx->errorOccurred = true;
-          goto next_shard;
-        }
-        SearchResult_SetDocId(row, ((uint64_t)source->shard << 32) | source->row++);
-        searchResult view;
-        searchResultView(ctx, row, &view);
 #ifdef ENABLE_ASSERT
         debugCheckAndPauseBeforeReduce(ctx);
 #endif
-        if (!view.id) {
-          ctx->errorOccurred = true;
-          if (needsKnnSelection(ctx)) goto next_shard;
-          continue;
-        }
+        if (!view.id) return searchReplyParseError(ctx);
         RLookupRow *values = SearchResult_GetRowDataMut(row);
         if (needsKnnSelection(ctx)) {
           double distance;
-          if (!searchRowDistance(ctx, row, &view, &distance)) {
-            ctx->errorOccurred = true;
-            goto next_shard;
+          if (!searchRowDistance(ctx, body, source->row, &view, &distance)) {
+            return searchReplyParseError(ctx);
           }
           RLookup_WriteOwnKey(ctx->knnKeys[0], values, RSValue_NewNumber(distance));
           ctx->totalReplies = MIN(ctx->reduceSpecialCaseCtxKnn->knn.k, ctx->totalReplies + 1);
         }
-        // Reply backing outlives the lookup values, including rows buffered by either sorter.
-        RLookup_WriteOwnKey(ctx->sortKeys[1], values,
-                            RSValue_NewBorrowedString(view.id, view.idLen));
+        // The source owns these bytes until stored rows and both sorters have been freed.
         if (view.sortKey) {
           RSValue *sortValue = view.sortKey[0] == '#' ? RSValue_NewNumber(view.sortKeyNum)
                                                       : RSValue_NewBorrowedString(
                                                             view.sortKey + 1, view.sortKeyLen - 1);
           RLookup_WriteOwnKey(ctx->sortKeys[0], values, sortValue);
         }
+        RLookup_WriteOwnKey(ctx->sortKeys[1], values,
+                            RSValue_NewBorrowedString(view.id, view.idLen));
+        // The locator survives sorter moves without allocating a per-candidate payload.
+        SearchResult_SetDocId(row, ((uint64_t)source->shard << 32) | source->row);
         SearchResult_SetScore(row, view.score);
+        ++source->row;
 #ifdef ENABLE_ASSERT
         CoordReduceDebugCtx_IncrementReduceCount();
 #endif
@@ -536,7 +477,7 @@ static int searchReplyNext(ResultProcessor *base, SearchResult *row) {
     source->current = NULL;
     ++source->shard;
     if (replyMergeShouldStop(ctx->searchCtx, ctx->stoppedBeforeReducing,
-                             source->shard == source->count, source->fromTimeout)) {
+                             source->shard == (uint32_t)source->snapshotCount, source->fromTimeout)) {
       return RS_RESULT_EOF;
     }
   }
@@ -544,7 +485,65 @@ static int searchReplyNext(ResultProcessor *base, SearchResult *row) {
 }
 
 static void searchReplyFree(ResultProcessor *base) {
-  rm_free(base);
+  RPSearchReply *source = (RPSearchReply *)base;
+  int published = atomic_load_explicit(&source->publishedCount, memory_order_acquire);
+  for (int i = 0; i < published; ++i) MRReply_Free(source->replies[i]);
+  rm_free(source->replies);
+  rm_free(source);
+}
+
+void CoordSearchReply_Init(searchRequestCtx *request) {
+  RPSearchReply *source = rm_calloc(1, sizeof(*source));
+  source->base =
+      (ResultProcessor){.Next = searchReplyNext, .Free = searchReplyFree, .type = RP_SEARCH_REPLY};
+  atomic_init(&source->publishedCount, 0);
+  request->replySource = source;
+}
+
+void CoordSearchReply_Prepare(searchRequestCtx *request, size_t capacity) {
+  RPSearchReply *source = request->replySource;
+  RS_ASSERT(!source->replies);
+  source->capacity = capacity;
+  source->replies = rm_calloc(capacity, sizeof(*source->replies));
+}
+
+void CoordSearchReply_Accept(searchRequestCtx *request, MRReply *reply) {
+  RPSearchReply *source = request->replySource;
+#ifdef ENABLE_ASSERT
+  SyncPoint_Wait("BeforeCoordSearchReplyAccept");
+#endif
+  if (!QueryRequestLimits_IsBlockedClientTimedOut(&request->base.limits) &&
+      (MRReply_Type(reply) == MR_REPLY_ERROR || !QueryMemory_CheckpointExact(&request->base.limits))) {
+    // Each request has one IO-thread producer. Publish only fully initialized slots.
+    int published = atomic_load_explicit(&source->publishedCount, memory_order_relaxed);
+    RS_ASSERT((size_t)published < source->capacity);
+    source->replies[published] = reply;
+#ifdef ENABLE_ASSERT
+    SyncPoint_Wait(published == 0 ? "BeforeCoordSearchReplyPublish"
+                                  : "BeforeCoordSearchNextReplyPublish");
+#endif
+    atomic_store_explicit(&source->publishedCount, published + 1, memory_order_release);
+  } else {
+    MRReply_Free(reply);
+  }
+#ifdef ENABLE_ASSERT
+  SyncPoint_Wait("AfterCoordSearchReplyAccept");
+#endif
+}
+
+void CoordSearchReducer_Free(searchRequestCtx *request) {
+  // Release stored rows and buffered candidates through the common row lifecycle.
+  QueryRequest_ResetReply(&request->base);
+  searchReducerCtx *ctx = request->rctx;
+  if (ctx) {
+    bool sourceInChain = ctx->qctx.rootProc != NULL;
+    QITR_FreeChain(&ctx->qctx);
+    if (sourceInChain) request->replySource = NULL;
+    QueryRequest_SetEndProcRef(&request->base, NULL);
+    RLookup_Cleanup(&ctx->lookup);
+    rm_free(ctx);
+  }
+  if (request->replySource) searchReplyFree(&request->replySource->base);
 }
 
 static void reduceSearchPipeline(searchReducerCtx *ctx, int count, MRReply **replies,
@@ -554,12 +553,9 @@ static void reduceSearchPipeline(searchReducerCtx *ctx, int count, MRReply **rep
   ctx->qctx.timeoutPolicy = ctx->searchCtx->base.limits.timeout.config.timeoutPolicy;
   ctx->qctx.resultLimit = UINT32_MAX;
   ctx->qctx.skipIndexResultDeepCopy = true;
-  RPSearchReply *source = rm_calloc(1, sizeof(*source));
-  source->base =
-      (ResultProcessor){.Next = searchReplyNext, .Free = searchReplyFree, .type = RP_SEARCH_REPLY};
+  RPSearchReply *source = ctx->searchCtx->replySource;
   source->ctx = ctx;
-  RS_LOG_ASSERT(count >= 0, "Shard reply count must be nonnegative");
-  source->count = (uint32_t)count;
+  RS_ASSERT(source->snapshotCount == count);
   source->fromTimeout = fromTimeout;
   QITR_PushRP(&ctx->qctx, &source->base);
   ctx->sortKeys[0] = RLookup_GetKey_Write(&ctx->lookup, "sortkey", RLOOKUP_F_NOFLAGS);
@@ -580,20 +576,23 @@ static void reduceSearchPipeline(searchReducerCtx *ctx, int count, MRReply **rep
     QITR_PushRP(&ctx->qctx, RPPager_New(ctx->searchCtx->offset, ctx->searchCtx->limit));
   }
   QueryRequest_SetEndProcRef(&ctx->searchCtx->base, &ctx->qctx.endProc);
-  ctx->results = array_new(SearchResult *, 8);
+  ChunkReplyState *reply = &ctx->searchCtx->base.reply;
+  reply->results = array_new(SearchResult *, 8);
+  reply->limit = ctx->searchCtx->limit;
   SearchResult row = SearchResult_New();
   // A count-only request still consumes envelopes but has no candidates to sort.
   ResultProcessor *end = ctx->qctx.endProc;
   if (ctx->searchCtx->limit == 0) end = ctx->qctx.rootProc;
-  while (end->Next(end, &row) == RS_RESULT_OK) {
+  while ((reply->rc = end->Next(end, &row)) == RS_RESULT_OK) {
     if (ctx->searchCtx->limit != 0) {
-      array_append(ctx->results, SearchResult_AllocateMove(&row));
+      array_append(reply->results, SearchResult_AllocateMove(&row));
       row = SearchResult_New();
     } else {
       SearchResult_Clear(&row);
     }
   }
   SearchResult_Destroy(&row);
+  reply->hasStoredResults = true;
   if (ctx->reduceSpecialCaseCtxKnn) {
     ctx->totalReplies = MIN(ctx->reduceSpecialCaseCtxKnn->knn.k, ctx->totalReplies);
   }
@@ -610,27 +609,81 @@ static inline void recordSearchTimeoutStage(searchRequestCtx *req, bool isError)
   QueryTimeoutStageStats_Record(stage, isError, COORD_ERR_WARN);
 }
 
+static MRReply *searchRowField(MRReply *record, size_t offset, int fieldOffset, const char *name) {
+  if (MRReply_Type(record) == MR_REPLY_MAP) return MRReply_MapElement(record, name);
+  return fieldOffset >= 0 ? MRReply_ArrayElement(record, offset + fieldOffset) : NULL;
+}
+
+void CoordSearch_SerializeResult(QueryRequest *request, RedisModule_Reply *reply,
+                                 const SearchResult *row) {
+  searchRequestCtx *req = QueryRequest_GetSearch(request);
+  searchReducerCtx *ctx = req->rctx;
+  uint64_t locator = SearchResult_GetDocId(row);
+  uint32_t shard = locator >> 32;
+  RS_ASSERT(shard < req->replySource->snapshotCount);
+  MRReply *body = searchReplyBody(req, ctx->replies[shard]);
+  size_t offset = (uint32_t)locator;
+  MRReply *record = body;
+  if (MRReply_Type(body) == MR_REPLY_MAP) {
+    record = MRReply_ArrayElement(MRReply_MapElement(body, "results"), offset);
+  } else {
+    offset = 1 + offset * ctx->offsets.step;
+  }
+  if (reply->resp3) {
+    const size_t entries = 2 + req->withScores + req->withPayload +
+                           (req->withSortingKeys && req->withSortby) + !req->noContent;
+    RedisModule_Reply_MapWithLen(reply, entries);
+    RedisModule_Reply_SimpleString(reply, "id");
+  }
+  MR_ReplyWithMRReply(reply, searchRowField(record, offset, 0, "id"));
+  if (req->withScores) {
+    if (reply->resp3) RedisModule_Reply_SimpleString(reply, "score");
+    if (req->withExplainScores) {
+      RedisModule_Reply_ArrayWithLen(reply, SCORE_WITH_EXPLAIN_REPLY_LEN);
+      RedisModule_Reply_Double(reply, SearchResult_GetScore(row));
+      MRReply *score = searchRowField(record, offset, ctx->offsets.score, "score");
+      MR_ReplyWithMRReply(reply, MRReply_ArrayElement(score, 1));
+    } else {
+      RedisModule_Reply_Double(reply, SearchResult_GetScore(row));
+    }
+  }
+  if (req->withPayload) {
+    if (reply->resp3) RedisModule_Reply_SimpleString(reply, "payload");
+    MR_ReplyWithMRReply(reply, searchRowField(record, offset, ctx->offsets.payload, "payload"));
+  }
+  if (req->withSortingKeys && req->withSortby) {
+    if (reply->resp3) RedisModule_Reply_SimpleString(reply, "sortkey");
+    MRReply *sortkey = NULL;
+    if (MRReply_Type(record) == MR_REPLY_MAP && ctx->reduceSpecialCaseCtxSortby) {
+      MRReply *required = MRReply_MapElement(record, "required_fields");
+      if (required)
+        sortkey = MRReply_MapElement(required, ctx->reduceSpecialCaseCtxSortby->sortby.sortKey);
+    }
+    if (!sortkey) sortkey = searchRowField(record, offset, ctx->offsets.sortKey, "sortkey");
+    MR_ReplyWithMRReply(reply, sortkey);
+  }
+  if (!req->noContent) {
+    if (reply->resp3) RedisModule_Reply_SimpleString(reply, "extra_attributes");
+    MR_ReplyWithMRReply(
+        reply, searchRowField(record, offset, ctx->offsets.firstField, "extra_attributes"));
+  }
+  if (reply->resp3) {
+    RedisModule_Reply_SimpleString(reply, "values");
+    RedisModule_Reply_EmptyArray(reply);
+  }
+}
+
 static void sendSearchResults(RedisModule_Reply *reply, searchReducerCtx *rCtx) {
   searchRequestCtx *req = rCtx->searchCtx;
-
-  // Number of results to actually return
-  size_t num = req->offset + req->limit;
-
   // A stop requested while reducing is replied as the OOM warning. Under ON_OOM FAIL the stop is
   // an error: serializeSearchReply fails it before the first byte, and a timeout callback that owns
   // the reply keeps the timeout outcome. The reply loops below can only cut it further.
   req->queryOOM |= QueryRequestLimits_IsMemoryStopped(&req->base.limits) &&
                    req->base.reqConfig.oomPolicy != OomPolicy_Fail;
 
-  size_t qlen = rCtx->results ? array_len(rCtx->results) : 0;
-  size_t pos = qlen;
-  size_t first = 0;
 
-  searchResult **results = rm_malloc(sizeof(*results) * qlen);
-  for (size_t i = 0; i < qlen; ++i) {
-    results[i] = rm_calloc(1, sizeof(*results[i]));
-    searchResultView(rCtx, rCtx->results[i], results[i]);
-  }
+  SearchResult **results = req->base.reply.results;
+  size_t qlen = array_len(results);
 
   //-------------------------------------------------------------------------------------------
   // RESP2 is a flat array: total, then each result's fields in sequence.
@@ -657,52 +710,13 @@ static void sendSearchResults(RedisModule_Reply *reply, searchReducerCtx *rCtx) 
 #ifdef ENABLE_ASSERT
     if (!req->serializeInReplyCallback) SyncPoint_Wait("CoordSearchReplyStarted");
 #endif
-
-    // id, the optional sections below, and the trailing "values" placeholder.
-    const size_t entries = 2 + req->withScores + req->withPayload +
-                           (req->withSortingKeys && req->withSortby) + !req->noContent;
-    for (size_t i = first; i < qlen && i < num; ++i) {
+    for (size_t i = 0; i < qlen; ++i) {
       if (StoredResults_ShouldStop(&req->base.limits, req->base.reqConfig.oomPolicy,
                                    &req->base.reply.err)) {
         req->queryOOM = true;
         break;
       }
-      RedisModule_Reply_MapWithLen(reply, entries);  // >> result
-      searchResult *res = results[i];
-
-      RedisModule_ReplyKV_StringBuffer(reply, "id", res->id, res->idLen);
-
-      if (req->withScores) {
-        RedisModule_Reply_SimpleString(reply, "score");
-
-        if (req->withExplainScores) {
-          RedisModule_Reply_ArrayWithLen(reply, SCORE_WITH_EXPLAIN_REPLY_LEN);
-          RedisModule_Reply_Double(reply, res->score);
-          MR_ReplyWithMRReply(reply, res->explainScores);
-        } else {
-          RedisModule_Reply_Double(reply, res->score);
-        }
-      }
-
-      if (req->withPayload) {
-        RedisModule_Reply_SimpleString(reply, "payload");
-        MR_ReplyWithMRReply(reply, res->payload);
-      }
-
-      if (req->withSortingKeys && req->withSortby) {
-        RedisModule_Reply_SimpleString(reply, "sortkey");
-        if (res->sortKey) {
-          RedisModule_Reply_StringBuffer(reply, res->sortKey, res->sortKeyLen);
-        } else {
-          RedisModule_Reply_Null(reply);
-        }
-      }
-      if (!req->noContent) {
-        RedisModule_ReplyKV_MRReply(reply, "extra_attributes", res->fields);  // >> extra_attributes
-      }
-
-      RedisModule_Reply_SimpleString(reply, "values");
-      RedisModule_Reply_EmptyArray(reply);
+      CoordSearch_SerializeResult(&req->base, reply, results[i]);
     }
 
     RedisModule_Reply_ArrayEnd(reply);  // >results
@@ -738,37 +752,13 @@ static void sendSearchResults(RedisModule_Reply *reply, searchReducerCtx *rCtx) 
 #ifdef ENABLE_ASSERT
     if (!req->serializeInReplyCallback) SyncPoint_Wait("CoordSearchReplyStarted");
 #endif
-
-    for (pos = first; pos < qlen && pos < num; pos++) {
+    for (size_t i = 0; i < qlen; ++i) {
       if (StoredResults_ShouldStop(&req->base.limits, req->base.reqConfig.oomPolicy,
                                    &req->base.reply.err)) {
         req->queryOOM = true;
         break;
       }
-      searchResult *res = results[pos];
-      RedisModule_Reply_StringBuffer(reply, res->id, res->idLen);
-      if (req->withScores) {
-        if (req->withExplainScores) {
-          RedisModule_Reply_ArrayWithLen(reply, SCORE_WITH_EXPLAIN_REPLY_LEN);
-          RedisModule_Reply_Double(reply, res->score);
-          MR_ReplyWithMRReply(reply, res->explainScores);
-        } else {
-          RedisModule_Reply_Double(reply, res->score);
-        }
-      }
-      if (req->withPayload) {
-        MR_ReplyWithMRReply(reply, res->payload);
-      }
-      if (req->withSortingKeys && req->withSortby) {
-        if (res->sortKey) {
-          RedisModule_Reply_StringBuffer(reply, res->sortKey, res->sortKeyLen);
-        } else {
-          RedisModule_Reply_Null(reply);
-        }
-      }
-      if (!req->noContent) {
-        MR_ReplyWithMRReply(reply, res->fields);
-      }
+      CoordSearch_SerializeResult(&req->base, reply, results[i]);
     }
   }
   RedisModule_Reply_MapOrArrayEnd(reply);
@@ -779,12 +769,6 @@ static void sendSearchResults(RedisModule_Reply *reply, searchReducerCtx *rCtx) 
                                            COORD_ERR_WARN);
   }
   //-------------------------------------------------------------------------------------------
-
-  // Free the sorted results
-  for (pos = 0; pos < qlen; pos++) {
-    rm_free(results[pos]);
-  }
-  rm_free(results);
 }
 
 struct PrintCoordProfile_ctx {
@@ -846,13 +830,13 @@ void sendSearchResults_EmptyResults(RedisModule_Reply *reply, searchRequestCtx *
 // The error stays stored for the reply callback's accounting.
 // ctx must target the client or its blocked-client reply buffer.
 static void serializeSearchReply(RedisModuleCtx *ctx, searchRequestCtx *req) {
-  struct MRCtx *mrctx = req->mrctx;
+  RPSearchReply *source = req->replySource;
   QueryError *err = &req->base.reply.err;
   if (QueryError_HasError(err)) {
     RedisModule_ReplyWithError(ctx, QueryError_GetUserError(err));
     return;
   }
-  if (MRCtx_GetNumReplied(mrctx) == 0 && !req->rctx) {
+  if (source->snapshotCount == 0 && !req->rctx) {
     // Can happen in a topology error, before or after we sent the command to the cluster
     RedisModule_ReplyWithError(ctx, "Could not send query to cluster");
     return;
@@ -873,12 +857,12 @@ static void serializeSearchReply(RedisModuleCtx *ctx, searchRequestCtx *req) {
   RedisModule_Reply _reply = RedisModule_NewReply(ctx), *reply = &_reply;
   // A worker context opened after the client left reports RESP2 whatever the command used,
   // while the shard replies and the blocked client's reply buffer keep the dispatch protocol.
-  reply->resp3 = MRCtx_GetCommandProtocol(mrctx) == 3;
-  if (!rCtx->results) {
+  reply->resp3 = MRSearchCtx_GetCommandProtocol(req->fanout) == 3;
+  if (!req->base.reply.results) {
     // A fan-out stop that discarded every reply left nothing to merge.
     sendSearchResults_EmptyResults(reply, req);
   } else if (req->profileArgs > 0) {
-    profileSearchReply(reply, rCtx, MRCtx_GetNumReplied(mrctx), MRCtx_GetReplies(mrctx),
+    profileSearchReply(reply, rCtx, source->snapshotCount, rCtx->replies,
                        &req->profileClock, rs_wall_clock_now_ns());
   } else {
     sendSearchResults(reply, rCtx);
@@ -891,7 +875,7 @@ void CoordSearchReducer_ReplyFromBackground(searchRequestCtx *req) {
       QueryRequestLimits_IsBlockedClientTimedOut(&req->base.limits)) {
     return;
   }
-  RedisModuleCtx *ctx = RedisModule_GetThreadSafeContext(MRCtx_GetBlockedClient(req->mrctx));
+  RedisModuleCtx *ctx = RedisModule_GetThreadSafeContext(MRSearchCtx_GetBlockedClient(req->fanout));
   serializeSearchReply(ctx, req);
   RedisModule_FreeThreadSafeContext(ctx);
 #ifdef ENABLE_ASSERT
@@ -899,19 +883,15 @@ void CoordSearchReducer_ReplyFromBackground(searchRequestCtx *req) {
 #endif
 }
 
-static void searchResultReducer_wrapper(void *mc_v) {
-  struct MRCtx *mc = mc_v;
-  searchRequestCtx *req = MRCtx_GetPrivData(mc);
-  searchResultReducer(req, MRCtx_GetNumReplied(mc), MRCtx_GetReplies(mc), false);
-  // The worker owns blocked-client completion even when timeout owns the reply.
-  RedisModule_UnblockClient(MRCtx_GetBlockedClient(mc), &req->base);
-  MRCtx_DecrRef(mc);
+static void searchResultReducer_wrapper(void *arg) {
+  searchRequestCtx *req = arg;
+  searchResultReducer(req, false);
+  // Unblock is the final access: it can free the request, pipeline and transport.
+  RedisModule_UnblockClient(MRSearchCtx_GetBlockedClient(req->fanout), &req->base);
 }
 
-int CoordSearchReducer_Schedule(struct MRCtx *mc, int count, MRReply **replies) {
-  MRCtx_IncrRef(mc);
-  ConcurrentSearch_ThreadPoolRun(searchResultReducer_wrapper, mc);
-  return REDISMODULE_OK;
+void CoordSearchReducer_Schedule(searchRequestCtx *request) {
+  ConcurrentSearch_ThreadPoolRun(searchResultReducer_wrapper, request);
 }
 
 static bool should_return_error(const searchRequestCtx *req, QueryErrorCode errCode) {
@@ -928,14 +908,16 @@ static bool should_return_error(const searchRequestCtx *req, QueryErrorCode errC
   return true;
 }
 
-static int searchResultReducer(searchRequestCtx *req, int count, MRReply **replies,
-                               bool fromTimeout) {
+static int searchResultReducer(searchRequestCtx *req, bool fromTimeout) {
   RedisModuleBlockedClient *bc = NULL;
   searchReducerCtx *rCtx = NULL;
   MRReply *returnedReply = NULL;
   QueryErrorCode returnedCode = QUERY_ERROR_CODE_OK;
   // A stop requested before reducing (in the fan-out) leaves the replies kept so far to merge.
   const bool stoppedBeforeReducing = QueryRequestLimits_IsMemoryStopped(&req->base.limits);
+  RPSearchReply *source = req->replySource;
+  int count = 0;
+  MRReply **replies = NULL;
 
 #ifdef ENABLE_ASSERT
   if (!fromTimeout) SyncPoint_Wait("BeforeCoordReducerClaim");
@@ -968,7 +950,7 @@ static int searchResultReducer(searchRequestCtx *req, int count, MRReply **repli
     goto cleanup;
   }
 
-  bc = MRCtx_GetBlockedClient(req->mrctx);
+  if (!fromTimeout) bc = MRSearchCtx_GetBlockedClient(req->fanout);
 
   rCtx = rm_calloc(1, sizeof(searchReducerCtx));
   rCtx->lookup = RLookup_New();
@@ -978,6 +960,11 @@ static int searchResultReducer(searchRequestCtx *req, int count, MRReply **repli
   req->rctx = rCtx;
   // Set searchCtx early so it's available even if we bail out early
   rCtx->searchCtx = req;
+  count = atomic_load_explicit(&source->publishedCount, memory_order_acquire);
+  // Zero may precede IO-thread allocation; do not read the unpublished array pointer.
+  replies = count ? source->replies : NULL;
+  source->snapshotCount = count;
+  rCtx->replies = replies;
   // The timeout callback's reducer merges what landed; a fan-out stop already kept only the
   // replies to merge.
   rCtx->stoppedBeforeReducing = stoppedBeforeReducing;
@@ -1002,8 +989,6 @@ static int searchResultReducer(searchRequestCtx *req, int count, MRReply **repli
   for (int i = 0; i < count; i++) {
     MRReply *curr_rep = replies[i];
     if (MRReply_Type(curr_rep) == MR_REPLY_ERROR) {
-      rCtx->errorOccurred = true;
-      rCtx->lastError = curr_rep;
       const char *errStr = MRReply_String(curr_rep, NULL);
       QueryErrorCode errCode = QueryError_GetCodeFromMessage(errStr);
       if (should_return_error(req, errCode) &&
@@ -1016,7 +1001,6 @@ static int searchResultReducer(searchRequestCtx *req, int count, MRReply **repli
   }
   if (returnedReply) {
     // Shard reply already contains the prefixed error string — set directly.
-    rCtx->lastError = returnedReply;
     QueryError_SetCode(&req->base.reply.err, returnedCode);
     QueryError_SetDetail(&req->base.reply.err, MRReply_String(returnedReply, NULL));
     goto cleanup;
@@ -1054,12 +1038,6 @@ static int searchResultReducer(searchRequestCtx *req, int count, MRReply **repli
   }
 #endif
 
-  if (rCtx->errorOccurred && !rCtx->lastError) {
-    QueryError_SetError(&req->base.reply.err, QUERY_ERROR_CODE_GENERIC,
-                        "could not parse redisearch results");
-    goto cleanup;
-  }
-
 cleanup:
   // Reduction/post-processing done, about to hand off the reply: advance the marker
   // so a timeout from here on is attributed to REPLY (frozen once already timed out).
@@ -1082,14 +1060,19 @@ cleanup:
 // Reply callback for distributed search.
 // Called on the main thread when the client is unblocked.
 // QueryRequest_OnFree ends the blocked-client cycle after this callback.
+#ifdef ENABLE_ASSERT
+RLookup *CoordSearchReducer_DebugReduce(searchRequestCtx *request) {
+  searchResultReducer(request, true);
+  return &request->rctx->lookup;
+}
+#endif
+
 int CoordSearchReducer_Reply(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   UNUSED(argv);
   UNUSED(argc);
   QueryRequest *request = RedisModule_GetBlockedClientPrivateData(ctx);
   if (request) {
     searchRequestCtx *req = QueryRequest_GetSearch(request);
-    struct MRCtx *mrctx = req->mrctx;
-
     if (req->serializeInReplyCallback) {
       serializeSearchReply(ctx, req);
     }
@@ -1099,14 +1082,6 @@ int CoordSearchReducer_Reply(RedisModuleCtx *ctx, RedisModuleString **argv, int 
       QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(&request->reply.err), 1,
                                          COORD_ERR_WARN);
       QueryError_ClearError(&request->reply.err);
-      return REDISMODULE_OK;
-    }
-
-    if (MRCtx_GetNumReplied(mrctx) == 0 && !req->rctx) {
-      // Zero-send fanout unblocks directly, without a worker to encode the error.
-      if (!req->serializeInReplyCallback) {
-        RedisModule_ReplyWithError(ctx, "Could not send query to cluster");
-      }
       return REDISMODULE_OK;
     }
 
@@ -1149,9 +1124,8 @@ int CoordSearchReducer_TimeoutPartial(RedisModuleCtx *ctx, RedisModuleString **a
   }
 
   searchRequestCtx *req = QueryRequest_GetSearch(request);
-  struct MRCtx *mrctx = req->mrctx;
+  RPSearchReply *source = req->replySource;
 
-  // Signal timeout to stop accepting new replies in searchFanoutCallback
   QueryRequestLimits_MarkTimedOut(&req->base.limits);
 
   recordSearchTimeoutStage(req, /*isError=*/false);
@@ -1160,7 +1134,7 @@ int CoordSearchReducer_TimeoutPartial(RedisModuleCtx *ctx, RedisModuleString **a
   // If we don't get it, reducer is already running (or bailout claimed it) - wait for it
   if (QueryRequest_TryClaimResults(&req->base)) {
     // We claimed reducing - run reducer on main thread with current replies
-    searchResultReducer(req, MRCtx_GetNumReplied(mrctx), MRCtx_GetReplies(mrctx), true);
+    searchResultReducer(req, true);
   } else {
     // Reducer already running or bailout claimed it - wait for completion
     QueryRequest_WaitForResultsComplete(&req->base);
@@ -1169,7 +1143,7 @@ int CoordSearchReducer_TimeoutPartial(RedisModuleCtx *ctx, RedisModuleString **a
     // and exited before initializing req->rctx. In that case adopt the
     // timeout-owned reduction path now that the competing reducer has finished.
     if (!QueryError_HasError(&request->reply.err) && req->rctx == NULL) {
-      searchResultReducer(req, MRCtx_GetNumReplied(mrctx), MRCtx_GetReplies(mrctx), true);
+      searchResultReducer(req, true);
     }
   }
 
@@ -1188,11 +1162,11 @@ int CoordSearchReducer_TimeoutPartial(RedisModuleCtx *ctx, RedisModuleString **a
   req->timedOut = true;
 
   RedisModule_Reply _reply = RedisModule_NewReply(ctx), *reply = &_reply;
-  if (!rCtx->results) {
+  if (!req->base.reply.results) {
     // A fan-out stop that discarded every reply left nothing to merge.
     sendSearchResults_EmptyResults(reply, req);
   } else if (req->profileArgs > 0) {
-    profileSearchReply(reply, rCtx, MRCtx_GetNumReplied(mrctx), MRCtx_GetReplies(mrctx),
+    profileSearchReply(reply, rCtx, source->snapshotCount, rCtx->replies,
                        &req->profileClock, rs_wall_clock_now_ns());
   } else {
     sendSearchResults(reply, rCtx);

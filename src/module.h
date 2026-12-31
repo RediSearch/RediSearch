@@ -110,12 +110,11 @@ static inline bool IS_SST_RDB_LOADING(RedisModuleCtx *ctx) {
 // Forward declaration of searchReducerCtx
 struct searchReducerCtx;
 
-typedef struct {
+typedef struct searchRequestCtx {
   QueryRequest base;
 
-  /* Owns the initial reference to the shared context. Dispatch, fanout and reducer retain it
-   * separately because request cleanup after UnblockClient can precede their final release. */
-  struct MRCtx *mrctx;
+  struct MRSearchCtx *fanout;
+  struct RPSearchReply *replySource;
   IndexSpecCache *definition;  // Retained for prefix forwarding.
   WeakRef spec_ref;  // Local index lifetime, when the coordinator also owns the index.
   rs_wall_clock_ns_t coordStartTime;
