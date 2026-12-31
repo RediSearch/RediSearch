@@ -66,7 +66,7 @@ static void bailOut(RedisModuleBlockedClient *bc, QueryError *status) {
 
 static int prepareCommand(MRCommand *cmd, const searchRequestCtx *req, RedisModuleString **argv,
                           int argc, QueryError *status) {
-  cmd->protocol = MRCtx_GetCommandProtocol(req->mrctx);
+  cmd->protocol = MRSearchCtx_GetCommandProtocol(req->fanout);
 
   // Handle KNN with shard ratio optimization for both multi-shard and standalone
   if (req->specialCases) {
@@ -155,8 +155,7 @@ static int prepareCommand(MRCommand *cmd, const searchRequestCtx *req, RedisModu
 }
 
 static int FlatSearchCommandHandler(searchRequestCtx *req) {
-  struct MRCtx *mrctx = req->mrctx;
-  RedisModuleBlockedClient *bc = MRCtx_GetBlockedClient(mrctx);
+  RedisModuleBlockedClient *bc = MRSearchCtx_GetBlockedClient(req->fanout);
   RedisModuleString **argv = req->base.args.argv;
   int argc = req->base.args.argc;
   QueryError status = QueryError_Default();
@@ -188,14 +187,12 @@ static int FlatSearchCommandHandler(searchRequestCtx *req) {
     return REDISMODULE_OK;
   }
 
-  MRCtx_SetReduceFunction(mrctx, CoordSearchReducer_Schedule);
-  MR_FanoutSearch(mrctx, cmd);
+  MR_FanoutSearch(req->fanout, cmd);
   return REDISMODULE_OK;
 }
 
 static void DistSearchCommandHandler(void *pd) {
   searchRequestCtx *req = pd;
-  struct MRCtx *mrctx = req->mrctx;
   if (req->profileArgs) {
     req->coordQueueTime = rs_wall_clock_now_ns() - req->coordStartTime;
   }
@@ -207,12 +204,10 @@ static void DistSearchCommandHandler(void *pd) {
 #ifdef ENABLE_ASSERT
   SyncPoint_Wait("CoordSearchWorkerDone");
 #endif
-  MRCtx_DecrRef(mrctx);
 }
 
 static int DEBUG_FlatSearchCommandHandler(searchRequestCtx *req) {
-  struct MRCtx *mrctx = req->mrctx;
-  RedisModuleBlockedClient *bc = MRCtx_GetBlockedClient(mrctx);
+  RedisModuleBlockedClient *bc = MRSearchCtx_GetBlockedClient(req->fanout);
   RedisModuleString **argv = req->base.args.argv;
   int argc = req->base.args.argc;
   QueryError status = QueryError_Default();
@@ -262,14 +257,12 @@ static int DEBUG_FlatSearchCommandHandler(searchRequestCtx *req) {
     return REDISMODULE_OK;
   }
 
-  MRCtx_SetReduceFunction(mrctx, CoordSearchReducer_Schedule);
-  MR_FanoutSearch(mrctx, cmd);
+  MR_FanoutSearch(req->fanout, cmd);
   return REDISMODULE_OK;
 }
 
 static void DEBUG_DistSearchCommandHandler(void *pd) {
   searchRequestCtx *req = pd;
-  struct MRCtx *mrctx = req->mrctx;
   if (req->profileArgs) {
     req->coordQueueTime = rs_wall_clock_now_ns() - req->coordStartTime;
   }
@@ -280,7 +273,6 @@ static void DEBUG_DistSearchCommandHandler(void *pd) {
 #ifdef ENABLE_ASSERT
   SyncPoint_Wait("CoordSearchWorkerDone");
 #endif
-  MRCtx_DecrRef(mrctx);
 }
 
 typedef RedisModuleCmdFunc BlockedClientTimeoutCB;
@@ -316,21 +308,10 @@ int Coord_DispatchSearch(RedisModuleCtx *ctx, searchRequestCtx *req, bool isDebu
                                                          : QUERY_REQUEST_TIMEOUT_CLOCK_DEADLINE);
   req->base.async.requiresAggregateResultsSync = true;
 
-  // MRCtx borrows req, which is owned by the blocked-client cycle.
-  // Allocate the reply array once the IO thread knows the fanout.
-  struct MRCtx *mrctx = MR_CreateCtx(ctx, NULL, req, 0);
-  if (useBlockedClientTimeout) {
-    MRCtx_SetAbortFlag(mrctx, QueryRequestLimits_GetBlockedClientFlag(&req->base.limits));
-  }
-
-  req->mrctx = mrctx;
-  // Block client with the base request available to every search callback.
+  CoordSearchReply_Init(req);
+  req->fanout = MRSearchCtx_New(ctx, req);
   RedisModuleBlockedClient *bc = DistSearchBlockClientWithTimeout(ctx, &req->base, queryTimeoutMS);
-
-  // Set the blocked client in MRCtx
-  MRCtx_SetBlockedClient(mrctx, bc);
-
-  MRCtx_IncrRef(mrctx);
+  MRSearchCtx_SetBlockedClient(req->fanout, bc);
   ConcurrentSearch_ThreadPoolRun(dist_callback, req);
 
   return REDISMODULE_OK;

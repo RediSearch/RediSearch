@@ -24,6 +24,7 @@
 #include "redismodule.h"
 #include "module.h"
 #include "query_memory.h"
+#include "coord/search_reducer.h"
 #include "cluster.h"
 #include "chan.h"
 #include "rq.h"
@@ -69,7 +70,7 @@ static NodeIdRef *local_node_id_g = NULL;
 /* MapReduce context for a specific command's execution */
 typedef struct MRCtx {
   _Atomic(int) refcount;
-  _Atomic int numReplied;
+  int numReplied;
   int numExpected;
   int numErrored;
   int repliesCap;
@@ -96,7 +97,6 @@ typedef struct MRCtx {
    */
   MRReduceFunc fn;
 
-  const RS_Atomic(bool) * abortFlag;
   MRCtxFreePrivDataCB freePrivDataCB;
 } MRCtx;
 
@@ -105,11 +105,11 @@ MRCtx *MR_CreateCtx(RedisModuleCtx *ctx, RedisModuleBlockedClient *bc, void *pri
   RS_ASSERT(cluster_g);
   MRCtx *ret = rm_calloc(1, sizeof(MRCtx));
   atomic_init(&ret->refcount, 1);
-  atomic_init(&ret->numReplied, 0);
+  ret->numReplied = 0;
   ret->numErrored = 0;
   ret->numExpected = 0;
   ret->repliesCap = replyCap;
-  ret->replies = replyCap ? rm_calloc(replyCap, sizeof(*ret->replies)) : NULL;
+  ret->replies = rm_calloc(ret->repliesCap, sizeof(redisReply *));
   ret->reducer = NULL;
   ret->privdata = privdata;
   ret->redisCtx = ctx;
@@ -121,7 +121,6 @@ MRCtx *MR_CreateCtx(RedisModuleCtx *ctx, RedisModuleBlockedClient *bc, void *pri
   ret->fn = NULL;
   ret->ioRuntime =
       MRCluster_GetIORuntimeCtx(cluster_g, MRCluster_AssignRoundRobinIORuntimeIdx(cluster_g));
-  ret->abortFlag = NULL;
   ret->freePrivDataCB = NULL;
 
   return ret;
@@ -176,7 +175,7 @@ void *MRCtx_GetPrivData(struct MRCtx *ctx) {
 }
 
 int MRCtx_GetNumReplied(struct MRCtx *ctx) {
-  return atomic_load_explicit(&ctx->numReplied, memory_order_acquire);
+  return ctx->numReplied;
 }
 
 MRReply** MRCtx_GetReplies(struct MRCtx *ctx) {
@@ -193,22 +192,6 @@ RedisModuleBlockedClient *MRCtx_GetBlockedClient(struct MRCtx *ctx) {
 
 void MRCtx_SetReduceFunction(struct MRCtx *ctx, MRReduceFunc fn) {
   ctx->fn = fn;
-}
-
-int MRCtx_GetCommandProtocol(struct MRCtx *ctx) {
-  return ctx->cmd.protocol;
-}
-
-void MRCtx_SetBlockedClient(struct MRCtx *ctx, RedisModuleBlockedClient *bc) {
-  ctx->bc = bc;
-}
-
-void MRCtx_SetAbortFlag(struct MRCtx *ctx, const RS_Atomic(bool) * abortFlag) {
-  ctx->abortFlag = abortFlag;
-}
-
-bool MRCtx_IsAborted(const struct MRCtx *ctx) {
-  return ctx->abortFlag && RS_AtomicBoolLoadRelaxed(ctx->abortFlag);
 }
 
 void MRCtx_AllowPartialFanout(struct MRCtx *ctx) {
@@ -252,58 +235,24 @@ static void unblockFanout(MRCtx *ctx, bool measureTime) {
 /* The callback called from each fanout request to aggregate their replies */
 static void fanoutCallback(redisAsyncContext *c, void *r, void *privdata) {
   MRCtx *ctx = privdata;
-  int replied = atomic_load_explicit(&ctx->numReplied, memory_order_relaxed);
 
   if (!r) {
     ctx->numErrored++;
   } else {
-    RS_ASSERT(replied < ctx->repliesCap);
-    ctx->replies[replied] = r;
-#ifdef ENABLE_ASSERT
-    if (ctx->abortFlag) {
-      SyncPoint_Wait(replied == 0 ? "BeforeCoordSearchReplyPublish"
-                                  : "BeforeCoordSearchNextReplyPublish");
+    if (ctx->numReplied == ctx->repliesCap) {
+      ctx->repliesCap *= 2;
+      ctx->replies = rm_realloc(ctx->replies, ctx->repliesCap * sizeof(MRReply *));
     }
-#endif
-    ++replied;
-    atomic_store_explicit(&ctx->numReplied, replied, memory_order_release);
+    ctx->replies[ctx->numReplied++] = r;
   }
-
-  if (replied + ctx->numErrored == ctx->numExpected) {
-    IORuntimeCtx_RequestCompleted(ctx->ioRuntime);
-    if (ctx->fn) {
-      ctx->fn(ctx, replied, ctx->replies);
-    } else {
-      unblockFanout(ctx, true);
-    }
-    MRCtx_DecrRef(ctx);
-  }
-}
-
-static void searchFanoutCallback(redisAsyncContext *c, void *r, void *privdata) {
-  MRCtx *ctx = privdata;
-  if (!MRCtx_IsAborted(ctx)) {
-    // Failed sends and error replies hold no rows; they reach the reducer as before.
-    // Every shard reply is held until the last one lands, so memory is read once per reply.
-    if (r && MRReply_Type(r) != MR_REPLY_ERROR &&
-        QueryMemory_CheckpointExact(&((searchRequestCtx *)ctx->privdata)->base.limits)) {
-      // The reducer still owns the reply: count this one as errored and complete as usual.
-      MRReply_Free(r);
-      r = NULL;
-    }
-    fanoutCallback(c, r, privdata);
-    return;
-  }
-
-  // Search timeouts and disconnects can abandon results before fanout completes.
-  if (r) {
-    MRReply_Free(r);
-  }
-  ctx->numErrored++;
 
   if (ctx->numReplied + ctx->numErrored == ctx->numExpected) {
     IORuntimeCtx_RequestCompleted(ctx->ioRuntime);
-    unblockFanout(ctx, false);
+    if (ctx->fn) {
+      ctx->fn(ctx, ctx->numReplied, ctx->replies);
+    } else {
+      unblockFanout(ctx, true);
+    }
     MRCtx_DecrRef(ctx);
   }
 }
@@ -326,14 +275,6 @@ static void dispatchFanout(MRCtx *mrctx, redisCallbackFn *callback) {
 #endif
   mrctx->numExpected =
       MRCluster_FanoutCommand(ioRuntime, &mrctx->cmd, callback, mrctx, !mrctx->allowPartialFanout);
-
-  // This IO thread runs the callbacks only after dispatch returns. Reserve the
-  // actual fanout before publishing any replies, even if the topology grew.
-  // A timeout can then borrow the published prefix through serialization.
-  if (mrctx->numExpected > mrctx->repliesCap) {
-    mrctx->repliesCap = mrctx->numExpected;
-    mrctx->replies = rm_realloc(mrctx->replies, mrctx->repliesCap * sizeof(*mrctx->replies));
-  }
 }
 
 /* The fanout request received in the event loop in a thread safe manner */
@@ -344,18 +285,6 @@ static void uvFanoutRequest(void *p) {
   if (mrctx->numExpected == 0) {
     IORuntimeCtx_RequestCompleted(mrctx->ioRuntime);
     unblockFanout(mrctx, true);
-    MRCtx_DecrRef(mrctx);
-  }
-}
-
-static void uvSearchFanoutRequest(void *p) {
-  MRCtx *mrctx = p;
-  dispatchFanout(mrctx, searchFanoutCallback);
-
-  if (mrctx->numExpected == 0) {
-    // No shard command was sent, so searchFanoutCallback() will never fire.
-    IORuntimeCtx_RequestCompleted(mrctx->ioRuntime);
-    unblockFanout(mrctx, !MRCtx_IsAborted(mrctx));
     MRCtx_DecrRef(mrctx);
   }
 }
@@ -377,14 +306,74 @@ int MR_Fanout(struct MRCtx *mrctx, MRReduceFunc reducer, MRCommand cmd) {
   return REDIS_OK;
 }
 
-int MR_FanoutSearch(struct MRCtx *mrctx, MRCommand cmd) {
-  RS_ASSERT(mrctx->bc);
-  mrctx->reducer = NULL;
-  mrctx->cmd = cmd;
+/* Search borrows the request until its terminal path calls UnblockClient. */
+struct MRSearchCtx {
+  searchRequestCtx *request;
+  RedisModuleBlockedClient *bc;
+  MRCommand cmd;
+  IORuntimeCtx *ioRuntime;
+  int numExpected;
+  int numCompleted;
+};
 
-  MRCtx_IncrRef(mrctx);
-  IORuntimeCtx_Schedule(mrctx->ioRuntime, uvSearchFanoutRequest, mrctx);
-  return REDIS_OK;
+struct MRSearchCtx *MRSearchCtx_New(RedisModuleCtx *ctx, searchRequestCtx *request) {
+  struct MRSearchCtx *fanout = rm_calloc(1, sizeof(*fanout));
+  fanout->request = request;
+  MRCommand_SetProtocol(&fanout->cmd, ctx);
+  fanout->ioRuntime =
+      MRCluster_GetIORuntimeCtx(cluster_g, MRCluster_AssignRoundRobinIORuntimeIdx(cluster_g));
+  return fanout;
+}
+
+void MRSearchCtx_Free(struct MRSearchCtx *fanout) {
+  MRCommand_Free(&fanout->cmd);
+  rm_free(fanout);
+}
+
+int MRSearchCtx_GetCommandProtocol(const struct MRSearchCtx *fanout) {
+  return fanout->cmd.protocol;
+}
+
+void MRSearchCtx_SetBlockedClient(struct MRSearchCtx *fanout, RedisModuleBlockedClient *bc) {
+  fanout->bc = bc;
+}
+
+RedisModuleBlockedClient *MRSearchCtx_GetBlockedClient(const struct MRSearchCtx *fanout) {
+  return fanout->bc;
+}
+
+static void searchFanoutComplete(struct MRSearchCtx *fanout) {
+  IORuntimeCtx_RequestCompleted(fanout->ioRuntime);
+  searchRequestCtx *request = fanout->request;
+  if (QueryRequestLimits_IsBlockedClientTimedOut(&request->base.limits)) {
+    RedisModule_UnblockClient(fanout->bc, &request->base);
+  } else {
+    CoordSearchReducer_Schedule(request);
+  }
+  // Completion may free both request and fanout. No access is permitted here.
+}
+
+static void searchFanoutCallback(redisAsyncContext *c, void *r, void *privdata) {
+  struct MRSearchCtx *fanout = privdata;
+  if (r) CoordSearchReply_Accept(fanout->request, r);
+  if (++fanout->numCompleted == fanout->numExpected) searchFanoutComplete(fanout);
+}
+
+static void uvSearchFanoutRequest(void *p) {
+  struct MRSearchCtx *fanout = p;
+#ifdef ENABLE_ASSERT
+  SyncPoint_Wait("BeforeCoordFanout");
+#endif
+  CoordSearchReply_Prepare(fanout->request, fanout->ioRuntime->topo->numShards);
+  fanout->numExpected =
+      MRCluster_FanoutCommand(fanout->ioRuntime, &fanout->cmd, searchFanoutCallback, fanout, true);
+  if (fanout->numExpected == 0) searchFanoutComplete(fanout);
+}
+
+void MR_FanoutSearch(struct MRSearchCtx *fanout, MRCommand cmd) {
+  RS_ASSERT(fanout->bc);
+  fanout->cmd = cmd;
+  IORuntimeCtx_Schedule(fanout->ioRuntime, uvSearchFanoutRequest, fanout);
 }
 
 /* on-loop update topology request. This can't be done from the main thread */

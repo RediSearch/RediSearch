@@ -314,8 +314,8 @@ void searchRequestCtx_Free(searchRequestCtx *r) {
     WeakRef_Release(r->spec_ref);
   }
   QueryRequest_Destroy(&r->base);
-  if (r->mrctx) {
-    MRCtx_DecrRef(r->mrctx);
+  if (r->fanout) {
+    MRSearchCtx_Free(r->fanout);
   }
   rm_free(r);
 }
