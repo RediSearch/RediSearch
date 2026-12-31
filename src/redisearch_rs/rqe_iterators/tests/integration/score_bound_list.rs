@@ -327,6 +327,39 @@ fn a_resumed_union_forgets_the_list_bound_it_kept() {
     }
 }
 
+/// A MaxScore walk that fails after moving a child leaves the union on the document it last
+/// yielded, with only a weak child still standing on it. A resume settles the union there,
+/// backed by that child, and the drain goes on without repeating or losing a document.
+#[test]
+fn a_union_resumed_after_a_failed_max_score_walk_keeps_its_drain() {
+    let ctx = MockContext::new(0, 0);
+    let guard = ctx.spec_read();
+    let theta = min_competitive(3.0);
+    for case in FULL_UNIONS {
+        // Under 3 `weak` is weak and `strong` essential; both match 1 and 3.
+        let (strong, _) = leaf(vec![Block::uniform([1, 3], 5.0)]);
+        let (weak, weak_log) = leaf(vec![Block::uniform([1, 3], 1.0)]);
+        let mut it = Box::new((case.build)(vec![strong, weak]));
+        let first = it
+            .read_with_threshold(theta)
+            .expect("read failed")
+            .map(|r| r.doc_id);
+        assert_eq!(first, Some(1), "{}", case.name);
+
+        // The walk moves `strong` onto 3, then fails moving `weak`, which stays on 1.
+        weak_log.borrow_mut().fail_next_skip = true;
+        assert!(it.read_with_threshold(theta).is_err(), "{}", case.name);
+        assert_eq!(visited(&weak_log), [1], "{}", case.name);
+
+        let ResumeOutcome::Ok(mut it) = it.suspend().resume(&guard).expect("resume failed") else {
+            panic!("{}: the union should stay on document 1", case.name);
+        };
+        let current = it.current().map(|r| r.doc_id);
+        assert_eq!(current, Some(1), "{}", case.name);
+        assert_eq!(drain_above(&mut *it, theta), [3], "{}", case.name);
+    }
+}
+
 /****************************** lagging children ******************************/
 
 #[test]

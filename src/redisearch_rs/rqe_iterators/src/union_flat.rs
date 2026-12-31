@@ -1303,25 +1303,23 @@ where
         }
 
         // Nothing moved or aborted: the children still sit on the positions the
-        // aggregate describes, so it stands as-is.
-        if !any_change {
+        // aggregate describes, so it stands as-is. Not after a stopped MaxScore walk, which may
+        // have moved the children backing the document the union stands on: even when another
+        // child still backs it, the union settles forward, as when a child moved on resume.
+        if !any_change && !active.children_ahead {
             // Unless the aggregate could not be rebuilt: this is the only exit
             // that publishes a live position without a settle behind it, so an
             // unbacked one aborts rather than describe nothing. Only a child
             // breaking `Unchanged`'s promise to hold its position can get here.
             let rebuilt = rebuilt.expect("the aggregate is rebuilt whenever no child changed");
-            if rebuilt != RebuildOutcome::Unbacked {
-                return Ok(ResumeOutcome::Ok(active));
-            }
-            // A stopped MaxScore walk may have moved the children past the document the union
-            // stands on: settle forward, as when a child moved on resume.
             debug_assert!(
-                active.children_ahead,
+                rebuilt != RebuildOutcome::Unbacked,
                 "a union whose children all resumed unchanged cannot lose its aggregate",
             );
-            if !active.children_ahead {
+            if rebuilt == RebuildOutcome::Unbacked {
                 return Ok(ResumeOutcome::Aborted);
             }
+            return Ok(ResumeOutcome::Ok(active));
         }
         active.children_ahead = false;
 
