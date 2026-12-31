@@ -57,6 +57,8 @@ using normalizeVector_f = void (*)(void *input_vector, size_t dim, VecSimAllocat
 template <typename DataType>
 normalizeVector_f<DataType> GetNormalizeFunc();
 
+void Normalize(void *blob, size_t dim, VecSimType type, VecSimAllocator &allocator);
+
 static int inline is_little_endian() {
     unsigned int x = 1;
     return *(char *)&x;

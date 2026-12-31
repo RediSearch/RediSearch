@@ -24,6 +24,7 @@
 #include "indexes.h"
 #include "doc_id_meta.h"
 #include "vecsim/vec_sim.h"
+#include "vecsim/utils/normalize.h"
 
 // `openVectorIndex` is declared outside vector_index.h's own extern "C" block.
 extern "C" {
@@ -173,7 +174,7 @@ class VectorRelabelTest : public PartialUpdateTest {
     if (!idx) return false;
     std::array<float, 4> normalized;
     memcpy(normalized.data(), blob, sizeof(normalized));
-    VecSim_Normalize(idx, normalized.data());
+    VecSim_Normalize(normalized.data(), normalized.size(), VecSimType_FLOAT32);
     double d = VecSimIndex_GetDistanceFrom_Unsafe(idx, label, normalized.data());
     return !std::isnan(d) && std::fabs(d) < 1e-6;
   }

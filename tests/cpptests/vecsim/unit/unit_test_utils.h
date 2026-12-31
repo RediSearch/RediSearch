@@ -20,6 +20,7 @@
 #include "vecsim/algorithms/hnsw/hnsw_tiered.h"
 #include "vecsim/types/sq8.h"
 #include "mock_thread_pool.h"
+#include "normalize.h"
 #include "gtest/gtest.h"
 
 using sq8 = vecsim_types::sq8;

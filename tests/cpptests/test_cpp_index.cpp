@@ -43,6 +43,7 @@ extern RedisSearchDiskAPI *disk;
 
 #include "common.h"
 #include "index_utils.h"
+#include "vecsim/utils/normalize.h"
 
 #include <assert.h>
 #include <math.h>
@@ -631,7 +632,7 @@ TEST_F(IndexTest, testMetric_VectorRange) {
   // raw `query`.
   float query_normalized[d];
   memcpy(query_normalized, query, sizeof(query));
-  VecSim_Normalize(index, query_normalized);
+  VecSim_Normalize(query_normalized, d, t);
   while (vecIt->Read(vecIt) != ITERATOR_EOF) {
     RSIndexResult *h = vecIt->current;
     ASSERT_EQ(h->data.tag, RSResultData_Metric);

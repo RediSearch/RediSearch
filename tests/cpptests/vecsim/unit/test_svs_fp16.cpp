@@ -1326,14 +1326,14 @@ TYPED_TEST(FP16SVSTest, svs_vector_search_test_cosine) {
 
     ASSERT_EQ(VecSimIndex_IndexSize(index), n);
     auto *query = v[query_id].data();
-    VecSim_Normalize(index, query);
+    VecSim_Normalize(query, dim, params.type);
 
     // Get expected results.
     std::vector<std::pair<size_t, double>> results;
     for (size_t i = 0; i < n; i++) {
         // normalize vector
         auto &f = v[i];
-        VecSim_Normalize(index, f.data());
+        VecSim_Normalize(f.data(), dim, params.type);
         double score = FP16_InnerProduct(query, f.data(), dim);
 
         results.push_back({i, score});
@@ -1536,7 +1536,7 @@ TYPED_TEST(FP16SVSTest, rangeQueryCosine) {
 
     float16 normalized_query[dim];
     memcpy(normalized_query, query, dim * sizeof(float16));
-    VecSim_Normalize(index, normalized_query);
+    VecSim_Normalize(normalized_query, dim, params.type);
 
     auto verify_res = [&](size_t id, double score, size_t result_rank) {
         ASSERT_LE(id, n_close - 1)
@@ -2351,7 +2351,7 @@ protected:
                              index_type_t::get_quant_bits() == VecSimSvsQuant_8x8_LeanVec;
         auto vec_to_compare = vector;
         if (metric == VecSimMetric_Cosine) {
-            VecSim_Normalize(tiered_index, vec_to_compare);
+            VecSim_Normalize(vec_to_compare, dim, VecSimType_FLOAT16);
         }
         if (!is_compressed) {
             for (size_t i = 0; i < per_label; i++) {
