@@ -884,7 +884,7 @@ pub unsafe fn new_wildcard_iterator_optimized<'index>(
 ///    for `disk_spec` and must remain valid for `'index`.
 /// 4. `status`, when present, must point to a valid [`QueryError`](ffi::QueryError).
 pub unsafe fn new_wildcard_iterator_on_disk<'index>(
-    disk_spec: &'index mut ffi::RedisSearchDiskIndexSpec,
+    disk_spec: &'index ffi::RedisSearchDiskIndexSpec,
     weight: f64,
     view: NonNull<ffi::RedisSearchDiskQueryView>,
     status: Option<NonNull<ffi::QueryError>>,
@@ -966,7 +966,7 @@ pub unsafe fn new_wildcard_iterator<'index>(
         // SAFETY: Caller guarantees `spec.diskSpec` is a valid, non-null
         // pointer to a `RedisSearchDiskIndexSpec` that remains valid for
         // `'index` (7).
-        let disk_spec = unsafe { &mut *spec.diskSpec };
+        let disk_spec = unsafe { &*spec.diskSpec };
         let view = NonNull::new(sctx_ref.diskQueryView)
             .expect("query.sctx.diskQueryView is null for a disk-backed wildcard query");
         // SAFETY: Caller guarantees all preconditions of

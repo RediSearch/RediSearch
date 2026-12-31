@@ -40,7 +40,7 @@ pub(crate) struct MockEnterpriseIterators;
 impl SearchEnterpriseIterators for MockEnterpriseIterators {
     fn new_wildcard_on_disk<'index>(
         &self,
-        _index: &'index mut ffi::RedisSearchDiskIndexSpec,
+        _index: &'index ffi::RedisSearchDiskIndexSpec,
         weight: f64,
         _view: std::ptr::NonNull<ffi::RedisSearchDiskQueryView>,
         _status: Option<&mut QueryError>,
@@ -53,7 +53,7 @@ impl SearchEnterpriseIterators for MockEnterpriseIterators {
 
     fn new_term_on_disk_with_offsets<'index>(
         &self,
-        _index: &'index mut ffi::RedisSearchDiskIndexSpec,
+        _index: &'index ffi::RedisSearchDiskIndexSpec,
         _query_term: Box<query_term::RSQueryTerm>,
         _field_mask: inverted_index::FieldMask,
         _scoring: rqe_iterators::TermScoringContext,
@@ -67,7 +67,7 @@ impl SearchEnterpriseIterators for MockEnterpriseIterators {
 
     fn new_term_on_disk_without_offsets<'index>(
         &self,
-        _index: &'index mut ffi::RedisSearchDiskIndexSpec,
+        _index: &'index ffi::RedisSearchDiskIndexSpec,
         _query_term: Box<query_term::RSQueryTerm>,
         _field_mask: inverted_index::FieldMask,
         _scoring: rqe_iterators::TermScoringContext,
@@ -81,7 +81,7 @@ impl SearchEnterpriseIterators for MockEnterpriseIterators {
 
     fn new_tag_on_disk<'index>(
         &self,
-        _index: &'index mut ffi::RedisSearchDiskIndexSpec,
+        _index: &'index ffi::RedisSearchDiskIndexSpec,
         _token: &ffi::RSToken,
         _yield_target: Option<query_term::YieldTarget>,
         _field_index: FieldIndex,
@@ -94,7 +94,7 @@ impl SearchEnterpriseIterators for MockEnterpriseIterators {
 
     fn new_missing_on_disk<'index>(
         &self,
-        _index: &'index mut ffi::RedisSearchDiskIndexSpec,
+        _index: &'index ffi::RedisSearchDiskIndexSpec,
         _field_index: FieldIndex,
         _view: std::ptr::NonNull<ffi::RedisSearchDiskQueryView>,
     ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>> {
@@ -103,7 +103,7 @@ impl SearchEnterpriseIterators for MockEnterpriseIterators {
 
     fn new_numeric_on_disk<'index>(
         &self,
-        _index: &'index mut ffi::RedisSearchDiskIndexSpec,
+        _index: &'index ffi::RedisSearchDiskIndexSpec,
         _filter: &NumericFilter,
         _field_index: FieldIndex,
         _view: std::ptr::NonNull<ffi::RedisSearchDiskQueryView>,
@@ -113,7 +113,7 @@ impl SearchEnterpriseIterators for MockEnterpriseIterators {
 
     fn new_geo_on_disk<'index>(
         &self,
-        _index: &'index mut ffi::RedisSearchDiskIndexSpec,
+        _index: &'index ffi::RedisSearchDiskIndexSpec,
         _gf: &'index mut ffi::GeoFilter,
         _field_index: ffi::t_fieldIndex,
         _view: std::ptr::NonNull<ffi::RedisSearchDiskQueryView>,

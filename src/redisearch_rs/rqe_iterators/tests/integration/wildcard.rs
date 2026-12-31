@@ -613,7 +613,7 @@ mod disk_via_resume {
     /// `'index` lifetime claims.
     pub(super) fn disk_wildcard<'index>(
         ctx: &MockContext,
-        disk_spec: &'index mut ffi::RedisSearchDiskIndexSpec,
+        disk_spec: &'index ffi::RedisSearchDiskIndexSpec,
     ) -> Box<rqe_iterators::wildcard::DiskWildcardIterator<'index>> {
         init_enterprise_iterators();
         ctx.set_dummy_disk_query_view();

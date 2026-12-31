@@ -103,7 +103,7 @@ where
                 let wcii = if disk_index_available {
                     // SAFETY: We checked `disk_index_available` (i.e. `!spec.diskSpec.is_null()`)
                     // above, and (6) guarantees the pointer is valid for `'index`.
-                    let disk_spec = unsafe { &mut *spec.diskSpec };
+                    let disk_spec = unsafe { &*spec.diskSpec };
                     let view = NonNull::new(sctx_ref.diskQueryView).expect(
                         "query.sctx.diskQueryView is null for a disk-backed optional iterator",
                     );

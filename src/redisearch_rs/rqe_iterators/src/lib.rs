@@ -506,6 +506,9 @@ pub static SEARCH_ENTERPRISE_ITERATORS: OnceLock<Box<dyn SearchEnterpriseIterato
 /// returned iterator. It is what makes every iterator created for one query agree on which
 /// documents the query can see; there is no fallback for reading without one.
 ///
+/// Each constructor borrows `index` shared for the returned iterator's lifetime: one query
+/// holds several iterators over the same index at once, so none may borrow it mutably.
+///
 /// Every returned iterator's suspended form must uphold the [`RQEIterator::Suspended`]
 /// invariant: the query pipeline suspends disk iterators across spec read-lock releases, and
 /// soundness rests on that backend's implementation.
@@ -517,7 +520,7 @@ pub trait SearchEnterpriseIterators: Send + Sync {
     /// returning `Err`.
     fn new_wildcard_on_disk<'index>(
         &self,
-        index: &'index mut ffi::RedisSearchDiskIndexSpec,
+        index: &'index ffi::RedisSearchDiskIndexSpec,
         weight: f64,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
         status: Option<&mut QueryError>,
@@ -534,7 +537,7 @@ pub trait SearchEnterpriseIterators: Send + Sync {
     /// estimate; building the iterator reads nothing from disk.
     fn new_term_on_disk_with_offsets<'index>(
         &self,
-        index: &'index mut ffi::RedisSearchDiskIndexSpec,
+        index: &'index ffi::RedisSearchDiskIndexSpec,
         query_term: Box<RSQueryTerm>,
         field_mask: FieldMask,
         scoring: TermScoringContext,
@@ -553,7 +556,7 @@ pub trait SearchEnterpriseIterators: Send + Sync {
     /// estimate; building the iterator reads nothing from disk.
     fn new_term_on_disk_without_offsets<'index>(
         &self,
-        index: &'index mut ffi::RedisSearchDiskIndexSpec,
+        index: &'index ffi::RedisSearchDiskIndexSpec,
         query_term: Box<RSQueryTerm>,
         field_mask: FieldMask,
         scoring: TermScoringContext,
@@ -577,7 +580,7 @@ pub trait SearchEnterpriseIterators: Send + Sync {
     #[expect(clippy::too_many_arguments)]
     fn new_tag_on_disk<'index>(
         &self,
-        index: &'index mut ffi::RedisSearchDiskIndexSpec,
+        index: &'index ffi::RedisSearchDiskIndexSpec,
         token: &ffi::RSToken,
         yield_target: Option<YieldTarget>,
         field_index: FieldIndex,
@@ -591,7 +594,7 @@ pub trait SearchEnterpriseIterators: Send + Sync {
     /// An unwritten field returns an empty iterator, not an error.
     fn new_missing_on_disk<'index>(
         &self,
-        index: &'index mut ffi::RedisSearchDiskIndexSpec,
+        index: &'index ffi::RedisSearchDiskIndexSpec,
         field_index: FieldIndex,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
     ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>>;
@@ -604,7 +607,7 @@ pub trait SearchEnterpriseIterators: Send + Sync {
     /// method's cached-state contract.
     fn new_numeric_on_disk<'index>(
         &self,
-        index: &'index mut ffi::RedisSearchDiskIndexSpec,
+        index: &'index ffi::RedisSearchDiskIndexSpec,
         filter: &NumericFilter,
         field_index: FieldIndex,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
@@ -625,7 +628,7 @@ pub trait SearchEnterpriseIterators: Send + Sync {
     /// method's cached-state contract.
     fn new_geo_on_disk<'index>(
         &self,
-        index: &'index mut ffi::RedisSearchDiskIndexSpec,
+        index: &'index ffi::RedisSearchDiskIndexSpec,
         gf: &'index mut ffi::GeoFilter,
         field_index: ffi::t_fieldIndex,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
@@ -642,7 +645,7 @@ pub trait SearchEnterpriseIterators: Send + Sync {
     /// rather than silently scanning the whole field.
     fn numeric_ranges_on_disk<'index>(
         &self,
-        _index: &'index mut ffi::RedisSearchDiskIndexSpec,
+        _index: &'index ffi::RedisSearchDiskIndexSpec,
         _field_index: FieldIndex,
         _filter: &::inverted_index::NumericFilter,
         _view: NonNull<ffi::RedisSearchDiskQueryView>,

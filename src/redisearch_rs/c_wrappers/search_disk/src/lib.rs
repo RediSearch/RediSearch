@@ -90,7 +90,8 @@ impl SearchDiskHandle {
     /// 3. `view` must be a
     ///    [`RedisSearchDiskQueryView`](ffi::RedisSearchDiskQueryView) handle for
     ///    this disk spec that remains valid for `'index`.
-    /// 4. There must be no other live reference to the wrapped spec for `'index`.
+    /// 4. No mutable reference to the wrapped spec may be live for `'index`. Other
+    ///    iterators of the same query may share it.
     pub unsafe fn new_numeric_iterator<'index>(
         self,
         filter: &NumericFilter,
@@ -105,8 +106,8 @@ impl SearchDiskHandle {
 
         // SAFETY: `new`'s invariant guarantees `self.0` points to a valid
         // `RedisSearchDiskIndexSpec`; preconditions (1)/(4) uphold the `'index`
-        // lifetime and exclusive access of the returned reference.
-        let disk_spec = unsafe { &mut *self.0.as_ptr() };
+        // lifetime of the shared reference and that nothing mutates through another.
+        let disk_spec = unsafe { &*self.0.as_ptr() };
 
         api.new_numeric_on_disk(disk_spec, filter, field_index, view)
     }
@@ -134,8 +135,8 @@ impl SearchDiskHandle {
 
         // SAFETY: `new`'s invariant guarantees `self.0` points to a valid
         // `RedisSearchDiskIndexSpec`; preconditions (1)/(4) uphold the `'index`
-        // lifetime and exclusive access of the returned reference.
-        let disk_spec = unsafe { &mut *self.0.as_ptr() };
+        // lifetime of the shared reference and that nothing mutates through another.
+        let disk_spec = unsafe { &*self.0.as_ptr() };
 
         api.numeric_ranges_on_disk(disk_spec, field_index, filter, view)
     }
@@ -158,7 +159,8 @@ impl SearchDiskHandle {
     /// 3. `view` must be a
     ///    [`RedisSearchDiskQueryView`](ffi::RedisSearchDiskQueryView) handle for
     ///    this disk spec that remains valid for `'index`.
-    /// 4. There must be no other live reference to the wrapped spec for `'index`.
+    /// 4. No mutable reference to the wrapped spec may be live for `'index`. Other
+    ///    iterators of the same query may share it.
     pub unsafe fn new_geo_iterator<'index>(
         self,
         gf: &'index mut ffi::GeoFilter,
@@ -173,8 +175,8 @@ impl SearchDiskHandle {
 
         // SAFETY: `new`'s invariant guarantees `self.0` points to a valid
         // `RedisSearchDiskIndexSpec`; preconditions (1)/(4) uphold the `'index`
-        // lifetime and exclusive access of the returned reference.
-        let disk_spec = unsafe { &mut *self.0.as_ptr() };
+        // lifetime of the shared reference and that nothing mutates through another.
+        let disk_spec = unsafe { &*self.0.as_ptr() };
 
         api.new_geo_on_disk(disk_spec, gf, field_index, view)
     }
@@ -186,7 +188,8 @@ impl SearchDiskHandle {
     /// 1. The wrapped disk spec must remain valid for `'index`.
     /// 2. [`SEARCH_ENTERPRISE_ITERATORS`] must be initialized.
     /// 3. `view` must belong to this disk spec and remain valid for `'index`.
-    /// 4. There must be no other live reference to the wrapped spec for `'index`.
+    /// 4. No mutable reference to the wrapped spec may be live for `'index`. Other
+    ///    iterators of the same query may share it.
     pub unsafe fn new_missing_iterator<'index>(
         self,
         field_index: FieldIndex,
@@ -197,8 +200,8 @@ impl SearchDiskHandle {
             .expect("SEARCH_ENTERPRISE_ITERATORS not initialized");
 
         // SAFETY: `new` establishes pointer validity; preconditions (1)/(4)
-        // uphold the lifetime and exclusive access of this reference.
-        let disk_spec = unsafe { &mut *self.0.as_ptr() };
+        // uphold the lifetime of this shared reference and that nothing mutates through another.
+        let disk_spec = unsafe { &*self.0.as_ptr() };
         api.new_missing_on_disk(disk_spec, field_index, view)
     }
 
@@ -223,7 +226,8 @@ impl SearchDiskHandle {
     /// 3. `view` must be a
     ///    [`RedisSearchDiskQueryView`](ffi::RedisSearchDiskQueryView) handle for
     ///    this disk spec that remains valid for `'index`.
-    /// 4. There must be no other live reference to the wrapped spec for `'index`.
+    /// 4. No mutable reference to the wrapped spec may be live for `'index`. Other
+    ///    iterators of the same query may share it.
     pub unsafe fn new_term_iterator<'index>(
         self,
         query_term: Box<RSQueryTerm>,
@@ -241,8 +245,8 @@ impl SearchDiskHandle {
 
         // SAFETY: `new`'s invariant guarantees `self.0` points to a valid
         // `RedisSearchDiskIndexSpec`; preconditions (1)/(4) uphold the `'index`
-        // lifetime and exclusive access of the returned reference.
-        let disk_spec = unsafe { &mut *self.0.as_ptr() };
+        // lifetime of the shared reference and that nothing mutates through another.
+        let disk_spec = unsafe { &*self.0.as_ptr() };
 
         if needs_offsets {
             api.new_term_on_disk_with_offsets(
