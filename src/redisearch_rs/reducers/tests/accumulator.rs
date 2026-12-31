@@ -8,8 +8,8 @@
 */
 
 //! `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `STDDEV`, `FIRST_VALUE`, `COUNT_DISTINCT`,
-//! `COUNT_DISTINCTISH`, `HLL`, `HLL_SUM` and `RANDOM_SAMPLE`, driven through
-//! [`AccumulatorReducer`] the way the grouper drives them.
+//! `COUNT_DISTINCTISH`, `HLL`, `HLL_SUM`, `RANDOM_SAMPLE` and `TOLIST`, driven
+//! through [`AccumulatorReducer`] the way the grouper drives them.
 
 extern crate redisearch_rs;
 
@@ -24,6 +24,7 @@ use reducers::min_max::{Extreme, MinMax};
 use reducers::random_sample::RandomSample;
 use reducers::std_dev::StdDev;
 use reducers::sum::{Sum, SumMode};
+use reducers::to_list::ToList;
 use rlookup::{RLookupKey, RLookupKeyFlags, RLookupRow};
 use value::{SharedValue, Value};
 
@@ -568,6 +569,148 @@ fn random_sample_of_a_larger_group_replaces_values_as_the_reservoir_draws() {
     assert_eq!(sample(0, &values), [] as [f64; 0]);
 }
 
+/// The `TOLIST` of one group with a row per entry of `values`, each element
+/// rendered as text.
+fn to_list(values: &[Option<SharedValue>]) -> Vec<String> {
+    let key = key();
+    let rows: Vec<_> = values.iter().map(|value| [value.clone()]).collect();
+    match &*reduce_rows(ToList::new(&key), [&key], &rows) {
+        Value::Array(elements) => elements.iter().map(|e| render(e)).collect(),
+        other => panic!("expected an array, got {other:?}"),
+    }
+}
+
+fn render(value: &Value) -> String {
+    match value {
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => String::from_utf8_lossy(s.as_bytes()).into_owned(),
+        Value::Null => "null".to_owned(),
+        Value::Array(elements) => {
+            let elements: Vec<_> = elements.iter().map(|e| render(e)).collect();
+            format!("[{}]", elements.join(","))
+        }
+        Value::Ref(inner) => render(inner),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+fn array(
+    elements: impl IntoIterator<Item = SharedValue, IntoIter: ExactSizeIterator>,
+) -> Option<SharedValue> {
+    Some(SharedValue::new_array(elements))
+}
+
+/// Missing properties contribute nothing and repeated values appear once.
+#[test]
+#[cfg_attr(miri, ignore = "uses the native C dictionary")]
+fn to_list_keeps_distinct_values() {
+    let rows = [
+        num(2.0),
+        string("a"),
+        num(2.0),
+        None,
+        string("b"),
+        string("a"),
+        num(1.0),
+    ];
+    let mut result = to_list(&rows);
+    result.sort_unstable();
+    assert_eq!(result, ["1", "2", "a", "b"]);
+    assert!(to_list(&[]).is_empty());
+}
+
+/// An array contributes its elements, one level deep, and they dedupe against
+/// the other values.
+#[test]
+#[cfg_attr(miri, ignore = "uses the native C dictionary")]
+fn to_list_adds_each_element_of_an_array() {
+    let nested = |n| SharedValue::new_array([SharedValue::new_num(n)]);
+    let rows = [
+        array([nested(1.0), nested(2.0)]),
+        array([nested(2.0), nested(3.0)]),
+    ];
+    let mut result = to_list(&rows);
+    result.sort_unstable();
+    assert_eq!(result, ["[1]", "[2]", "[3]"]);
+}
+
+/// The original reducer returns the keys retained by the C dictionary in traversal order.
+/// Arrays with the same first element exercise keys whose equality and hash disagree.
+#[test]
+#[cfg_attr(miri, ignore = "uses the native C dictionary")]
+fn to_list_matches_c_dictionary_membership_and_order() {
+    use dict::{OwnedDict, value_set::ValueSetType};
+
+    let keys: Vec<_> = (0..128)
+        .map(|n| {
+            SharedValue::new_array([
+                SharedValue::new_num(1.0),
+                SharedValue::new_num(f64::from(n)),
+            ])
+        })
+        .collect();
+    let reference = OwnedDict::<ValueSetType>::create();
+    for key in &keys {
+        // SAFETY: The C descriptor retains the borrowed key on insertion and ignores the payload.
+        unsafe {
+            ffi::RS_dictAdd(
+                reference.as_mut_ptr(),
+                key.as_ptr().cast_mut().cast(),
+                std::ptr::null_mut(),
+            )
+        };
+    }
+
+    let field = key();
+    let result = reduce_rows(ToList::new(&field), [&field], &[[array(keys)]]);
+    let Value::Array(actual) = &*result else {
+        panic!("expected an array")
+    };
+    let mut expected = Vec::new();
+    // SAFETY: reference remains live and unmodified for the traversal.
+    let iter = unsafe { ffi::RS_dictGetSafeIterator(reference.as_mut_ptr()) };
+    loop {
+        // SAFETY: iter has not been released.
+        let entry = unsafe { ffi::RS_dictNext(iter) };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: This entry is live and holds a retained value key.
+        expected.push(unsafe { (*entry).key }.cast_const().cast::<Value>());
+    }
+    // SAFETY: The iterator was allocated above and is released once.
+    unsafe { ffi::RS_dictReleaseIterator(iter) };
+    assert!(actual.iter().map(SharedValue::as_ptr).eq(expected));
+}
+
+/// An array behind a reference is one value, not flattened.
+#[test]
+#[cfg_attr(miri, ignore = "uses the native C dictionary")]
+fn to_list_does_not_flatten_an_array_behind_a_reference() {
+    let inner = SharedValue::new_array([SharedValue::new_num(1.0), SharedValue::new_num(2.0)]);
+    let rows = [Some(SharedValue::new(Value::Ref(inner)))];
+    assert_eq!(to_list(&rows), ["[1,2]"]);
+}
+
+/// A null is a value like any other, and all nulls are one value.
+#[test]
+#[cfg_attr(miri, ignore = "uses the native C dictionary")]
+fn to_list_keeps_one_null() {
+    let rows = [
+        Some(SharedValue::null_static()),
+        Some(SharedValue::new(Value::Null)),
+        None,
+    ];
+    assert_eq!(to_list(&rows), ["null"]);
+}
+
+/// NaN equals itself here, so repeated NaNs are kept once.
+#[test]
+#[cfg_attr(miri, ignore = "uses the native C dictionary")]
+fn to_list_keeps_one_nan() {
+    assert_eq!(to_list(&[num(f64::NAN), num(f64::NAN)]), ["NaN"]);
+}
+
 /// Runs `accumulator` over two groups the way the grouper does: a state per
 /// group, rows interleaved between them, then finalize and drop. Returns each
 /// group's result.
@@ -621,6 +764,7 @@ fn vtable_frees_group_states_only_when_they_own_something() {
     use redisearch_rs::reducers::accumulator::{
         CountDistinctReducer_Create, CountDistinctishReducer_Create, FirstValueReducer_Create,
         HllSumReducer_Create, RandomSampleReducer_Create, StdDevReducer_Create, SumReducer_Create,
+        ToListReducer_Create,
     };
 
     /// Whether `reducer` registers `FreeInstance`; frees it.
@@ -656,4 +800,7 @@ fn vtable_frees_group_states_only_when_they_own_something() {
     // SAFETY: as above.
     let random_sample = unsafe { RandomSampleReducer_Create(key_ptr, 10) };
     assert!(frees_states(random_sample));
+    // SAFETY: as above.
+    let to_list = unsafe { ToListReducer_Create(key_ptr) };
+    assert!(frees_states(to_list));
 }
