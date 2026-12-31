@@ -1026,13 +1026,18 @@ int HybridRequest_StartCursors(HybridRequest *req, RedisModuleCtx *replyCtx, Que
             QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_GENERIC, "Failed to deplete set of results, rc=%d", rc);
           }
         }
+        // All depleters have joined and no cursor will be published. Releasing the
+        // last key iterator can purge obsolete files, so keep it on this worker.
+        if (backgroundDepletion) {
+          HybridRequest_ReleaseDepletedUpstream(req);
+        }
         return REDISMODULE_ERR;
       }
     }
 
     // Depletion is over, so the buffered rows no longer need the iterators or the snapshot they
     // were read from. Release them now rather than for as long as the cursors stay parked.
-    // A depletion that stopped (a timeout or memory pressure) may leave disk reads in flight, which
+    // A partial reply (timeout or memory pressure) may leave disk reads in flight, which
     // freeing the iterators would wait out before the reply; leave that to the cursor's teardown.
     if (rc == RS_RESULT_OK) {
       HybridRequest_ReleaseDepletedUpstream(req);

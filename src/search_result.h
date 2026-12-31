@@ -133,7 +133,8 @@ static inline const RSDocumentMetadata *SearchResult_GetDocumentMetadata(const S
  *
  * 1. `res` must be a [valid], non-null pointer to a [`SearchResult`].
  * 2. `document_metadata` must be a [valid] pointer to a [`ffi::RSDocumentMetadata`].
- * 3. `document_metadata` must be not be mutated for the entire lifetime of `res`.
+ * 3. Metadata stays immutable while borrowed. The query's resolver may install
+ *    a missing key once on an exclusively owned disk row, before any key consumer.
  *
  * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
  */

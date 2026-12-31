@@ -38,8 +38,8 @@ typedef struct IndexResultNode {
  * 2. pendingResults: IndexResults with in-flight async disk reads
  * 3. readyResults: Completed disk reads ready for consumption
  *
- * The pipeline maintains FIFO ordering to ensure results are returned in the
- * same order as the iterator produces them.
+ * Reads are submitted in iterator order. Completions can arrive out of order,
+ * and a resident match can reach the next processor while earlier reads are pending.
  */
 typedef struct IndexResultAsyncReadState {
   // Async pool handle
@@ -107,6 +107,9 @@ void IndexResultAsyncRead_Free(IndexResultAsyncReadState *state);
  *         submitting more and should wait on a completion instead of re-polling.
  */
 uint16_t IndexResultAsyncRead_RefillPool(IndexResultAsyncReadState *state);
+
+/** True while the last poll still has unread rows. A new poll would overwrite them. */
+bool IndexResultAsyncRead_HasReadyResults(const IndexResultAsyncReadState *state);
 
 /**
  * Poll for completed async reads

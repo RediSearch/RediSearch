@@ -186,8 +186,13 @@ static void IndexResultAsyncRead_CleanupFailedReads(IndexResultAsyncReadState *s
   }
 }
 
+bool IndexResultAsyncRead_HasReadyResults(const IndexResultAsyncReadState *state) {
+  return state->readyResultsIndex < array_len(state->readyResults);
+}
+
 size_t IndexResultAsyncRead_Poll(IndexResultAsyncReadState *state, uint32_t timeout_ms,
                                  const t_expirationTimePoint *expiration_point) {
+  RS_ASSERT(!IndexResultAsyncRead_HasReadyResults(state));
   // Poll writes directly to the arrays (capacity is poolSize)
   const size_t pendingCount = SearchDisk_PollAsyncReads(
       state->asyncPool, timeout_ms, state->readyResults, state->failedReads, expiration_point);

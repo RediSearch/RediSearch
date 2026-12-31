@@ -12,6 +12,7 @@ extern "C" {
 #include "util/dict.h"
 }
 #include "common.h"
+#include "module.h"
 #include <vector>
 extern "C" {
 #include "hybrid/hybrid_request.h"
@@ -229,7 +230,7 @@ TEST_F(HybridReleaseUpstreamTest, IndexWithoutDiskBackingIsLeftAlone) {
   EXPECT_NE(first.pipeline.qctx.endProc->upstream, nullptr);
 }
 
-// Drives HybridRequest_StartCursors with real foreground depleters over stand-in upstreams, to
+// Drives HybridRequest_StartCursors with real depleters over stand-in upstreams, to
 // pin which outcomes of depletion release the view and which leave it for the teardown.
 class HybridStartCursorsTest : public HybridQueryViewTest {
  protected:
@@ -316,6 +317,36 @@ TEST_F(HybridStartCursorsTest, PartialTimeoutUnderReturnPolicyKeepsTheChainForTh
   EXPECT_FALSE(released());
   EXPECT_TRUE(freedIds.empty());
   EXPECT_EQ(first.base.cursorInfo.disposition, CURSOR_DISPOSITION_PAUSE);
+}
+
+TEST_F(HybridStartCursorsTest, FailedBackgroundDepletionReleasesViewsBeforeCursorTeardown) {
+  // Stop the subqueries, leaving the parent live so the worker actually launches both jobs.
+  StrongRef sync = DepleterSync_New(2);
+  for (AREQ* sub : subqueries) {
+    QueryRequestLimits_Init(&sub->base.limits, &hybrid.base.limits.timeout.config);
+    QueryRequestLimits_BeginCycle(&sub->base.limits, QUERY_REQUEST_TIMEOUT_BLOCKED_CLIENT);
+    QueryRequestLimits_MarkTimedOut(&sub->base.limits);
+    RedisSearchCtx* ctx = AREQ_SearchCtx(sub);
+    ctx->limits = &sub->base.limits;
+
+    QueryProcessingCtx* qctx = &sub->pipeline.qctx;
+    ResultProcessor* foreground = qctx->endProc;
+    qctx->endProc = foreground->upstream;
+    foreground->Free(foreground);
+    QITR_PushRP(qctx, RPSafeDepleter_New(StrongRef_Clone(sync), ctx, depleterPool));
+  }
+  StrongRef_Release(sync);
+
+  ASSERT_EQ(HybridRequest_StartCursors(&hybrid, nullptr, &status, true), REDISMODULE_ERR);
+  EXPECT_EQ(QueryError_GetCode(&status), QUERY_ERROR_CODE_TIMED_OUT);
+  EXPECT_TRUE(released());
+  EXPECT_EQ(SearchDisk_GetLiveQueryViewCount(), 0u);
+  EXPECT_EQ(freedIds, (std::vector<int>{1, 0, 11, 10}));
+  for (AREQ* sub : subqueries) {
+    EXPECT_EQ(sub->pipeline.qctx.rootProc, sub->pipeline.qctx.endProc);
+    EXPECT_EQ(sub->pipeline.qctx.endProc->upstream, nullptr);
+    EXPECT_EQ(sub->base.cursorInfo.disposition, CURSOR_DISPOSITION_FREE);
+  }
 }
 
 TEST_F(HybridStartCursorsTest, TimeoutUnderFailPolicyKeepsTheChainForTheTeardown) {

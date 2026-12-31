@@ -203,7 +203,8 @@ static inline void debugCheckAndPauseAfterAggregateResult(AREQ *areq) {}
    // The loops check memory only from the second row of a read on, so a read that starts under a
    // standing stop is cut here (a cursor read of one row would otherwise never be).
    const bool cutBeforeFirstRow = heldRowsOverLimit(ctx->limits, ctx->oomPolicy);
-   if (ctx->limits->timeout.config.timeoutPolicy != TimeoutPolicy_Return || ctx->oomPolicy == OomPolicy_Fail) {
+   if (ctx->limits->timeout.config.timeoutPolicy != TimeoutPolicy_Return ||
+       ctx->oomPolicy == OomPolicy_Fail) {
      // Aggregate all results before populating the response
      if (cutBeforeFirstRow) {
        *results = array_new(SearchResult *, 0);
@@ -264,8 +265,7 @@ static inline void debugCheckAndPauseAfterAggregateResult(AREQ *areq) {}
   * profiling, and the drain itself walks `endProc->Next` which delegates
   * through the profile wrappers.
   */
- bool pipelineCanYieldPartialResults(AREQ *r) {
-   QueryProcessingCtx *qctx = AREQ_QueryProcessingCtx(r);
+ bool pipelineCanYieldPartialResults(const QueryProcessingCtx *qctx) {
    ResultProcessor *end = qctx->endProc;
    ResultProcessor *root = qctx->rootProc;
 
@@ -282,9 +282,8 @@ static inline void debugCheckAndPauseAfterAggregateResult(AREQ *areq) {}
 
    switch (root->type) {
      case RP_INDEX:
-       // Shard: RPIndex / RPPager don't buffer; only RPSorter does. Reject
-       // shapes (1) and (2) so the drain never re-enters the QI.
-       return rp->type == RP_SORTER;
+       // Both stop at their buffered rows. Neither may re-enter the iterator.
+       return rp->type == RP_SORTER || rp->type == RP_DOCUMENT_KEY_RESOLVER;
      case RP_NETWORK:
        return rp == root || rp->type == RP_SORTER;
      default:

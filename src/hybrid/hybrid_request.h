@@ -160,10 +160,10 @@ int HybridRequest_BuildDepletionPipeline(HybridRequest *req, const HybridPipelin
                                          bool depleteInBackground);
 
 /**
- * Once every subquery has been fully depleted, free each one's result-processor chain below its
- * depleter and drop its disk snapshot, so a parked cursor serving buffered rows pins no
- * snapshot. Does nothing for in-memory indexes and in profile mode, which reads per-processor
- * stats at reply time. Later teardown (AREQ_Free) walks only what is left of the chain.
+ * Free each subquery's processors below its depleter and drop its disk view after successful
+ * depletion or when abandoning all subqueries on error. Does nothing for in-memory indexes
+ * and in profile mode, which reads per-processor stats at reply time. Later teardown
+ * (AREQ_Free) walks only what is left of the chain.
  *
  * Call only after depletion has finished on every subquery, with no depleting thread still
  * reading from the chain.

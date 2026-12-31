@@ -104,7 +104,7 @@ Version redisVersion;
 Version rlecVersion;
 bool isEnterprise = false;
 bool isCrdt;
-bool isTrimming = false;
+RS_Atomic(bool) isTrimming = false;
 bool isFlex = false;
 
 // Default values make no limits.

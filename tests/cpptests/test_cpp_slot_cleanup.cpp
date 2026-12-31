@@ -8,6 +8,9 @@
 */
 
 #include "gtest/gtest.h"
+extern "C" {
+#include "reply.h"
+}
 #include "redismock/redismock.h"
 #include "redismock/util.h"
 
@@ -22,6 +25,10 @@
 #include "vecsim/vec_sim.h"
 
 extern "C" {
+#include "aggregate/aggregate.h"
+#include "aggregate/aggregate_exec_common.h"
+#include "asm_state_machine.h"
+#include "profile/profile.h"
 #include "vector_index.h"
 #include "redis_index.h"
 #include "search_disk.h"
@@ -460,6 +467,8 @@ struct BufferedAsyncPool {
   std::vector<Read> reads;
   std::vector<RSDocumentMetadata *> decoded;
   std::vector<t_docId> deletedIds;
+  // Simulate slow storage without timing the test. Teardown can still drain the pool.
+  bool holdNonblockingReads = false;
   uint64_t queryViewMarker = 0;
   size_t creates = 0, adds = 0, polls = 0, frees = 0, syncReads = 0;
 };
@@ -502,15 +511,19 @@ class BufferedDiskQuery {
 
  public:
   BufferedDiskQuery(RedisModuleCtx *ctx, IndexSpec *spec, RedisSearchDiskQueryView *view,
-                    bool profiled = false)
+                    bool profiled = false, bool countOnly = false,
+                    RedisModuleSlotRangeArray *slots = nullptr)
       : result(SearchResult_New()) {
     sctx.redisCtx = ctx;
     sctx.spec = spec;
     sctx.diskQueryView = view;
     processing.isProfile = profiled;
-    processor = RPQueryIterator_New(&iterator.base, nullptr, 0, &sctx, profiled, false, false);
+    processor = RPQueryIterator_New(&iterator.base, slots, __atomic_load_n(&key_space_version, __ATOMIC_RELAXED), &sctx, profiled, false, false);
     QITR_PushRP(&processing, processor);
     RPQueryIterator_ConfigureAsyncIO(processor);
+    if (countOnly) {
+      RPQueryIterator_EnableResidentCount(processor);
+    }
   }
 
   void mergeHybrid() {
@@ -533,6 +546,29 @@ class BufferedDiskQuery {
     processor = sorter;
   }
 
+  // Return the final processor type so a test can distinguish deferred and eager key reads.
+  ResultProcessorType sortAndResolveKeys(size_t limit,
+                                         RSTimeoutPolicy timeoutPolicy = TimeoutPolicy_Fail,
+                                         RSOomPolicy oomPolicy = OomPolicy_Return) {
+    processing.oomPolicy = oomPolicy;
+    processing.resultLimit = limit;
+    processing.timeoutPolicy = timeoutPolicy;
+    processing.limits = sctx.limits;
+    processing.limits->timeout.config.timeoutPolicy = timeoutPolicy;
+    if (timeoutPolicy == TimeoutPolicy_ReturnStrict) {
+      QueryRequestLimits_BeginCycle(processing.limits, QUERY_REQUEST_TIMEOUT_BLOCKED_CLIENT);
+    }
+    QITR_PushRP(&processing, RPSorter_NewByScore(limit, nullptr, true));
+    RPQueryIterator_ConfigureResidentRows(&processing, &sctx, true, false);
+    processor = processing.endProc;
+    return processor->type;
+  }
+
+  // No sorter or key resolver obscures the order in which candidates reach the pipeline.
+  void enableResidentRows() {
+    RPQueryIterator_ConfigureResidentRows(&processing, &sctx, false, false);
+  }
+
   void normalizeScores() {
     processor = RPMaxScoreNormalizer_New(nullptr);
     QITR_PushRP(activeProcessing, processor);
@@ -542,6 +578,11 @@ class BufferedDiskQuery {
     std::pair<uint64_t, uint64_t> counts;
     RPQueryIterator_GetCandidateCounts(processor, &counts.first, &counts.second);
     return counts;
+  }
+
+  // Count all admitted matches, including those dropped by the sorter.
+  size_t totalResults() const {
+    return processing.totalResults;
   }
 
   uint32_t skipped() const {
@@ -554,6 +595,63 @@ class BufferedDiskQuery {
     QITR_FreeChain(&processing);
     RLookup_Cleanup(&sourceLookup);
     RLookup_Cleanup(&tailLookup);
+  }
+
+  // Split the six matches across two refills. Only complete batches may reach the caller.
+  void expectResolverFailureAfter(size_t successfulRows, uint32_t batchSize) {
+    QueryError error = QueryError_Default();
+    processing.err = &error;
+    processing.resultLimit = batchSize;
+    for (size_t i = 0; i < successfulRows; ++i) {
+      EXPECT_EQ(processor->Next(processor, &result), RS_RESULT_OK);
+      EXPECT_TRUE(QueryError_IsOk(&error));
+      SearchResult_Clear(&result);
+    }
+    EXPECT_EQ(processor->Next(processor, &result), RS_RESULT_ERROR);
+    EXPECT_EQ(QueryError_GetCode(&error), QUERY_ERROR_CODE_GENERIC);
+    EXPECT_STREQ(QueryError_GetUserError(&error),
+                 "SEARCH_GENERIC Could not resolve the keys of admitted documents");
+    processing.err = nullptr;
+    QueryError_ClearError(&error);
+  }
+
+  // A callback must see neither the unbound rows of a failed batch nor a new refill.
+  void expectNoRowsOnTimeout() {
+    QueryRequestLimits_MarkTimedOut(processing.limits);
+    EXPECT_EQ(processor->Next(processor, &result), RS_RESULT_STOPPED);
+  }
+
+  // Interrupt the scan after one match, while the sorter owns the only row.
+  void expectStrictStopBeforeFirstKeyBatch() {
+    auto *root = processing.rootProc;
+    static decltype(root->Next) readFirst;
+    readFirst = root->Next;
+    root->Next = [](ResultProcessor *rp, SearchResult *row) {
+      const int rc = readFirst(rp, row);
+      rp->Next = [](ResultProcessor *source, SearchResult *) -> int {
+        QueryRequestLimits_MarkTimedOut(source->parent->limits);
+        return RS_RESULT_STOPPED;
+      };
+      return rc;
+    };
+
+    ASSERT_EQ(processor->Next(processor, &result), RS_RESULT_STOPPED);
+    EXPECT_EQ(totalResults(), 1);
+    // The callback may drain completed batches only. The sorter's prefix has no names yet.
+    EXPECT_EQ(processor->Next(processor, &result), RS_RESULT_STOPPED);
+  }
+
+  // Interrupt a resolver refill after one row to exercise partial-batch cleanup.
+  int stopAfterFirstSortedRow() {
+    auto *sorter = processor->upstream;
+    static decltype(sorter->Next) next;
+    next = sorter->Next;
+    sorter->Next = [](ResultProcessor *rp, SearchResult *row) {
+      const int rc = next(rp, row);
+      rp->Next = [](ResultProcessor *, SearchResult *) -> int { return RS_RESULT_STOPPED; };
+      return rc;
+    };
+    return processor->Next(processor, &result);
   }
 
   t_docId first() {
@@ -623,13 +721,16 @@ class DiskSlotAsyncVisibilityTest : public DiskSlotVisibilityTest {
       pool->reads.push_back({id, userData});
       return true;
     };
-    api.docTable.pollAsyncReads = [](RedisSearchDiskAsyncReadPool handle, uint32_t,
-                                     AsyncReadResult *results, uint16_t capacity, AsyncReadFailure *failures,
-                                     uint16_t failureCapacity, t_expirationTimePoint,
-                                     AllocateDMDCallback allocate) {
+    api.docTable.pollAsyncReads = [](RedisSearchDiskAsyncReadPool handle, uint32_t timeoutMs,
+                                     AsyncReadResult *results, uint16_t capacity,
+                                     AsyncReadFailure *failures, uint16_t failureCapacity,
+                                     t_expirationTimePoint, AllocateDMDCallback allocate) {
       auto *pool = static_cast<BufferedAsyncPool *>(handle);
       ++pool->polls;
       EXPECT_LE(pool->reads.size(), capacity);
+      if (pool->holdNonblockingReads && timeoutMs == 0) {
+        return AsyncPollResult{0, 0, static_cast<uint16_t>(pool->reads.size())};
+      }
       uint16_t ready = 0, failed = 0;
       for (const auto &read : pool->reads) {
         const auto failure = std::find_if(metadataFailures.begin(), metadataFailures.end(),
@@ -677,6 +778,19 @@ class DiskSlotAsyncVisibilityTest : public DiskSlotVisibilityTest {
     return reinterpret_cast<RedisSearchDiskQueryView *>(&pool.queryViewMarker);
   }
 
+  // Only ID 2 needs an early disk read. The other IDs can use resident metadata.
+  void conflictOnSecondRow() {
+    spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+    api.docTable.getResidentMetadata =
+        [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
+           const t_expirationTimePoint *, bool, RSDocumentMetadata *row, bool *visible) {
+          if (id == 2) return false;
+          row->id = id;
+          *visible = true;
+          return true;
+        };
+  }
+
   PendingSlotDeletion *registerTrim() {
     IndexSpec_LockWrite(spec);
     auto *pending = DocTable_AddPendingDeletionWithCutoff(&spec->docs, slotA, 3);
@@ -696,6 +810,355 @@ class DiskSlotAsyncVisibilityTest : public DiskSlotVisibilityTest {
 };
 
 }  // namespace
+
+TEST_F(DiskSlotVisibilityTest, ResidentCountCanFallBackToDisk) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  firstDiskDocDeleted = true;
+  api.docTable.getResidentMetadata =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
+         const t_expirationTimePoint *, bool, RSDocumentMetadata *,
+         bool *visible) {
+        EXPECT_NE(id, 1);
+        *visible = id == 3;
+        return id <= 3;
+      };
+  std::vector<t_docId> diskReads;
+  onDiskMetadataRead = [&](IndexSpec *, t_docId id) { diskReads.push_back(id); };
+
+  BufferedDiskQuery query(ctx, spec, nullptr, true, true);
+  EXPECT_EQ(query.remaining(), (std::vector<t_docId>{3, 4, 5, 6}));
+  EXPECT_EQ(diskReads, (std::vector<t_docId>{4, 5, 6}));
+  EXPECT_EQ(query.totalResults(), 4);
+  EXPECT_EQ(query.candidateCounts(), (std::pair<uint64_t, uint64_t>{1, 5}));
+}
+
+TEST_F(DiskSlotVisibilityTest, ResidentCountsAndRowsCheckSlotsWhenOwnershipChangesDuringRead) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  api.docTable.getResidentMetadata =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
+         const t_expirationTimePoint *, bool, RSDocumentMetadata *,
+         bool *visible) {
+        EXPECT_EQ(id, 1);
+        __atomic_add_fetch(&key_space_version, 1, __ATOMIC_RELAXED);
+        *visible = false;
+        return true;
+      };
+  const auto keySpaceVersion = __atomic_load_n(&key_space_version, __ATOMIC_RELAXED);
+  auto slotFn = RedisModule_ClusterKeySlotC;
+  RedisModule_ClusterKeySlotC = [](const char *key, size_t length) -> unsigned int {
+    EXPECT_GE(length, 3u);
+    return key[1] == 'a' ? SLOT_A : 0u;
+  };
+  for (bool countOnly : {true, false}) {
+    auto *slots = static_cast<RedisModuleSlotRangeArray *>(rm_malloc(SlotRangeArray_SizeOf(1)));
+    slots->num_ranges = 1;
+    slots->ranges[0] = {SLOT_A, SLOT_A};
+    BufferedDiskQuery query(ctx, spec, nullptr, true, countOnly, slots);
+    if (!countOnly) query.enableResidentRows();
+    EXPECT_EQ(query.remaining(), (std::vector<t_docId>{1, 3, 4, 5, 6}));
+    EXPECT_EQ(query.totalResults(), 5);
+  }
+  RedisModule_ClusterKeySlotC = slotFn;
+  __atomic_store_n(&key_space_version, keySpaceVersion, __ATOMIC_RELAXED);
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, ResidentCountsDeliverPendingReadsExactlyOnce) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  pool.deletedIds = {1};
+  api.docTable.getResidentMetadata =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
+         const t_expirationTimePoint *, bool, RSDocumentMetadata *,
+         bool *visible) {
+        EXPECT_NE(id, 1);
+        *visible = id == 4 || id == 5;
+        return id == 3 || *visible;
+      };
+
+  BufferedDiskQuery query(ctx, spec, view(), true, true);
+  auto ids = query.remaining();
+  std::sort(ids.begin(), ids.end());
+  EXPECT_EQ(ids, (std::vector<t_docId>{2, 4, 5, 6}));
+  EXPECT_EQ(pool.adds, 2);
+  EXPECT_EQ(query.totalResults(), 4);
+  EXPECT_EQ(query.candidateCounts(), (std::pair<uint64_t, uint64_t>{1, 5}));
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, ResidentTopKResolvesOnlyReturnedKeys) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  static std::vector<t_docId> admitted;
+  static std::vector<t_docId> resolved;
+  admitted.clear();
+  resolved.clear();
+  api.docTable.getResidentMetadata =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
+         const t_expirationTimePoint *, bool pinKey, RSDocumentMetadata *row,
+         bool *visible) {
+        EXPECT_TRUE(pinKey);
+        admitted.push_back(id);
+        row->id = id;
+        *visible = true;
+        return true;
+      };
+  api.docTable.resolveDocumentKeys =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *,
+         RSDocumentMetadata *const *rows, size_t count, AllocateKeyCallback allocate) {
+        EXPECT_EQ(count, 2);
+        for (size_t i = 0; i < count; ++i) {
+          resolved.push_back(rows[i]->id);
+          rows[i]->keyPtr = allocate("key", 3);
+        }
+        return true;
+      };
+
+  BufferedDiskQuery query(ctx, spec, view());
+  query.sortAndResolveKeys(2);
+  const auto selected = query.remaining();
+  EXPECT_EQ(selected.size(), 2);
+  EXPECT_EQ(resolved, selected);
+  EXPECT_EQ(admitted.size(), 6);
+  EXPECT_EQ(pool.adds, 0);
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, ReadyFallbackIsConsumedBeforePollingAgain) {
+  conflictOnSecondRow();
+  BufferedDiskQuery query(ctx, spec, view());
+  query.enableResidentRows();
+  // ID 3 can pass pending ID 2. Once the poll completes, ID 2 must be consumed
+  // before another poll can reuse the ready buffer.
+  EXPECT_EQ(query.remaining(), (std::vector<t_docId>{1, 3, 2, 4, 5, 6}));
+  EXPECT_EQ(pool.adds, 1);
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, ConsecutiveFallbacksOverlapLaterResidentRows) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  pool.holdNonblockingReads = true;
+  api.docTable.getResidentMetadata = [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *,
+                                        t_docId id, const t_expirationTimePoint *, bool,
+                                        RSDocumentMetadata *row, bool *visible) {
+    // Two rows need keys, ID 4 is hidden, and IDs 5 and 6 can still use RAM.
+    if (id == 2 || id == 3) return false;
+    *visible = id != 4;
+    if (*visible) row->id = id;
+    return true;
+  };
+
+  BufferedDiskQuery query(ctx, spec, view());
+  query.enableResidentRows();
+  EXPECT_EQ(query.first(), 1);
+  EXPECT_EQ(query.first(), 5);
+  ASSERT_EQ(pool.reads.size(), 2u);
+  EXPECT_EQ(pool.reads[0].id, 2);
+  EXPECT_EQ(pool.reads[1].id, 3);
+  EXPECT_EQ(query.first(), 6);
+  auto tail = query.remaining();
+  std::sort(tail.begin(), tail.end());
+  EXPECT_EQ(tail, (std::vector<t_docId>{2, 3}));
+  EXPECT_EQ(pool.adds, 2);
+  EXPECT_EQ(query.totalResults(), 5);
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, EarlyStopDrainsFallbackAfterResidentResult) {
+  conflictOnSecondRow();
+  pool.holdNonblockingReads = true;
+  {
+    BufferedDiskQuery query(ctx, spec, view());
+    query.enableResidentRows();
+    EXPECT_EQ(query.first(), 1);
+    EXPECT_EQ(query.first(), 3);
+    ASSERT_EQ(pool.reads.size(), 1u);
+    EXPECT_EQ(pool.reads.front().id, 2);
+  }
+  EXPECT_EQ(pool.frees, 1);
+  ASSERT_EQ(pool.decoded.size(), 1u);
+  EXPECT_EQ(pool.decoded.front()->ref_count, 1);
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, SortedResultsKeepRankAcrossFallbacks) {
+  conflictOnSecondRow();
+  static std::vector<t_docId> resolved;
+  resolved.clear();
+  api.docTable.resolveDocumentKeys =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *,
+         RSDocumentMetadata *const *rows, size_t count, AllocateKeyCallback allocate) {
+        for (size_t i = 0; i < count; ++i) {
+          resolved.push_back(rows[i]->id);
+          rows[i]->keyPtr = allocate("key", 3);
+        }
+        return true;
+      };
+
+  BufferedDiskQuery query(ctx, spec, view());
+  query.sortAndResolveKeys(6);
+  // Scores tie. The sorter restores DocID order and ID 2 already has its key.
+  EXPECT_EQ(query.remaining(), (std::vector<t_docId>{1, 2, 3, 4, 5, 6}));
+  EXPECT_EQ(pool.adds, 1);
+  EXPECT_EQ(query.totalResults(), 6);
+  EXPECT_EQ(resolved, (std::vector<t_docId>{1, 3, 4, 5, 6}));
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, ReplyPoliciesDoNotChangeResolverPlacement) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  for (auto timeout : {TimeoutPolicy_Fail, TimeoutPolicy_Return, TimeoutPolicy_ReturnStrict}) {
+    for (auto oom : {OomPolicy_Return, OomPolicy_Ignore, OomPolicy_Fail}) {
+      BufferedDiskQuery query(ctx, spec, view());
+      EXPECT_EQ(query.sortAndResolveKeys(2, timeout, oom), RP_DOCUMENT_KEY_RESOLVER);
+    }
+  }
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, FailedKeyBatchReleasesResolvedAndUnresolvedRows) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  api.docTable.getResidentMetadata = [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *,
+                                        t_docId id, const t_expirationTimePoint *, bool,
+                                        RSDocumentMetadata *row, bool *visible) {
+    row->id = id;
+    *visible = true;
+    return true;
+  };
+  static constexpr uint32_t batchSize = 3;
+  static int batchesBeforeFailure;
+  api.docTable.resolveDocumentKeys = [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *,
+                                        RSDocumentMetadata *const *rows, size_t count,
+                                        AllocateKeyCallback allocate) {
+    EXPECT_EQ(count, batchSize);
+    const bool fail = batchesBeforeFailure-- == 0;
+    for (size_t i = 0; i < count; ++i) {
+      if (!fail || i == 0) {
+        rows[i]->keyPtr = allocate("key", 3);
+      }
+      // TearDown checks that each row has only this reference after the query is destroyed.
+      DMD_Incref(rows[i]);
+      bufferedAsyncPool->decoded.push_back(rows[i]);
+    }
+    return !fail;
+  };
+
+  // A stream may already have delivered a batch when the next lookup fails.
+  for (auto policy : {TimeoutPolicy_Fail, TimeoutPolicy_Return, TimeoutPolicy_ReturnStrict}) {
+    SCOPED_TRACE(policy);
+    for (int successfulBatches : {0, 1}) {
+      SCOPED_TRACE(successfulBatches);
+      batchesBeforeFailure = successfulBatches;
+      BufferedDiskQuery query(ctx, spec, view());
+      ASSERT_EQ(query.sortAndResolveKeys(6, policy), RP_DOCUMENT_KEY_RESOLVER);
+      query.expectResolverFailureAfter(batchSize * successfulBatches, batchSize);
+      if (policy == TimeoutPolicy_ReturnStrict) {
+        query.expectNoRowsOnTimeout();
+      }
+      EXPECT_EQ(batchesBeforeFailure, -1);
+    }
+  }
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, StrictScanTimeoutHasMatchesButNoResolvedNames) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  api.docTable.getResidentMetadata =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
+         const t_expirationTimePoint *, bool, RSDocumentMetadata *row, bool *visible) {
+        row->id = id;
+        *visible = true;
+        return true;
+      };
+  api.docTable.resolveDocumentKeys =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *,
+         RSDocumentMetadata *const *, size_t, AllocateKeyCallback) {
+        ADD_FAILURE() << "The timeout drain must not start the first key batch";
+        return false;
+      };
+  BufferedDiskQuery query(ctx, spec, view());
+  ASSERT_EQ(query.sortAndResolveKeys(2, TimeoutPolicy_ReturnStrict), RP_DOCUMENT_KEY_RESOLVER);
+  query.expectStrictStopBeforeFirstKeyBatch();
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, FatalStopDoesNotResolveABufferedKey) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  api.docTable.getResidentMetadata =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
+         const t_expirationTimePoint *, bool, RSDocumentMetadata *row, bool *visible) {
+        row->id = id;
+        *visible = true;
+        return true;
+      };
+  api.docTable.resolveDocumentKeys =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *,
+         RSDocumentMetadata *const *, size_t, AllocateKeyCallback) {
+        ADD_FAILURE() << "A failing request must not fetch buffered keys";
+        return false;
+      };
+  for (auto policy : {TimeoutPolicy_Fail, TimeoutPolicy_ReturnStrict}) {
+    BufferedDiskQuery query(ctx, spec, view());
+    ASSERT_EQ(query.sortAndResolveKeys(2, policy), RP_DOCUMENT_KEY_RESOLVER);
+    EXPECT_EQ(query.stopAfterFirstSortedRow(), RS_RESULT_STOPPED);
+    if (policy == TimeoutPolicy_ReturnStrict) {
+      query.expectNoRowsOnTimeout();
+    }
+  }
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, ActiveTrimChecksOwnershipForCountsAndRows) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  const bool savedTrimming = isTrimming;
+  auto savedKeySlot = RedisModule_ShardingGetKeySlot;
+  auto savedRange = RedisModule_ShardingGetSlotRange;
+  // The shard now owns only {a}. The async pool still has {b} keys for IDs 1 and 5.
+  RedisModule_ShardingGetKeySlot = [](RedisModuleString *key) {
+    return RedisModule_StringPtrLen(key, nullptr)[1] == 'a' ? SLOT_A : 0;
+  };
+  RedisModule_ShardingGetSlotRange = [](int *first, int *last) { *first = *last = SLOT_A; };
+  api.docTable.getResidentMetadata = [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *,
+                                        t_docId id, const t_expirationTimePoint *, bool,
+                                        RSDocumentMetadata *row, bool *visible) {
+    // Start trimming during the first lookup. Later IDs should go straight to the pool.
+    EXPECT_EQ(id, 1);
+    isTrimming = true;
+    if (row) row->id = id;
+    *visible = true;
+    return true;
+  };
+  for (bool countOnly : {true, false}) {
+    isTrimming = false;
+    BufferedDiskQuery query(ctx, spec, view(), false, countOnly);
+    if (!countOnly) query.enableResidentRows();
+    auto ids = query.remaining();
+    std::sort(ids.begin(), ids.end());
+    EXPECT_EQ(ids, (std::vector<t_docId>{2, 3, 4, 6}));
+    EXPECT_EQ(query.totalResults(), 4);
+  }
+  EXPECT_EQ(pool.adds, 12);
+  isTrimming = savedTrimming;
+  RedisModule_ShardingGetKeySlot = savedKeySlot;
+  RedisModule_ShardingGetSlotRange = savedRange;
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, ProfilePreservesResolverTimeoutDrain) {
+  ResultProcessor root = {};
+  root.type = RP_INDEX;
+  ResultProcessor sorter = {};
+  sorter.type = RP_SORTER;
+  sorter.upstream = &root;
+  ResultProcessor resolver = {};
+  resolver.type = RP_DOCUMENT_KEY_RESOLVER;
+  resolver.upstream = &sorter;
+  AREQ request = {};
+  auto *qctx = AREQ_QueryProcessingCtx(&request);
+  qctx->rootProc = &root;
+  qctx->endProc = &resolver;
+  EXPECT_TRUE(pipelineCanYieldPartialResults(qctx));
+
+  auto *profile = RPProfile_New(&resolver, qctx);
+  qctx->endProc = profile;
+  EXPECT_TRUE(pipelineCanYieldPartialResults(qctx));
+  resolver.upstream = nullptr;
+  RedisModule_Reply reply = RedisModule_NewReply(ctx);
+  RedisModule_Reply_Array(&reply);
+  Profile_PrintResultProcessors(&reply, profile, false);
+  RedisModule_Reply_ArrayEnd(&reply);
+#ifdef ENABLE_ASSERT
+  EXPECT_NE(nullptr, strstr(reply.json, "Document Key Resolver"));
+#endif
+  RedisModule_EndReply(&reply);
+  profile->Free(profile);
+}
 
 TEST_F(DiskSlotAsyncVisibilityTest, DeliveredMetadataSurvivesTrimBeforeConsumption) {
   {

@@ -736,6 +736,14 @@ static bool exprReadsIndexResult(const RSExpr *expr) {
   return false;
 }
 
+// Only a counter fed directly by the index can skip building metadata rows.
+// For example, a score filter before the counter needs each document's score.
+static bool canCountWithVisibilityOnly(const Pipeline *pipeline) {
+  const ResultProcessor *root = pipeline->qctx.rootProc;
+  const ResultProcessor *terminal = pipeline->qctx.endProc;
+  return root && terminal && terminal->type == RP_COUNTER && terminal->upstream == root;
+}
+
 int Pipeline_BuildAggregationPart(Pipeline *pipeline, const AggregationPipelineParams *params, uint32_t *outStateFlags, QueryError *status) {
   AGGPlan *pln = &pipeline->ap;
   ResultProcessor *rp = NULL, *rpUpstream = pipeline->qctx.endProc;
@@ -892,6 +900,16 @@ int Pipeline_BuildAggregationPart(Pipeline *pipeline, const AggregationPipelineP
     if (buildOutputPipeline(pipeline, params, loadFlags, status, forceLoad, outStateFlags) != REDISMODULE_OK) {
       goto error;
     }
+  }
+
+  // Classify the finished chain before profile wrappers hide its consumers.
+  if (sctx) {
+    const bool hybridSubquery = IsHybridSearchSubquery(&params->common) ||
+                                IsHybridVectorSubquery(&params->common);
+    const bool sendsKeyNames = (IsSearch(&params->common) && !IsCount(&params->common)) || hybridSubquery;
+    // AGGREGATE requests names through LOAD @__key, detected by the processor walk.
+    RPQueryIterator_ConfigureResidentRows(&pipeline->qctx, sctx, sendsKeyNames,
+                                           canCountWithVisibilityOnly(pipeline));
   }
 
   // In profile mode, we need to add RP_Profile before each RP
