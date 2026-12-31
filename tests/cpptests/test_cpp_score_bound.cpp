@@ -16,6 +16,9 @@
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "aggregate/aggregate.h"
+#include "aggregate/expr/expression.h"
+#include "aggregate/expr/exprast.h"
 #include "config.h"
 #include "extension.h"
 #include "indexes.h"
@@ -693,4 +696,74 @@ TEST_F(ScoreThresholdChainTest, UnknownProcessorBeforeSorterRequiresOwnedMetadat
   push(RPSorter_NewByScore(2, nullptr, false));
   QITR_ConfigureMetadata(&qctx);
   drain();
+}
+
+TEST_F(ScoreThresholdChainTest, PagerBorrowsSkippedRowsAndOwnsReturnedRows) {
+  pushIndex(5, false);
+  push(newScorer(scoreBorrowed));
+  push(RPPager_New(2, 5));
+  QITR_ConfigureMetadata(&qctx);
+  qctx.resultLimit = 5;
+  SearchResult res = SearchResult_New();
+  auto *end = qctx.endProc;
+  for (t_docId id : {3, 4}) {
+    ASSERT_EQ(end->Next(end, &res), RS_RESULT_OK);
+    const auto *dmd = SearchResult_GetDocumentMetadata(&res);
+    ASSERT_NE(dmd, nullptr);
+    EXPECT_EQ(dmd->id, id);
+    EXPECT_EQ(dmd->ref_count, 2u);
+    SearchResult_Clear(&res);
+  }
+  EXPECT_EQ(end->Next(end, &res), RS_RESULT_EOF);
+  SearchResult_Destroy(&res);
+}
+
+TEST_F(ScoreThresholdChainTest, GrouperConsumesBorrowedRowsBeforeDownstreamSorter) {
+  pushIndex(5, false);
+  push(newScorer(scoreBorrowed));
+  push(Grouper_GetRP(Grouper_New(nullptr, nullptr, 0, GroupByLimits{10})));
+  push(RPSorter_NewByScore(2, nullptr, false));
+  QITR_ConfigureMetadata(&qctx);
+  drain();
+  EXPECT_EQ(qctx.totalResults, 1u);
+}
+
+TEST_F(ScoreThresholdChainTest, FilteredPagerTransfersIteratorReferenceOnce) {
+  auto *mock = new MockIterator(t_docId{1});
+  mock->base.current->dmd = DocTable_Borrow(&sctx->spec->docs, 1);
+  pushIndexRP(&mock->base);
+  auto *predicate = RS_NewNumberLiteral(1);
+  push(RPEvaluator_NewFilter(predicate, &lookup));
+  push(RPPager_New(0, 2));
+  QITR_ConfigureMetadata(&qctx);
+  qctx.resultLimit = 2;
+  SearchResult res = SearchResult_New();
+  auto *end = qctx.endProc;
+  ASSERT_EQ(end->Next(end, &res), RS_RESULT_OK);
+  const auto *dmd = SearchResult_GetDocumentMetadata(&res);
+  ASSERT_NE(dmd, nullptr);
+  EXPECT_EQ(dmd->ref_count, 2u);
+  mock->base.current->dmd = nullptr;
+  SearchResult_Clear(&res);
+  EXPECT_EQ(DocTable_GetLocked(&sctx->spec->docs, 1)->ref_count, 1u);
+  EXPECT_EQ(end->Next(end, &res), RS_RESULT_EOF);
+  SearchResult_Destroy(&res);
+  ExprAST_Free(predicate);
+}
+
+TEST_F(ScoreThresholdChainTest, FilterErrorClearsBorrowedRow) {
+  pushIndex(1, false);
+  push(newScorer(scoreBorrowed));
+  auto *predicate = RS_NewProp("unknown", 7);
+  push(RPEvaluator_NewFilter(predicate, &lookup));
+  push(RPPager_New(0, 1));
+  QITR_ConfigureMetadata(&qctx);
+  qctx.resultLimit = 1;
+  SearchResult res = SearchResult_New();
+  auto *end = qctx.endProc;
+  EXPECT_EQ(end->Next(end, &res), RS_RESULT_ERROR);
+  EXPECT_EQ(SearchResult_GetIndexResult(&res), nullptr);
+  IndexSpec_Unlock(sctx->spec);
+  SearchResult_Destroy(&res);
+  ExprAST_Free(predicate);
 }

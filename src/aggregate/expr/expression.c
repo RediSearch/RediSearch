@@ -503,6 +503,8 @@ static int rpevalCommon(RPEvaluator *pc, SearchResult *r) {
 
   rc = ExprEval_Eval(&pc->eval, pc->val);
   if (rc != EXPR_EVAL_OK) {
+    // On error no downstream processor will consume the row before the spec unlocks.
+    SearchResult_Clear(r);
     return RS_RESULT_ERROR;
   }
   return RS_RESULT_OK;
