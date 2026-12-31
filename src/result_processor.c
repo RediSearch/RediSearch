@@ -906,8 +906,8 @@ void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp) {
   RPQueryIterator *self = (RPQueryIterator *)rp;
   RS_ASSERT(!self->async.asyncPool);
   RedisSearchCtx *sctx = self->sctx;
-  if (!sctx->spec->diskSpec || !SearchDisk_IsAsyncIOSupported() ||
-      !SearchDisk_GetAsyncIOEnabled()) {
+  if (!sctx->spec->diskSpec || (IndexFlags_DocTableMode(sctx->spec->flags) == DocTableMode_RamFull) ||
+      !SearchDisk_IsAsyncIOSupported() || !SearchDisk_GetAsyncIOEnabled()) {
     return;
   }
 
@@ -1194,6 +1194,11 @@ void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearch
   RPQueryIterator *root = (RPQueryIterator *)qctx->rootProc;
   if (!keyInput) {
     root->readMode = READ_METADATA_ONLY;
+    return;
+  }
+
+  // FULL already owns the key at admission.
+  if (IndexFlags_DocTableMode(sctx->spec->flags) == DocTableMode_RamFull) {
     return;
   }
 

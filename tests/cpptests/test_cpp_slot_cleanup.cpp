@@ -546,6 +546,13 @@ class BufferedDiskQuery {
     processor = sorter;
   }
 
+  void addScorer(RSScoringFunction scorer) {
+    ExtScoringFunctionCtx extension{};
+    extension.sf = scorer;
+    ScoringFunctionArgs args{};
+    QITR_PushRP(&processing, RPScorer_New(&extension, &args, nullptr));
+  }
+
   // Return the final processor type so a test can distinguish deferred and eager key reads.
   ResultProcessorType sortAndResolveKeys(size_t limit,
                                          RSTimeoutPolicy timeoutPolicy = TimeoutPolicy_Fail,
@@ -833,7 +840,6 @@ TEST_F(DiskSlotVisibilityTest, ResidentCountCanFallBackToDisk) {
 }
 
 TEST_F(DiskSlotVisibilityTest, ResidentCountsAndRowsCheckSlotsWhenOwnershipChangesDuringRead) {
-  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
   api.docTable.getResidentMetadata =
       [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
          const t_expirationTimePoint *, bool, RSDocumentMetadata *,
@@ -849,14 +855,18 @@ TEST_F(DiskSlotVisibilityTest, ResidentCountsAndRowsCheckSlotsWhenOwnershipChang
     EXPECT_GE(length, 3u);
     return key[1] == 'a' ? SLOT_A : 0u;
   };
-  for (bool countOnly : {true, false}) {
-    auto *slots = static_cast<RedisModuleSlotRangeArray *>(rm_malloc(SlotRangeArray_SizeOf(1)));
-    slots->num_ranges = 1;
-    slots->ranges[0] = {SLOT_A, SLOT_A};
-    BufferedDiskQuery query(ctx, spec, nullptr, true, countOnly, slots);
-    if (!countOnly) query.enableResidentRows();
-    EXPECT_EQ(query.remaining(), (std::vector<t_docId>{1, 3, 4, 5, 6}));
-    EXPECT_EQ(query.totalResults(), 5);
+  for (auto mode : {DocTableMode_RamSlim, DocTableMode_RamFull}) {
+    SCOPED_TRACE(mode);
+    IndexFlags_SetDocTableMode(&spec->flags, mode);
+    for (bool countOnly : {true, false}) {
+      auto *slots = static_cast<RedisModuleSlotRangeArray *>(rm_malloc(SlotRangeArray_SizeOf(1)));
+      slots->num_ranges = 1;
+      slots->ranges[0] = {SLOT_A, SLOT_A};
+      BufferedDiskQuery query(ctx, spec, nullptr, true, countOnly, slots);
+      if (!countOnly) query.enableResidentRows();
+      EXPECT_EQ(query.remaining(), (std::vector<t_docId>{1, 3, 4, 5, 6}));
+      EXPECT_EQ(query.totalResults(), 5);
+    }
   }
   RedisModule_ClusterKeySlotC = slotFn;
   __atomic_store_n(&key_space_version, keySpaceVersion, __ATOMIC_RELAXED);
@@ -881,6 +891,14 @@ TEST_F(DiskSlotAsyncVisibilityTest, ResidentCountsDeliverPendingReadsExactlyOnce
   EXPECT_EQ(pool.adds, 2);
   EXPECT_EQ(query.totalResults(), 4);
   EXPECT_EQ(query.candidateCounts(), (std::pair<uint64_t, uint64_t>{1, 5}));
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, FullTopKNeedsNeitherAsyncPoolNorKeyResolver) {
+  // Async reads are supported and enabled by this fixture. FULL already has each name.
+  IndexFlags_SetDocTableMode(&spec->flags, DocTableMode_RamFull);
+  BufferedDiskQuery query(ctx, spec, view());
+  EXPECT_EQ(query.sortAndResolveKeys(2), RP_SORTER);
+  EXPECT_EQ(pool.creates, 0);
 }
 
 TEST_F(DiskSlotAsyncVisibilityTest, ResidentTopKResolvesOnlyReturnedKeys) {
@@ -994,6 +1012,41 @@ TEST_F(DiskSlotAsyncVisibilityTest, SortedResultsKeepRankAcrossFallbacks) {
   EXPECT_EQ(pool.adds, 1);
   EXPECT_EQ(query.totalResults(), 6);
   EXPECT_EQ(resolved, (std::vector<t_docId>{1, 3, 4, 5, 6}));
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, ExtensionScorerSeesKeysBeforeSorting) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  BufferedDiskQuery query(ctx, spec, view());
+  query.addScorer([](const ScoringFunctionArgs *, const RSIndexResult *,
+                     const RSDocumentMetadata *dmd, double) -> double {
+    EXPECT_NE(dmd->keyPtr, nullptr);
+    return dmd->id;
+  });
+  ASSERT_EQ(query.sortAndResolveKeys(2), RP_SORTER);
+  EXPECT_EQ(query.remaining(), (std::vector<t_docId>{6, 5}));
+  EXPECT_EQ(pool.adds, 6);
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, CoordinatorDoesNotResolveKeysFromShardReplies) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  MockQueryEvalCtx context;
+  context.sctx.spec = spec;
+  ResultProcessor network{}, sorter{};
+  network.type = RP_NETWORK;
+  sorter.type = RP_SORTER;
+  QueryProcessingCtx pipeline{};
+  pipeline.timeoutPolicy = TimeoutPolicy_Fail;
+  // Distributed Hybrid builds the sorter before attaching the shard reply stream.
+  pipeline.endProc = &sorter;
+  RPQueryIterator_ConfigureResidentRows(&pipeline, &context.sctx, true, false);
+  EXPECT_EQ(pipeline.endProc, &sorter);
+  EXPECT_EQ(sorter.upstream, nullptr);
+
+  QITR_PushRP(&pipeline, &network);
+  QITR_PushRP(&pipeline, &sorter);
+  RPQueryIterator_ConfigureResidentRows(&pipeline, &context.sctx, true, false);
+  EXPECT_EQ(pipeline.endProc, &sorter);
+  EXPECT_EQ(sorter.upstream, &network);
 }
 
 TEST_F(DiskSlotAsyncVisibilityTest, ReplyPoliciesDoNotChangeResolverPlacement) {

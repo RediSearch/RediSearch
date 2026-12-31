@@ -312,6 +312,14 @@ TEST_F(DiskSchemaOpenTest, FlexDefaultsToRamSlim) {
   EXPECT_EQ(IndexFlags_DocTableMode(flagsAtOpen.back()), DocTableMode_Disk);
 }
 
+TEST_F(DiskSchemaOpenTest, ExplicitFullRamDoesNotChangeDefault) {
+  QueryError err = QueryError_Default();
+  ASSERT_NE(create("full", {"title", "TEXT"}, &err, {"DOCTABLE-MODE", "ram_full"}), nullptr);
+  EXPECT_EQ(IndexFlags_DocTableMode(flagsAtOpen.back()), DocTableMode_RamFull);
+  ASSERT_NE(create("still_slim", {"title", "TEXT"}, &err), nullptr);
+  EXPECT_EQ(IndexFlags_DocTableMode(flagsAtOpen.back()), DocTableMode_RamSlim);
+}
+
 class DiskTurboQuantReplayTest : public DiskSchemaOpenTest,
                                  public ::testing::WithParamInterface<VecSimQuantType> {};
 
@@ -633,9 +641,9 @@ class DiskSchemaOpenLoadTest : public DiskSchemaOpenTest {
   RedisModuleIO *io = nullptr;
   IndexSpec *loaded = nullptr;
 
-  // Saves a disk index created from `schema` and loads it back without opening its disk index.
-  void saveAndLoad(const char *name, std::vector<const char *> schema,
-                   std::vector<const char *> options = {}, int version = INDEX_CURRENT_VERSION) {
+  // Release the original spec so a restore cannot reuse its live placement or disk handle.
+  void saveAndDrop(const char *name, const std::vector<const char *> &schema,
+                   const std::vector<const char *> &options) {
     QueryError err = QueryError_Default();
     IndexSpec *sp = create(name, schema, &err, options);
     ASSERT_NE(sp, nullptr) << QueryError_GetUserError(&err);
@@ -645,7 +653,11 @@ class DiskSchemaOpenLoadTest : public DiskSchemaOpenTest {
     Indexes_RemoveSpecFromGlobals(created.back(), false);
     created.pop_back();
     io->read_pos = 0;
+  }
 
+  // Load the saved spec without opening its disk index.
+  void load(int version = INDEX_CURRENT_VERSION) {
+    QueryError err = QueryError_Default();
     loaded = IndexSpec_RdbLoad(io, version, false, &err);
     ASSERT_NE(loaded, nullptr) << QueryError_GetUserError(&err);
     events.clear();
@@ -653,6 +665,13 @@ class DiskSchemaOpenLoadTest : public DiskSchemaOpenTest {
     flagsAtOpen.clear();
     specIdsAtOpen.clear();
     closeOnMainThreadCalls = closeIndexSpecCalls = 0;
+  }
+
+  // Override the reader version only for fixtures whose saved fields match that layout.
+  void saveAndLoad(const char *name, std::vector<const char *> schema,
+                   std::vector<const char *> options = {}, int version = INDEX_CURRENT_VERSION) {
+    ASSERT_NO_FATAL_FAILURE(saveAndDrop(name, schema, options));
+    load(version);
   }
 
   void TearDown() override {
@@ -781,6 +800,25 @@ TEST_F(DiskSchemaOpenLoadTest, RdbLoadFailsWhenOpeningFieldsFails) {
 
   EXPECT_EQ(openCalls.size(), 1u);
   EXPECT_EQ(closeOnMainThreadCalls, 0);
+}
+
+TEST_F(DiskSchemaOpenLoadTest, ConflictingDocTableModesFailBeforeOpen) {
+  ASSERT_NO_FATAL_FAILURE(saveAndDrop("conflicting_modes", {"title", "TEXT"}, {}));
+  // The first unsigned value following the name holds the saved index flags.
+  Restore loadUnsigned{RedisModule_LoadUnsigned};
+  RedisModule_LoadUnsigned = [](RedisModuleIO *io) -> uint64_t {
+    return RMCK_LoadUnsigned(io) | Index_DiskDocTableRamSlim | Index_DiskDocTableRamFull;
+  };
+  QueryError err = QueryError_Default();
+  loaded = IndexSpec_RdbLoad(io, INDEX_CURRENT_VERSION, false, &err);
+  EXPECT_EQ(loaded, nullptr);
+  EXPECT_EQ(QueryError_GetCode(&err), QUERY_ERROR_CODE_DISK_CREATION);
+  QueryError_ClearError(&err);
+}
+
+TEST_F(DiskSchemaOpenLoadTest, SavedFullRamModeOverridesNewDefault) {
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad("full_mode", {"title", "TEXT"}, {"DOCTABLE-MODE", "RAM_FULL"}));
+  EXPECT_EQ(IndexFlags_DocTableMode(loaded->flags), DocTableMode_RamFull);
 }
 
 TEST_F(DiskSchemaOpenLoadTest, SavedDiskModeOverridesNewDefault) {

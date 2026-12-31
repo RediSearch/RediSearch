@@ -46,15 +46,19 @@ typedef enum {
 
   // Store authoritative non-key doc-table metadata in Search memory.
   Index_DiskDocTableRamSlim = 0x400000,
+  // Store the complete Flex doc table, including keys, in Search memory.
+  Index_DiskDocTableRamFull = 0x800000,
 } IndexFlags;
+
+#define INDEX_DOC_TABLE_MODE_MASK (Index_DiskDocTableRamSlim | Index_DiskDocTableRamFull)
 
 // The mode occupies one field in the saved flags. DISK has no placement bits.
 typedef enum {
   DocTableMode_Disk = 0,
   DocTableMode_RamSlim = Index_DiskDocTableRamSlim,
+  DocTableMode_RamFull = Index_DiskDocTableRamFull,
+  DocTableMode_Invalid = INDEX_DOC_TABLE_MODE_MASK,
 } DocTableMode;
-
-#define INDEX_DOC_TABLE_MODE_MASK Index_DiskDocTableRamSlim
 
 static inline DocTableMode IndexFlags_DocTableMode(IndexFlags flags) {
   return (DocTableMode)(flags & INDEX_DOC_TABLE_MODE_MASK);

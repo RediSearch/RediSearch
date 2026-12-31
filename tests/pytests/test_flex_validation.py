@@ -1384,7 +1384,7 @@ def test_doc_table_mode_keyword_is_length_checked(env):
     env.expect('FT.CREATE', 'idx', 'doctable-mode', 'DISK', 'SCHEMA', 'value', 'TEXT').ok()
 
 
-_DOC_TABLE_MODES = ('DISK', 'RAM_SLIM')
+_DOC_TABLE_MODES = ('DISK', 'RAM_SLIM', 'ram_full')
 
 
 @with_simulate_in_flex(True)
