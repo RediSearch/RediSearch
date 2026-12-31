@@ -69,7 +69,7 @@ static NodeIdRef *local_node_id_g = NULL;
 /* MapReduce context for a specific command's execution */
 typedef struct MRCtx {
   _Atomic(int) refcount;
-  int numReplied;
+  _Atomic int numReplied;
   int numExpected;
   int numErrored;
   int repliesCap;
@@ -105,11 +105,11 @@ MRCtx *MR_CreateCtx(RedisModuleCtx *ctx, RedisModuleBlockedClient *bc, void *pri
   RS_ASSERT(cluster_g);
   MRCtx *ret = rm_calloc(1, sizeof(MRCtx));
   atomic_init(&ret->refcount, 1);
-  ret->numReplied = 0;
+  atomic_init(&ret->numReplied, 0);
   ret->numErrored = 0;
   ret->numExpected = 0;
   ret->repliesCap = replyCap;
-  ret->replies = rm_calloc(ret->repliesCap, sizeof(redisReply *));
+  ret->replies = replyCap ? rm_calloc(replyCap, sizeof(*ret->replies)) : NULL;
   ret->reducer = NULL;
   ret->privdata = privdata;
   ret->redisCtx = ctx;
@@ -176,7 +176,7 @@ void *MRCtx_GetPrivData(struct MRCtx *ctx) {
 }
 
 int MRCtx_GetNumReplied(struct MRCtx *ctx) {
-  return ctx->numReplied;
+  return atomic_load_explicit(&ctx->numReplied, memory_order_acquire);
 }
 
 MRReply** MRCtx_GetReplies(struct MRCtx *ctx) {
@@ -252,21 +252,27 @@ static void unblockFanout(MRCtx *ctx, bool measureTime) {
 /* The callback called from each fanout request to aggregate their replies */
 static void fanoutCallback(redisAsyncContext *c, void *r, void *privdata) {
   MRCtx *ctx = privdata;
+  int replied = atomic_load_explicit(&ctx->numReplied, memory_order_relaxed);
 
   if (!r) {
     ctx->numErrored++;
   } else {
-    if (ctx->numReplied == ctx->repliesCap) {
-      ctx->repliesCap *= 2;
-      ctx->replies = rm_realloc(ctx->replies, ctx->repliesCap * sizeof(MRReply *));
+    RS_ASSERT(replied < ctx->repliesCap);
+    ctx->replies[replied] = r;
+#ifdef ENABLE_ASSERT
+    if (ctx->abortFlag) {
+      SyncPoint_Wait(replied == 0 ? "BeforeCoordSearchReplyPublish"
+                                  : "BeforeCoordSearchNextReplyPublish");
     }
-    ctx->replies[ctx->numReplied++] = r;
+#endif
+    ++replied;
+    atomic_store_explicit(&ctx->numReplied, replied, memory_order_release);
   }
 
-  if (ctx->numReplied + ctx->numErrored == ctx->numExpected) {
+  if (replied + ctx->numErrored == ctx->numExpected) {
     IORuntimeCtx_RequestCompleted(ctx->ioRuntime);
     if (ctx->fn) {
-      ctx->fn(ctx, ctx->numReplied, ctx->replies);
+      ctx->fn(ctx, replied, ctx->replies);
     } else {
       unblockFanout(ctx, true);
     }
@@ -320,6 +326,14 @@ static void dispatchFanout(MRCtx *mrctx, redisCallbackFn *callback) {
 #endif
   mrctx->numExpected =
       MRCluster_FanoutCommand(ioRuntime, &mrctx->cmd, callback, mrctx, !mrctx->allowPartialFanout);
+
+  // This IO thread runs the callbacks only after dispatch returns. Reserve the
+  // actual fanout before publishing any replies, even if the topology grew.
+  // A timeout can then borrow the published prefix through serialization.
+  if (mrctx->numExpected > mrctx->repliesCap) {
+    mrctx->repliesCap = mrctx->numExpected;
+    mrctx->replies = rm_realloc(mrctx->replies, mrctx->repliesCap * sizeof(*mrctx->replies));
+  }
 }
 
 /* The fanout request received in the event loop in a thread safe manner */
@@ -751,8 +765,10 @@ static inline int8_t MRIterator_IncreaseRefCount(MRIterator *it) {
   return  __atomic_add_fetch(&it->ctx.itRefCount, 1, __ATOMIC_ACQUIRE);
 }
 
+// The release half orders this thread's last accesses to the iterator before the decrement, so the
+// thread that drops the count to zero and frees the iterator sees them as done.
 static inline int8_t MRIterator_DecreaseRefCount(MRIterator *it) {
-  return  __atomic_sub_fetch(&it->ctx.itRefCount, 1, __ATOMIC_ACQUIRE);
+  return  __atomic_sub_fetch(&it->ctx.itRefCount, 1, __ATOMIC_ACQ_REL);
 }
 
 void MRIteratorCallback_Done(MRIteratorCallbackCtx *ctx, int error) {
@@ -760,7 +776,8 @@ void MRIteratorCallback_Done(MRIteratorCallbackCtx *ctx, int error) {
   RS_DEBUG_LOG_FMT(
       "depleted(should be false): %d, Pending: (%d), inProcess: %d, itRefCount: %d, channel size: "
       "%zu, target_shard_idx: %hu, target_shard: %s",
-      ctx->cmd.depleted, ctx->it->ctx.pending, ctx->it->ctx.inProcess, ctx->it->ctx.itRefCount,
+      ctx->cmd.depleted, ctx->it->ctx.pending, ctx->it->ctx.inProcess,
+      __atomic_load_n(&ctx->it->ctx.itRefCount, __ATOMIC_RELAXED),
       MRChannel_Size(ctx->it->ctx.chan), MRIteratorCallback_GetShardIdx(ctx),
       ctx->cmd.targetShard ? ctx->cmd.targetShard : "(none)");
   ctx->cmd.depleted = true;

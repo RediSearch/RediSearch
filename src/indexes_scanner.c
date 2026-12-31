@@ -85,6 +85,7 @@ void IndexesScanner_RecordBackgroundFailure(RedisModuleCtx *ctx, IndexesScanner 
       // single key is to blame; IndexError_AddError falls back to the NA sentinel then.
       IndexError_AddError(&sp->stats.indexError, error, error, scanner->OOMkey);
       if (oom) {
+        sp->recoveryMode = SCAN_REINDEX;
         RS_AtomicBoolStoreRelaxed(&sp->scan_failed_OOM, true);
         // Freeze how far the aborted scan got: once IndexesScanner_Free clears the
         // scanner, IndexesScanner_IndexedPercent would otherwise default to 1.0 and hide
@@ -171,8 +172,6 @@ double IndexesScanner_IndexedPercent(RedisModuleCtx *ctx, IndexesScanner *scanne
   size_t scannedKeys;
   if (scanner) {
     scannedKeys = scanner->scannedKeys;             // active scan: live progress
-  } else if (sp->scan_in_progress) {
-    return 0.0;                                     // scan pending, no scanner yet: 0%
   } else if (RS_AtomicBoolLoadRelaxed(&sp->scan_failed_OOM)) {
     scannedKeys = sp->scan_failed_OOM_scanned_keys; // last build OOM-aborted: frozen progress
   } else {
@@ -210,15 +209,15 @@ IndexesScanner *IndexesScanner_New(StrongRef global_ref) {
   scanner->spec_name_for_logs = rm_strdup(IndexSpec_FormatName(spec, RSGlobalConfig.hideUserDataFromLog));
   scanner->isDebug = false;
 
-  // scan already in progress?
   if (spec->scanner) {
-    // cancel ongoing scan, keep on_progress indicator on
     IndexesScanner_Cancel(spec->scanner);
     const char* name = IndexSpec_FormatName(spec, RSGlobalConfig.hideUserDataFromLog);
     RedisModule_Log(RSDummyContext, "notice", "Scanning index %s in background: cancelled and restarted", name);
   }
   spec->scanner = scanner;
-  spec->scan_in_progress = true;
+  if (spec->recoveryMode == SCAN_NONE) {
+    spec->recoveryMode = SCAN_RESUME;
+  }
   // A fresh scan supersedes any earlier OOM-aborted build: clear the persisted OOM state so
   // percent_indexed, FT.INFO's background-indexing status, and the new-document write-block in
   // IndexSpec_UpdateDoc reflect this run rather than the old failure. If this scan also aborts on
@@ -231,7 +230,7 @@ IndexesScanner *IndexesScanner_New(StrongRef global_ref) {
   return scanner;
 }
 
-void IndexesScanner_Free(IndexesScanner *scanner) {
+void IndexesScanner_Free(IndexesScanner *scanner, bool completed) {
   rm_free(scanner->spec_name_for_logs);
   if (global_spec_scanner == scanner) {
     global_spec_scanner = NULL;
@@ -241,7 +240,9 @@ void IndexesScanner_Free(IndexesScanner *scanner) {
     if (spec) {
       if (spec->scanner == scanner) {
         spec->scanner = NULL;
-        spec->scan_in_progress = false;
+        if (completed) {
+          spec->recoveryMode = SCAN_NONE;
+        }
       }
       StrongRef_Release(tmp);
     }

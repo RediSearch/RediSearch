@@ -112,6 +112,15 @@ pub trait IndexReader<'index> {
         None
     }
 
+    /// Upper bound on the final score of the record last read and of every one the reader can
+    /// still return, or [`f64::INFINITY`] when unknown.
+    ///
+    /// Holds whether or not the reader is positioned, never rises until the reader is reset or
+    /// revalidated, and must not cost I/O.
+    fn max_score(&self) -> f64 {
+        f64::INFINITY
+    }
+
     /// [`next_record`](Self::next_record), except that records whose
     /// [`current_record_max_score`](Self::current_record_max_score) is below
     /// `min_competitive_score` ([`can_drop`]) are passed over without being returned.
@@ -131,6 +140,29 @@ pub trait IndexReader<'index> {
             }
         }
         Ok(false)
+    }
+
+    /// [`seek_record`](Self::seek_record), except that records at or above `doc_id` whose
+    /// [`current_record_max_score`](Self::current_record_max_score) is below
+    /// `min_competitive_score` ([`can_drop`]) are passed over without being returned, as
+    /// [`next_record_with_threshold`](Self::next_record_with_threshold) passes them.
+    ///
+    /// The default seeks, then reads on with the threshold when the record it lands on cannot
+    /// reach it. A reader that knows its storage blocks overrides it to pass over the block
+    /// holding `doc_id` from the block's bound, without decoding it.
+    fn seek_record_with_threshold(
+        &mut self,
+        doc_id: DocId,
+        result: &mut RSIndexResult<'index>,
+        min_competitive_score: MinCompetitiveScore,
+    ) -> std::io::Result<bool> {
+        if !self.seek_record(doc_id, result)? {
+            return Ok(false);
+        }
+        if !can_drop(self.current_record_max_score(), min_competitive_score) {
+            return Ok(true);
+        }
+        self.next_record_with_threshold(result, min_competitive_score)
     }
 }
 

@@ -56,7 +56,7 @@ impl IndexSpecCache {
 
     /// Like [`IndexSpecCache::from_fields`], additionally recording the schema
     /// rule's special document-field names, mirroring what
-    /// `IndexSpec_BuildSpecCache` copies from the schema rule. The names are
+    /// `IndexDefinition_New` copies from the schema rule. The names are
     /// recorded before the wrapper exists: the allocation is shareable (via
     /// [`Clone`] and [`AsRef`]) and must never be mutated once it is.
     pub fn from_fields_and_rule<const N: usize>(
@@ -105,6 +105,14 @@ impl IndexSpecCache {
                 lang_field: rm_strdup(lang),
                 score_field: rm_strdup(score),
                 payload_field: rm_strdup(payload),
+                name: ptr::null_mut(),
+                generation: 0,
+                schema_version: 0,
+                flags: 0,
+                document_type: document::DocumentType::Unsupported,
+                prefixes: ptr::null_mut(),
+                num_prefixes: 0,
+                owns_nested_defs: false,
             });
         }
 

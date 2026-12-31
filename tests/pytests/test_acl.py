@@ -221,12 +221,29 @@ def test_acl_key_permissions_validation(env):
         ).ok()
     create_index(env, no_perm_index)
     create_index(env, perm_index, ['h:'])
+    env.expect('FT.ALIASADD', 'allowed_alias', perm_index).ok()
+    env.expect('FT.ALIASADD', 'denied_alias', no_perm_index).ok()
+    conn.execute_command('HSET', 'h:alias-doc:1', 'n', '1')
+    conn.execute_command('HSET', 'h:alias-doc:2', 'n', '2')
 
     # Create another index an alias for it, that will soon be dropped.
     create_index(env, no_perm_index_to_drop)
 
     # Authenticate as the user
     env.expect('AUTH', 'test', '123').true()
+
+    env.expect('FT.AGGREGATE', 'allowed_alias', '*').noError()
+    rows, cursor = env.cmd('FT.AGGREGATE', 'allowed_alias', '*', 'LOAD', 1, '@n',
+                           'SORTBY', 2, '@n', 'ASC', 'WITHCURSOR', 'COUNT', 1)
+    env.assertEqual(rows[1], ['n', '1'])
+    env.assertGreater(cursor, 0)
+    env.expect('FT.CURSOR', 'DEL', 'allowed_alias', cursor).ok()
+    for suffix in ([], ['WITHCURSOR']):
+        env.expect('FT.AGGREGATE', 'denied_alias', '*', *suffix).error().contains(
+            "User does not have the required permissions")
+    env.expect('FT.PROFILE', 'allowed_alias', 'AGGREGATE', 'QUERY', '*').noError()
+    env.expect('FT.PROFILE', 'denied_alias', 'AGGREGATE', 'QUERY', '*').error().contains(
+        "User does not have the required permissions")
 
     # The `test` user should not be able to access the index, with any of the
     # following commands:
@@ -246,6 +263,7 @@ def test_acl_key_permissions_validation(env):
         ['FT.ALIASUPDATE', 'myAlias', no_perm_index],
         ['FT.ALIASLIST', no_perm_index],
         ['FT.ALTER', no_perm_index, 'SCHEMA', 'ADD', 'n2', 'NUMERIC', 'SORTABLE'],
+        ['FT.ALTER', no_perm_index, 'CONFIG', 'SET', 'search-thread-gc-run-interval', '100'],
         ['FT.EXPLAIN', no_perm_index, '*'],
         ['FT.EXPLAINCLI', no_perm_index, '*'],
         ['FT.INFO', no_perm_index],

@@ -514,6 +514,9 @@ def testAlterSkipUnchangedDocsFallbackActiveScan(env):
         # fall back to a full scan regardless of which field it adds.
         env.expect('FT.ALTER', 'idx', 'SCHEMA', 'ADD', 'b', 'TAG').ok()
         waitForIndexStatus(env, 'NEW', 'idx')
+        info = index_info(env, 'idx')
+        env.assertEqual(int(info['indexing']), 1)
+        env.assertEqual(float(info['percent_indexed']), 0.0)
     finally:
         # Restore the debug controller before letting either scan actually run, so a later
         # test in this file does not inherit a paused scanner or debug-mode overhead.

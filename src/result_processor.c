@@ -73,9 +73,10 @@ static bool blockedClientTimedOut(void *arg) {
 }
 #endif
 
-// Timeout for async disk poll when iterator is at EOF (in milliseconds)
-// When the iterator is exhausted, we wait for pending async reads to complete
-#define ASYNC_POLL_TIMEOUT_AT_EOF_MS 1000
+// Timeout for async disk poll when iterator is at EOF (in milliseconds), while the
+// last pending reads complete. Short, so a query that times out meanwhile stops within
+// one poll: a RETURN_STRICT timeout callback waits for it on the main thread.
+#define ASYNC_POLL_TIMEOUT_AT_EOF_MS 10
 
 // Poll timeout when the pipeline is saturated (in milliseconds). Short because it
 // only bounds an idle wait before looping back to re-check the query timeout.
@@ -578,6 +579,23 @@ static inline __attribute__((always_inline)) int rpQueryItNextImpl(ResultProcess
   }
 }
 
+// Read through the cycle's pool, opening it if this is the cycle's first read. An empty slot
+// means the job took the previous cycle's pool.
+static bool useCycleAsyncPool(RPQueryIterator *self) {
+  RedisSearchCtx *sctx = self->sctx;
+  const bool opening = !sctx->asyncPool;
+  if (opening) {
+    sctx->asyncPool = SearchDisk_CreateAsyncReadPool(
+        sctx->spec->diskSpec, sctx, self->async.poolSize, self->base.parent->isProfile);
+    RS_LOG_ASSERT(sctx->asyncPool, "the index and view were checked at configuration");
+    if (!sctx->asyncPool) {
+      return false;
+    }
+  }
+  IndexResultAsyncRead_SetupAsyncPool(&self->async, sctx->asyncPool, opening);
+  return true;
+}
+
 /* Next implementation for async disk flow with two-level buffering */
 static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(ResultProcessor *base,
                                                                             SearchResult *res,
@@ -611,6 +629,12 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
   while (1) {
     if (QueryRequestLimits_IsTimedOut(sctx->limits)) {
       return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_STOPPED);
+    }
+
+    if (!sctx->asyncPool || self->async.asyncPool != sctx->asyncPool) {
+      if (!useCycleAsyncPool(self)) {
+        return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_ERROR);
+      }
     }
 
     // Free the previous deep-copied IndexResult if any
@@ -768,29 +792,26 @@ void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp) {
   RPQueryIterator *self = (RPQueryIterator *)rp;
   RS_ASSERT(!self->async.asyncPool);
   RedisSearchCtx *sctx = self->sctx;
-  if (!sctx->spec->diskSpec || !SearchDisk_IsAsyncIOSupported() ||
+  if (!sctx->spec->diskSpec || !sctx->diskQueryView || !SearchDisk_IsAsyncIOSupported() ||
       !SearchDisk_GetAsyncIOEnabled()) {
     return;
   }
 
-  RedisSearchDiskAsyncReadPool pool = SearchDisk_CreateAsyncReadPool(
-      sctx->spec->diskSpec, sctx, self->async.poolSize, rp->parent->isProfile);
-  if (pool) {
-    IndexResultAsyncRead_SetupAsyncPool(&self->async, pool);
-    if (self->readsScoreThreshold) {
-      rp->Next = rp->parent->isProfile ? rpQueryItNextAsyncDiskWithThresholdProfiled
-                                       : rpQueryItNextAsyncDiskWithThreshold;
-    } else {
-      rp->Next = rp->parent->isProfile ? rpQueryItNextAsyncDiskProfiled : rpQueryItNextAsyncDisk;
-    }
+  if (self->readsScoreThreshold) {
+    rp->Next = rp->parent->isProfile ? rpQueryItNextAsyncDiskWithThresholdProfiled
+                                     : rpQueryItNextAsyncDiskWithThreshold;
+  } else {
+    rp->Next = rp->parent->isProfile ? rpQueryItNextAsyncDiskProfiled : rpQueryItNextAsyncDisk;
   }
 }
 
 bool RPQueryIterator_GetAsyncWaitTime(ResultProcessor *rp, uint64_t *out_ns) {
   RS_ASSERT(rp->type == RP_INDEX && rp->parent && rp->parent->isProfile);
-  RPQueryIterator *self = (RPQueryIterator *)rp;
-  if (!self->async.asyncPool) return false;
-  *out_ns = SearchDisk_AsyncReadPool_GetAsyncWaitTime(self->async.asyncPool);
+  const RPQueryIterator *self = (RPQueryIterator *)rp;
+  const RedisSearchCtx *sctx = self->sctx;
+  if (!self->async.readyResults) return false;
+  *out_ns = sctx->asyncWaitNs +
+            (sctx->asyncPool ? SearchDisk_AsyncReadPool_GetAsyncWaitTime(sctx->asyncPool) : 0);
   return true;
 }
 
@@ -1365,23 +1386,36 @@ static void srDtor(void *p) {
   }
 }
 
-ResultProcessor *RPSorter_NewByFields(size_t maxresults, const RLookupKey **keys, size_t nkeys, uint64_t ascmap) {
-
+static RPSorter *rpsortNew(void) {
   RPSorter *ret = rm_calloc(1, sizeof(*ret));
-  ret->cmp = nkeys ? cmpByFields : cmpByScore;
-  ret->cmpCtx = ret;
-  ret->fieldcmp.ascendMap = ascmap;
-  ret->fieldcmp.keys = keys;
-  ret->fieldcmp.nkeys = nkeys;
-
-  ret->maxResults = maxresults;
-  ret->pq = mmh_init_with_size(MIN(maxresults, SORTER_HEAP_INITIAL_CAPACITY), ret->cmp, ret->cmpCtx,
-                               srDtor);
   ret->pooledResult = rm_calloc(1, sizeof(*ret->pooledResult));
   *ret->pooledResult = SearchResult_New();
   ret->base.Next = rpsortNext_Accum;
   ret->base.Free = rpsortFree;
   ret->base.type = RP_SORTER;
+  return ret;
+}
+
+ResultProcessor *RPSorter_NewByFields(size_t maxresults, const RLookupKey **keys, size_t nkeys,
+                                      uint64_t ascmap) {
+  RPSorter *ret = rpsortNew();
+  ret->cmp = nkeys ? cmpByFields : cmpByScore;
+  ret->cmpCtx = ret;
+  ret->maxResults = maxresults;
+  ret->pq = mmh_init_with_size(MIN(maxresults, SORTER_HEAP_INITIAL_CAPACITY), ret->cmp, ret->cmpCtx, srDtor);
+  ret->fieldcmp.keys = keys;
+  ret->fieldcmp.nkeys = nkeys;
+  ret->fieldcmp.ascendMap = ascmap;
+  return &ret->base;
+}
+
+ResultProcessor *RPSorter_NewByComparator(size_t maxresults, RPSorterCompareFunc compare,
+                                          void *context) {
+  RPSorter *ret = rpsortNew();
+  ret->cmp = compare;
+  ret->cmpCtx = context;
+  ret->maxResults = maxresults;
+  ret->pq = mmh_init_with_size(MIN(maxresults, SORTER_HEAP_INITIAL_CAPACITY), compare, context, srDtor);
   return &ret->base;
 }
 
@@ -1417,8 +1451,8 @@ ResultProcessor *RPSorter_NewByScore(size_t maxresults, const RLookupKey *scoreT
 
 typedef struct {
   ResultProcessor base;
-  uint32_t offset;
-  uint32_t remaining;
+  size_t offset;
+  size_t remaining;
 } RPPager;
 
 static int rppagerNext_Limit(ResultProcessor *base, SearchResult *r) {
@@ -1443,7 +1477,7 @@ static int rppagerNext_Skip(ResultProcessor *base, SearchResult *r) {
   uint32_t limit = MIN(self->remaining, base->parent->resultLimit);
   // Save the previous limit, so that it will seem untouched to the downstream
   uint32_t downstreamLimit = base->parent->resultLimit;
-  base->parent->resultLimit = self->offset + limit;
+  base->parent->resultLimit = MIN(self->offset + limit, UINT32_MAX);
 
   // If we've not reached the offset
   while (self->offset) {
@@ -1451,14 +1485,14 @@ static int rppagerNext_Skip(ResultProcessor *base, SearchResult *r) {
     if (rc != RS_RESULT_OK) {
       return rc;
     }
-    base->parent->resultLimit--;
+    if (base->parent->resultLimit) base->parent->resultLimit--;
     self->offset--;
     SearchResult_Clear(r);
   }
 
   base->parent->resultLimit = downstreamLimit;
 
-  base->Next = rppagerNext_Limit; // switch to second phase
+  base->Next = rppagerNext_Limit;  // switch to second phase
   return base->Next(base, r);
 }
 
@@ -2208,7 +2242,7 @@ static char *RPTypeLookup[RP_MAX] = {"Index",   "Loader",    "Threadsafe-Loader"
                                      "Grouper", "Projector", "Filter",            "Profile",
                                      "Network", "Metrics Applier", "Key Name Loader", "Score Max Normalizer",
                                      "Vector Normalizer", "Hybrid Merger", "Threadsafe-Depleter", "Depleter",
-                                     "Disk Async Loader"};
+                                     "Disk Async Loader", "Search Reply"};
 
 const char *RPTypeToString(ResultProcessorType type) {
   RS_LOG_ASSERT(type >= 0 && type < RP_MAX, "enum is out of range");

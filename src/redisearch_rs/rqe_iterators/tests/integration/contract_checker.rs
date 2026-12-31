@@ -161,6 +161,9 @@ enum Fault {
     /// `read_with_threshold` is a plain `read`, yielding documents whose bound
     /// cannot reach the threshold.
     IgnoresThreshold,
+    /// `max_score()` rises as the iterator advances: the number of documents read so far, plus
+    /// one.
+    RisingListBound,
 }
 
 /// A minimal sorted-id-list iterator committing exactly one [`Fault`].
@@ -337,6 +340,13 @@ impl<'index> RQEIterator<'index> for Misbehaving<'index> {
             return f64::INFINITY;
         }
         self.result.doc_id as f64
+    }
+
+    fn max_score(&self) -> f64 {
+        if self.fault == Fault::RisingListBound {
+            return self.offset as f64 + 1.0;
+        }
+        f64::INFINITY
     }
 
     fn read_with_threshold(
@@ -642,6 +652,27 @@ fn catches_threshold_read_yielding_below_the_threshold() {
     let _ = it.read_with_threshold(min_score(2.0));
 }
 
+#[test]
+#[should_panic(expected = "max_score: rose from 2 to 3 without a rewind or resume")]
+fn catches_a_list_bound_that_rises() {
+    let mut it = ContractChecker::new(Misbehaving::new(vec![1, 2], Fault::RisingListBound));
+    let _ = it.read();
+    let _ = it.max_score();
+    let _ = it.read();
+    let _ = it.max_score();
+}
+
+#[test]
+fn a_rewind_lets_the_list_bound_rise_again() {
+    let mut it = ContractChecker::new(Misbehaving::new(vec![1, 2], Fault::RisingListBound));
+    let _ = it.read();
+    assert_eq!(it.max_score(), 2.0);
+    it.rewind();
+    let _ = it.read();
+    let _ = it.read();
+    assert_eq!(it.max_score(), 3.0);
+}
+
 /// The [`FieldMaskMock`](crate::utils::FieldMaskMock) test helper survives a
 /// suspend/resume cycle unchanged.
 mod field_mask_mock {
@@ -765,5 +796,22 @@ mod suspend_resume {
             cycle(&ctx, 1, MockResumeResult::Abort),
             ResumeOutcome::Aborted
         ));
+    }
+
+    #[test]
+    fn a_resume_lets_the_list_bound_rise_again() {
+        use crate::utils::blocked::{Block, Blocked};
+
+        let ctx = MockContext::new(0, 0);
+        let guard = ctx.spec_read();
+        let leaf = Blocked::new(vec![Block::uniform(1..=4, 3.0)])
+            .with_list_bound(0.0)
+            .with_list_bound_until_resume(1.0);
+        let it = Box::new(ContractChecker::new(leaf));
+        assert_eq!(it.max_score(), 1.0);
+        let ResumeOutcome::Ok(it) = it.suspend().resume(&guard).expect("resume failed") else {
+            panic!("expected an Ok resume");
+        };
+        assert_eq!(it.max_score(), 3.0);
     }
 }

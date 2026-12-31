@@ -157,6 +157,23 @@ def testIssue1571WithRename(env):
     env.assertEqual(toSortedFlatList(env.cmd('ft.search', 'idx1', 'foo*')), toSortedFlatList([1, 'idx1:{doc}1', ['t', 'foo1', 'index', 'yes']]))
     env.expect('ft.search', 'idx2', 'foo*').equal([0])
 
+def testRenameAcrossKeyFilter(env):
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH',
+               'FILTER', 'startswith(@__key, "live:") && @status == "ready"',
+               'SKIPINITIALSCAN', 'SCHEMA', 't', 'TEXT').ok()
+    conn.execute_command('HSET', 'draft:{x}', 't', 'amber', 'status', 'ready')
+    env.expect('FT.SEARCH', 'idx', 'amber', 'NOCONTENT').equal([0])
+
+    conn.execute_command('RENAME', 'draft:{x}', 'live:{x}')
+    env.expect('FT.SEARCH', 'idx', 'amber', 'NOCONTENT').equal([1, 'live:{x}'])
+
+    conn.execute_command('RENAME', 'live:{x}', 'live:{x}:new')
+    env.expect('FT.SEARCH', 'idx', 'amber', 'NOCONTENT').equal([1, 'live:{x}:new'])
+
+    conn.execute_command('RENAME', 'live:{x}:new', 'draft:{x}')
+    env.expect('FT.SEARCH', 'idx', 'amber', 'NOCONTENT').equal([0])
+
 @skip(cluster=True)
 def testRenameWithFilterUsingFieldValueBetweenIndexes(env):
     """

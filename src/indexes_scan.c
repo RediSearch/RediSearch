@@ -50,10 +50,9 @@
 
 extern DebugCTX globalDebugCtx;
 
-// Registry globals (data-only dependency): specDict_g/specIdDict_g are defined
-// in indexes.c, legacySpecDict in spec.c.
+// Registry globals (data-only dependency): specDict_g is defined in indexes.c,
+// legacySpecDict in spec.c.
 extern dict *specDict_g;
-extern dict *specIdDict_g;
 extern dict *legacySpecDict;
 
 typedef struct {
@@ -611,7 +610,7 @@ end:
     Indexes_SetTempSpecsTimers(TimerOp_Add);
   }
 
-  IndexesScanner_Free(scanner);
+  IndexesScanner_Free(scanner, !hasMore && !IndexesScanner_IsCancelled(scanner));
 
   ReindexPool_UnlockGIL(ctx);
   RedisModule_ScanCursorDestroy(cursor);
@@ -687,9 +686,14 @@ static bool ReindexPool_NothingToScan(RedisModuleCtx *ctx) {
 
 // Assumes that the spec is in a safe state to set a scanner on it (write lock or main thread)
 void IndexSpec_ScanAndReindex(RedisModuleCtx *ctx, StrongRef spec_ref) {
-  if (!ReindexPool_NothingToScan(ctx)) {
-    IndexSpec_ScanAndReindexAsync(spec_ref, (AddedFieldsRange){0});
+  if (ReindexPool_NothingToScan(ctx)) {
+    IndexSpec *spec = StrongRef_Get(spec_ref);
+    if (!spec->scanner) {
+      spec->recoveryMode = SCAN_NONE;
+    }
+    return;
   }
+  IndexSpec_ScanAndReindexAsync(spec_ref, (AddedFieldsRange){0});
 }
 
 // See indexes_scan.h for the contract. Falls back to the same full scan
@@ -786,9 +790,7 @@ void Indexes_UpgradeLegacyIndexes() {
     // Init the index error
     sp->stats.indexError = IndexError_Init();
 
-    // put the new index in the global spec dictionaries (by name and by specId)
-    dictAdd(specDict_g, (void*)sp->specName, spec_ref.rm);
-    dictAdd(specIdDict_g, (void*)(uintptr_t)sp->specId, spec_ref.rm);
+    RS_ASSERT_ALWAYS(Indexes_RegisterSpec(spec_ref));
     SearchDisk_ActivateUsage(sp);
   }
   dictReleaseIterator(iter);

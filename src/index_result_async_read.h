@@ -28,6 +28,7 @@ extern "C" {
 typedef struct IndexResultNode {
   DLLIST node;           // DLLIST node for linking
   RSIndexResult *result; // Deep-copied IndexResult from iterator
+  bool ready;            // Scratch mark while switching pools: its read already completed
 } IndexResultNode;
 
 /**
@@ -42,8 +43,8 @@ typedef struct IndexResultNode {
  * same order as the iterator produces them.
  */
 typedef struct IndexResultAsyncReadState {
-  // Async pool handle
-  RedisSearchDiskAsyncReadPool asyncPool;  // Async read pool (NULL if not using async disk)
+  // Async pool handle, borrowed from the search context's cycle (NULL if not using async disk)
+  RedisSearchDiskAsyncReadPool asyncPool;
 
   // Configuration
   uint16_t poolSize;                       // Maximum number of concurrent async reads
@@ -83,16 +84,26 @@ void IndexResultAsyncRead_Init(IndexResultAsyncReadState *state, uint16_t poolSi
  *
  * @param state Async read state structure
  * @param asyncPool Pre-created async read pool handle
+ * @param previousPoolTaken Whether the state's previous pool was taken from its execution cycle,
+ *        so its reads still in flight are re-queued for this pool to re-issue. Completed results
+ *        stay buffered.
  */
 void IndexResultAsyncRead_SetupAsyncPool(IndexResultAsyncReadState *state,
-                                         RedisSearchDiskAsyncReadPool asyncPool);
+                                         RedisSearchDiskAsyncReadPool asyncPool,
+                                         bool previousPoolTaken);
 
 /**
- * Clean up and free async read state
+ * Clean up and free async read state. Does not touch the borrowed pool.
  *
  * @param state Async read state structure to clean up
  */
 void IndexResultAsyncRead_Free(IndexResultAsyncReadState *state);
+
+/**
+ * Wait for the reads still in flight in `pool`, discarding their results, then free it.
+ * The pool's index must stay open meanwhile. NULL is a no-op.
+ */
+void IndexResultAsyncRead_DrainAndFreePool(RedisSearchDiskAsyncReadPool pool);
 
 /**
  * Refill the async pool from the iterator queue

@@ -177,27 +177,19 @@ static void resizePool(bool newRequest) {
 
 // return number of currently working threads
 size_t workersThreadPool_WorkingThreadCount(void) {
-  RS_ASSERT(_workers_thpool != NULL);
-
-  return redisearch_thpool_num_jobs_in_progress(_workers_thpool);
+  return _workers_thpool ? redisearch_thpool_num_jobs_in_progress(_workers_thpool) : 0;
 }
 
 size_t workersThreadPool_LowPriorityPendingJobsCount(void) {
-  RS_ASSERT(_workers_thpool != NULL);
-
-  return redisearch_thpool_low_priority_pending_jobs(_workers_thpool);
+  return _workers_thpool ? redisearch_thpool_low_priority_pending_jobs(_workers_thpool) : 0;
 }
 
 size_t workersThreadPool_HighPriorityPendingJobsCount(void) {
-  RS_ASSERT(_workers_thpool != NULL);
-
-  return redisearch_thpool_high_priority_pending_jobs(_workers_thpool);
+  return _workers_thpool ? redisearch_thpool_high_priority_pending_jobs(_workers_thpool) : 0;
 }
 
 size_t workersThreadPool_AdminPriorityPendingJobsCount(void) {
-  RS_ASSERT(_workers_thpool != NULL);
-
-  return redisearch_thpool_admin_priority_pending_jobs(_workers_thpool);
+  return _workers_thpool ? redisearch_thpool_admin_priority_pending_jobs(_workers_thpool) : 0;
 }
 
 // return n_threads value.

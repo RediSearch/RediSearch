@@ -43,20 +43,10 @@ void IndexGC_TakeDeferredDeletes(IndexGC *gc, IndexSpec *sp) {
   }
 }
 
-static size_t runIntervalSec(void) {
-  const GCSettings *settings = &RSGlobalConfig.gcConfigParams.gcSettings;
-  return threadPolicyEnabled() ? settings->threadGcRunIntervalSec : settings->forkGcRunIntervalSec;
-}
-
-// Whether a scheduled cycle should wait for more deletions; under THREAD the wait grows with the
-// index. The absolute threshold is checked first, so an idle index never takes the lock.
-static bool belowCleanThreshold(IndexSpec *sp, size_t deleted) {
-  const GCSettings *settings = &RSGlobalConfig.gcConfigParams.gcSettings;
-  if (!threadPolicyEnabled()) {
-    return deleted < settings->forkGcCleanThreshold;
-  }
-  return !GC_MeetsCleanThreshold(sp, deleted, settings->threadGcCleanThreshold,
-                                 settings->gcCleanRatioPpm);
+// Whether a scheduled cycle should wait for more deletions. The absolute threshold is checked
+// first, so an index below a nonzero threshold never takes the lock.
+static bool belowCleanBar(IndexSpec *sp, size_t deleted, IndexGCCleanBar bar) {
+  return !GC_MeetsCleanThreshold(sp, deleted, bar.threshold, bar.ratioPpm);
 }
 
 bool IndexGC_RunCycle(IndexGC *gc, GCForcedRun *forced, const IndexGCHook *hook) {
@@ -78,10 +68,11 @@ bool IndexGC_RunCycle(IndexGC *gc, GCForcedRun *forced, const IndexGCHook *hook)
 
   IndexGC_TakeDeferredDeletes(gc, StrongRef_Get(early_check));
 
-  if (!forced && belowCleanThreshold(StrongRef_Get(early_check), gc->deletedOrUpdatedDocsFromLastRun)) {
-    // A cycle sets the interval it re-arms with; a skipped one must too, or a CONFIG SET never
-    // reaches an index that stays below the threshold.
-    gc->retryIntervalMs = GC_IntervalSecToMs(runIntervalSec());
+  if (!forced && belowCleanBar(StrongRef_Get(early_check), gc->deletedOrUpdatedDocsFromLastRun,
+                               gc->cleanBar)) {
+    // Nothing is left to retry: without this, a threshold raised after a failed fork would
+    // keep the index on the retry interval until enough changes accumulate.
+    gc->schedState = INDEX_GC_SCHED_OK;
     IndexSpecRef_Release(early_check);
     return true;
   }
@@ -146,18 +137,56 @@ static void getStatsCb(void *gcCtx, InfoGCStats *out) {
   out->lastRunTimeMs = gc->stats.lastRunTimeMs;
 }
 
-static long long getIntervalMsCb(void *ctx) {
+// This and onQueueRunCb promote with the plain reference API, not IndexSpecRef_Promote: they run
+// on the main thread, possibly inside a command, whose crash-report slot they must not clear.
+size_t IndexGC_RunIntervalSec(const IndexGC *gc) {
+  StrongRef ref = WeakRef_Promote(gc->index);
+  const IndexSpec *sp = StrongRef_Get(ref);
+  if (!sp) {
+    return IndexGCSettings_GlobalRunIntervalSec();
+  }
+  const size_t sec = IndexGCSettings_RunIntervalSec(&sp->gcSettings);
+  StrongRef_Release(ref);
+  return sec;
+}
+
+// The retry interval stays global: only the run interval can be set per index.
+static GCTimerPlan nextTimerCb(void *ctx) {
+  const IndexGC *gc = ctx;
+  if (gc->schedState == INDEX_GC_SCHED_FORK_FAILED) {
+    const size_t retrySec = RSGlobalConfig.gcConfigParams.gcSettings.forkGcRetryInterval;
+    return (GCTimerPlan){.kind = GC_TIMER_RETRY, .intervalMs = GC_IntervalSecToMs(retrySec)};
+  }
+  return (GCTimerPlan){.kind = GC_TIMER_RUN_INTERVAL,
+                       .intervalMs = GC_IntervalSecToMs(IndexGC_RunIntervalSec(gc))};
+}
+
+static IndexGCCleanBar effectiveCleanBar(const IndexSpec *sp) {
+  return (IndexGCCleanBar){
+      .threshold = IndexGCSettings_CleanThreshold(&sp->gcSettings),
+      .ratioPpm = IndexGCSettings_CleanRatioPpm(&sp->gcSettings),
+  };
+}
+
+static void onQueueRunCb(void *ctx) {
   IndexGC *gc = ctx;
-  return gc->retryIntervalMs;
+  StrongRef ref = WeakRef_Promote(gc->index);
+  const IndexSpec *sp = StrongRef_Get(ref);
+  if (!sp) {
+    return;  // the run finds the drop; the bar no longer matters
+  }
+  gc->cleanBar = effectiveCleanBar(sp);
+  StrongRef_Release(ref);
 }
 
 IndexGC *IndexGC_Create(StrongRef spec_ref, GCCallbacks *callbacks) {
   IndexGC *forkGc = rm_calloc(1, sizeof(*forkGc));
   *forkGc = (IndexGC){
       .index = StrongRef_Demote(spec_ref),
+      .schedState = INDEX_GC_SCHED_OK,
       .deletedOrUpdatedDocsFromLastRun = 0,
   };
-  forkGc->retryIntervalMs = GC_IntervalSecToMs(runIntervalSec());
+  forkGc->cleanBar = effectiveCleanBar(StrongRef_Get(spec_ref));
 
   forkGc->cleanNumericEmptyNodes = RSGlobalConfig.gcConfigParams.gcSettings.forkGCCleanNumericEmptyNodes;
   forkGc->ctx = RedisModule_GetDetachedThreadSafeContext(RSDummyContext);
@@ -166,11 +195,12 @@ IndexGC *IndexGC_Create(StrongRef spec_ref, GCCallbacks *callbacks) {
   callbacks->periodicCallback = periodicCb;
   callbacks->renderStats = statsCb;
   callbacks->renderStatsForInfo = statsForInfoCb;
-  callbacks->getIntervalMs = getIntervalMsCb;
+  callbacks->nextTimer = nextTimerCb;
   callbacks->onDelete = deleteOrUpdateCb;
   callbacks->onWrite = NULL; // writes are not tracked for forkGC
   callbacks->onUpdate = deleteOrUpdateCb;
   callbacks->getStats = getStatsCb;
+  callbacks->onQueueRun = onQueueRunCb;
 
   return forkGc;
 }

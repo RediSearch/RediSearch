@@ -79,8 +79,7 @@ static RedisModuleAsyncScanDoneReason Indexes_AsyncScanWaitForDone(AsyncReindexD
   return reason;
 }
 
-// Per-key callback. Main thread, GIL held, value pinned. AsyncScan is at-least-once, so a key
-// may arrive more than once; the DocIdMeta guard below skips keys already indexed in this spec.
+// Per-key callback. Main thread, GIL held, value pinned.
 static void Indexes_AsyncScanKeyCB(RedisModuleCtx *ctx, RedisModuleScanCursor *cursor,
                                    RedisModuleKey *key, RedisModuleString *name, void *privdata) {
   REDISMODULE_NOT_USED(cursor);
@@ -112,9 +111,10 @@ static void Indexes_AsyncScanKeyCB(RedisModuleCtx *ctx, RedisModuleScanCursor *c
     // through instead of reopening by name.
     if (SchemaRule_ShouldIndex(sp, name, type, key)) {
       uint64_t docId = 0;
-      if (DocIdMeta_GetWithOpenKey(key, sp->specId, &docId) == REDISMODULE_OK && docId != 0) {
-        // Already indexed in this spec; skip to avoid clobbering a fresher version.
-      } else {
+      const bool skipExisting =
+          !IndexSpec_ShouldReindexExisting(sp) &&
+          DocIdMeta_GetWithOpenKey(key, sp->specId, &docId) == REDISMODULE_OK && docId != 0;
+      if (!skipExisting) {
         IndexSpec_UpdateDoc(sp, ctx, name, type, key, NULL, 0);
       }
     }
@@ -668,14 +668,9 @@ done:
   RedisModule_Log(ctx, "debug", "AsyncScan: index %s scan task exiting (scanned=%zu)",
                   scanner->spec_name_for_logs, scanner->scannedKeys);
 
-  // Take the GIL around IndexesScanner_Free: it clears sp->scanner / sp->scan_in_progress, both
-  // read by FT.INFO (fillReplyWithIndexInfo) on the main thread. This task runs GIL-released
-  // between batches, so without the GIL a scan finishing concurrently with INFO could race or
-  // leave INFO dereferencing a freed scanner. The spec lock is not enough: Free
-  // also touches the process-global global_spec_scanner, and INFO reads sp->scanner without any
-  // per-spec lock (it relies on the GIL). The GIL is the real contract here, same as the sync scan.
+  // FT.INFO relies on the GIL to keep both the per-index and global scanner pointers alive.
   ReindexPool_LockGIL(ctx);
-  IndexesScanner_Free(scanner);
+  IndexesScanner_Free(scanner, rc == REDISMODULE_ASYNCSCAN_EXHAUSTED);
   ReindexPool_UnlockGIL(ctx);
 
   pthread_cond_destroy(&driver.cond);

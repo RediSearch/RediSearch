@@ -27,6 +27,9 @@
 // Assuming the GIL is held by the caller
 TotalIndexesInfo IndexesInfo_TotalInfo() {
   TotalIndexesInfo info = {0};
+  if (!specDict_g) {
+    return info;
+  }
   info.min_mem = -1;  // Initialize to max value
   // Since we are holding the GIL, we know the BG indexer is not currently running, but it might
   // have been running before we acquired the GIL.
@@ -96,12 +99,13 @@ TotalIndexesInfo IndexesInfo_TotalInfo() {
     // Index
     size_t activeQueries = IndexSpec_GetActiveQueries(sp);
     size_t activeWrites = IndexSpec_GetActiveWrites(sp);
+    const bool scanning = sp->scanner != NULL;
     if (activeQueries) info.num_active_indexes_querying++;
-    if (activeWrites || sp->scan_in_progress) info.num_active_indexes_indexing++;
-    if (activeQueries || activeWrites || sp->scan_in_progress) info.num_active_indexes++;
+    if (activeWrites || scanning) info.num_active_indexes_indexing++;
+    if (activeQueries || activeWrites || scanning) info.num_active_indexes++;
     info.total_active_queries += activeQueries;
     info.total_active_write_threads += activeWrites;
-    BGIndexerInProgress |= sp->scan_in_progress;
+    BGIndexerInProgress |= scanning;
     info.total_num_docs_in_indexes += sp->stats.scoring.numDocuments;
     info.total_inverted_index_blocks +=
         cachedDisk ? diskMetrics.blocks : IndexSpec_TotalBlockCount(sp);

@@ -8,6 +8,9 @@
  */
 
 #include "gtest/gtest.h"
+extern "C" {
+#include "util/dict.h"
+}
 #include "common.h"
 
 // Give openVectorIndex C linkage before query_test_utils.h includes this header transitively.
@@ -16,15 +19,18 @@ extern "C" {
 }
 
 #include "concurrent_ctx.h"
-#include "query_test_utils.h"
-#include "query_eval_ffi.h"
 
 extern "C" {
+#include "alias.h"
+#include "disk_spec.h"
 #include "info/info_command.h"
+#include "info/field_spec_info.h"
 #include "rules.h"
 #include "search_disk.h"
+#include "spec_id_registry_ffi.h"
 #include "search_disk_api.h"
 #include "tag_index.h"
+#include "vector_index.h"
 #include "triemap_ffi.h"
 int RegisterDebugCommands(RedisModuleCommand *debugCommand);
 int TagValsCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
@@ -32,9 +38,14 @@ extern RedisSearchDiskAPI *disk;
 extern bool isFlex;
 }
 
-#include <limits>
+#include "query_eval_ffi.h"
+#include "query_test_utils.h"
+
 #include <algorithm>
+#include <limits>
+#include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -86,12 +97,14 @@ class DiskSchemaOpenTest : public ::testing::Test {
   static inline int closeOnMainThreadCalls = 0;
   static inline int closeIndexSpecCalls = 0;
   static inline int rdbStateToken = 0;
+  // Off where a spec is opened through an RDB IO, which brings its own context.
+  static inline bool openFromDummyCtx = true;
   static inline SearchDiskCompactionCallbacks compactionCallbacks{};
 
   static bool recordSchema(RedisModuleCtx *ctx, void *privateData, IndexFlags flags,
                            const SearchDiskField *fields, size_t n) {
     auto *index = reinterpret_cast<RedisSearchDiskIndexSpec *>(privateData);
-    EXPECT_EQ(ctx, RSDummyContext);
+    if (openFromDummyCtx) EXPECT_EQ(ctx, RSDummyContext);
     flagsAtOpen.push_back(flags);
     numFieldsAtOpen.push_back(reinterpret_cast<IndexSpec *>(index)->numFields);
     std::vector<Desc> descs;
@@ -134,6 +147,7 @@ class DiskSchemaOpenTest : public ::testing::Test {
     openError = nullptr;
     initMissingResult = true;
     closeOnMainThreadCalls = closeIndexSpecCalls = 0;
+    openFromDummyCtx = true;
 
     api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t, size_t) { return true; };
     api.basic.reserveOpenFiles = [](RedisSearchDisk *) { return true; };
@@ -224,6 +238,25 @@ class DiskSchemaOpenTest : public ::testing::Test {
     IndexSpec *sp = Indexes_CreateNewSpec(RSDummyContext, args, args.size(), err);
     if (sp) created.push_back(IndexSpec_GetStrongRefUnsafe(sp));
     return sp;
+  }
+
+  // The disk metrics FT.INFO reads, all zero.
+  void stubInfoMetrics() {
+    api.docTable.getMaxDocId = [](RedisSearchDiskIndexSpec *) -> t_docId { return 0; };
+    api.metrics.getNumRecords = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+    api.metrics.getInvertedIndexTotalBlocks = [](RedisSearchDiskIndexSpec *) -> uint64_t {
+      return 0;
+    };
+    api.metrics.getInvertedIndexTotalMemory =
+        [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+    api.metrics.collectIndexMetrics = [](RedisSearchDisk *,
+                                         RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+    api.metrics.collectInfoIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) {
+      return CachedIndexMetrics{};
+    };
+    api.metrics.getCfFieldMetrics = [](const RedisSearchDiskIndexSpec *, t_fieldIndex) {
+      return PerFieldCfDiskMetrics{};
+    };
   }
 
   static std::vector<const char *> withVector(std::vector<const char *> schema, const char *name) {
@@ -1093,29 +1126,47 @@ TEST_F(DiskSchemaOpenTest, TagValsEnumeratesDiskDictionary) {
   reply.clear();
 }
 
-TEST_F(DiskSchemaOpenTest, IndexInfoReportsTagDictionaryMemory) {
+TEST_F(DiskSchemaOpenTest, IndexInfoReportsTagDictionaryMemoryAndResourceTotals) {
   api.docTable.getMaxDocId = [](RedisSearchDiskIndexSpec *) -> t_docId { return 0; };
   api.metrics.getNumRecords = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
-  api.metrics.getInvertedIndexTotalBlocks = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.getInvertedIndexTotalBlocks = [](RedisSearchDiskIndexSpec *) -> uint64_t {
+    return 0;
+  };
   api.metrics.getInvertedIndexTotalMemory =
       [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
-  api.metrics.collectIndexMetrics =
-      [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.collectIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t {
+    return 0;
+  };
   api.metrics.collectInfoIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) {
-    return CachedIndexMetrics{};
+    CachedIndexMetrics result{};
+    result.ram_usage_bytes = 123;
+    result.disk_usage = 4567;
+    result.memory = 99999;
+    return result;
+  };
+  api.metrics.getTextFieldMetrics = [](const RedisSearchDiskIndexSpec *, t_fieldId) {
+    return PerFieldTextDiskMetrics{};
   };
   api.metrics.getCfFieldMetrics = [](const RedisSearchDiskIndexSpec *, t_fieldIndex) {
     return PerFieldCfDiskMetrics{};
   };
 
   QueryError err = QueryError_Default();
-  IndexSpec *withTags = create("info_with_tags", {"tag", "TAG"}, &err);
+  IndexSpec *withTags =
+      create("info_with_tags", withVector({"tag", "TAG", "title", "TEXT"}, "embedding"), &err);
   ASSERT_NE(withTags, nullptr) << QueryError_GetUserError(&err);
   ASSERT_NE(withTags->diskSpec, nullptr);
   IndexSpec *withoutTags = create("info_without_tags", {"price", "NUMERIC"}, &err);
   ASSERT_NE(withoutTags, nullptr) << QueryError_GetUserError(&err);
   ASSERT_NE(withoutTags->diskSpec, nullptr);
 
+  VecSimIndex *vectorIndex = openVectorIndex(RSDummyContext, &withTags->fields[2], CREATE_INDEX);
+  ASSERT_NE(vectorIndex, nullptr);
+  float vector[] = {1, 2, 3, 4};
+  ASSERT_EQ(VecSimIndex_AddVector(vectorIndex, vector, 1), 1);
+  size_t vectorRam = IndexSpec_VectorIndexesSize(withTags);
+  ASSERT_GT(vectorRam, 0u);
+  IndexSpec_AddTerm(withTags, "hello", 5);
   const char *values[] = {"blue", "green"};
   TagIndex *tag = TagIndex_Open(&withTags->fields[0]);
   ASSERT_NE(tag, nullptr);
@@ -1123,10 +1174,14 @@ TEST_F(DiskSchemaOpenTest, IndexInfoReportsTagDictionaryMemory) {
 
   Restore stringHook{RedisModule_ReplyWithSimpleString};
   Restore doubleHook{RedisModule_ReplyWithDouble};
+  Restore integerHook{RedisModule_ReplyWithLongLong};
   static bool isTagOverheadKey;
+  static std::string key;
+  static std::map<std::string, long long> totals;
   static std::optional<double> tagOverhead;
   RedisModule_ReplyWithSimpleString = [](RedisModuleCtx *, const char *value) {
-    isTagOverheadKey = strcmp(value, "tag_overhead_sz_mb") == 0;
+    key = value;
+    isTagOverheadKey = key == "tag_overhead_sz_mb";
     return REDISMODULE_OK;
   };
   RedisModule_ReplyWithDouble = [](RedisModuleCtx *, double value) {
@@ -1136,19 +1191,133 @@ TEST_F(DiskSchemaOpenTest, IndexInfoReportsTagDictionaryMemory) {
     return REDISMODULE_OK;
   };
 
+  RedisModule_ReplyWithLongLong = [](RedisModuleCtx *, long long value) {
+    if (key == "ram_usage_bytes" || key == "storage_bytes") totals.emplace(key, value);
+    return REDISMODULE_OK;
+  };
+
   const auto readTagOverhead = [](const char *index) {
     isTagOverheadKey = false;
     tagOverhead.reset();
+    totals.clear();
     RMCK::ArgvList args(RSDummyContext, "FT.INFO", index);
     EXPECT_EQ(IndexInfoCommand(RSDummyContext, args.data(), args.size()), REDISMODULE_OK);
     return tagOverhead;
   };
   EXPECT_GT(readTagOverhead("info_with_tags").value_or(-1.0), 0.0);
+  EXPECT_EQ(totals.at("ram_usage_bytes"), 123 + IndexSpec_collect_tags_overhead(withTags) +
+                                              IndexSpec_collect_text_overhead(withTags) +
+                                              vectorRam);
+  EXPECT_EQ(totals.at("storage_bytes"), 4567);
   EXPECT_EQ(readTagOverhead("info_without_tags"), 0.0);
+  EXPECT_EQ(totals.at("ram_usage_bytes"), 123 + IndexSpec_collect_text_overhead(withoutTags));
+  EXPECT_EQ(totals.at("storage_bytes"), 4567);
 }
 
-// Every diagnostic carries its own value, so a reply that reads the wrong member fails.
-TEST_F(DiskSchemaOpenTest, IndexInfoReportsMissingDiagnostics) {
+// Disk GC reads only the search-thread-gc-* run interval and clean threshold and the
+// search-gc-clean-ratio-ppm globals, whatever the policy and the index's values, so those are the
+// effective values a disk index reports.
+TEST_F(DiskSchemaOpenTest, IndexInfoReportsDiskGCSettings) {
+  stubInfoMetrics();
+  QueryError err = QueryError_Default();
+  IndexSpec *sp = create("info_gc_settings", {"tag", "TAG"}, &err);
+  ASSERT_NE(sp, nullptr) << QueryError_GetUserError(&err);
+  ASSERT_NE(sp->diskSpec, nullptr);
+
+  Restore globals{RSGlobalConfig.gcConfigParams.gcSettings};
+  Restore policy{RSGlobalConfig.gcConfigParams.gcPolicy};
+  RSGlobalConfig.gcConfigParams.gcPolicy = GCPolicy_Thread;
+  GCSettings &global = RSGlobalConfig.gcConfigParams.gcSettings;
+  global.forkGcRunIntervalSec = 20;
+  global.forkGcCleanThreshold = 30;
+  global.threadGcRunIntervalSec = 40;
+  global.threadGcCleanThreshold = 50;
+  global.gcCleanRatioPpm = 60;
+  global.forkGcCleanRatioPpm = 70;
+  sp->gcSettings.overrides[INDEX_GC_FORK_RUN_INTERVAL] = IndexGCOverride{true, 5};
+  sp->gcSettings.overrides[INDEX_GC_THREAD_CLEAN_THRESHOLD] = IndexGCOverride{true, 0};
+
+  Restore stringHook{RedisModule_ReplyWithSimpleString};
+  Restore integerHook{RedisModule_ReplyWithLongLong};
+  Restore nullHook{RedisModule_ReplyWithNull};
+  RedisModule_ReplyWithSimpleString = [](RedisModuleCtx *ctx, const char *value) {
+    RMCK_GetReplyLog(ctx).emplace_back("string:" + std::string(value));
+    return REDISMODULE_OK;
+  };
+  RedisModule_ReplyWithLongLong = [](RedisModuleCtx *ctx, long long value) {
+    RMCK_GetReplyLog(ctx).emplace_back("integer:" + std::to_string(value));
+    return REDISMODULE_OK;
+  };
+  RedisModule_ReplyWithNull = [](RedisModuleCtx *ctx) {
+    RMCK_GetReplyLog(ctx).emplace_back("null");
+    return REDISMODULE_OK;
+  };
+
+  const auto gcSection = []() {
+    auto &reply = RMCK_GetReplyLog(RSDummyContext);
+    reply.clear();
+    RMCK::ArgvList args(RSDummyContext, "FT.INFO", "info_gc_settings");
+    EXPECT_EQ(IndexInfoCommand(RSDummyContext, args.data(), args.size()), REDISMODULE_OK);
+    const auto begin = std::find(reply.begin(), reply.end(), "string:gc_settings");
+    const auto end = std::find(begin, reply.end(), "string:cursor_stats");
+    EXPECT_NE(end, reply.end());
+    const std::vector<std::string> section(begin, end);
+    reply.clear();
+    return section;
+  };
+  EXPECT_EQ(gcSection(), (std::vector<std::string>{
+                             "string:gc_settings",
+                             "map:postponed",
+                             "string:search-fork-gc-run-interval",
+                             "map:postponed",
+                             "string:override",
+                             "integer:5",
+                             "string:effective",
+                             "null",
+                             "setmap:2",
+                             "string:search-thread-gc-run-interval",
+                             "map:postponed",
+                             "string:override",
+                             "null",
+                             "string:effective",
+                             "integer:40",
+                             "setmap:2",
+                             "string:search-thread-gc-clean-threshold",
+                             "map:postponed",
+                             "string:override",
+                             "integer:0",
+                             "string:effective",
+                             "integer:50",
+                             "setmap:2",
+                             "string:search-gc-clean-ratio-ppm",
+                             "map:postponed",
+                             "string:override",
+                             "null",
+                             "string:effective",
+                             "integer:60",
+                             "setmap:2",
+                             "setmap:4",
+                         }));
+
+  // The FORK ratio, which disk GC does not read, appears only once the index has a value for it.
+  sp->gcSettings.overrides[INDEX_GC_FORK_CLEAN_RATIO] = IndexGCOverride{true, 8};
+  const std::vector<std::string> section = gcSection();
+  const std::vector<std::string> forkRatio = {
+      "string:search-fork-gc-clean-ratio-ppm",
+      "map:postponed",
+      "string:override",
+      "integer:8",
+      "string:effective",
+      "null",
+      "setmap:2",
+  };
+  EXPECT_NE(std::search(section.begin(), section.end(), forkRatio.begin(), forkRatio.end()),
+            section.end());
+  EXPECT_EQ(section.back(), "setmap:5");
+}
+
+// Distinct values catch replies that read the wrong resource member.
+TEST_F(DiskSchemaOpenTest, IndexInfoReportsMissingResources) {
   api.docTable.getMaxDocId = [](RedisSearchDiskIndexSpec *) -> t_docId { return 0; };
   api.metrics.getNumRecords = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
   api.metrics.getInvertedIndexTotalBlocks = [](RedisSearchDiskIndexSpec *) -> uint64_t {
@@ -1164,12 +1333,12 @@ TEST_F(DiskSchemaOpenTest, IndexInfoReportsMissingDiagnostics) {
   };
   api.metrics.collectInfoIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) {
     CachedIndexMetrics metrics{};
-    metrics.missing = {41, 42, 43, 44, 45, 46, 47, 48, 49};
+    metrics.missing = {41, 42};
     return metrics;
   };
 
   QueryError err = QueryError_Default();
-  ASSERT_NE(create("info_missing_diagnostics", {"tag", "TAG"}, &err), nullptr)
+  ASSERT_NE(create("info_missing_resources", {"tag", "TAG"}, &err), nullptr)
       << QueryError_GetUserError(&err);
 
   Restore stringHook{RedisModule_ReplyWithSimpleString};
@@ -1185,29 +1354,15 @@ TEST_F(DiskSchemaOpenTest, IndexInfoReportsMissingDiagnostics) {
 
   auto &reply = RMCK_GetReplyLog(RSDummyContext);
   reply.clear();
-  RMCK::ArgvList args(RSDummyContext, "FT.INFO", "info_missing_diagnostics");
+  RMCK::ArgvList args(RSDummyContext, "FT.INFO", "info_missing_resources");
   ASSERT_EQ(IndexInfoCommand(RSDummyContext, args.data(), args.size()), REDISMODULE_OK);
   const std::vector<std::string> expected = {"missing",
                                              "map:postponed",
-                                             "memtable_bytes",
+                                             "write_buffer_ram_bytes",
                                              "41",
                                              "storage_bytes",
                                              "42",
-                                             "active_memtable_bytes",
-                                             "43",
-                                             "immutable_memtable_count",
-                                             "44",
-                                             "immutable_memtable_entry_count",
-                                             "45",
-                                             "flush_pending_column_family_count",
-                                             "46",
-                                             "live_version_count",
-                                             "47",
-                                             "compaction_cycles_total",
-                                             "48",
-                                             "compaction_duration_ms_total",
-                                             "49",
-                                             "setmap:9"};
+                                             "setmap:2"};
   EXPECT_NE(std::search(reply.begin(), reply.end(), expected.begin(), expected.end()), reply.end())
       << ::testing::PrintToString(reply);
   reply.clear();
@@ -1392,6 +1547,176 @@ TEST_F(DiskTagPersistenceTest, InvalidSecondDictionaryDiscardsLoadedCountValues)
   loaded = IndexSpec_RdbLoad(io, INDEX_CURRENT_VERSION, true, &err);
   EXPECT_EQ(loaded, nullptr);
   QueryError_ClearError(&err);
+}
+
+// Drives the end of an SST load for `loaded`, staged as the load leaves it until LOADING_ENDED.
+class DiskSstFinishFallbackTest : public DiskSchemaOpenLoadTest {
+ protected:
+  static inline std::vector<const void *> markedForDeletion;
+  // Specs whose SST disk state opens; every other staged spec fails to open.
+  static inline std::set<uint64_t> openableIds;
+  static inline bool restoreHasOpenFiles = true;
+  std::vector<RedisModuleIO *> stagedIos;
+
+  void SetUp() override {
+    DiskSchemaOpenLoadTest::SetUp();
+    markedForDeletion.clear();
+    openableIds.clear();
+    restoreHasOpenFiles = true;
+    // The replacement spec is deserialized.
+    openFromDummyCtx = false;
+    api.slotMigration.forEachPendingTrim = [](RedisSearchDiskIndexSpec *,
+                                              SearchDiskPendingSlotTrimCallback, void *) {};
+    api.basic.reserveRestoreOpenFiles = [](RedisSearchDisk *, size_t) {
+      return restoreHasOpenFiles;
+    };
+    api.index.markToBeDeleted = [](RedisSearchDiskIndexSpec *index) {
+      markedForDeletion.push_back(index);
+    };
+    api.basic.openIndexSpecWithRdbState =
+        [](RedisModuleCtx *, RedisSearchDisk *, const HiddenString *, const char *, size_t,
+           uint64_t specId, DocumentType, RedisSearchDiskRdbState *, IndexFlags,
+           const SearchDiskField *, size_t, const SearchDiskCompactionCallbacks *,
+           void *privateData) {
+          events.emplace_back("openIndexWithRdbState");
+          return openableIds.count(specId)
+                     ? reinterpret_cast<RedisSearchDiskIndexSpec *>(privateData)
+                     : nullptr;
+        };
+  }
+
+  void TearDown() override {
+    for (auto *staged : stagedIos) RMCK_FreeRdbIO(staged);
+    DiskSchemaOpenLoadTest::TearDown();
+  }
+
+  void stage() {
+    loaded->pendingDiskRdbState = reinterpret_cast<RedisSearchDiskRdbState *>(&rdbStateToken);
+    Spec_AddToDict(IndexSpec_GetStrongRefUnsafe(loaded).rm);
+  }
+
+  // Stages `loaded` and makes room to load the next spec of the same load. Returns its id.
+  uint64_t stageAndKeepLoading() {
+    stage();
+    const uint64_t specId = loaded->specId;
+    stagedIos.push_back(io);
+    io = nullptr;
+    loaded = nullptr;
+    return specId;
+  }
+
+  // Finishing releases the staged spec; returns the index then registered under `name`.
+  IndexSpec *finish(const char *name) {
+    loaded = nullptr;
+    Indexes_FinishSSTReplication(RSDummyContext);
+    return registered(name);
+  }
+
+  IndexSpec *registered(const char *name) {
+    auto *sp = static_cast<IndexSpec *>(StrongRef_Get(Indexes_LoadIndexSpecUnsafe(name)));
+    if (sp) created.push_back(IndexSpec_GetStrongRefUnsafe(sp));
+    return sp;
+  }
+};
+
+TEST_F(DiskSstFinishFallbackTest, FailedOpenRebuildsTheIndexUnderAFreshId) {
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad("sst_rebuild", {"title", "TEXT", "tags", "TAG"}));
+  HiddenString *alias = NewHiddenString("sst_rebuild_alias", strlen("sst_rebuild_alias"), false);
+  QueryError err = QueryError_Default();
+  ASSERT_EQ(IndexAlias_Add(alias, IndexSpec_GetStrongRefUnsafe(loaded), 0, &err), REDISMODULE_OK);
+  HiddenString_Free(alias, false);
+  const uint64_t stagedId = loaded->specId;
+  stage();
+  Restore gcEnabled{RSGlobalConfig.gcConfigParams.enableGC};
+  RSGlobalConfig.gcConfigParams.enableGC = true;
+  api.docTable.getDeletedIdsCount = [](RedisSearchDiskIndexSpec *) { return uint64_t{0}; };
+  static std::vector<const void *> activated;
+  activated.clear();
+  api.metrics.activateTarget = [](RedisSearchDiskIndexSpec *index) { activated.push_back(index); };
+
+  IndexSpec *rebuilt = finish("sst_rebuild");
+
+  ASSERT_NE(rebuilt, nullptr);
+  EXPECT_EQ(events, (std::vector<std::string>{"openIndexWithRdbState", "openIndex"}));
+  EXPECT_GT(rebuilt->specId, stagedId);
+  EXPECT_EQ(specIdsAtOpen.back(), rebuilt->specId);
+  EXPECT_EQ(SpecIdRegistry_Get(stagedId), nullptr);
+  EXPECT_EQ(rebuilt->diskSpec, reinterpret_cast<RedisSearchDiskIndexSpec *>(rebuilt));
+  EXPECT_EQ(rebuilt->pendingDiskRdbState, nullptr);
+  EXPECT_EQ(openCalls.back(), (std::vector<Desc>{{0, INDEXFLD_T_FULLTEXT}, {1, INDEXFLD_T_TAG}}));
+  EXPECT_EQ(StrongRef_Get(Indexes_LoadIndexSpecUnsafe("sst_rebuild_alias")), rebuilt);
+  EXPECT_NE(rebuilt->gc, nullptr);
+  EXPECT_EQ(activated, std::vector<const void *>{rebuilt});
+}
+
+TEST_F(DiskSstFinishFallbackTest, FailureAfterTheOpenDeletesTheOpenedIndex) {
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad("sst_rebuild_vector", withVector({"tags", "TAG"}, "v")));
+  openableIds.insert(loaded->specId);
+  api.vector.createVectorIndex = [](RedisModuleCtx *, RedisSearchDiskIndexSpec *,
+                                    const VecSimParamsDisk *) -> void * {
+    events.emplace_back("createVector");
+    return nullptr;
+  };
+  const void *staged = loaded;
+  stage();
+
+  IndexSpec *rebuilt = finish("sst_rebuild_vector");
+
+  ASSERT_NE(rebuilt, nullptr);
+  EXPECT_EQ(events,
+            (std::vector<std::string>{"openIndexWithRdbState", "createVector", "openIndex"}));
+  EXPECT_EQ(markedForDeletion, std::vector<const void *>{staged});
+  EXPECT_EQ(closeOnMainThreadCalls, 1);
+}
+
+TEST_F(DiskSstFinishFallbackTest, FailedOpenUnderTheSstFlagDropsTheIndex) {
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad("sst_rebuild_flagged", {"title", "TEXT"}));
+  stage();
+  Restore flags{RedisModule_GetContextFlags};
+  RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_SST_RDB; };
+
+  EXPECT_EQ(finish("sst_rebuild_flagged"), nullptr);
+  EXPECT_EQ(events, (std::vector<std::string>{"openIndexWithRdbState"}));
+}
+
+TEST_F(DiskSstFinishFallbackTest, RebuildsOnlyTheFailedIndexesAfterOpeningTheOthers) {
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad("sst_opens", {"title", "TEXT"}));
+  const uint64_t opensId = stageAndKeepLoading();
+  openableIds.insert(opensId);
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad("sst_fails_a", {"title", "TEXT"}));
+  const uint64_t failsAId = stageAndKeepLoading();
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad("sst_fails_b", {"tags", "TAG"}));
+  const uint64_t failsBId = loaded->specId;
+  stage();
+
+  IndexSpec *failsB = finish("sst_fails_b");
+  IndexSpec *opens = registered("sst_opens");
+  IndexSpec *failsA = registered("sst_fails_a");
+
+  ASSERT_NE(opens, nullptr);
+  ASSERT_NE(failsA, nullptr);
+  ASSERT_NE(failsB, nullptr);
+  // Every staged spec is opened before any replacement, so the walk never visits a replacement.
+  EXPECT_EQ(events, (std::vector<std::string>{"openIndexWithRdbState", "openIndexWithRdbState",
+                                              "openIndexWithRdbState", "openIndex", "openIndex"}));
+  EXPECT_EQ(opens->specId, opensId);
+  EXPECT_EQ(opens->diskSpec, reinterpret_cast<RedisSearchDiskIndexSpec *>(opens));
+  EXPECT_GT(failsA->specId, std::max(failsAId, failsBId));
+  EXPECT_GT(failsB->specId, std::max(failsAId, failsBId));
+  EXPECT_NE(failsA->specId, failsB->specId);
+  EXPECT_EQ(SpecIdRegistry_Get(failsAId), nullptr);
+  EXPECT_EQ(SpecIdRegistry_Get(failsBId), nullptr);
+}
+
+TEST_F(DiskSstFinishFallbackTest, RebuildRefusedForOpenFilesDropsTheIndex) {
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad("sst_rebuild_refused", {"title", "TEXT"}));
+  const uint64_t stagedId = loaded->specId;
+  stage();
+  restoreHasOpenFiles = false;
+
+  EXPECT_EQ(finish("sst_rebuild_refused"), nullptr);
+  EXPECT_EQ(events, (std::vector<std::string>{"openIndexWithRdbState"}));
+  EXPECT_EQ(SpecIdRegistry_Get(stagedId), nullptr);
 }
 
 TEST(DiskMultiValueSupport, OnlySupportedFieldTypes) {

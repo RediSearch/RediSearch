@@ -14,6 +14,7 @@
 extern "C" {
 #include "info/info_redis/info_redis.h"
 #include "info/field_spec_info.h"
+#include "indexes.h"
 #include "search_disk.h"
 #include "tag_index.h"
 #include "search_disk_api.h"
@@ -200,6 +201,25 @@ TEST_F(InfoSectionsTest, CheapSectionsDoNotCollectDiskMetrics) {
     EXPECT_EQ(collections, 0) << name;
     EXPECT_EQ(diskOutputs, 0) << name;
   }
+}
+
+TEST_F(InfoSectionsTest, FlexWithoutLocalDiskOmitsDiskSection) {
+  spec->diskSpec = nullptr;
+  disk_db = nullptr;
+  auto info = run({"disk"});
+  EXPECT_TRUE(info.sections.empty());
+  EXPECT_TRUE(info.fields.empty());
+  EXPECT_EQ(diskOutputs, 0);
+}
+
+TEST_F(InfoSectionsTest, CoordinatorReportsMetricsWithoutLocalIndexStorage) {
+  Restore<decltype(specDict_g)> indexStorage{specDict_g};
+  specDict_g = nullptr;
+  RSGlobalConfig.infoEmitOnZeroIndexes = false;
+  auto info = run({"coordinator_warnings_and_errors", "multi_threading", "cursors"});
+  EXPECT_EQ(info.sections, (std::vector<std::string>{
+                               "cursors", "coordinator_warnings_and_errors", "multi_threading"}));
+  EXPECT_EQ(info.fields.at("active_coord_threads"), "0");
 }
 
 TEST_F(InfoSectionsTest, UnknownSectionDoesNotCollect) {
