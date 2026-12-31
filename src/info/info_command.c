@@ -406,9 +406,8 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
   // Legacy for not breaking changes
   REPLY_KVINT("hash_indexing_failures", sp->stats.indexError.error_count);
   REPLY_KVNUM("total_indexing_time", rs_wall_clock_convert_ns_to_ms_d(sp->stats.totalIndexTime));
-  REPLY_KVINT("indexing", !!global_spec_scanner || sp->scan_in_progress);
-
   IndexesScanner *scanner = global_spec_scanner ? global_spec_scanner : sp->scanner;
+  REPLY_KVINT("indexing", scanner != NULL);
   double percent_indexed = IndexesScanner_IndexedPercent(sctx->redisCtx, scanner, sp);
   REPLY_KVNUM("percent_indexed", percent_indexed);
 

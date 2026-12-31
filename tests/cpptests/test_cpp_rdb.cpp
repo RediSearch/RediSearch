@@ -215,7 +215,7 @@ TEST_F(RdbMockTest, testIndexSpecRdbSerialization) {
     EXPECT_EQ(spec->monitorDocumentExpiration, loadedSpec->monitorDocumentExpiration);
     EXPECT_EQ(spec->monitorFieldExpiration, loadedSpec->monitorFieldExpiration);
     EXPECT_EQ(spec->isDuplicate, loadedSpec->isDuplicate);
-    EXPECT_EQ(spec->scan_in_progress, loadedSpec->scan_in_progress);
+    EXPECT_EQ(loadedSpec->scanner, nullptr);
     EXPECT_EQ(spec->scan_failed_OOM, loadedSpec->scan_failed_OOM);
     EXPECT_EQ(spec->used_dialects, loadedSpec->used_dialects);
     EXPECT_EQ(0, loadedSpec->queryCounter);
@@ -769,6 +769,24 @@ protected:
         return std::unique_ptr<IndexSpec, decltype(discard)>(loaded, discard);
     }
 };
+
+TEST_F(ScanRecoveryTest, SupersededScannerCannotClearQueuedRecovery) {
+    auto *spec = static_cast<IndexSpec *>(StrongRef_Get(ref));
+    spec->recoveryMode = SCAN_REINDEX;
+    auto *old = IndexesScanner_New(ref);
+    auto *replacement = IndexesScanner_New(ref);
+    EXPECT_TRUE(IndexesScanner_IsCancelled(old));
+    EXPECT_EQ(spec->scanner, replacement);
+
+    // The old scan may have exhausted its cursor before it reacquires the GIL for teardown.
+    IndexesScanner_Free(old, true);
+    EXPECT_EQ(spec->scanner, replacement);
+    EXPECT_EQ(spec->recoveryMode, SCAN_REINDEX);
+
+    IndexesScanner_Free(replacement, true);
+    EXPECT_EQ(spec->scanner, nullptr);
+    EXPECT_EQ(spec->recoveryMode, SCAN_NONE);
+}
 
 TEST_F(ScanRecoveryTest, ExistingDocumentIsSkippedOnResumeAndReplacedOnReindex) {
     // Use the real in-memory index as the write target of the async scan callback.

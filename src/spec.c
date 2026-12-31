@@ -3116,7 +3116,6 @@ static void initializeIndexSpec(IndexSpec *sp, const HiddenString *name, IndexFl
   sp->timerId = 0;
 
   sp->scanner = NULL;
-  sp->scan_in_progress = false;
   RS_AtomicBoolStoreRelaxed(&sp->scan_failed_OOM, false);
   sp->scan_failed_OOM_scanned_keys = 0;
   sp->recoveryMode = SCAN_NONE;
@@ -3888,7 +3887,7 @@ void IndexSpec_AddToInfo(RedisModuleInfoCtx *ctx, IndexSpec *sp, bool obfuscate,
 
   RedisModule_InfoBeginDictField(ctx, "index_failures");
   RedisModule_InfoAddFieldLongLong(ctx, "hash_indexing_failures", sp->stats.indexError.error_count);
-  RedisModule_InfoAddFieldLongLong(ctx, "indexing", globalScanActive || sp->scan_in_progress);
+  RedisModule_InfoAddFieldLongLong(ctx, "indexing", globalScanActive || sp->scanner != NULL);
   RedisModule_InfoEndDictField(ctx);
 
   // Garbage collector - safe to call, just reads struct fields

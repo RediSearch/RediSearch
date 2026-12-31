@@ -688,7 +688,7 @@ static bool ReindexPool_NothingToScan(RedisModuleCtx *ctx) {
 void IndexSpec_ScanAndReindex(RedisModuleCtx *ctx, StrongRef spec_ref) {
   if (ReindexPool_NothingToScan(ctx)) {
     IndexSpec *spec = StrongRef_Get(spec_ref);
-    if (!spec->scan_in_progress) {
+    if (!spec->scanner) {
       spec->recoveryMode = SCAN_NONE;
     }
     return;

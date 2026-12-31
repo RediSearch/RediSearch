@@ -666,12 +666,7 @@ done:
   RedisModule_Log(ctx, "debug", "AsyncScan: index %s scan task exiting (scanned=%zu)",
                   scanner->spec_name_for_logs, scanner->scannedKeys);
 
-  // Take the GIL around IndexesScanner_Free: it clears sp->scanner / sp->scan_in_progress, both
-  // read by FT.INFO (fillReplyWithIndexInfo) on the main thread. This task runs GIL-released
-  // between batches, so without the GIL a scan finishing concurrently with INFO could race or
-  // leave INFO dereferencing a freed scanner. The spec lock is not enough: Free
-  // also touches the process-global global_spec_scanner, and INFO reads sp->scanner without any
-  // per-spec lock (it relies on the GIL). The GIL is the real contract here, same as the sync scan.
+  // FT.INFO relies on the GIL to keep both the per-index and global scanner pointers alive.
   ReindexPool_LockGIL(ctx);
   IndexesScanner_Free(scanner, rc == REDISMODULE_ASYNCSCAN_EXHAUSTED);
   ReindexPool_UnlockGIL(ctx);

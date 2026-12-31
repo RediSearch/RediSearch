@@ -353,10 +353,7 @@ typedef struct IndexSpec {
   HiddenString **restoredAliases; // Owned by the spec until registration publishes them
 
   struct SchemaRule *rule;        // Contains schema rules for follow-the-hash/JSON. It must always be set
-  struct IndexesScanner *scanner; // Scans new hash/JSON documents or rescan
-  // can be true even if scanner == NULL, in case of a scan being cancelled
-  // in favor on a newer, pending scan
-  bool scan_in_progress;
+  struct IndexesScanner *scanner; // Current per-index scan, including while queued.
   // Background indexing failed due to Out Of Memory. Written under the GIL;
   // read by query workers capturing the warning snapshot — hence atomic.
   RS_Atomic(bool) scan_failed_OOM;
