@@ -208,7 +208,7 @@ impl<'index> QueryIteratorTree<'index> {
     /// Evaluates `root` via [`eval_node`], substituting an [`Empty`] iterator
     /// when it yields none.
     pub fn new(ctx: &'index mut QueryEvalContext, root: QueryNodeMut<'_>, config: Config) -> Self {
-        let root = into_child_iterator(eval_node(ctx, root, config));
+        let root = into_child_iterator(eval_root(ctx, root, config));
         let coverage = DocIdCoverage::of(&root);
         Self::from_root(root, coverage)
     }
@@ -339,6 +339,21 @@ pub fn eval_node<'index>(
     eval_node_with_offsets(ctx, node, config, OffsetRequirement::Automatic)
 }
 
+/// [`eval_node`] for the root of a [`QueryIteratorTree`]: a numeric root leaves out its score
+/// bound, see [`NumericBound::Omitted`](numeric::NumericBound::Omitted).
+fn eval_root<'index>(
+    ctx: &'index mut QueryEvalContext,
+    node: QueryNodeMut<'_>,
+    config: Config,
+) -> Option<Evaluated<'index>> {
+    match node.as_enum() {
+        QueryNode::Numeric { nf, .. } => {
+            numeric::eval(ctx, &node, nf, config, numeric::NumericBound::Omitted)
+        }
+        _ => eval_node(ctx, node, config),
+    }
+}
+
 /// [`eval_node`] under the [`OffsetRequirement`] imposed by the node's
 /// ancestors.
 fn eval_node_with_offsets<'index>(
@@ -358,7 +373,9 @@ fn eval_node_with_offsets<'index>(
         QueryNode::Not => Some(not::eval(ctx, node, config)),
         QueryNode::Phrase { exact } => phrase::eval(ctx, node, exact, config, offsets),
         QueryNode::Union => Some(union::eval(ctx, node, config, offsets)),
-        QueryNode::Numeric { nf, .. } => numeric::eval(ctx, &node, nf, config),
+        QueryNode::Numeric { nf, .. } => {
+            numeric::eval(ctx, &node, nf, config, numeric::NumericBound::Reported)
+        }
         QueryNode::Geo { gf } => geo::eval(ctx, gf, config),
         QueryNode::Token { tok } => token::eval(ctx, &node, tok, config, offsets),
         QueryNode::Geometry { geomq } => geometry::eval(ctx, geomq),

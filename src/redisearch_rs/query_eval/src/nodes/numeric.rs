@@ -25,6 +25,18 @@ use crate::{
     leaf_bound::{constant_bound_for, with_constant_bound, with_constant_bound_c},
 };
 
+/// Whether an in-memory numeric node reports its score bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NumericBound {
+    /// Reported, for a node below a composite, where the bound lets it skip candidates.
+    Reported,
+    /// Left out, for the root of the tree. There a constant bound skips nothing: the threshold
+    /// is the score of a document the node yielded, which the bound covers. A bare union is
+    /// also what the optimizer trims under a numeric sort, and the bound's wrapper reports the
+    /// union's type without being one.
+    Omitted,
+}
+
 /// `QN_NUMERIC` — a numeric range filter on a numeric field.
 ///
 /// When the spec is backed by an on-disk index, delegates to the enterprise
@@ -37,11 +49,14 @@ use crate::{
 ///
 /// A node with a `$yield_value_as` alias is otherwise wrapped by
 /// [`index_load::wrap_in_value_loader`].
+///
+/// An in-memory node reports its score bound only under [`NumericBound::Reported`].
 pub(crate) fn eval<'index>(
     ctx: &'index mut QueryEvalContext,
     node: &QueryNodeRef,
     nf: &NumericFilter,
     config: Config,
+    bound: NumericBound,
 ) -> Option<Evaluated<'index>> {
     // The numeric node always carries a field index; the filter targets that
     // single field by index.
@@ -121,7 +136,10 @@ pub(crate) fn eval<'index>(
         unsafe { build_numeric_filter_iterator(ctx.sctx(), nf, min_union_iter_heap, &field_ctx) };
     // A quick-exit union of weight 1 over numeric results: each document gets one of them, as
     // from a single disk leaf.
-    let max_score = constant_bound_for(ctx, config, ConstantLeaf::Numeric);
+    let max_score = match bound {
+        NumericBound::Reported => constant_bound_for(ctx, config, ConstantLeaf::Numeric),
+        NumericBound::Omitted => None,
+    };
 
     iter.map(|it| {
         // SAFETY: `build_numeric_filter_iterator` returns an owning query iterator with all the

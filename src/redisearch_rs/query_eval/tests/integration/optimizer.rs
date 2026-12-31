@@ -177,7 +177,11 @@ fn a_sort_field_without_numeric_index_keeps_unbounded_root_and_empties_bounded()
 /// Trim the numeric union over documents `1..=1000` for a `LIMIT` of 10 in
 /// `sort_by`'s order, and read what the trimmed union yields.
 fn trimmed_numeric_root(sort_by: NumericSortBy<'_>) -> Vec<DocId> {
-    let mut fixture = OptimizerFixture::new(1000, QueryNodeType::Numeric);
+    trim_numeric_root(OptimizerFixture::new(1000, QueryNodeType::Numeric), sort_by)
+}
+
+/// [`trimmed_numeric_root`] over `fixture`'s numeric root.
+fn trim_numeric_root(mut fixture: OptimizerFixture, sort_by: NumericSortBy<'_>) -> Vec<DocId> {
     let untrimmed_estimate = {
         let tree = fixture.tree();
         let root = tree.into_root();
@@ -212,6 +216,70 @@ fn partial_range_trims_a_numeric_root_union_to_its_highest_ranges_descending() {
     let ids = trimmed_numeric_root(descending(None));
     assert!((991..=1000).all(|id| ids.contains(&id)));
     assert!(!ids.contains(&1));
+}
+
+#[test]
+fn partial_range_trims_a_numeric_root_union_on_a_score_skipping_index() {
+    let fixture = OptimizerFixture::new(1000, QueryNodeType::Numeric).with_score_skipping();
+    let ids = trim_numeric_root(fixture, ascending(None));
+    assert!((1..=10).all(|id| ids.contains(&id)));
+    assert!(!ids.contains(&1000));
+}
+
+#[test]
+fn a_numeric_root_reports_no_score_bound_on_a_score_skipping_index() {
+    let mut fixture = OptimizerFixture::new(1000, QueryNodeType::Numeric).with_score_skipping();
+    let root = fixture.tree().into_root();
+    assert_eq!(root.type_(), IteratorType::Union);
+    assert_eq!(root.max_score(), f64::INFINITY);
+}
+
+#[test]
+fn numeric_children_report_their_score_bound_on_a_score_skipping_index() {
+    let mut fixture = OptimizerFixture::intersection(1000, &[(1.0, 500.0), (250.0, 1000.0)])
+        .with_score_skipping();
+    let root = fixture.tree().into_root();
+    assert_eq!(root.type_(), IteratorType::Intersect);
+    assert!(root.max_score().is_finite());
+}
+
+/// Whether every iterator in `profile`, an iterator's profile map, reports its reads, as only
+/// a profiled iterator does.
+fn every_iterator_is_profiled(profile: &ReplyValue) -> bool {
+    match profile {
+        ReplyValue::Map(entries) => {
+            let is_iterator = entries
+                .iter()
+                .any(|(key, _)| matches!(key, ReplyValue::SimpleString(k) if k == "Type"));
+            let counts_reads = entries.iter().any(|(key, _)| {
+                matches!(key, ReplyValue::SimpleString(k) if k == "Number of reading operations")
+            });
+            (!is_iterator || counts_reads)
+                && entries
+                    .iter()
+                    .all(|(_, value)| every_iterator_is_profiled(value))
+        }
+        ReplyValue::Array(values) => values.iter().all(every_iterator_is_profiled),
+        _ => true,
+    }
+}
+
+#[test]
+fn a_profile_reaches_the_ranges_of_bounded_numeric_children() {
+    let mut fixture = OptimizerFixture::intersection(1000, &[(1.0, 500.0), (250.0, 1000.0)])
+        .with_score_skipping();
+    let tree = fixture.tree().into_profiled();
+    let root = tree.root_ptr();
+    let profile = capture_profile(|map, ctx| {
+        // SAFETY: `root` is a live iterator the tree owns, built by an
+        // `RQEIteratorWrapper` constructor, which populates `PrintProfile`.
+        unsafe { call_print_profile(root, map, ctx) }
+    });
+    assert!(
+        format!("{profile:?}").contains("NUMERIC"),
+        "the profile shows the numeric ranges: {profile:?}"
+    );
+    assert!(every_iterator_is_profiled(&profile), "{profile:?}");
 }
 
 #[test]

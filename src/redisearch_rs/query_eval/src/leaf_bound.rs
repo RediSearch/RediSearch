@@ -21,7 +21,6 @@ use query_term::RSQueryTerm;
 use rqe_iterators::{
     ConstantBound, FieldExpirationChecker, TypeErasedRQEIterator,
     c2rust::CRQEIterator,
-    interop::RQEIteratorWrapper,
     inverted_index::{Term, TermIndexReader},
 };
 use search_disk::SearchDiskHandle;
@@ -172,9 +171,9 @@ pub(crate) unsafe fn with_constant_bound_c(
         return leaf;
     };
     // SAFETY: guaranteed by the caller.
-    let leaf: EvalResult<'_> = TypeErasedRQEIterator::boxed(unsafe { CRQEIterator::new(leaf) });
-    // Lowered as a boxed trait object, the shape every bounded leaf already has on the C side.
-    RQEIteratorWrapper::boxed_new(with_constant_bound(leaf, Some(max_score)))
+    let leaf = unsafe { CRQEIterator::new(leaf) };
+    // With the callback that profiles what it wraps: the leaf may be a union of ranges.
+    rqe_iterators::constant_bound::boxed_new(ConstantBound::new(leaf, max_score))
 }
 
 #[cfg(test)]
