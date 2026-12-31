@@ -34,7 +34,6 @@ int IndexListInternal(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 int QueryExplainCLICommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 int QueryExplainCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 int RSAggregateCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
-int RSProfileCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 int RSShardedHybridCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 int SynAddCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 int SynDumpCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);

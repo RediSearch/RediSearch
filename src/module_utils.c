@@ -15,6 +15,7 @@
 #include "aggregate/aggregate.h"
 #include "commands.h"
 #include "config.h"
+#include "obfuscation/hidden.h"
 #include "obfuscation/hidden_unicode.h"
 #include "query_memory.h"
 #include "reply.h"
@@ -23,8 +24,19 @@
 #include "rmutil/util.h"
 #include "rules.h"
 #include "search_disk.h"
+#include "spec.h"
 #include "util/arr/arr.h"
 #include "util/redis_mem_info.h"
+
+extern size_t NumShards;
+
+bool RS_IsEnterpriseServer(void) {
+  return isEnterprise;
+}
+
+size_t GetNumShards_UnSafe() {
+  return NumShards;
+}
 
 // Returns true if the current context has permission to execute debug commands
 // See redis docs regarding `enable-debug-command` for more information
@@ -109,6 +121,31 @@ bool QueryMemoryGuard(RedisModuleCtx *ctx) {
 int QueryMemoryGuardFailure_WithReply(RedisModuleCtx *ctx) {
   RedisModule_Log(ctx, "notice", "Not enough memory available to execute the query");
   return RedisModule_ReplyWithError(ctx, QueryError_Strerror(QUERY_ERROR_CODE_OUT_OF_MEMORY));
+}
+
+static SearchRoles searchRoles;
+
+void ModuleUtils_SetSearchRoles(SearchRoles roles) {
+  searchRoles = roles;
+}
+
+// Resolve under the GIL. The definition is retained and the local spec reference is borrowed.
+IndexSpecCache *lookupIndexDefinitionAndLocal(const char *indexName, StrongRef *localSpec) {
+  if (searchRoles & IndexShardRole) {
+    IndexLoadOptions options = {
+        .nameC = indexName,
+        .flags = INDEXSPEC_LOAD_NOCOUNTERINC | INDEXSPEC_LOAD_NOTIMERUPDATE,
+    };
+    *localSpec = Indexes_LoadIndexSpecUnsafeEx(&options);
+    const IndexSpec *spec = StrongRef_Get(*localSpec);
+    return spec && spec->spcache ? IndexSpec_GetSpecCache(spec) : NULL;
+  }
+
+  *localSpec = INVALID_STRONG_REF;
+  HiddenString *name = NewHiddenString(indexName, strlen(indexName), false);
+  IndexSpecCache *definition = Indexes_GetDefinition(name);
+  HiddenString_Free(name, false);
+  return definition;
 }
 
 void refreshTemporaryIndex(StrongRef spec_ref) {

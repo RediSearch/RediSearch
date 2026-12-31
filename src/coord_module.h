@@ -14,3 +14,6 @@
 int Coord_InitSearchCluster(RedisModuleCtx *ctx, bool isClusterEnabled);
 int Coord_RegisterPublicCommands(RedisModuleCtx *ctx, bool isClusterEnabled);
 void Coord_RegisterLoadingEvents(RedisModuleCtx *ctx);
+
+searchRequestCtx *prepareDistSearchRequest(RedisModuleString **argv, int argc, bool isDebug,
+                                          size_t *queryTimeoutMS, QueryError *status);

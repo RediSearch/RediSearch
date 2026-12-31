@@ -100,6 +100,9 @@ bool ACLUserMayAccessPrefixes(RedisModuleCtx *ctx, HiddenUnicodeString *const *p
                              size_t numPrefixes);
 bool ACLUserMayAccessIndex(RedisModuleCtx *ctx, IndexSpec *sp);
 bool ACLUserMayAccessDefinition(RedisModuleCtx *ctx, const IndexSpecCache *definition);
+
+void ModuleUtils_SetSearchRoles(SearchRoles roles);
+IndexSpecCache *lookupIndexDefinitionAndLocal(const char *indexName, StrongRef *localSpec);
 void refreshTemporaryIndex(StrongRef spec_ref);
 
 static inline bool cannotBlockCtx(RedisModuleCtx *ctx) {

@@ -1042,10 +1042,6 @@ int RSShardedHybridCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int ar
 return hybridCommandHandler(ctx, argv, argc, true, EXEC_NO_FLAGS, NULL);
 }
 
-int RSProfileCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
-  return RSProfileCommandImp(ctx, argv, argc, false);
-}
-
 int IndexShard_RegisterCursorCommands(RedisModuleCtx* ctx, RedisModuleCommand *cursorCommand) {
   CommandKeys keys = DEFINE_COMMAND_KEYS(0, 0, 0);
   // Internal cursor subcommands stay enabled on disk (flex): the coordinator's
