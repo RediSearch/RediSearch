@@ -68,6 +68,11 @@ impl<'index, IR: IndexReader<'index>> FilterMaskReader<IR> {
     pub const fn inner(&self) -> &IR {
         &self.inner
     }
+
+    /// The reader this one filters, to configure before reading.
+    pub const fn inner_mut(&mut self) -> &mut IR {
+        &mut self.inner
+    }
 }
 
 /// `FilterMaskReader<IR>` suspends to `FilterMaskReader<IR::Suspended>`.
@@ -224,7 +229,16 @@ impl<'index, IR: IndexReader<'index>> IndexReader<'index> for FilterMaskReader<I
     }
 }
 
-impl<'index, E: DecodedBy<Decoder = D>, D: Decoder> FilterMaskReader<IndexReaderCore<'index, E>> {
+impl<'index, E: DecodedBy<Decoder = D> + 'index, D: Decoder>
+    FilterMaskReader<IndexReaderCore<'index, E>>
+{
+    /// Bound the scores of each block of the filtered reader with `scoring`; see
+    /// [`IndexReaderCore::set_block_scoring`]. The bounds still hold: the mask only removes
+    /// records.
+    pub const fn set_block_scoring(&mut self, scoring: crate::score_bound::TermBlockScoring) {
+        self.inner.set_block_scoring(scoring);
+    }
+
     /// Check if the underlying index has been modified since the last time this reader read from it.
     /// If it has, then the reader should be reset before reading from it again.
     pub fn needs_revalidation(&self) -> bool {

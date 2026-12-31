@@ -30,6 +30,7 @@ use crate::{
     profile_print::{ProfilePrint, ProfilePrintCtx},
     score_bound::{BlockBound, MinCompetitiveScore},
 };
+use inverted_index::score_bound::TermBlockScoring;
 
 use super::core::{InvIndIterator, RawInvIndIterator, ResumeStatus};
 
@@ -277,6 +278,26 @@ where
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         self.it.read_with_threshold(min_competitive_score)
     }
+
+    // Forwarded so that the reader can pass over the target's block from its bound.
+    #[inline(always)]
+    fn skip_to_with_threshold(
+        &mut self,
+        doc_id: DocId,
+        min_competitive_score: MinCompetitiveScore,
+    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
+        self.it
+            .skip_to_with_threshold(doc_id, min_competitive_score)
+    }
+}
+
+impl<'index, E> Term<'index, TermIndexReader<'index>, E> {
+    /// Bound the scores of each block of the term's postings with `scoring`, so the iterator
+    /// reports score bounds and its thresholded reads pass over whole blocks. Before it
+    /// first reads.
+    pub fn set_block_scoring(&mut self, scoring: TermBlockScoring) {
+        self.it.reader.set_block_scoring(scoring);
+    }
 }
 
 impl<'query, Rf: Ref, R, E, RA> ProfilePrint for RawTerm<'query, Rf, R, E, RA>
@@ -413,6 +434,64 @@ impl<'index> IndexReader<'index> for TermIndexReader<'index> {
     #[inline(always)]
     fn needs_revalidation(&self) -> bool {
         term_ir_dispatch!(self, needs_revalidation)
+    }
+
+    #[inline(always)]
+    fn reports_score_bounds(&self) -> bool {
+        term_ir_dispatch!(self, reports_score_bounds)
+    }
+
+    #[inline(always)]
+    fn current_record_max_score(&self) -> f64 {
+        term_ir_dispatch!(self, current_record_max_score)
+    }
+
+    #[inline(always)]
+    fn current_block_bound(&self) -> Option<BlockBound> {
+        term_ir_dispatch!(self, current_block_bound)
+    }
+
+    #[inline(always)]
+    fn max_score(&self) -> f64 {
+        term_ir_dispatch!(self, max_score)
+    }
+
+    #[inline(always)]
+    fn next_record_with_threshold(
+        &mut self,
+        result: &mut RSIndexResult<'index>,
+        min_competitive_score: MinCompetitiveScore,
+    ) -> std::io::Result<bool> {
+        term_ir_dispatch!(
+            self,
+            next_record_with_threshold,
+            result,
+            min_competitive_score
+        )
+    }
+
+    #[inline(always)]
+    fn seek_record_with_threshold(
+        &mut self,
+        doc_id: DocId,
+        result: &mut RSIndexResult<'index>,
+        min_competitive_score: MinCompetitiveScore,
+    ) -> std::io::Result<bool> {
+        term_ir_dispatch!(
+            self,
+            seek_record_with_threshold,
+            doc_id,
+            result,
+            min_competitive_score
+        )
+    }
+}
+
+impl<'index> TermIndexReader<'index> {
+    /// Bound the scores of each block of the postings with `scoring`; see
+    /// [`RawIndexReaderCore::set_block_scoring`]. Before the reader first reads.
+    pub fn set_block_scoring(&mut self, scoring: TermBlockScoring) {
+        term_ir_dispatch!(self, set_block_scoring, scoring)
     }
 }
 
