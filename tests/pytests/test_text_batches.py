@@ -159,10 +159,12 @@ def test_competitive_scoring_keeps_exact_count_and_ties(env):
     """Count common hits even when only rare terms can displace the first window's winners."""
     _create(env)
     conn = getConnectionByEnv(env)
+    # Only doc:1024 evicts the last alpha-only hit. The next window must use the
+    # new heap minimum even though minScore still reflects the evicted hit.
     with conn.pipeline(transaction=False) as pipe:
         for i in range(1, 2051):
             text = 'alpha'
-            if i <= 4:
+            if i <= 3:
                 text = 'alpha beta extra words'
             elif i in (1024, 1025, 2048, 2049):
                 text = 'alpha beta'
