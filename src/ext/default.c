@@ -27,6 +27,7 @@
 #include "stemmer.h"
 #include "phonetic_manager.h"
 #include "score_explain.h"
+#include "ext/bm25_std.h"
 #include "ext/default.h"
 #include "field_spec.h"
 #include "index_result_rs.h"
@@ -240,10 +241,10 @@ static double BM25Scorer(const ScoringFunctionArgs *ctx, const RSIndexResult *r,
  *
  ******************************************************************************************/
 
-static double inline CalculateBM25Std(float b, float k1, double idf, double f, int doc_len,
-                                      double avg_doc_len, double weight, RSScoreExplain *scrExp,
-                                      const char *term, size_t term_len) {
-  double ret = weight * idf * f * (k1 + 1) / (f + k1 * (1.0f - b + b * (float)doc_len/avg_doc_len));
+static double inline CalculateBM25Std(double idf, double f, int doc_len, double avg_doc_len,
+                                      double weight, RSScoreExplain *scrExp, const char *term,
+                                      size_t term_len) {
+  double ret = BM25Std_TermScore(weight, idf, f, doc_len, avg_doc_len);
   EXPLAIN(scrExp,
           "%.*s: (%.2f = Weight %.2f * IDF %.2f * (F %.2f * (k1 1.2 + 1)) / (F %.2f + k1 1.2 * (1 - b 0.75 + b 0.75 *"
           " Doc Len %d / Average Doc Len %.2f)))",
@@ -254,8 +255,6 @@ static double inline CalculateBM25Std(float b, float k1, double idf, double f, i
 /* recursively calculate score for each token, summing up sub tokens */
 static double bm25StdRecursive(const ScoringFunctionArgs *ctx, const RSIndexResult *r,
                             const RSDocumentMetadata *dmd, RSScoreExplain *scrExp) {
-  static const float b = 0.75f;
-  static const float k1 = 1.2f;
   double f = (double)r->freq;
   double ret = 0;
   // A term of frequency 0 (a disk tag hit that also yields its value) adds nothing, as a
@@ -266,7 +265,7 @@ static double bm25StdRecursive(const ScoringFunctionArgs *ctx, const RSIndexResu
     double idf = QueryTerm_GetBM25_IDF(term);
     size_t term_len = 0;
     const char *term_str = QueryTerm_GetStrAndLen(term, &term_len);
-    ret = CalculateBM25Std(b, k1, idf, f, dmd->docLen, ctx->indexStats.avgDocLen, r->weight, scrExp,
+    ret = CalculateBM25Std(idf, f, dmd->docLen, ctx->indexStats.avgDocLen, r->weight, scrExp,
                            term_str, term_len);
   } else if (r->data.tag & (RSResultData_Intersection | RSResultData_Union | RSResultData_HybridMetric)) {
     // SAFETY: We checked the tag above, so we can safely assume that r is an aggregate result
@@ -294,7 +293,8 @@ static double bm25StdRecursive(const ScoringFunctionArgs *ctx, const RSIndexResu
     // For wildcard, score should be determined only by the weight
     // and the document's length (so we set idf and f to be 1).
     double idf = 1.0;
-    ret = CalculateBM25Std(b, k1, idf, 1, dmd->docLen, ctx->indexStats.avgDocLen, r->weight, scrExp, "*", 1);
+    ret =
+        CalculateBM25Std(idf, 1, dmd->docLen, ctx->indexStats.avgDocLen, r->weight, scrExp, "*", 1);
   } else {
     // Record is either optional term with no match or non text token.
     // For optional term with no match - we would expect 0 contribution to the score
@@ -306,8 +306,8 @@ static double bm25StdRecursive(const ScoringFunctionArgs *ctx, const RSIndexResu
 }
 
 /* BM25 scoring function - standard version */
-static double BM25StdScorer(const ScoringFunctionArgs *ctx, const RSIndexResult *r,
-                         const RSDocumentMetadata *dmd, double minScore) {
+double BM25Std_Score(const ScoringFunctionArgs *ctx, const RSIndexResult *r,
+                     const RSDocumentMetadata *dmd, double minScore) {
   RSScoreExplain *scrExp = (RSScoreExplain *)ctx->scrExp;
   double bm25res = bm25StdRecursive(ctx, r, dmd, scrExp);
   double score = dmd->score * bm25res;
@@ -808,7 +808,7 @@ int DefaultExtensionInit(RSExtensionCtx *ctx) {
   }
 
   /* Register BM25 scorer - STANDARD VARIATION */
-  if (Ext_RegisterBuiltinScoringFunction(BM25_STD_SCORER_NAME, BM25StdScorer, NULL, NULL,
+  if (Ext_RegisterBuiltinScoringFunction(BM25_STD_SCORER_NAME, BM25Std_Score, NULL, NULL,
                                          /*hotOnly=*/true) == REDISEARCH_ERR) {
     return REDISEARCH_ERR;
   }
@@ -820,7 +820,7 @@ int DefaultExtensionInit(RSExtensionCtx *ctx) {
   }
 
   /* Register BM25 scorer - NORMALIZED STANDARD VARIATION - MAX */
-  if (Ext_RegisterBuiltinScoringFunction(BM25_STD_NORMALIZED_MAX_SCORER_NAME, BM25StdScorer, NULL,
+  if (Ext_RegisterBuiltinScoringFunction(BM25_STD_NORMALIZED_MAX_SCORER_NAME, BM25Std_Score, NULL,
                                          NULL, /*hotOnly=*/true) == REDISEARCH_ERR) {
     return REDISEARCH_ERR;
   }

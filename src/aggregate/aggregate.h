@@ -134,8 +134,9 @@ typedef enum {
   QEXEC_S_MAX_TIMEOUT_CAPPED = 0x10,
   /* A shard's FT.HYBRID subquery whose memory stop is already in the OOM warning counter. */
   QEXEC_S_OOM_WARNING_COUNTED = 0x20,
+  /* Public standalone FT.SEARCH. A one-shard cluster also uses the local command handler. */
+  QEXEC_S_STANDALONE_SEARCH = 0x40,
 } QEStateFlags;
-
 
 typedef enum { COMMAND_AGGREGATE, COMMAND_SEARCH, COMMAND_EXPLAIN, COMMAND_HYBRID } CommandType;
 

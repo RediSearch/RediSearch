@@ -20,6 +20,7 @@
 #include "extension.h"
 #include "indexes.h"
 #include "iterator_util.h"
+#include "iterators_ffi.h"
 #include "query_request.h"
 #include "redismock/redismock.h"
 #include "redismock/util.h"
@@ -29,6 +30,9 @@
 #include "search_result.h"
 #include "search_result_ffi.h"
 #include "spec.h"
+
+// The post-drain transition is internal to result_processor.c.
+extern "C" int RPSorter_FinishTextDrain(ResultProcessor *sorter, TextBatchStatus status);
 
 namespace {
 
@@ -98,14 +102,15 @@ class BorrowAdmissionTest : public ::testing::Test {
     return dmd->ref_count;
   }
 
-  void pushRoot(size_t count, const RedisModuleSlotRangeArray *slots = nullptr,
-                uint32_t keySpaceVersion = 0) {
+  MockIterator *pushRoot(size_t count, const RedisModuleSlotRangeArray *slots = nullptr,
+                         uint32_t keySpaceVersion = 0) {
     auto *mock = new MockIterator();
     for (t_docId id = 1; id <= count; id++) {
       mock->docIds.push_back(id);
     }
     QITR_PushRP(
         &qctx, RPQueryIterator_New(&mock->base, slots, keySpaceVersion, sctx, false, false, false));
+    return mock;
   }
 
   void pushScorerAndSorter(size_t k) {
@@ -157,6 +162,101 @@ TEST_F(BorrowAdmissionTest, OnlyBufferedRowsTakeAReference) {
   for (t_docId id = 1; id <= kDocs; id++) {
     EXPECT_EQ(refCount(id), 1) << "doc " << id;
   }
+}
+
+TEST_F(BorrowAdmissionTest, TextDecodeErrorNeverYieldsOrReplaysTheBufferedPrefix) {
+  putDocs(2);
+  MockIterator *mock = pushRoot(2);
+  pushScorerAndSorter(1);
+  QueryError err = QueryError_Default();
+  qctx.err = &err;
+  qctx.resultLimit = 7;
+  qctx.timeoutPolicy = TimeoutPolicy_Return;
+  ResultProcessor *sorter = qctx.endProc;
+  ResultProcessor *scorer = sorter->upstream;
+  const auto next = scorer->Next;
+  static unsigned suspensions;
+  suspensions = 0;
+  mock->base.Suspend = [](QueryIterator *) {
+    EXPECT_TRUE(IndexSpec_ThreadHoldsLock());
+    ++suspensions;
+  };
+
+  // Admit one real row, then simulate the status of a failed second window under the same lock.
+  scorer->Next = [](ResultProcessor *rp, SearchResult *res) {
+    if (!rp->parent->totalResults) {
+      return rp->upstream->Next(rp->upstream, res);
+    }
+    return RPSorter_FinishTextDrain(rp->parent->endProc, TextBatchStatus_IoError);
+  };
+  SearchResult res = SearchResult_New();
+  EXPECT_EQ(sorter->Next(sorter, &res), RS_RESULT_ERROR);
+  EXPECT_EQ(QueryError_GetCode(&err), QUERY_ERROR_CODE_GENERIC);
+  EXPECT_STREQ(QueryError_GetUserError(&err), "SEARCH_GENERIC Failed to decode text postings");
+  EXPECT_EQ(qctx.resultLimit, 7u);
+  EXPECT_FALSE(IndexSpec_IsLocked(sctx->spec));
+  EXPECT_EQ(SearchResult_GetDocId(&res), 0u);
+  EXPECT_EQ(refCount(1), 2u);
+
+  // A later drain attempt must neither yield the heap nor resume the ordinary scorer.
+  scorer->Next = next;
+  EXPECT_EQ(sorter->Next(sorter, &res), RS_RESULT_ERROR);
+  EXPECT_EQ(SearchResult_GetDocId(&res), 0u);
+  EXPECT_EQ(mock->readCount, 1u);
+  EXPECT_EQ(suspensions, 1u);
+  EXPECT_EQ(qctx.totalResults, 1u);
+  EXPECT_FALSE(IndexSpec_IsLocked(sctx->spec));
+  QITR_FreeChain(&qctx);
+  qctx = {};
+  QueryError_ClearError(&err);
+  EXPECT_EQ(refCount(1), 1u);
+
+  // A fresh search can acquire the same spec and rank both documents.
+  pushRoot(2);
+  pushScorerAndSorter(2);
+  EXPECT_EQ(qctx.endProc->Next(qctx.endProc, &res), RS_RESULT_OK);
+  EXPECT_EQ(SearchResult_GetDocId(&res), 2u);
+  EXPECT_EQ(qctx.totalResults, 2u);
+  SearchResult_Destroy(&res);
+}
+
+TEST_F(BorrowAdmissionTest, FullPageKeepsTextDrainTimeoutWarning) {
+  putDocs(kDocs);
+  MockIterator *mock = pushRoot(kDocs);
+  pushScorerAndSorter(7);
+  ResultProcessor *scorer = qctx.endProc->upstream;
+  QITR_PushRP(&qctx, RPPager_New(3, 4));
+  QueryError err = QueryError_Default();
+  qctx.err = &err;
+  qctx.limits = &limits;
+  qctx.resultLimit = UINT32_MAX;
+  qctx.timeoutPolicy = TimeoutPolicy_Return;
+  qctx.oomPolicy = OomPolicy_Return;
+
+  // Admit one word of tied hits, then expire the clock with a full heap under the spec lock.
+  scorer->Next = [](ResultProcessor *rp, SearchResult *res) {
+    if (rp->parent->totalResults < 64) {
+      return rp->upstream->Next(rp->upstream, res);
+    }
+    *QueryRequestLimits_GetClockDeadlineForUpdate(rp->parent->limits) = {0, 0};
+    return RPSorter_FinishTextDrain(rp->parent->endProc->upstream, TextBatchStatus_Stopped);
+  };
+
+  ResultProcessor *pager = qctx.endProc;
+  SearchResult res = SearchResult_New();
+  for (t_docId id = 4; id <= 7; ++id) {
+    ASSERT_EQ(pager->Next(pager, &res), RS_RESULT_OK);
+    EXPECT_EQ(SearchResult_GetDocId(&res), id);
+    SearchResult_Clear(&res);
+  }
+  // The pager hides the sorter's STOPPED, so the reply relies on the request's error slot.
+  EXPECT_EQ(pager->Next(pager, &res), RS_RESULT_EOF);
+  EXPECT_EQ(QueryError_GetCode(&err), QUERY_ERROR_CODE_TIMED_OUT);
+  EXPECT_EQ(mock->readCount, 64u);
+  EXPECT_EQ(qctx.totalResults, 64u);
+  EXPECT_FALSE(IndexSpec_IsLocked(sctx->spec));
+  SearchResult_Destroy(&res);
+  QueryError_ClearError(&err);
 }
 
 // The root alone yields unowned rows: reading them and clearing them leaves the count at one.

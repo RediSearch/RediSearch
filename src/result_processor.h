@@ -257,6 +257,15 @@ void RPQueryIterator_SetHotBypass(ResultProcessor *rp, bool enabled);
  */
 uint64_t RPQueryIterator_HotBypassRows(void);
 
+#ifdef ENABLE_ASSERT
+/** Number of text union drains this process committed to, including interrupted reads. */
+uint64_t RPQueryIterator_DebugTextDrains(void);
+#endif
+
+/** Select a synchronous drain on an eligible, complete standalone FT.SEARCH pipeline.
+ * Called under the original spec read lock before any processor reads. */
+void QITR_ConfigureTextDrain(QueryProcessingCtx *qctx, uint32_t reqflags);
+
 /**
  * For profiled queries only: write accumulated metadata completion-wait time to out_ns in
  * nanoseconds. Return false without writing when the processor has no async read pool.

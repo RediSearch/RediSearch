@@ -74,6 +74,7 @@
 #include "rmalloc.h"
 #include "rmutil/args.h"
 #include "rmutil/rm_assert.h"
+#include "rmutil/strings.h"
 #include "rqe_core.h"
 #include "rules.h"
 #include "search_ctx.h"
@@ -1987,6 +1988,11 @@ DEBUG_COMMAND(HotBypassRows) {
   if (!debugCommandsEnabled(ctx)) {
     return RedisModule_ReplyWithError(ctx, NODEBUG_ERR);
   }
+#ifdef ENABLE_ASSERT
+  if (argc == 3 && RMUtil_StringEqualsCaseC(argv[2], "TEXT_DRAINS")) {
+    return RedisModule_ReplyWithLongLong(ctx, (long long)RPQueryIterator_DebugTextDrains());
+  }
+#endif
   if (argc != 2) {
     return RedisModule_WrongArity(ctx);
   }

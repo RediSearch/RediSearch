@@ -7,6 +7,8 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 #include <util/minmax_heap.h>
+#include <limits.h>
+#include <math.h>
 #include <stdatomic.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -22,6 +24,7 @@
 #include "value_ffi.h"
 #include "result_processor.h"
 #include "extension.h"
+#include "ext/bm25_std.h"
 #include "result_processor_ffi.h"
 #include "sorting_vector_ffi.h"
 #include "rlookup.h"
@@ -164,6 +167,14 @@ typedef struct {
 // through `FT.DEBUG HOT_BYPASS_ROWS`, so tests can tell the page store served a query.
 static _Atomic uint64_t hotBypassRows;
 
+#ifdef ENABLE_ASSERT
+static _Atomic uint64_t textDrains;
+
+uint64_t RPQueryIterator_DebugTextDrains(void) {
+  return atomic_load_explicit(&textDrains, memory_order_relaxed);
+}
+#endif
+
 uint64_t RPQueryIterator_HotBypassRows(void) {
   return atomic_load_explicit(&hotBypassRows, memory_order_relaxed);
 }
@@ -275,6 +286,22 @@ static inline void fillScorerView(RSDocumentMetadata *view, t_docId id, const Do
   view->maxTermFreq = scalars->max_term_freq;
 }
 
+// Read RAM metadata for candidates whose visibility the page store alone cannot decide.
+// The reference remains borrowed until a processor admits the row under this same lock.
+static inline __attribute__((always_inline)) const RSDocumentMetadata *visibleRamMetadata(
+    RPQueryIterator *self, t_docId id, bool isProfiled) {
+  RedisSearchCtx *sctx = self->sctx;
+  DocTable *docs = &sctx->spec->docs;
+  const RSDocumentMetadata *dmd = DocTable_GetVisible(docs, id);
+  // Expiration and visibility do not affect the profiled deletion count.
+  recordCandidate(self, !dmd, isProfiled);
+  if (!dmd || DocTable_IsDocExpired(docs, dmd, &sctx->currentTime) ||
+      !SearchCtx_IsDocVisible(sctx, dmd->id)) {
+    return NULL;
+  }
+  return dmd;
+}
+
 /****
  * getDocumentMetadata - get the document metadata for the current document from the iterator.
  * If the document is deleted or expired, return false.
@@ -346,18 +373,8 @@ static inline __attribute__((always_inline)) bool getDocumentMetadata(
     if (prefetchDmd) {
       DocTable_Prefetch(docs, it->lastDocId + WILDCARD_DMD_PREFETCH_DISTANCE);
     }
-    // The metadata is borrowed, not referenced: it stays valid while this thread holds the spec
-    // read lock, and a row that outlives the lock takes its own reference when a processor
-    // buffers it (see `SearchResult_BufferIndexResult`). Rejected candidates cost no refcount.
-    // A missing or pending-deletion document reads as NULL here.
-    *dmd = DocTable_GetVisible(docs, it->lastDocId);
-    // Expiration and visibility are checked afterward and do not affect the candidate counts.
-    const bool deleted = !*dmd;
-    recordCandidate(self, deleted, isProfiled);
-    if (deleted || DocTable_IsDocExpired(docs, *dmd, &sctx->currentTime) ||
-        !SearchCtx_IsDocVisible(sctx, (*dmd)->id)) {
-      return false;
-    }
+    *dmd = visibleRamMetadata(self, it->lastDocId, isProfiled);
+    return *dmd != NULL;
   }
   return true;
 }
@@ -476,16 +493,19 @@ static void setSearchResult(ResultProcessor *base, SearchResult *res, RSIndexRes
   RLookupRow_SetSortingVector(SearchResult_GetRowDataMut(res), &dmd->sortVector);
 }
 
+// Account for a committed prefix of visible rows answered by the page store.
+static inline void countIdOnlyRows(RPQueryIterator *root, uint32_t count) {
+  root->base.parent->totalResults += count;
+  root->idOnlyRows += count;
+}
+
 /**
  * Fill a row the page store answered for: its id and index result, and no metadata yet. The first
  * stage that keeps or completes the row fetches it (`SearchResult_AdmitDocumentMetadata`).
  */
-static void setIdOnlySearchResult(ResultProcessor *base, SearchResult *res,
-                                  RSIndexResult *indexResult, t_docId id) {
+static void setIdOnlySearchResult(SearchResult *res, RSIndexResult *indexResult, t_docId id) {
   RS_LOG_ASSERT(SearchResult_GetDocumentMetadata(res) == NULL,
                 "SearchResult already has associated document metadata");
-  base->parent->totalResults++;
-  ((RPQueryIterator *)base)->idOnlyRows++;
   SearchResult_SetDocId(res, id);
   SearchResult_SetBorrowedIndexResult(res, indexResult);
   SearchResult_SetScore(res, 0);
@@ -649,6 +669,17 @@ static RevalidateOutcome handleSpecLockAndRevalidate(RPQueryIterator *self) {
   return REVALIDATE_CONTINUE;
 }
 
+// Synchronize once after any revalidation and before either kind of read.
+static inline void beforeFirstRead(RPQueryIterator *self) {
+#ifdef ENABLE_ASSERT
+  if (self->firstRead) {
+    self->firstRead = false;
+    // RETURN_STRICT can interrupt a parked worker through the blocked-client flag.
+    SyncPoint_WaitUntil(SYNC_POINT_BEFORE_FIRST_READ, blockedClientTimedOut, self->sctx->limits);
+  }
+#endif
+}
+
 /* Next implementation for sync disk and regular (in-memory) flow */
 static inline __attribute__((always_inline)) int rpQueryItNextImpl(ResultProcessor *base,
                                                                    SearchResult *res,
@@ -675,17 +706,7 @@ static inline __attribute__((always_inline)) int rpQueryItNextImpl(ResultProcess
   // Always update it after revalidation as iterator may have been replaced
   it = self->iterator;
 
-#ifdef ENABLE_ASSERT
-  // Make sure MT is enabled and `workers > 0` - deadlock otherwise.
-  // Interruptible wait: existing tests ARM/SIGNAL this point, while
-  // RETURN-STRICT shard-timeout tests rely on the predicate to break out as
-  // soon as the main-thread callback marks the borrowed request timeout (mirrors
-  // the coordinator's BeforeRPNetStart).
-  if (self->firstRead) {
-    self->firstRead = false;
-    SyncPoint_WaitUntil(SYNC_POINT_BEFORE_FIRST_READ, blockedClientTimedOut, sctx->limits);
-  }
-#endif
+  beforeFirstRead(self);
 
   while (1) {
     if (QueryRequestLimits_IsTimedOut(sctx->limits)) {
@@ -715,7 +736,8 @@ static inline __attribute__((always_inline)) int rpQueryItNextImpl(ResultProcess
     }
 
     if (!dmd) {
-      setIdOnlySearchResult(base, res, it->current, it->lastDocId);
+      countIdOnlyRows(self, 1);
+      setIdOnlySearchResult(res, it->current, it->lastDocId);
       return RS_RESULT_OK;
     }
 
@@ -751,13 +773,7 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
   // Always update it after revalidation as iterator may have been replaced
   it = self->iterator;
 
-#ifdef ENABLE_ASSERT
-  // See rpQueryItNext: same interruptible park for the async-disk variant.
-  if (self->firstRead) {
-    self->firstRead = false;
-    SyncPoint_WaitUntil(SYNC_POINT_BEFORE_FIRST_READ, blockedClientTimedOut, sctx->limits);
-  }
-#endif
+  beforeFirstRead(self);
 
   while (1) {
     if (QueryRequestLimits_IsTimedOut(sctx->limits)) {
@@ -1243,14 +1259,8 @@ ResultProcessor *RPYieldedValuesLoader_New(const RLookupKey **keys, const uint32
  * The sorter takes scored results from the scorer (or in the case of SORTBY, the raw results), and
  * maintains a heap of the top N results.
  *
- * Since we need it to be thread safe, every result that's put on the heap is copied, including its
- * index result tree.
- *
- * This means that from here down-stream, everything is thread safe, but we also need to properly
- * free discarded results.
- *
- * The sorter is actually a reducer - it returns RS_RESULT_QUEUED until its upstream parent returns
- * EOF. then it starts yielding results one by one by popping from the top of the heap.
+ * The heap owns each admitted row, including the index result tree when required downstream.
+ * Once the input ends, the sorter yields results by popping from the top of the heap.
  *
  * Note: We use a min-max heap to simplify maintaining a max heap where we can pop from the bottom
  * while finding the top N results
@@ -1425,31 +1435,15 @@ static inline int pullCandidate(RPSorter *self) {
   return upstream->Next(upstream, self->pooledResult);
 }
 
-static int rpsortNext_innerLoop(ResultProcessor *rp, SearchResult *r) {
-  RPSorter *self = (RPSorter *)rp;
-
-  // get the next result from upstream. `self->pooledResult` is expected to be empty and allocated.
-  int rc = pullCandidate(self);
-
-  // if our upstream has finished - just change the state to not accumulating, and yield
-  if (rc == RS_RESULT_EOF) {
-    rp->Next = rpsortNext_Yield;
-    return rpsortNext_Yield(rp, r);
-  } else if (rc == RS_RESULT_STOPPED) {
-    return rpsortNext_Stopped(rp, r);
-  } else if (rc != RS_RESULT_OK) {
-    // whoops!
-    return rc;
-  }
+// Consume the pooled candidate, taking ownership only if it enters the heap.
+// A true result ends accumulation immediately. RETURN may also end the row source.
+static inline bool rpsortAdmit(RPSorter *self) {
+  ResultProcessor *rp = &self->base;
 
   // If the queue is not full - we just push the result into it
   if (self->pq->count < self->maxResults) {
 
-    // The pooled result currently borrows `it->current` from the source
-    // iterator; the next Read() overwrites that slot, so the borrow would
-    // dangle once the SearchResult lives in the heap across reads. Preserve it
-    // as an owned deep copy when something downstream needs it, otherwise drop
-    // the borrow.
+    // Admit the metadata and resolve any borrow of the iterator's current slot.
     SearchResult_BufferIndexResult(rp, self->pooledResult);
     mmh_insert(self->pq, self->pooledResult);
     if (SearchResult_GetScore(self->pooledResult) < rp->parent->minScore) {
@@ -1459,9 +1453,7 @@ static int rpsortNext_innerLoop(ResultProcessor *rp, SearchResult *r) {
     self->pooledResult = rm_calloc(1, sizeof(*self->pooledResult));
     *self->pooledResult = SearchResult_New();
     // The heap grows only here; once full, each row replaces one it holds.
-    if (RP_FillShouldStop(rp)) {
-      return rpsortNext_Stopped(rp, r);
-    }
+    return RP_FillShouldStop(rp);
   } else {
     // find the min result
     SearchResult *minh = mmh_peek_min(self->pq);
@@ -1481,18 +1473,211 @@ static int rpsortNext_innerLoop(ResultProcessor *rp, SearchResult *r) {
     // clear the result in preparation for the next iteration
     SearchResult_Clear(self->pooledResult);
   }
-  return RESULT_QUEUED;
+  return false;
 }
 
-static int rpsortNext_Accum(ResultProcessor *rp, SearchResult *r) {
+// Ordinary pull loop, including every plan declined before a native read.
+static int rpsortFillScalar(RPSorter *self) {
+  int rc;
+  while ((rc = pullCandidate(self)) == RS_RESULT_OK) {
+    if (rpsortAdmit(self)) {
+      return RS_RESULT_STOPPED;
+    }
+  }
+  return rc;
+}
+
+// Run a complete fill with the upstream limit lifted, then apply the common stop and yield policy.
+static inline int rpsortAccumulate(ResultProcessor *rp, SearchResult *r, int (*fill)(RPSorter *)) {
   uint32_t chunkLimit = rp->parent->resultLimit;
   rp->parent->resultLimit = UINT32_MAX; // we want to accumulate all results
-  int rc;
-  while ((rc = rpsortNext_innerLoop(rp, r)) == RESULT_QUEUED) {
-    // Do nothing.
+  int rc = fill((RPSorter *)rp);
+  if (rc == RS_RESULT_EOF) {
+    rp->Next = rpsortNext_Yield;
+    rc = rpsortNext_Yield(rp, r);
+  } else if (rc == RS_RESULT_STOPPED) {
+    rc = rpsortNext_Stopped(rp, r);
   }
   rp->parent->resultLimit = chunkLimit; // restore the limit
   return rc;
+}
+
+static int rpsortNext_Accum(ResultProcessor *rp, SearchResult *r) {
+  return rpsortAccumulate(rp, r, rpsortFillScalar);
+}
+
+_Static_assert(TEXT_BATCH_IDS == 4 * DOC_PAGES_PAGE_IDS, "one text window spans four pages");
+
+// Owned by the sorter for one synchronous drain under the root's spec read lock.
+typedef struct {
+  RPQueryIterator *root;
+  RPSorter *sorter;
+  double avgDocLen;
+} TextCollector;
+
+// The reader already amortizes polls across physical postings, including field misses.
+// Never advance the memory checkpoint counter here. Heap growth owns those checks.
+static bool textShouldStop(void *ctx) {
+  const TextCollector *collector = ctx;
+  return QueryRequestLimits_ShouldStopExact(collector->root->sctx->limits);
+}
+
+// Only present terms have initialized frequencies. A zero-frequency posting still matches.
+static inline double textScore(const TextBatchView *batch, const TextBatchOrder *order,
+                               size_t offset, int docLen, double avgDocLen) {
+  const uint64_t bit = UINT64_C(1) << (offset % 64);
+  double score = 0;
+  for (size_t i = 0; i < order->len; ++i) {
+    RS_ASSERT(order->slots[i] < batch->num_terms);
+    const TextBatchTerm *term = &batch->terms[order->slots[i]];
+    if ((term->mask[offset / 64] & bit) && term->freq[offset]) {
+      score += BM25Std_TermScore(1, term->bm25_idf, term->freq[offset], docLen, avgDocLen);
+    }
+  }
+  return score;
+}
+
+// Count and score one bounded prefix. Until the heap fills each admission can interrupt the
+// drain. Afterwards a whole word commits together when its live bits establish visibility.
+static bool textVisit(void *ctx, const TextBatchView *batch) {
+  TextCollector *collector = ctx;
+  RPQueryIterator *root = collector->root;
+  RPSorter *sorter = collector->sorter;
+  const DocPageStore *pages = root->sctx->spec->docs.pages;
+  const TextBatchOrder *order = batch->orders;
+
+  for (size_t page = 0; page < TEXT_BATCH_IDS; page += DOC_PAGES_PAGE_IDS) {
+    const DocPageLiveMask live = DocPages_LiveMask(pages, batch->start + page);
+    for (size_t word = 0; word < DOC_PAGES_PAGE_IDS / 64; ++word) {
+      const size_t base = page + word * 64;
+      uint64_t bits = live.words[word] & batch->mask[base / 64];
+      // Poll once even if the whole window was deleted, and again for each occupied word.
+      if ((!base || bits) && textShouldStop(ctx)) {
+        return false;
+      }
+      if (!bits) {
+        continue;
+      }
+
+      // Pending deletions and field expirations require a write lock. A document TTL can
+      // change under our read lock, so a word with possible deadlines checks individual rows.
+      const bool counted = sorter->pq->count == sorter->maxResults &&
+                           !slotCheckNeedsMetadata(root) && !DocPages_HasExpirations(pages);
+      if (counted) {
+        countIdOnlyRows(root, __builtin_popcountll(bits));
+      }
+      while (bits) {
+        if (!counted && textShouldStop(ctx)) {
+          return false;
+        }
+        const size_t offset = base + __builtin_ctzll(bits);
+        const t_docId id = batch->start + offset;
+        bits &= bits - 1;
+
+        DocScalars scalars;
+        const bool found = DocPages_GetOnPage(pages, &root->currentPage, id, &scalars);
+        RS_LOG_ASSERT_ALWAYS(found, "the spec read lock pins every row in the live mask");
+        RS_ASSERT(scalars.score == 1 && scalars.doc_len <= INT_MAX);
+        SearchResult *res = sorter->pooledResult;
+        if (!counted &&
+            (scalars.expiration != DocExpiration_None || slotCheckNeedsMetadata(root))) {
+          const RSDocumentMetadata *dmd = visibleRamMetadata(root, id, false);
+          if (!dmd || !validateDmdSlot(root, dmd)) {
+            continue;
+          }
+          setSearchResult(&root->base, res, NULL, dmd, false);
+        } else {
+          if (!counted) {
+            countIdOnlyRows(root, 1);
+          }
+          setIdOnlySearchResult(res, NULL, id);
+        }
+
+        // The scalar union swaps exhausted children out after their last accepted posting,
+        // even when that posting was invisible. Use the span covering this ID.
+        while (id > order->through) {
+          ++order;
+          RS_ASSERT(order < batch->orders + batch->num_orders);
+        }
+        SearchResult_SetScore(
+            res, textScore(batch, order, offset, (int)scalars.doc_len, collector->avgDocLen));
+        // Under ON_OOM RETURN the checkpoint ends the root but lets the sorter yield.
+        // Stop before committing another row, without invoking the root inside the loan.
+        if (rpsortAdmit(sorter) || root->base.Next == rpQueryItNext_Stopped) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+// A failed drain cannot resume its scalar iterator, even when a later timeout attempts a drain.
+static int rpsortNext_TextError(ResultProcessor *rp, SearchResult *res) {
+  (void)rp;
+  (void)res;
+  return RS_RESULT_ERROR;
+}
+
+// Finish a committed drain after Rust releases its borrows. Only EOF and a policy-controlled
+// stop may yield buffered rows. A decode failure ends this sorter even on subsequent pulls.
+int RPSorter_FinishTextDrain(ResultProcessor *sorter, TextBatchStatus status) {
+  QueryProcessingCtx *qctx = sorter->parent;
+  RPQueryIterator *root = (RPQueryIterator *)qctx->rootProc;
+  reportIdOnlyRows(root);
+  int rc;
+  if (status == TextBatchStatus_Eof) {
+    rc = RS_RESULT_EOF;
+  } else if (status == TextBatchStatus_Stopped) {
+    // A full pager returns EOF before reading the sorter's deferred stop. Streaming RETURN
+    // replies don't recheck the deadline, so carry the timeout in the request's error slot.
+    if (qctx->timeoutPolicy == TimeoutPolicy_Return && qctx->oomPolicy != OomPolicy_Fail &&
+        !QueryRequestLimits_IsMemoryStopped(qctx->limits)) {
+      QueryError_SetCode(qctx->err, QUERY_ERROR_CODE_TIMED_OUT);
+    }
+    sorter->Next = rpsortNext_Stopped;
+    rc = RS_RESULT_STOPPED;
+  } else {
+    RS_ASSERT(status == TextBatchStatus_IoError);
+    sorter->Next = rpsortNext_TextError;
+    QueryError_SetError(qctx->err, QUERY_ERROR_CODE_GENERIC, "Failed to decode text postings");
+    rc = RS_RESULT_ERROR;
+  }
+  return UnlockSpec_and_ReturnRPResult(root->iterator, root->sctx, rc);
+}
+
+// Bind before the first read. A stopped root, a lock transition (including revalidation), or a
+// declined projection stays with the ordinary root, which owns all revalidation outcomes.
+static int rpsortFillText(RPSorter *self) {
+  // A decline is final for this pipeline, even if a scalar pull pauses.
+  self->base.Next = rpsortNext_Accum;
+  RPQueryIterator *root = (RPQueryIterator *)self->base.parent->rootProc;
+  RedisSearchCtx *sctx = root->sctx;
+  if (root->base.Next != rpQueryItNext || !IndexSpec_IsReadLocked(sctx->spec) ||
+      !IndexSpec_UnlockWillRelease(sctx->spec)) {
+    return rpsortFillScalar(self);
+  }
+
+  beforeFirstRead(root);
+  const RPScorer *scorer = (const RPScorer *)self->base.upstream;
+  TextCollector collector = {root, self, scorer->scorerCtx.indexStats.avgDocLen};
+  // The original read lock pins the postings through both callbacks. Other readers may
+  // still update spec counters, so Rust borrows only the tree and its leaf data.
+  // Neither callback changes the tree, releases the lock or retains a window.
+  const TextBatchStatus status =
+      QueryIterator_DrainText(root->iterator, &collector, textShouldStop, textVisit);
+  if (status == TextBatchStatus_Declined) {
+    return rpsortFillScalar(self);
+  }
+
+#ifdef ENABLE_ASSERT
+  atomic_fetch_add_explicit(&textDrains, 1, memory_order_relaxed);
+#endif
+  return RPSorter_FinishTextDrain(&self->base, status);
+}
+
+static int rpsortNext_Text(ResultProcessor *rp, SearchResult *r) {
+  return rpsortAccumulate(rp, r, rpsortFillText);
 }
 
 /* Compare results for the heap by score */
@@ -2326,6 +2511,74 @@ ResultProcessor *RPLoader_New(RedisSearchCtx *sctx, uint32_t reqflags, RLookup *
     // Assumes that Redis *IS* locked while executing the loader
     return RPPlainLoader_New(sctx, lk, keys, nkeys, forceLoad, withProfile);
   }
+}
+
+void QITR_ConfigureTextDrain(QueryProcessingCtx *qctx, uint32_t reqflags) {
+  // Plain WITHSCORES needs only the numeric score. All other rich-result consumers keep the
+  // ordinary chain, including any processor that reads the hit tree after scoring.
+  const uint32_t supported = QEXEC_F_IS_SEARCH | QEXEC_F_SEND_SCORES | QEXEC_F_SEND_NOFIELDS |
+                             QEXEC_F_RUN_IN_BACKGROUND | QEXEC_F_HAS_WITHCOUNT | QEXEC_OPTIMIZE |
+                             QEXEC_FORMAT_DEFAULT | QEXEC_FORMAT_EXPAND;
+  if (!(reqflags & QEXEC_F_IS_SEARCH) || (reqflags & ~supported) || qctx->isProfile) {
+    return;
+  }
+  // RP_INDEX has value zero. Verify the actual constructor and read callback before casting.
+  ResultProcessor *source = qctx->rootProc;
+  if (!source || source->type != RP_INDEX || source->Free != rpQueryItFree ||
+      source->Next != rpQueryItNext) {
+    return;
+  }
+  const RPQueryIterator *root = (RPQueryIterator *)source;
+  const QueryIterator *it = root->iterator;
+  if (!root->hotBypass || root->rows != RootRows_IdOnly || root->querySlots ||
+      root->sctx->maxVisibleDocId || it->type != UNION_ITERATOR || !it->ProjectBatch || it->atEOF ||
+      it->lastDocId) {
+    return;
+  }
+
+  // Leave the final loader and pager in place. The only input to the score sorter must be the
+  // built-in scorer directly above the root, excluding normalizers and yielded-value loaders.
+  ResultProcessor *rp = qctx->endProc;
+  if (rp && ((rp->type == RP_LOADER && rp->Free == rploaderFree && rp->Next == rploaderNext) ||
+             (rp->type == RP_SAFE_LOADER && rp->Free == rpSafeLoaderFree &&
+              rp->Next == rpSafeLoaderNext_Accumulate))) {
+    rp = rp->upstream;
+  }
+  if (rp && rp->type == RP_PAGER_LIMITER && rp->Free == rppagerFree &&
+      rp->Next == rppagerNext_Skip) {
+    rp = rp->upstream;
+  }
+  if (!rp || rp->type != RP_SORTER || rp->Free != rpsortFree || rp->Next != rpsortNext_Accum) {
+    return;
+  }
+  RPSorter *sorter = (RPSorter *)rp;
+  if (sorter->cmp != cmpByScore || sorter->scoreTieBreakKey || !sorter->maxResults ||
+      sorter->maxResults > SORTER_HEAP_INITIAL_CAPACITY) {
+    return;
+  }
+  rp = rp->upstream;
+  if (!rp || rp->type != RP_SCORER || rp->Free != rpscoreFree || rp->Next != rpscoreNext ||
+      rp->upstream != source) {
+    return;
+  }
+  const RPScorer *scorer = (const RPScorer *)rp;
+  const ScoringFunctionArgs *args = &scorer->scorerCtx;
+  if (scorer->scorer != BM25Std_Score || scorer->scoreKey || args->scrExp || args->qdata ||
+      !args->indexStats.numDocs || !(args->indexStats.avgDocLen > 0) ||
+      !isfinite(args->indexStats.avgDocLen)) {
+    return;
+  }
+
+  // The flat union caches the sum of its leaf estimates. Avoid allocating per-leaf windows
+  // for fewer than a page of postings or growing a large heap in the collector.
+  RS_ASSERT(IndexSpec_IsReadLocked(root->sctx->spec));
+  const DocTable *docs = &root->sctx->spec->docs;
+  if (it->NumEstimated(it) < DOC_PAGES_PAGE_IDS || docs->ttl ||
+      DocTable_HasPendingDeletions(docs) || slotCheckNeedsMetadata(root) ||
+      !DocPages_CanBatch(docs->pages) || DocPages_HasExpirations(docs->pages)) {
+    return;
+  }
+  sorter->base.Next = rpsortNext_Text;
 }
 
 static const RPLoader *RPLoader_GetProfileSource(const ResultProcessor *base) {

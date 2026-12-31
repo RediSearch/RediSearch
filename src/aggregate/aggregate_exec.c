@@ -24,6 +24,7 @@
 #include "search_ctx.h"
 #include "aggregate.h"
 #include "aggregate_exec_common.h"
+#include "commands.h"
 #include "query_memory.h"
 #include "cursor.h"
 #include "concurrent_ctx.h"
@@ -1604,6 +1605,8 @@ static int prepareExecutionPlan(AREQ *req, QueryError *status) {
 
   if (rc == REDISMODULE_OK && timedOutWhileBuilding) {
     QueryError_SetCode(status, QUERY_ERROR_CODE_TIMED_OUT);
+  } else if (rc == REDISMODULE_OK && (req->stateflags & QEXEC_S_STANDALONE_SEARCH)) {
+    QITR_ConfigureTextDrain(AREQ_QueryProcessingCtx(req), AREQ_RequestFlags(req));
   }
   return rc;
 }
@@ -1677,6 +1680,14 @@ static int prepareRequest(AREQ **r_ptr, RedisModuleCtx *ctx, CommandType type, P
   // and ensure the spec is valid.
   if (buildRequest(ctx, type, status, r_ptr) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
+  }
+
+  // Capture deployment mode here, while the command still owns the Redis context.
+  if (type == COMMAND_SEARCH && !IsInternal(r) && !IsDebug(r) && !IsProfile(r) &&
+      RedisModule_GetContextFlags &&
+      !(RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_CLUSTER) &&
+      !RS_UsesProxyCoordination()) {
+    r->stateflags |= QEXEC_S_STANDALONE_SEARCH;
   }
 
   SET_DIALECT(AREQ_SearchCtx(r)->spec->used_dialects, r->base.reqConfig.dialectVersion);

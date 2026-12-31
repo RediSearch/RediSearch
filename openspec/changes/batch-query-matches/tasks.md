@@ -12,7 +12,7 @@
    Compare IDs, term frequencies and contributor order with scalar leaves
    and flat unions across block boundaries, sparse gaps, field filters,
    zero frequencies, simultaneous exhaustion and malformed data.
-4. [ ] **Exact collection.** Bind the evaluated tree to an eligible score
+4. [x] **Exact collection.** Bind the evaluated tree to an eligible score
    sorter. Reuse document visibility, admission, stop and yield behavior.
    Prove selection and fallback separately. Compare totals, ordered keys
    and exact scores, including ties, deletes, expiration and memory stops.
