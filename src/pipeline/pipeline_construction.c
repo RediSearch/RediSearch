@@ -470,38 +470,15 @@ static int processLoadStepArgs(PLN_LoadStep *loadStep, RLookup *lookup, uint32_t
   // Use the original ArgsCursor directly
   ArgsCursor *ac = &loadStep->args;
 
-    // Process all arguments in the ArgsCursor
+  // Process all arguments in the ArgsCursor
   while (!AC_IsAtEnd(ac)) {
-    size_t name_len;
-    const char *name, *path = AC_GetStringNC(ac, &name_len);
-
-    // Handle path prefix (@)
-    path = ExtractKeyName(path, &name_len, status, loadStep->strictPrefix, "LOAD");
-    if (!path) {
+    PLN_LoadArg arg = {0};
+    if (PLNLoadStep_NextArg(ac, loadStep->strictPrefix, &arg, status) != REDISMODULE_OK) {
       return REDISMODULE_ERR;
     }
 
-    // Check for AS alias
-    if (AC_AdvanceIfMatch(ac, SPEC_AS_STR)) {
-      int rv = AC_GetString(ac, &name, &name_len, 0);
-      if (rv != AC_OK) {
-        if (status) {
-          QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "LOAD path AS name - must be accompanied with NAME");
-        }
-        return REDISMODULE_ERR;
-      } else if (!strcasecmp(name, SPEC_AS_STR)) {
-        if (status) {
-          QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Alias for LOAD cannot be `AS`");
-        }
-        return REDISMODULE_ERR;
-      }
-    } else {
-      // Set the name to the path. name_len is already the length of the path.
-      name = path;
-    }
-
     // Create the RLookupKey
-    RLookupKey *kk = RLookup_GetKey_LoadEx(lookup, name, name_len, path, loadFlags);
+    RLookupKey *kk = RLookup_GetKey_LoadEx(lookup, arg.name, arg.nameLen, arg.path, loadFlags);
     // We only get a NULL return if the key already exists, which means
     // that we don't need to retrieve it again.
     if (kk && loadStep->nkeys < loadStep->args.argc) {

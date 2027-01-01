@@ -1430,8 +1430,12 @@ static int HybridRequest_BuildPipelineAndExecute(HybridRequest *hreq, HybridPipe
 
     blockedClientHybridCtx *BCHCtx = blockedClientHybridCtx_New(hreq, hybridParams, blockedClient, spec_ref, internal);
 
-    // Mark the hreq as running in the background
+    // Mark the hreq and tail aggregation params as running in the background
+    // so tail-side loaders (explicit/implicit LOAD, GROUPBY, SORTBY) use RPSafeLoader.
     hreq->reqflags |= QEXEC_F_RUN_IN_BACKGROUND;
+    hybridParams->aggregationParams.common.reqflags |= QEXEC_F_RUN_IN_BACKGROUND;
+    // The construction borrow dies with this handler; the BG cycle lends its own.
+    hreq->sctx->redisCtx = NULL;
     if (hreq->tailPipeline->qctx.isProfile){
       hreq->tailPipeline->qctx.queryGILTime += rs_wall_clock_elapsed_ns(&hreq->profileClocks.initClock);
     }
@@ -1590,7 +1594,9 @@ int hybridCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
   ArgsCursor ac = {0};
   HybridRequest_InitArgsCursor(hybridRequest, &ac, argc);
 
-  if (parseHybridCommand(ctx, &ac, sctx, &cmd, &status, internal, profileOptions) != REDISMODULE_OK) {
+  if (parseHybridCommand(ctx, &ac, sctx, &cmd, &status,
+                         internal ? HYBRID_PARSE_SHARD : HYBRID_PARSE_STANDALONE,
+                         profileOptions) != REDISMODULE_OK) {
     return CleanupAndReplyStatus(ctx, hybridRequest, cmd.hybridParams, &status, internal);
   }
   hybridRequest->reqflags = cmd.hybridParams->aggregationParams.common.reqflags;
@@ -1632,7 +1638,8 @@ int hybridCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
     hybridRequest->profileClocks.profileParseTime = rs_wall_clock_elapsed_ns(&hybridRequest->profileClocks.initClock);
   }
 
-  // Each subquery has its own search context, whose iterators use this snapshot for TTL checks.
+  // Refresh the TTL timestamp snapshot on the tail and each subquery search context.
+  SearchCtx_UpdateCurrentTime(hybridRequest->sctx);
   for (int i = 0; i < hybridRequest->nrequests; i++) {
     AREQ *subquery = hybridRequest->requests[i];
     SearchCtx_UpdateCurrentTime(AREQ_SearchCtx(subquery));
@@ -1752,6 +1759,9 @@ static void HREQ_Execute_Callback(blockedClientHybridCtx *BCHCtx) {
     }
   }
 
+  if (sctx->redisCtx == outctx) {
+    sctx->redisCtx = NULL;
+  }
   RedisModule_FreeThreadSafeContext(outctx);
   // Unblocking the client below may free the request; last touch before destroy.
   IndexSpec_AssertLockNotHeld();

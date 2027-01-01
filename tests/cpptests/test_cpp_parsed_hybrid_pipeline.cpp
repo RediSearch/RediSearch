@@ -128,7 +128,8 @@ IndexSpec* CreateStandardTestIndexSpec(RedisModuleCtx *ctx, const char* indexNam
  * Note: The caller is responsible for calling HybridRequest_Free() and IndexSpec cleanup.
  */
 HybridRequest* ParseAndBuildHybridRequest(RedisModuleCtx *ctx, const char* indexName,
-                                          RMCK::ArgvList& args, QueryError *status, IndexSpec **outSpec = nullptr) {
+                                          RMCK::ArgvList& args, QueryError *status, IndexSpec **outSpec = nullptr,
+                                          HybridParseMode parseMode = HYBRID_PARSE_STANDALONE) {
   // Create test index spec
   IndexSpec *spec = CreateStandardTestIndexSpec(ctx, indexName, status);
   if (!spec) {
@@ -171,7 +172,7 @@ HybridRequest* ParseAndBuildHybridRequest(RedisModuleCtx *ctx, const char* index
   ArgsCursor ac = {0};
   HybridRequest_InitArgsCursor(hybridReq, &ac, args.size());
   // Parse the hybrid command - this fills out hybridParams
-  int rc = parseHybridCommand(ctx, &ac, test_sctx, &cmd, status, false, EXEC_NO_FLAGS);
+  int rc = parseHybridCommand(ctx, &ac, test_sctx, &cmd, status, parseMode, EXEC_NO_FLAGS);
   if (rc != REDISMODULE_OK) {
     HybridRequest_Free(hybridReq);
     return nullptr;
@@ -217,16 +218,18 @@ HybridRequest* ParseAndBuildHybridRequest(RedisModuleCtx *ctx, const char* index
   ASSERT_EQ(2, hybridReq->nrequests) << "Should have exactly 2 subqueries (SEARCH and VSIM)";
 
 /**
- * Macro to verify LOAD steps exist in all individual request pipelines.
- * This is a common verification pattern across many tests.
+ * Macro to verify LOAD stays on the tail pipeline in standalone mode and is
+ * not hoisted onto individual subquery pipelines.
  */
-#define VERIFY_REQUEST_LOAD_STEPS(hybridReq, expectedFieldCount) \
+#define VERIFY_STANDALONE_TAIL_LOAD_STEP(hybridReq, expectedFieldCount) \
   do { \
     for (size_t i = 0; i < hybridReq->nrequests; i++) { \
       PLN_LoadStep *requestLoadStep = (PLN_LoadStep *)AGPLN_FindStep(&hybridReq->requests[i]->pipeline.ap, NULL, NULL, PLN_T_LOAD); \
-      ASSERT_NE(nullptr, requestLoadStep) << "Request " << i << " should have LOAD step"; \
-      EXPECT_EQ(expectedFieldCount, requestLoadStep->nkeys) << "Request " << i << " LOAD should have " << expectedFieldCount << " processed keys"; \
+      EXPECT_EQ(nullptr, requestLoadStep) << "Standalone subquery " << i << " should not have a hoisted LOAD step"; \
     } \
+    PLN_LoadStep *tailLoadStep = (PLN_LoadStep *)AGPLN_FindStep(&hybridReq->tailPipeline->ap, NULL, NULL, PLN_T_LOAD); \
+    ASSERT_NE(nullptr, tailLoadStep) << "Standalone tail pipeline should retain LOAD step"; \
+    EXPECT_EQ(expectedFieldCount, tailLoadStep->nkeys) << "Tail LOAD should have " << expectedFieldCount << " processed keys"; \
   } while(0)
 
 // Test basic pipeline building with two AREQ requests and verify the pipeline structure
@@ -241,12 +244,8 @@ TEST_F(HybridRequestParseTest, testHybridRequestPipelineBuildingBasic) {
 
   HYBRID_TEST_SETUP("test_idx2", args);
 
-  // Verify that individual request pipelines have proper LOAD steps
-  for (size_t i = 0; i < hybridReq->nrequests; i++) {
-    PLN_LoadStep *requestLoadStep = (PLN_LoadStep *)AGPLN_FindStep(&hybridReq->requests[i]->pipeline.ap, NULL, NULL, PLN_T_LOAD);
-    ASSERT_NE(nullptr, requestLoadStep) << "Request " << i << " should have LOAD step";
-    EXPECT_EQ(2, requestLoadStep->nkeys) << "Request " << i << " LOAD should have 2 processed keys";
-  }
+  // In standalone mode, LOAD remains on the tail pipeline instead of being hoisted to subqueries
+  VERIFY_STANDALONE_TAIL_LOAD_STEP(hybridReq, 2);
 
   // Verify that hybrid request has the expected number of subqueries
   VERIFY_TWO_SUBQUERIES(hybridReq);
@@ -307,7 +306,7 @@ TEST_F(HybridRequestParseTest, testHybridRequestBuildPipelineTail) {
   const PLN_BaseStep *applyStep = AGPLN_FindStep(&hybridReq->tailPipeline->ap, NULL, NULL, PLN_T_APPLY);
   ASSERT_NE(nullptr, applyStep) << "APPLY step should exist in tail pipeline";
 
-  VERIFY_REQUEST_LOAD_STEPS(hybridReq, 3);
+  VERIFY_STANDALONE_TAIL_LOAD_STEP(hybridReq, 3);
 }
 
 TEST_F(HybridRequestParseTest, testHybridRequestImplicitLoad) {
@@ -319,40 +318,44 @@ TEST_F(HybridRequestParseTest, testHybridRequestImplicitLoad) {
 
   HYBRID_TEST_SETUP("test_implicit_basic", args);
 
-  // Verify that implicit LOAD functionality is implemented via RPLoader result processors
-  // (not PLN_LoadStep aggregation plan steps) in individual request pipelines
-
-  // Define expected pipelines for each request
-  std::vector<std::vector<ResultProcessorType>> expectedPipelines = {
-    {RP_SAFE_DEPLETER, RP_LOADER, RP_SORTER, RP_SCORER, RP_INDEX},  // First request pipeline
-    // Other requests pipeline
-    {RP_SAFE_DEPLETER, RP_LOADER, RP_VECTOR_NORMALIZER, RP_YIELDED_VALUES_LOADER, RP_INDEX}
+  // In standalone mode, subqueries must NOT run RPLoader; implicit `@__key` LOAD runs on the tail
+  // after the sorter (LIMIT) while `__score` is pre-opened for RPHybridMerger.
+  std::vector<std::vector<ResultProcessorType>> expectedSubPipelines = {
+    {RP_SAFE_DEPLETER, RP_SORTER, RP_SCORER, RP_INDEX},
+    {RP_SAFE_DEPLETER, RP_VECTOR_NORMALIZER, RP_YIELDED_VALUES_LOADER, RP_INDEX}
   };
 
   for (size_t i = 0; i < hybridReq->nrequests; i++) {
     AREQ *areq = hybridReq->requests[i];
     PLN_LoadStep *requestLoadStep = (PLN_LoadStep *)AGPLN_FindStep(&areq->pipeline.ap, NULL, NULL, PLN_T_LOAD);
-    EXPECT_NE(nullptr, requestLoadStep) << "Request " << i << " should have PLN_LoadStep for implicit load";
-    EXPECT_EQ(2, requestLoadStep->nkeys) << "Request " << i << " should have 2 keys for implicit load: " << HYBRID_IMPLICIT_KEY_FIELD << " and " << UNDERSCORE_SCORE;
-    std::string pipelineName = "Request " + std::to_string(i) + " pipeline with implicit LOAD";
-    VerifyPipelineChain(areq->pipeline.qctx.endProc, expectedPipelines[i], pipelineName);
-
-    // Verify implicit load creates "__key" field with path "__key"
-    RLookup *lookup = AGPLN_GetLookup(&areq->pipeline.ap, NULL, AGPLN_GETLOOKUP_FIRST);
-    ASSERT_NE(nullptr, lookup);
-
-    bool foundKeyField = false;
-    RLookupIterator iter = RLookup_Iter(lookup);
-    const RLookupKey* key;
-    while (RLookupIterator_Next(&iter, &key)) {
-      if (RLookupKey_GetName(key) && strcmp(RLookupKey_GetName(key), HYBRID_IMPLICIT_KEY_FIELD) == 0) {
-        EXPECT_STREQ(HYBRID_IMPLICIT_KEY_FIELD, RLookupKey_GetPath(key));
-        foundKeyField = true;
-        break;
-      }
-    }
-    EXPECT_TRUE(foundKeyField);
+    EXPECT_EQ(nullptr, requestLoadStep) << "Standalone subquery " << i << " should not have implicit LOAD step";
+    std::string pipelineName = "Request " + std::to_string(i) + " pipeline with standalone implicit LOAD";
+    VerifyPipelineChain(areq->pipeline.qctx.endProc, expectedSubPipelines[i], pipelineName);
   }
+
+  PLN_LoadStep *tailLoadStep = (PLN_LoadStep *)AGPLN_FindStep(&hybridReq->tailPipeline->ap, NULL, NULL, PLN_T_LOAD);
+  ASSERT_NE(nullptr, tailLoadStep) << "Tail pipeline should have PLN_LoadStep for implicit load";
+  // `__score` is already opened as QuerySrc for the merger, so RPLoader only loads `__key`.
+  EXPECT_EQ(1, tailLoadStep->nkeys) << "Tail implicit LOAD should load only " << HYBRID_IMPLICIT_KEY_FIELD;
+
+  std::vector<ResultProcessorType> expectedTailPipeline = {RP_LOADER, RP_SORTER, RP_HYBRID_MERGER};
+  VerifyPipelineChain(hybridReq->tailPipeline->qctx.endProc, expectedTailPipeline,
+                      "Standalone tail pipeline with implicit LOAD after Sorter");
+
+  RLookup *tailLookup = AGPLN_GetLookup(&hybridReq->tailPipeline->ap, NULL, AGPLN_GETLOOKUP_FIRST);
+  ASSERT_NE(nullptr, tailLookup);
+
+  bool foundKeyField = false;
+  RLookupIterator iter = RLookup_Iter(tailLookup);
+  const RLookupKey *key;
+  while (RLookupIterator_Next(&iter, &key)) {
+    if (RLookupKey_GetName(key) && strcmp(RLookupKey_GetName(key), HYBRID_IMPLICIT_KEY_FIELD) == 0) {
+      EXPECT_STREQ(HYBRID_IMPLICIT_KEY_FIELD, RLookupKey_GetPath(key));
+      foundKeyField = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(foundKeyField);
 
   ResultProcessor *hybridMerger = FindHybridMergerInPipeline(hybridReq->tailPipeline->qctx.endProc);
   const RLookupKey *scoreKey = RPHybridMerger_GetScoreKey(hybridMerger);
@@ -372,43 +375,44 @@ TEST_F(HybridRequestParseTest, testHybridRequestMultipleLoads) {
 
   HYBRID_TEST_SETUP("test_multiple_loads", args);
 
-  // Verify that the tail plan should have no LOAD steps remaining (they should all be moved to subqueries)
-  const PLN_BaseStep *tailLoadStep = AGPLN_FindStep(&hybridReq->tailPipeline->ap, NULL, NULL, PLN_T_LOAD);
-  EXPECT_EQ(nullptr, tailLoadStep) << "Tail pipeline should have no LOAD steps after distribution";
-
-  // Verify that each subquery received ALL the load steps (not just one)
+  // In standalone mode, subqueries receive no LOAD steps; all LOAD steps stay on tailPlan.
   for (size_t i = 0; i < hybridReq->nrequests; i++) {
     AREQ *areq = hybridReq->requests[i];
-
-    // Count the number of LOAD steps in this subquery - should be 2 (one for each original LOAD clause)
-    int loadStepCount = 0;
-    PLN_LoadStep *loadStep;
-    while ((loadStep = (PLN_LoadStep *)AGPLN_FindStep(&areq->pipeline.ap, NULL, NULL, PLN_T_LOAD)) != nullptr) {
-      loadStepCount++;
-      AGPLN_PopStep(&loadStep->base);  // Pop it so we can find the next one
-      loadStep->base.dtor(&loadStep->base);  // Clean up the popped step
-    }
-    EXPECT_EQ(2, loadStepCount) << "Request " << i << " should have 2 LOAD steps (cloned from both original LOAD clauses)";
-
-    // Verify the lookup contains all expected fields
-    RLookup *lookup = AGPLN_GetLookup(&areq->pipeline.ap, NULL, AGPLN_GETLOOKUP_FIRST);
-    ASSERT_NE(nullptr, lookup);
-
-    // Check for presence of all expected loaded fields
-    std::vector<std::string> expectedFields = {"__score", "title", "__key"};
-    for (const std::string& expectedField : expectedFields) {
-      bool foundField = false;
-      RLookupIterator iter = RLookup_Iter(lookup);
-      const RLookupKey* key;
-      while (RLookupIterator_Next(&iter, &key)) {
-        if (RLookupKey_GetName(key) && strcmp(RLookupKey_GetName(key), expectedField.c_str()) == 0) {
-          foundField = true;
-          break;
-        }
-      }
-      EXPECT_TRUE(foundField) << "Request " << i << " should contain field " << expectedField;
-    }
+    EXPECT_EQ(nullptr, AGPLN_FindStep(&areq->pipeline.ap, NULL, NULL, PLN_T_LOAD))
+      << "Standalone subquery " << i << " should not have hoisted LOAD steps";
   }
+
+  // Count the number of LOAD steps in the tail pipeline - should be 2.
+  int loadStepCount = 0;
+  const PLN_BaseStep *cursor = nullptr;
+  while ((cursor = AGPLN_FindStep(&hybridReq->tailPipeline->ap, cursor, NULL, PLN_T_LOAD)) != nullptr) {
+    loadStepCount++;
+    cursor = PLN_NEXT_STEP(cursor);
+  }
+  EXPECT_EQ(2, loadStepCount) << "Tail pipeline should retain both LOAD steps";
+
+  // Verify the tail lookup contains all expected fields and merger writes `__score`.
+  RLookup *tailLookup = AGPLN_GetLookup(&hybridReq->tailPipeline->ap, NULL, AGPLN_GETLOOKUP_FIRST);
+  ASSERT_NE(nullptr, tailLookup);
+
+  std::vector<std::string> expectedFields = {"__score", "title", "__key"};
+  for (const std::string& expectedField : expectedFields) {
+    bool foundField = false;
+    RLookupIterator iter = RLookup_Iter(tailLookup);
+    const RLookupKey* key;
+    while (RLookupIterator_Next(&iter, &key)) {
+      if (RLookupKey_GetName(key) && strcmp(RLookupKey_GetName(key), expectedField.c_str()) == 0) {
+        foundField = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(foundField) << "Tail lookup should contain field " << expectedField;
+  }
+
+  ResultProcessor *hybridMerger = FindHybridMergerInPipeline(hybridReq->tailPipeline->qctx.endProc);
+  const RLookupKey *scoreKey = RPHybridMerger_GetScoreKey(hybridMerger);
+  ASSERT_NE(nullptr, scoreKey) << "scoreKey should be set when explicit LOAD requests @__score";
+  EXPECT_STREQ(UNDERSCORE_SCORE, RLookupKey_GetName(scoreKey));
 }
 
 
@@ -423,12 +427,7 @@ TEST_F(HybridRequestParseTest, testHybridRequestExplicitLoadPreserved) {
 
   HYBRID_TEST_SETUP("test_explicit_preserved", args);
 
-  // Individual AREQ pipelines should have processed LOAD steps with 3 keys
-  for (size_t i = 0; i < hybridReq->nrequests; i++) {
-    PLN_LoadStep *areqLoadStep = (PLN_LoadStep *)AGPLN_FindStep(&hybridReq->requests[i]->pipeline.ap, NULL, NULL, PLN_T_LOAD);
-    ASSERT_NE(nullptr, areqLoadStep) << "AREQ " << i << " should have cloned LOAD step";
-    EXPECT_EQ(2, areqLoadStep->nkeys) << "AREQ " << i << " LOAD should be processed with 3 keys";
-  }
+  VERIFY_STANDALONE_TAIL_LOAD_STEP(hybridReq, 2);
 
   ResultProcessor *hybridMerger = FindHybridMergerInPipeline(hybridReq->tailPipeline->qctx.endProc);
   const RLookupKey *scoreKey = RPHybridMerger_GetScoreKey(hybridMerger);
@@ -452,9 +451,8 @@ TEST_F(HybridRequestParseTest, testHybridRequestNoImplicitSortWithExplicitSort) 
   const PLN_BaseStep *arrangeStep = AGPLN_FindStep(&hybridReq->tailPipeline->ap, NULL, NULL, PLN_T_ARRANGE);
   ASSERT_NE(nullptr, arrangeStep) << "Explicit SORT step should exist";
 
-  // Verify tail pipeline structure: should have explicit sorter from aggregation, NOT implicit sort-by-score
-  // The pipeline should be: SORTER (from aggregation) -> HYBRID_MERGER
-  std::vector<ResultProcessorType> expectedTailPipeline = {RP_SORTER, RP_HYBRID_MERGER};
+  // Tail pipeline preserves written order: SORTER -> LOADER -> HYBRID_MERGER
+  std::vector<ResultProcessorType> expectedTailPipeline = {RP_SORTER, RP_LOADER, RP_HYBRID_MERGER};
   VerifyPipelineChain(hybridReq->tailPipeline->qctx.endProc, expectedTailPipeline, "Tail pipeline with explicit sort");
 }
 
@@ -471,9 +469,8 @@ TEST_F(HybridRequestParseTest, testHybridRequestImplicitSortByScore) {
 
   HYBRID_TEST_SETUP("test_implicit_sort", args);
 
-  // Verify tail pipeline structure: should have implicit sort-by-score added
-  // The pipeline should be: SORTER (implicit sort-by-score) -> HYBRID_MERGER
-  std::vector<ResultProcessorType> expectedTailPipeline = {RP_SORTER, RP_HYBRID_MERGER};
+  // Tail pipeline preserves written order: SORTER -> LOADER -> HYBRID_MERGER
+  std::vector<ResultProcessorType> expectedTailPipeline = {RP_SORTER, RP_LOADER, RP_HYBRID_MERGER};
   VerifyPipelineChain(hybridReq->tailPipeline->qctx.endProc, expectedTailPipeline, "Tail pipeline with implicit sort-by-score");
 }
 
@@ -576,14 +573,12 @@ TEST_F(HybridRequestParseTest, testKeyCorrespondenceBetweenSearchAndTailPipeline
   }
   ASSERT_GE(tailKeyCount, 3) << "Tail lookup should have at least 3 keys: 'title', 'vector', and 'category'";
 
-  // Test all upstream subqueries in the hybrid request
+  // Test all upstream subqueries in the hybrid request: every key produced by
+  // a subquery (e.g. hidden vector distance or YIELD_SCORE_AS) must exist in tailLookup.
   for (size_t reqIdx = 0; reqIdx < hybridReq->nrequests; reqIdx++) {
     AREQ *upstreamReq = hybridReq->requests[reqIdx];
     RLookup *upstreamLookup = AGPLN_GetLookup(&upstreamReq->pipeline.ap, NULL, AGPLN_GETLOOKUP_FIRST);
     ASSERT_TRUE(upstreamLookup != NULL) << "Upstream request " << reqIdx << " should have a lookup";
-
-    // Verify that the upstream lookup has been properly populated
-    ASSERT_GE(RLookup_GetRowLen(upstreamLookup), 3) << "Upstream request " << reqIdx << " should have at least 3 keys: 'title', 'vector', and 'category'";
 
     // Verify that every key in the upstream subquery has a corresponding key in the tail subquery
     RLookupIterator iter = RLookup_Iter(upstreamLookup);
@@ -664,27 +659,12 @@ TEST_F(HybridRequestParseTest, testKeyCorrespondenceBetweenSearchAndTailPipeline
   ASSERT_TRUE(tailKeyField != NULL) << "Tail pipeline should have implicit '__key' field";
   EXPECT_STREQ(HYBRID_IMPLICIT_KEY_FIELD, RLookupKey_GetPath(tailKeyField)) << "Implicit key field should have path '__key'";
 
-  // Test all upstream subqueries in the hybrid request
+  // Test all upstream subqueries in the hybrid request: standalone subqueries do
+  // not hoist implicit LOAD, and every subquery key must be synchronized into tailLookup.
   for (size_t reqIdx = 0; reqIdx < hybridReq->nrequests; reqIdx++) {
     AREQ *upstreamReq = hybridReq->requests[reqIdx];
     RLookup *upstreamLookup = AGPLN_GetLookup(&upstreamReq->pipeline.ap, NULL, AGPLN_GETLOOKUP_FIRST);
     ASSERT_TRUE(upstreamLookup != NULL) << "Upstream request " << reqIdx << " should have a lookup";
-
-    // Verify that the upstream lookup has been properly populated
-    ASSERT_GE(RLookup_GetRowLen(upstreamLookup), 2) << "Upstream request " << reqIdx << " should have at least 2 keys: '__key' and '__score'";
-
-    // Verify that the upstream subquery also has the implicit "__key" field
-    const RLookupKey *upstreamKeyField = NULL;
-    RLookupIterator iter = RLookup_Iter(upstreamLookup);
-    const RLookupKey* uk;
-    while (RLookupIterator_Next(&iter, &uk)) {
-      if (RLookupKey_GetName(uk) && strcmp(RLookupKey_GetName(uk), HYBRID_IMPLICIT_KEY_FIELD) == 0) {
-        upstreamKeyField = uk;
-        break;
-      }
-    }
-    ASSERT_TRUE(upstreamKeyField != NULL) << "Upstream request " << reqIdx << " should have implicit '__key' field";
-    EXPECT_STREQ(HYBRID_IMPLICIT_KEY_FIELD, RLookupKey_GetPath(upstreamKeyField)) << "Implicit key field should have path '__key' in request " << reqIdx;
 
     // Verify that every key in the upstream subquery has a corresponding key in the tail subquery
     RLookupIterator iter2 = RLookup_Iter(upstreamLookup);
@@ -756,5 +736,133 @@ TEST_F(HybridRequestParseTest, testHybridForceIndexResultDeepCopyWhenTailReadsIt
   for (size_t i = 0; i < hybridReq->nrequests; i++) {
     EXPECT_FALSE(hybridReq->requests[i]->pipeline.qctx.skipIndexResultDeepCopy)
       << "Subquery " << i << " must preserve the index result for the tail's matched_terms()";
+  }
+}
+
+// Explicit LOAD placed after LIMIT runs after the sorter on the tail pipeline.
+TEST_F(HybridRequestParseTest, testHybridStandaloneLoadAfterLimit) {
+  RMCK::ArgvList args(ctx, "FT.HYBRID", "test_load_after_limit",
+                      "SEARCH", "machine",
+                      "VSIM", "@vector_field", "$BLOB",
+                      "LIMIT", "0", "5",
+                      "LOAD", "2", "@title", "@category",
+                      "PARAMS", "2", "BLOB", TEST_BLOB_DATA);
+
+  HYBRID_TEST_SETUP("test_load_after_limit", args);
+  VERIFY_STANDALONE_TAIL_LOAD_STEP(hybridReq, 2);
+
+  std::vector<ResultProcessorType> expectedTailPipeline = {RP_LOADER, RP_SORTER, RP_HYBRID_MERGER};
+  VerifyPipelineChain(hybridReq->tailPipeline->qctx.endProc, expectedTailPipeline,
+                      "Tail pipeline with LOAD after LIMIT");
+}
+
+// Implicit LOAD moves before FILTER when the filter references `@__key`.
+TEST_F(HybridRequestParseTest, testHybridStandaloneImplicitLoadBeforeKeyFilter) {
+  RMCK::ArgvList args(ctx, "FT.HYBRID", "test_implicit_load_key_filter",
+                      "SEARCH", "machine",
+                      "VSIM", "@vector_field", "$BLOB",
+                      "COMBINE", "RRF", "2", "CONSTANT", "30",
+                      "FILTER", "@__key == \"doc:1\"",
+                      "LIMIT", "0", "5",
+                      "PARAMS", "2", "BLOB", TEST_BLOB_DATA);
+
+  HYBRID_TEST_SETUP("test_implicit_load_key_filter", args);
+
+  EXPECT_TRUE(AGPLN_HasStep(&hybridReq->tailPipeline->ap, PLN_T_LOAD));
+  std::vector<ResultProcessorType> expectedTailPipeline = {
+      RP_SORTER, RP_FILTER, RP_LOADER, RP_HYBRID_MERGER};
+  VerifyPipelineChain(hybridReq->tailPipeline->qctx.endProc, expectedTailPipeline,
+                      "Tail pipeline with implicit LOAD before key-referencing FILTER");
+}
+
+// String literal `'__key'` in APPLY does not defeat deferred implicit LOAD after LIMIT.
+TEST_F(HybridRequestParseTest, testHybridStandaloneImplicitLoadAfterLiteralKeyApply) {
+  RMCK::ArgvList args(ctx, "FT.HYBRID", "test_implicit_load_literal_key",
+                      "SEARCH", "machine",
+                      "VSIM", "@vector_field", "$BLOB",
+                      "APPLY", "upper('__key')", "AS", "label",
+                      "LIMIT", "0", "5",
+                      "PARAMS", "2", "BLOB", TEST_BLOB_DATA);
+
+  HYBRID_TEST_SETUP("test_implicit_load_literal_key", args);
+
+  std::vector<ResultProcessorType> expectedTailPipeline = {
+      RP_LOADER, RP_SORTER, RP_PROJECTOR, RP_HYBRID_MERGER};
+  VerifyPipelineChain(hybridReq->tailPipeline->qctx.endProc, expectedTailPipeline,
+                      "Tail pipeline keeps implicit LOAD after LIMIT for literal '__key'");
+}
+
+// GROUPBY without explicit LOAD or `@__key` reference omits implicit key loading while
+// still opening `@__score` for the merger.
+TEST_F(HybridRequestParseTest, testHybridStandaloneGroupByOmitsUnusedImplicitKeyLoad) {
+  RMCK::ArgvList args(ctx, "FT.HYBRID", "test_groupby_no_key_load",
+                      "SEARCH", "machine",
+                      "VSIM", "@vector_field", "$BLOB",
+                      "GROUPBY", "1", "@category",
+                      "REDUCE", "MAX", "1", "@__score", "AS", "max_score",
+                      "PARAMS", "2", "BLOB", TEST_BLOB_DATA);
+
+  HYBRID_TEST_SETUP("test_groupby_no_key_load", args);
+
+  EXPECT_EQ(nullptr, AGPLN_FindStep(&hybridReq->tailPipeline->ap, NULL, NULL, PLN_T_LOAD));
+  ResultProcessor *hybridMerger = FindHybridMergerInPipeline(hybridReq->tailPipeline->qctx.endProc);
+  const RLookupKey *scoreKey = RPHybridMerger_GetScoreKey(hybridMerger);
+  ASSERT_NE(nullptr, scoreKey);
+  EXPECT_STREQ(UNDERSCORE_SCORE, RLookupKey_GetName(scoreKey));
+}
+
+// Coordinator and shard parse modes must keep hoisting LOAD onto both subqueries.
+TEST_F(HybridRequestParseTest, testHybridCoordinatorAndShardHoistLoadToSubqueries) {
+  for (HybridParseMode mode : {HYBRID_PARSE_COORDINATOR, HYBRID_PARSE_SHARD}) {
+    const std::string idxName =
+        mode == HYBRID_PARSE_COORDINATOR ? "test_coord_hoist_load" : "test_shard_hoist_load";
+    RMCK::ArgvList args(ctx, "FT.HYBRID", idxName.c_str(),
+                        "SEARCH", "machine",
+                        "VSIM", "@vector_field", "$BLOB",
+                        "LIMIT", "0", "5",
+                        "LOAD", "2", "@title", "@category",
+                        "PARAMS", "2", "BLOB", TEST_BLOB_DATA);
+
+    QueryError status = QueryError_Default();
+    IndexSpec *spec = CreateStandardTestIndexSpec(ctx, idxName.c_str(), &status);
+    ASSERT_NE(nullptr, spec) << QueryError_GetUserError(&status);
+    RedisSearchCtx *test_sctx = NewSearchCtxC(ctx, HiddenString_GetUnsafe(spec->specName, NULL), true);
+    ASSERT_NE(nullptr, test_sctx);
+    HybridRequest *hybridReq = MakeDefaultHybridRequest(test_sctx, args, args.size());
+    ASSERT_NE(nullptr, hybridReq);
+
+    HybridPipelineParams hybridParams = {0};
+    ParseHybridCommandCtx cmd = {
+      .search = hybridReq->requests[SEARCH_REQUEST_INDEX],
+      .vector = hybridReq->requests[VECTOR_REQUEST_INDEX],
+      .tailPlan = &hybridReq->tailPipeline->ap,
+      .hybridParams = &hybridParams,
+      .reqConfig = &hybridReq->base.reqConfig,
+      .timeoutConfig = &hybridReq->base.limits.timeout.config,
+      .cursorConfig = &hybridReq->base.cursorConfig
+    };
+
+    ArgsCursor ac = {0};
+    HybridRequest_InitArgsCursor(hybridReq, &ac, args.size());
+    int rc = parseHybridCommand(ctx, &ac, test_sctx, &cmd, &status, mode, EXEC_NO_FLAGS);
+    ASSERT_EQ(REDISMODULE_OK, rc) << QueryError_GetUserError(&status);
+
+    EXPECT_EQ(nullptr, AGPLN_FindStep(&hybridReq->tailPipeline->ap, NULL, NULL, PLN_T_LOAD));
+    if (mode == HYBRID_PARSE_SHARD) {
+      rc = HybridRequest_BuildDepletionPipeline(hybridReq, &hybridParams, true);
+      ASSERT_EQ(REDISMODULE_OK, rc);
+    }
+    for (size_t i = 0; i < hybridReq->nrequests; i++) {
+      PLN_LoadStep *subLoad =
+          (PLN_LoadStep *)AGPLN_FindStep(&hybridReq->requests[i]->pipeline.ap, NULL, NULL, PLN_T_LOAD);
+      ASSERT_NE(nullptr, subLoad) << "Subquery " << i << " must have hoisted LOAD step";
+      if (mode == HYBRID_PARSE_SHARD) {
+        EXPECT_EQ(2, subLoad->nkeys);
+      }
+    }
+
+    HybridPipelineParams_Cleanup(&hybridParams);
+    HybridRequest_Free(hybridReq);
+    Indexes_RemoveSpecFromGlobals(spec->own_ref, false);
   }
 }

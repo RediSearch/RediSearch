@@ -14,6 +14,7 @@
 #include <stdint.h>
 
 #include "aggregate/aggregate.h"
+#include "obfuscation/hidden.h"
 #include "vector_query_utils.h"
 #include "vector_index.h"
 #include "query_error_ffi.h"
@@ -689,23 +690,29 @@ static void applyKNNTopKWindowConstraint(ParsedVectorData *pvd,
 #define HYBRID_IMPLICIT_KEY_FIELD_COUNT 2
 
 /**
- * Create implicit LOAD step for document key when no explicit LOAD is specified.
- * Returns a PLN_LoadStep that loads only the HYBRID_IMPLICIT_KEY_FIELD.
+ * Create implicit LOAD step when no explicit LOAD is specified.
+ * Loads `@__key`, and optionally `@__score` when no explicit score alias is set.
  */
-static PLN_LoadStep *createImplicitLoadStep(void) {
-    // Use a static array for the field name - no memory management needed
-    static const char *implicitArgv[] = {HYBRID_IMPLICIT_KEY_FIELDS};
+static PLN_LoadStep *createImplicitLoadStep(bool includeScore) {
+    // Use static arrays for the field names - no memory management needed
+    static const char *implicitArgvWithScore[] = {HYBRID_IMPLICIT_KEY_FIELDS};
+    static const char *implicitArgvKeyOnly[] = {"@" UNDERSCORE_KEY};
 
     PLN_LoadStep *implicitLoadStep = rm_calloc(1, sizeof(PLN_LoadStep));
 
     // Set up base step properties - use standard loadDtor
     implicitLoadStep->base.type = PLN_T_LOAD;
     implicitLoadStep->base.alias = NULL;
-    implicitLoadStep->base.flags = 0;
+    implicitLoadStep->base.flags = PLN_F_IMPLICIT_LOAD;
     implicitLoadStep->base.dtor = loadDtor; // Use standard destructor
 
     // Create ArgsCursor with static array - no memory management needed
-    ArgsCursor_InitCString(&implicitLoadStep->args, implicitArgv, HYBRID_IMPLICIT_KEY_FIELD_COUNT);
+    if (includeScore) {
+      ArgsCursor_InitCString(&implicitLoadStep->args, implicitArgvWithScore,
+                             HYBRID_IMPLICIT_KEY_FIELD_COUNT);
+    } else {
+      ArgsCursor_InitCString(&implicitLoadStep->args, implicitArgvKeyOnly, 1);
+    }
 
     // Pre-allocate keys array for the number of fields to load
     implicitLoadStep->nkeys = 0;
@@ -714,17 +721,270 @@ static PLN_LoadStep *createImplicitLoadStep(void) {
     return implicitLoadStep;
 }
 
+static bool argMatchesField(const char *arg, size_t len, const char *name, size_t nameLen) {
+    if (len > 0 && arg[0] == '@') {
+      arg++;
+      len--;
+    }
+    return len == nameLen && memcmp(arg, name, nameLen) == 0;
+}
+
+static bool exprReferencesField(const RSExpr *expr, const char *name, size_t nameLen) {
+    if (!expr) {
+      return false;
+    }
+    switch (expr->t) {
+      case RSExpr_Property:
+        return expr->property.key && strlen(expr->property.key) == nameLen &&
+               memcmp(expr->property.key, name, nameLen) == 0;
+      case RSExpr_Op:
+        return exprReferencesField(expr->op.left, name, nameLen) ||
+               exprReferencesField(expr->op.right, name, nameLen);
+      case RSExpr_Predicate:
+        return exprReferencesField(expr->pred.left, name, nameLen) ||
+               exprReferencesField(expr->pred.right, name, nameLen);
+      case RSExpr_Inverted:
+        return exprReferencesField(expr->inverted.child, name, nameLen);
+      case RSExpr_Function:
+        if (expr->func.args) {
+          for (size_t i = 0; i < expr->func.args->len; i++) {
+            if (exprReferencesField(expr->func.args->args[i], name, nameLen)) {
+              return true;
+            }
+          }
+        }
+        return false;
+      case RSExpr_Literal:
+        return false;
+    }
+    return false;
+}
+
+static bool mapFilterReferencesField(const PLN_MapFilterStep *mstp, const char *name,
+                                     size_t nameLen) {
+    if (!mstp->expr) {
+      return false;
+    }
+    QueryError parseErr = QueryError_Default();
+    RSExpr *parsed = ExprAST_Parse(mstp->expr, &parseErr);
+    QueryError_ClearError(&parseErr);
+    if (!parsed) {
+      return false;
+    }
+    const bool found = exprReferencesField(parsed, name, nameLen);
+    ExprAST_Free(parsed);
+    return found;
+}
+
+static bool groupStepCollectsAllFields(const PLN_GroupStep *gstp) {
+    for (size_t i = 0; i < array_len(gstp->reducers); i++) {
+      const PLN_Reducer *pr = &gstp->reducers[i];
+      if (!pr->name || strcasecmp(pr->name, "COLLECT") != 0) {
+        continue;
+      }
+      ArgsCursor ac = pr->args;
+      while (!AC_IsAtEnd(&ac)) {
+        size_t len = 0;
+        const char *arg = AC_GetStringNC(&ac, &len);
+        if (arg && len == 1 && arg[0] == '*') {
+          return true;
+        }
+      }
+    }
+    return false;
+}
+
 /**
- * Handle load step distribution for hybrid search pipelines.
+ * Returns true if `stp` reads or overwrites `name`.
+ * Checking APPLY's output alias prevents a later LOAD from overwriting `APPLY ... AS <name>`.
+ */
+static bool stepDependsOnField(const PLN_BaseStep *stp, const char *name, size_t nameLen) {
+    switch (stp->type) {
+      case PLN_T_APPLY:
+        if (stp->alias && strlen(stp->alias) == nameLen &&
+            memcmp(stp->alias, name, nameLen) == 0) {
+          return true;
+        }
+        // fallthrough
+      case PLN_T_FILTER:
+        return mapFilterReferencesField((const PLN_MapFilterStep *)stp, name, nameLen);
+      case PLN_T_ARRANGE: {
+        const PLN_ArrangeStep *astp = (const PLN_ArrangeStep *)stp;
+        for (size_t i = 0; i < array_len(astp->sortKeys); i++) {
+          if (astp->sortKeys[i] && strlen(astp->sortKeys[i]) == nameLen &&
+              memcmp(astp->sortKeys[i], name, nameLen) == 0) {
+            return true;
+          }
+        }
+        return false;
+      }
+      case PLN_T_GROUP: {
+        const PLN_GroupStep *gstp = (const PLN_GroupStep *)stp;
+        if (groupStepCollectsAllFields(gstp)) {
+          return true;
+        }
+        arrayof(const char *) props = PLNGroupStep_GetProperties(gstp);
+        for (size_t i = 0; i < array_len(props); i++) {
+          if (props[i] && argMatchesField(props[i], strlen(props[i]), name, nameLen)) {
+            return true;
+          }
+        }
+        for (size_t i = 0; i < array_len(gstp->reducers); i++) {
+          const PLN_Reducer *pr = &gstp->reducers[i];
+          ArgsCursor ac = pr->args;
+          while (!AC_IsAtEnd(&ac)) {
+            size_t len = 0;
+            const char *arg = AC_GetStringNC(&ac, &len);
+            if (arg && argMatchesField(arg, len, name, nameLen)) {
+              return true;
+            }
+          }
+        }
+        return false;
+      }
+      default:
+        return false;
+    }
+}
+
+static bool tailPlanReferencesKey(const AGGPlan *tailPlan) {
+    for (const DLLIST_node *nn = tailPlan->steps.next; nn != &tailPlan->steps; nn = nn->next) {
+      const PLN_BaseStep *stp = DLLIST_ITEM(nn, PLN_BaseStep, llnodePln);
+      if (stepDependsOnField(stp, UNDERSCORE_KEY, sizeof(UNDERSCORE_KEY) - 1)) {
+        return true;
+      }
+    }
+    return false;
+}
+
+static bool stepRequiresLoadAll(const PLN_BaseStep *stp, const IndexSpec *spec) {
+    switch (stp->type) {
+      case PLN_T_GROUP:
+      case PLN_T_APPLY:
+      case PLN_T_FILTER:
+        return true;
+      case PLN_T_ARRANGE: {
+        const PLN_ArrangeStep *astp = (const PLN_ArrangeStep *)stp;
+        for (size_t i = 0; i < array_len(astp->sortKeys); i++) {
+          const char *key = astp->sortKeys[i];
+          if (!key) {
+            continue;
+          }
+          if (!spec || !IndexSpec_GetFieldWithLength(spec, key, strlen(key))) {
+            return true;
+          }
+        }
+        return false;
+      }
+      default:
+        return false;
+    }
+}
+
+static bool stepDependsOnLoadStep(const PLN_BaseStep *stp, const PLN_LoadStep *lstp,
+                                  const IndexSpec *spec, bool hasScoreAlias) {
+    if (stp->type == PLN_T_GROUP) {
+      // LOAD cannot execute after GROUPBY (rows are aggregates, not documents).
+      return true;
+    }
+    if (lstp->base.flags & PLN_F_LOAD_ALL) {
+      return stepRequiresLoadAll(stp, spec);
+    }
+    ArgsCursor ac = lstp->args;
+    while (!AC_IsAtEnd(&ac)) {
+      PLN_LoadArg arg = {0};
+      if (PLNLoadStep_NextArg(&ac, false, &arg, NULL) != REDISMODULE_OK) {
+        break;
+      }
+      // `@__score` is written by RPHybridMerger (not RPLoader) when no YIELD_SCORE_AS is set.
+      if (!hasScoreAlias &&
+          arg.pathLen == sizeof(UNDERSCORE_SCORE) - 1 &&
+          memcmp(arg.path, UNDERSCORE_SCORE, arg.pathLen) == 0 &&
+          arg.nameLen == sizeof(UNDERSCORE_SCORE) - 1 &&
+          memcmp(arg.name, UNDERSCORE_SCORE, arg.nameLen) == 0) {
+        continue;
+      }
+      if (stepDependsOnField(stp, arg.name, arg.nameLen)) {
+        return true;
+      }
+    }
+    return false;
+}
+
+/**
+ * Handle load step placement for hybrid search pipelines.
  *
- * This function  finds all existing load steps in the tail plan and clones them to search and vector pipelines.
- * If no load steps are found, it creates an implicit one.
+ * In cluster mode (coordinator + shard), the coordinator has no local keyspace,
+ * so every LOAD step is removed from `tailPlan` and cloned onto both the search
+ * and vector subquery plans (or an implicit `@__key, @__score` LOAD is added to
+ * both subqueries when no explicit LOAD was given).
+ *
+ * In standalone mode, `tailPlan` has local keyspace access through each merged
+ * result's `RSDocumentMetadata`: explicit LOAD steps remain on `tailPlan` at
+ * their written positions (running once per merged doc, and after LIMIT when no
+ * earlier step depends on their output). If an earlier APPLY/FILTER/SORTBY/GROUPBY
+ * depends on (or overwrites) a field produced by a later LOAD, or a LOAD appears
+ * after GROUPBY, that LOAD is moved just before the earliest dependent step on
+ * `tailPlan` so standalone accepts the same clause orderings as cluster mode.
+ * When no explicit LOAD was given, an implicit LOAD is placed on `tailPlan` —
+ * after ARRANGE/LIMIT when nothing upstream depends on `@__key`, at the start of
+ * `tailPlan` when a step reads/writes `@__key` (or `COLLECT FIELDS *`), or omitted
+ * when GROUPBY replaces the output schema without referencing `@__key`.
  *
  * @param tailPlan The tail aggregation plan that may contain load steps
  * @param searchPlan The search subquery aggregation plan
  * @param vectorPlan The vector subquery aggregation plan
+ * @param spec Index specification for schema field checks (may be NULL)
+ * @param hoistLoadToSubqueries True for coordinator and shard parses; false for standalone
+ * @param hasScoreAlias True when COMBINE specified YIELD_SCORE_AS
  */
-static void handleLoadStepForHybridPipelines(AGGPlan *tailPlan, AGGPlan *searchPlan, AGGPlan *vectorPlan) {
+static void handleLoadStepForHybridPipelines(AGGPlan *tailPlan, AGGPlan *searchPlan,
+                                             AGGPlan *vectorPlan, const IndexSpec *spec,
+                                             bool hoistLoadToSubqueries, bool hasScoreAlias) {
+    if (!hoistLoadToSubqueries) {
+      bool foundAnyLoadStep = false;
+      for (DLLIST_node *nn = tailPlan->firstStep_s.base.llnodePln.next; nn != &tailPlan->steps; ) {
+        DLLIST_node *next = nn->next;
+        PLN_BaseStep *stp = DLLIST_ITEM(nn, PLN_BaseStep, llnodePln);
+        if (stp->type == PLN_T_LOAD) {
+          foundAnyLoadStep = true;
+          PLN_LoadStep *lstp = (PLN_LoadStep *)stp;
+          PLN_BaseStep *earliestDep = NULL;
+          for (DLLIST_node *prev = tailPlan->firstStep_s.base.llnodePln.next; prev != nn;
+               prev = prev->next) {
+            PLN_BaseStep *cand = DLLIST_ITEM(prev, PLN_BaseStep, llnodePln);
+            if (stepDependsOnLoadStep(cand, lstp, spec, hasScoreAlias)) {
+              earliestDep = cand;
+              break;
+            }
+          }
+          if (earliestDep) {
+            PLN_BaseStep *anchor = PLN_PREV_STEP(earliestDep);
+            AGPLN_PopStep(&lstp->base);
+            AGPLN_AddAfter(tailPlan, anchor, &lstp->base);
+          }
+        }
+        nn = next;
+      }
+      if (foundAnyLoadStep) {
+        return;
+      }
+
+      const bool hasGroupBy = AGPLN_FindStep(tailPlan, NULL, NULL, PLN_T_GROUP) != NULL;
+      const bool referencesKey = tailPlanReferencesKey(tailPlan);
+      if (hasGroupBy && !referencesKey) {
+        return;
+      }
+
+      PLN_LoadStep *implicitLoad = createImplicitLoadStep(!hasScoreAlias);
+      if (hasGroupBy || referencesKey) {
+        AGPLN_AddAfter(tailPlan, &tailPlan->firstStep_s.base, &implicitLoad->base);
+      } else {
+        AGPLN_AddStep(tailPlan, &implicitLoad->base);
+      }
+      return;
+    }
+
     PLN_LoadStep *loadStep;
     bool foundAnyLoadStep = false;
 
@@ -742,8 +1002,7 @@ static void handleLoadStepForHybridPipelines(AGGPlan *tailPlan, AGGPlan *searchP
 
     // If no load steps were found, create an implicit one
     if (!foundAnyLoadStep) {
-
-        loadStep = createImplicitLoadStep();
+        loadStep = createImplicitLoadStep(true);
         AGPLN_AddStep(searchPlan, &PLNLoadStep_Clone(loadStep)->base);
         AGPLN_AddStep(vectorPlan, &PLNLoadStep_Clone(loadStep)->base);
         // Free the source load step
@@ -805,13 +1064,15 @@ static bool parseSubqueriesCount(ArgsCursor *ac, QueryError *status) {
  * @param sctx Search context for the index (takes ownership)
  * @param parsedCmdCtx Parsed command context containing AREQs and pipeline parameters
  * @param status Output parameter for error reporting
- * @param internal Whether the request is internal (not exposed to the user)
+ * @param parseMode Execution context (standalone, shard, or coordinator)
  * @return REDISMODULE_OK on success, REDISMODULE_ERR on error
  */
 int parseHybridCommand(RedisModuleCtx *ctx, ArgsCursor *ac,
                        RedisSearchCtx *sctx, ParseHybridCommandCtx *parsedCmdCtx,
-                       QueryError *status, bool internal, ProfileOptions profileOptions) {
+                       QueryError *status, HybridParseMode parseMode, ProfileOptions profileOptions) {
   REDISMODULE_NOT_USED(ctx);
+  const bool internal = (parseMode == HYBRID_PARSE_SHARD);
+  const bool hoistLoadToSubqueries = (parseMode != HYBRID_PARSE_STANDALONE);
   HybridPipelineParams *hybridParams = parsedCmdCtx->hybridParams;
   hybridParams->scoringCtx = HybridScoringContext_NewDefault();
 
@@ -985,13 +1246,16 @@ int parseHybridCommand(RedisModuleCtx *ctx, ArgsCursor *ac,
     arrangeStep->limit = hybridParams->scoringCtx->linearCtx.window;
   }
 
-  // Handle load step distribution for hybrid pipelines
-  handleLoadStepForHybridPipelines(parsedCmdCtx->tailPlan, &searchRequest->pipeline.ap, &vectorRequest->pipeline.ap);
-
   if (!(*mergeReqflags & QEXEC_F_NO_SORT)) {
-    // No NOSORT - add implicit sort-by-score
+    // No NOSORT - add implicit sort-by-score before placing any standalone
+    // implicit LOAD so the implicit LOAD runs after ARRANGE/LIMIT when safe.
     AGPLN_GetOrCreateArrangeStep(parsedCmdCtx->tailPlan);
   }
+
+  // Handle load step placement for hybrid pipelines
+  handleLoadStepForHybridPipelines(parsedCmdCtx->tailPlan, &searchRequest->pipeline.ap,
+                                   &vectorRequest->pipeline.ap, sctx ? sctx->spec : NULL,
+                                   hoistLoadToSubqueries, mergeSearchopts.scoreAlias != NULL);
 
   // Apply KNN K ≤ WINDOW constraint after all argument resolution is complete
   applyKNNTopKWindowConstraint(vectorRequest->parsedVectorData, hybridParams);
@@ -1010,6 +1274,12 @@ int parseHybridCommand(RedisModuleCtx *ctx, ArgsCursor *ac,
   if (AREQ_ApplyContext(vectorRequest, vectorRequest->sctx, status) != REDISMODULE_OK) {
     AddValidationErrorContext(vectorRequest, status);
     goto error;
+  }
+
+  // Match the subqueries' dialect apiVersion so tail-side JSON loaders and reply
+  // serialization stay consistent with shard execution.
+  if (sctx) {
+    sctx->apiVersion = parsedCmdCtx->reqConfig->dialectVersion;
   }
 
   // Build here, after AREQ_ApplyContext on both sub-queries: it has resolved the

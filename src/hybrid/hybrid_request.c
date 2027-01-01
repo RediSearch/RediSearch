@@ -28,6 +28,7 @@
 #include "search_ctx.h"
 #include "query_eval_ffi.h"
 #include "spec.h"
+#include "util/misc.h"
 #include "cursor.h"
 #include "module.h"
 #include "profile/profile.h"
@@ -290,7 +291,109 @@ int HybridRequest_BuildMergePipeline(HybridRequest *req, const RLookupKey *score
     return rc;
 }
 
+// Strictly read-only membership check across subquery lookups (must not call
+// RLookup_GetKey_ReadEx, which mutates a cache-backed lookup on SORTABLE fields).
+static bool subqueriesHaveLookupKey(const HybridRequest *req, const char *name, size_t nameLen) {
+    for (size_t i = 0; i < req->nrequests; i++) {
+      RLookup *srcLookup = AGPLN_GetLookup(AREQ_AGGPlan(req->requests[i]), NULL, AGPLN_GETLOOKUP_FIRST);
+      if (!srcLookup) {
+        continue;
+      }
+      RLookupIterator iter = RLookup_Iter(srcLookup);
+      const RLookupKey *kk = NULL;
+      while (RLookupIterator_Next(&iter, &kk)) {
+        const char *existing = RLookupKey_GetName(kk);
+        if (existing && RLookupKey_GetNameLen(kk) == nameLen &&
+            memcmp(existing, name, nameLen) == 0) {
+          return true;
+        }
+      }
+    }
+    return false;
+}
+
+// Pre-register a standalone LOAD step's keys into `tailLookup` before subquery
+// synchronization and ARRANGE/SORTBY steps, preserving cluster-matching RESP2 field
+// order (`__key`, `__score`, loaded fields, then yielded scores and sort keys) and
+// catching duplicate COMBINE YIELD_SCORE_AS aliases even for post-LIMIT LOAD steps,
+// while still letting `RPLoader` execute at the step's actual position in `tailPlan`.
+static int preRegisterStandaloneLoadStep(const HybridRequest *req, PLN_LoadStep *lstp,
+                                         RLookup *tailLookup, uint32_t loadFlags,
+                                         bool allowMergeScore, QueryError *status) {
+    ArgsCursor *ac = &lstp->args;
+    while (!AC_IsAtEnd(ac)) {
+      PLN_LoadArg arg = {0};
+      if (PLNLoadStep_NextArg(ac, lstp->strictPrefix, &arg, status) != REDISMODULE_OK) {
+        return REDISMODULE_ERR;
+      }
+
+      // If a subquery already defines this output name (e.g. SEARCH/VSIM YIELD_SCORE_AS),
+      // let HybridRequest_SynchronizeLookupKeys install the QuerySrc key so RPLoader does
+      // not overwrite it from the keyspace.
+      if (subqueriesHaveLookupKey(req, arg.name, arg.nameLen)) {
+        continue;
+      }
+
+      if (allowMergeScore &&
+          arg.pathLen == sizeof(UNDERSCORE_SCORE) - 1 &&
+          memcmp(arg.path, UNDERSCORE_SCORE, arg.pathLen) == 0 &&
+          arg.nameLen == sizeof(UNDERSCORE_SCORE) - 1 &&
+          memcmp(arg.name, UNDERSCORE_SCORE, arg.nameLen) == 0) {
+        // Reserve `__score` in written order for RPHybridMerger without queuing a keyspace load.
+        RLookup_GetKey_Write(tailLookup, UNDERSCORE_SCORE, RLOOKUP_F_NOFLAGS);
+        continue;
+      }
+
+      RLookupKey *kk = RLookup_GetKey_LoadEx(tailLookup, arg.name, arg.nameLen, arg.path, loadFlags);
+      if (kk && lstp->nkeys < lstp->args.argc) {
+        lstp->keys[lstp->nkeys++] = kk;
+      }
+    }
+    return REDISMODULE_OK;
+}
+
+static int preRegisterStandaloneTailLoadKeys(HybridRequest *req, RLookup *tailLookup,
+                                             const HybridPipelineParams *params,
+                                             QueryError *status) {
+    const RedisSearchCtx *sctx = params->aggregationParams.common.sctx;
+    const bool forceLoad =
+        sctx && isSpecJson(sctx->spec) && (sctx->apiVersion < APIVERSION_RETURN_MULTI_CMP_FIRST);
+    const uint32_t loadFlags = forceLoad ? RLOOKUP_F_FORCELOAD : RLOOKUP_F_NOFLAGS;
+    const bool allowMergeScore = (params->aggregationParams.common.scoreAlias == NULL);
+    AGGPlan *tailPlan = &req->tailPipeline->ap;
+
+    // handleLoadStepForHybridPipelines has already moved any LOAD step whose output is
+    // read or overwritten by an earlier step, so every remaining LOAD step in tailPlan
+    // can be pre-registered in written order while executing RPLoader at its plan position.
+    for (DLLIST_node *nn = tailPlan->firstStep_s.base.llnodePln.next; nn != &tailPlan->steps;
+         nn = nn->next) {
+      PLN_BaseStep *stp = DLLIST_ITEM(nn, PLN_BaseStep, llnodePln);
+      if (stp->type != PLN_T_LOAD) {
+        continue;
+      }
+      if (preRegisterStandaloneLoadStep(req, (PLN_LoadStep *)stp, tailLookup, loadFlags,
+                                        allowMergeScore, status) != REDISMODULE_OK) {
+        return REDISMODULE_ERR;
+      }
+    }
+
+    return REDISMODULE_OK;
+}
+
+// Returns true when standalone tailPlan has no LOAD step at all (e.g. GROUPBY without
+// explicit LOAD where implicit key loading was elided) so RPHybridMerger still populates
+// `@__score` when no explicit score alias was given.
+static bool tailPlanHasNoLoadStep(const AGGPlan *tailPlan) {
+    return AGPLN_FindStep(tailPlan, NULL, NULL, PLN_T_LOAD) == NULL;
+}
+
 int HybridRequest_BuildPipeline(HybridRequest *req, HybridPipelineParams *params, bool depleteInBackground, QueryError *status) {
+    // Open the tail's disk read view under the same spec read lock as the subqueries so
+    // any tail-side disk async loader observes the exact same snapshot.
+    if (SearchCtx_OpenDiskQueryView(req->sctx, status) != REDISMODULE_OK) {
+      return REDISMODULE_ERR;
+    }
+
     // Build the depletion pipeline for extracting results from individual search requests
     if (HybridRequest_BuildDepletionPipeline(req, params, depleteInBackground) != REDISMODULE_OK) {
       for (size_t i = 0; i < req->nrequests; i++) {
@@ -309,12 +412,23 @@ int HybridRequest_BuildPipeline(HybridRequest *req, HybridPipelineParams *params
     // Init lookup since we dont call buildQueryPart
     RLookup_SetCache(tailLookup, IndexSpec_GetSpecCache(req->sctx->spec));
 
-    // Add keys from all source lookups to create unified schema before opening
-    // the score key.
-    // Skip for 'LOAD *' - keys are created dynamically during loading and will
-    // be synchronized lazily in RLookupRow_WriteFieldsFrom when first needed.
-    if (!(req->reqflags & QEXEC_AGG_LOAD_ALL)) {
-      HybridRequest_SynchronizeLookupKeys(req);
+    // Pre-register standalone LOAD keys before synchronizing subquery keys so RESP2
+    // replies preserve cluster field order and OpenMergeScoreKey catches alias collisions.
+    if (preRegisterStandaloneTailLoadKeys(req, tailLookup, params, status) != REDISMODULE_OK) {
+      return REDISMODULE_ERR;
+    }
+
+    // Add keys from all source lookups (e.g. YIELD_SCORE_AS aliases) to create a
+    // unified schema before opening the merge score key. Standalone subqueries do
+    // not run LOAD *, so this is safe and needed even when QEXEC_AGG_LOAD_ALL is set.
+    HybridRequest_SynchronizeLookupKeys(req);
+
+    // When GROUPBY without explicit LOAD elided the implicit LOAD step, pre-open `__score`
+    // as a query-written key so RPHybridMerger populates it for reducers/expressions.
+    if (!params->aggregationParams.common.scoreAlias &&
+        !RLookup_GetKey_Read(tailLookup, UNDERSCORE_SCORE, RLOOKUP_F_NOFLAGS) &&
+        tailPlanHasNoLoadStep(&req->tailPipeline->ap)) {
+      RLookup_GetKey_Write(tailLookup, UNDERSCORE_SCORE, RLOOKUP_F_NOFLAGS);
     }
 
     const RLookupKey *scoreKey = OpenMergeScoreKey(tailLookup, params->aggregationParams.common.scoreAlias, status);
@@ -449,16 +563,17 @@ void HybridRequest_Free(HybridRequest *req) {
     rm_free(req->subqueriesReturnCodes);
     req->subqueriesReturnCodes = NULL;
 
-    // Free the tail search context
-    if (req->sctx) {
-      SearchCtx_Free(req->sctx);
-    }
-
-    // Free the tail pipeline
+    // Free the tail pipeline before releasing the tail search context so
+    // buffered results and loaders are destroyed while the spec reference is alive.
     if (req->tailPipeline) {
       Pipeline_Clean(req->tailPipeline);
       rm_free(req->tailPipeline);
       req->tailPipeline = NULL;
+    }
+
+    // Free the tail search context
+    if (req->sctx) {
+      SearchCtx_Free(req->sctx);
     }
 
     rm_free(req->debugParams);

@@ -780,7 +780,8 @@ static int HybridRequest_prepareForExecution(HybridRequest *hreq,
     }
 
     hreq->tailPipeline->qctx.isProfile = profileOptions != EXEC_NO_FLAGS;
-    rc = parseHybridCommand(ctx, &ac, hreq->sctx, &cmd, status, false, profileOptions);
+    rc = parseHybridCommand(ctx, &ac, hreq->sctx, &cmd, status, HYBRID_PARSE_COORDINATOR,
+                            profileOptions);
     // we only need parse the combine and what comes after it
     // we can manually create the subqueries pipelines (depleter -> sorter(window)-> RPNet(shared dispatcher ))
     if (rc != REDISMODULE_OK) {
