@@ -19,7 +19,7 @@ use crate::util::{PARAMS, elements, item, materials, priced, tag, tag_value};
 
 /// Remove every posting of a document `live` says is gone, through
 /// [`CompoundFieldIndex::collect_terminal`] as a collector does, and return how many were removed.
-fn collect(index: &mut CompoundFieldIndex, live: impl Fn(DocId) -> bool + Copy) -> usize {
+pub fn collect(index: &mut CompoundFieldIndex, live: impl Fn(DocId) -> bool + Copy) -> usize {
     let mut paths: Vec<Vec<Vec<u8>>> = Vec::new();
     index
         .routing()
@@ -64,7 +64,7 @@ fn collect_postings(terminal: &mut Terminal, live: impl Fn(DocId) -> bool + Copy
 }
 
 /// Drop what [`collect`] emptied.
-fn finish(index: &mut CompoundFieldIndex) -> PrunedTerminals {
+pub fn finish(index: &mut CompoundFieldIndex) -> PrunedTerminals {
     index.finish_collection(usize::MAX, |_| {})
 }
 

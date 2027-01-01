@@ -382,6 +382,10 @@ if types & NESTED:
   u64  num_sub_fields                         (in routing order, terminal last)
   repeat: string name, u64 source (0 path, 1 KEY), [string path, if source is 0],
           u64 type, u64 case_sensitive
+  only in an SST RDB of a disk index (see Flex below):
+  u64  num_terminals
+  repeat, in increasing order of id: u64 terminal_id, string routing value per level
+  u64  next_terminal_id
 ```
 
 The block starts with its own format number, so its layout can change later without another
@@ -390,15 +394,19 @@ terminal kind, at most one `KEY`), reject strings with an embedded NUL and a NES
 combined with another type or with `Dynamic` (they share the options union), and fail
 `IndexSpec_RdbLoad` with `REDISMODULE_ERR` on any mismatch.
 
-### Flex (later)
+### Flex (in progress)
 
-Flex is designed separately and is not covered here. A possible design: keep the **nested
-structure in memory** (the routing levels, the range trees' inner nodes and leaf bounds, and the
-stats), and store only the **posting lists** on disk. Each terminal, or each numeric leaf, gets a
-stable posting id, and its doc ids live in the disk engine under that id, the way
-`SearchDisk_IndexTags` and `SearchDisk_IndexNumeric` store postings today. The in-memory routing
-structure then has to be serialized. The routing layer and the planner's walk (§5) are unchanged.
-Only the terminal type and its iterators switch to disk.
+On Flex the **nested structure stays in memory** (the routing levels and terminals), and only
+the **posting lists** go to disk, in the engine's existing TAG and NUMERIC storage. Flex rejects
+NESTED fields at `FT.CREATE` until that work is done. The routing layer and the planner's walk
+(§5) are unchanged.
+
+A disk index is not rescanned on load, so its SST RDB keeps every terminal's path and id after
+the definition, and the next id. Each terminal gets its id from a counter per field when ingest
+creates it. The counter only goes up and is saved, so no id is given out twice, even after the
+garbage collector drops the terminal that held it. Terminals are saved in increasing order of id
+and restored empty; the load rejects a path of the wrong depth, a path or id given twice, and a
+saved counter below an id in use. A plain RDB, and an in-memory index, save no terminals.
 
 ---
 

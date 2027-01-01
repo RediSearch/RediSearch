@@ -3340,7 +3340,8 @@ static void FieldSpec_RdbSave(RedisModuleIO *rdb, FieldSpec *f, int contextFlags
     RedisModule_SaveUnsigned(rdb, f->sparseVecOpts.dim);
     RedisModule_SaveUnsigned(rdb, f->sparseVecOpts.metric);
   }
-  // Only the definition: the routing levels and terminals are rebuilt from the keyspace on load.
+  // The definition. An in-memory index rebuilds its routing levels and terminals from the keyspace
+  // on load.
   if (FIELD_IS(f, INDEXFLD_T_NESTED)) {
     RedisModule_SaveUnsigned(rdb, NESTED_RDB_FORMAT);
     RedisModule_SaveUnsigned(rdb, f->nestedOpts.def->numSubFields);
@@ -3353,6 +3354,11 @@ static void FieldSpec_RdbSave(RedisModuleIO *rdb, FieldSpec *f, int contextFlags
       }
       RedisModule_SaveUnsigned(rdb, sub->type);
       RedisModule_SaveUnsigned(rdb, sub->caseSensitive);
+    }
+    // A disk index is not rebuilt from the keyspace on load, so it keeps its routing levels:
+    // every terminal's path and id, and the next id, so no id is given out twice.
+    if (saveTagDictionary) {
+      FieldSpec_RdbSaveNestedTerminals(rdb, f);
     }
   }
 }
@@ -3678,6 +3684,8 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
       goto fail;
     }
     if (loadNestedField(rdb, f) != REDISMODULE_OK) goto fail;
+    if (loadTagDictionary && FieldSpec_RdbLoadNestedTerminals(rdb, f) != REDISMODULE_OK)
+      goto fail;
   }
 
   return REDISMODULE_OK;
