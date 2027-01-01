@@ -15,6 +15,8 @@ use tag_index::DocIdEncoding;
 
 use crate::terminal::PostingsMut;
 use crate::{IndexError, RestoreError, Terminal, TerminalId, TerminalKind, TerminalValue};
+use crate::{Storage, Tag};
+use tag_index::{OnDiskMode, TagIndex};
 
 /// One element of a document, as the index stores it.
 #[derive(Debug, Clone, Copy)]
@@ -61,6 +63,7 @@ pub struct IndexDelta {
 pub struct CompoundFieldIndex {
     routing: CompoundIndex<Terminal>,
     terminal_kind: TerminalKind,
+    storage: Storage,
     num_records: usize,
     /// The id the next terminal created gets. It only goes up, so no id is given out twice,
     /// even after the terminal holding it is dropped.
@@ -88,11 +91,23 @@ pub struct PrunedTerminals {
 }
 
 impl CompoundFieldIndex {
-    /// An empty index with the given routing levels and terminal kind.
+    /// An empty index with the given routing levels and terminal kind, keeping its postings in
+    /// RAM.
     pub fn new(levels: Vec<TagLevel>, terminal_kind: TerminalKind) -> Result<Self, SchemaError> {
+        Self::with_storage(levels, terminal_kind, Storage::Memory)
+    }
+
+    /// An empty index with the given routing levels and terminal kind, keeping its postings in
+    /// `storage`. A disk index writes documents through [`CompoundFieldIndex::stage_document`].
+    pub fn with_storage(
+        levels: Vec<TagLevel>,
+        terminal_kind: TerminalKind,
+        storage: Storage,
+    ) -> Result<Self, SchemaError> {
         Ok(Self {
             routing: CompoundIndex::new(levels)?,
             terminal_kind,
+            storage,
             num_records: 0,
             next_terminal_id: 0,
             last_doc_id: 0,
@@ -262,7 +277,7 @@ impl CompoundFieldIndex {
         }
         let kind = self.terminal_kind;
         self.routing
-            .get_or_insert_with(path, || Terminal::new(kind, id));
+            .get_or_insert_with(path, || Terminal::new(kind, id, self.storage, path));
         self.next_terminal_id = after;
         Ok(())
     }
@@ -284,6 +299,40 @@ impl CompoundFieldIndex {
     /// The kind of every terminal.
     pub const fn terminal_kind(&self) -> TerminalKind {
         self.terminal_kind
+    }
+
+    /// Where the terminals keep their postings.
+    pub const fn storage(&self) -> Storage {
+        self.storage
+    }
+
+    /// Restores the saved value counts of the disk tag terminal at `path`, which
+    /// [`CompoundFieldIndex::restore_terminal`] recreated empty. Its values count as records, as
+    /// [`CompoundFieldIndex::apply_staged`] counted them.
+    pub fn restore_tag_counts(
+        &mut self,
+        path: &[&[u8]],
+        counts: TagIndex<OnDiskMode>,
+    ) -> Result<(), RestoreError> {
+        let terminal = self
+            .routing
+            .terminal_at_mut(path)
+            .ok_or(RestoreError::NoSuchTerminal)?;
+        let PostingsMut::TagOnDisk(tags) = terminal.postings_mut() else {
+            return Err(RestoreError::NotADiskTagTerminal);
+        };
+        if tags.n_tags() != 0 {
+            return Err(RestoreError::CountsAlreadyRestored);
+        }
+        let mut records = 0usize;
+        let mut it = counts.value_iter();
+        while let Some((_, &count)) = it.advance() {
+            records = records.saturating_add(count);
+        }
+        drop(it);
+        *tags = counts;
+        self.num_records = self.num_records.saturating_add(records);
+        Ok(())
     }
 
     /// The records written and not yet collected, counted as [`IndexDelta::records`] counts them.
@@ -308,13 +357,19 @@ impl CompoundFieldIndex {
     ///
     /// # Panics
     ///
-    /// If an element's path does not have one value per routing level.
+    /// If an element's path does not have one value per routing level, or the index keeps its
+    /// postings on disk: it writes through [`CompoundFieldIndex::stage_document`].
     pub fn index_document(
         &mut self,
         doc_id: DocId,
         elements: &[Element<'_>],
         params: IndexParams,
     ) -> Result<IndexDelta, IndexError> {
+        assert_eq!(
+            self.storage,
+            Storage::Memory,
+            "a disk index stages its documents"
+        );
         // The doc table hands out increasing ids, but a posting list written out of order would
         // corrupt its deltas, so the order is checked rather than assumed.
         if doc_id <= self.last_doc_id {
@@ -332,7 +387,12 @@ impl CompoundFieldIndex {
             let next_terminal_id = &mut self.next_terminal_id;
             let terminal = self.routing.get_or_insert_with(element.path, || {
                 created = true;
-                Terminal::new(kind, take_id(next_terminal_id))
+                Terminal::new(
+                    kind,
+                    take_id(next_terminal_id),
+                    Storage::Memory,
+                    element.path,
+                )
             });
             if created {
                 delta.new_terminals += 1;
@@ -370,6 +430,160 @@ impl CompoundFieldIndex {
             .expect("the record count stays non-negative");
         self.last_doc_id = doc_id;
         Ok(delta)
+    }
+}
+
+impl CompoundFieldIndex {
+    /// Works out the disk writes that index every element of the document `doc_id`, creating
+    /// the terminals they go to. The caller stages the writes into the document's disk batch
+    /// and, once the batch commits, hands the result to [`CompoundFieldIndex::apply_staged`].
+    ///
+    /// Everything is checked first, as by [`CompoundFieldIndex::index_document`], and a disk key
+    /// joins the routing values with `0x00`, so a routing value holding `0x00` is rejected too.
+    /// On an error nothing changes. On success, the terminals created stay even if the batch
+    /// is then aborted: they hold nothing, and their ids stay used.
+    ///
+    /// # Panics
+    ///
+    /// If the index keeps its postings in RAM, or an element's path does not have one value per
+    /// routing level.
+    pub fn stage_document(
+        &mut self,
+        doc_id: DocId,
+        elements: &[Element<'_>],
+    ) -> Result<StagedDocument, IndexError> {
+        assert_eq!(
+            self.storage,
+            Storage::Disk,
+            "a RAM index writes its documents"
+        );
+        if doc_id <= self.last_doc_id {
+            return Err(IndexError::DocIdNotIncreasing {
+                doc_id,
+                last: self.last_doc_id,
+            });
+        }
+        self.check_document(elements)?;
+        if let Some(element) = elements
+            .iter()
+            .position(|element| element.path.iter().any(|value| value.contains(&0)))
+        {
+            return Err(IndexError::NulInRoutingValue { element });
+        }
+
+        let kind = self.terminal_kind;
+        let storage = self.storage;
+        let mut staged = StagedDocument {
+            doc_id,
+            numeric: Vec::new(),
+            tags: BTreeSet::new(),
+            new_terminals: 0,
+        };
+        let mut numeric: std::collections::BTreeMap<TerminalId, Vec<f64>> = Default::default();
+        for element in elements {
+            let mut created = false;
+            let next_terminal_id = &mut self.next_terminal_id;
+            let terminal = self.routing.get_or_insert_with(element.path, || {
+                created = true;
+                Terminal::new(kind, take_id(next_terminal_id), storage, element.path)
+            });
+            if created {
+                staged.new_terminals += 1;
+            }
+            match element.value {
+                TerminalValue::Numeric(value) => {
+                    numeric.entry(terminal.id()).or_default().push(value);
+                }
+                TerminalValue::Tag(tag) => {
+                    // A document counts once per distinct (path, value) pair, as for a TAG field.
+                    staged.tags.insert(StagedTag {
+                        path: element.path.iter().map(|value| value.to_vec()).collect(),
+                        value: tag.as_bytes().to_vec(),
+                    });
+                }
+            }
+        }
+        staged.numeric = numeric.into_iter().collect();
+        Ok(staged)
+    }
+
+    /// Records in RAM what `staged`, from [`CompoundFieldIndex::stage_document`], wrote once its
+    /// disk batch committed: each tag terminal counts its values. Returns the records added, one
+    /// per tag posting, as a TAG field on disk counts them; a disk index counts numeric values.
+    ///
+    /// # Panics
+    ///
+    /// If `staged` does not follow the last document applied in id order, or a terminal it wrote
+    /// to is gone. Neither happens while one spec write lock is held from staging to applying.
+    pub fn apply_staged(&mut self, staged: &StagedDocument) -> IndexDelta {
+        assert!(
+            staged.doc_id > self.last_doc_id,
+            "a staged document is applied once, in order"
+        );
+        let mut delta = IndexDelta {
+            new_terminals: staged.new_terminals,
+            ..IndexDelta::default()
+        };
+        for tag in &staged.tags {
+            let terminal = self
+                .routing
+                .terminal_at_mut(&tag.path)
+                .expect("a staged terminal stays until its document is applied");
+            let PostingsMut::TagOnDisk(tags) = terminal.postings_mut() else {
+                unreachable!("a disk index's tag terminals keep counts");
+            };
+            let value = Tag::new(&tag.value).expect("`stage_document` took the value from a `Tag`");
+            tags.commit(&[value]);
+            delta.records += 1;
+        }
+        self.num_records = self
+            .num_records
+            .checked_add_signed(delta.records as isize)
+            .expect("the record count stays non-negative");
+        self.last_doc_id = staged.doc_id;
+        delta
+    }
+}
+
+/// The disk writes of one document, from [`CompoundFieldIndex::stage_document`].
+#[derive(Debug)]
+pub struct StagedDocument {
+    doc_id: DocId,
+    numeric: Vec<(TerminalId, Vec<f64>)>,
+    tags: BTreeSet<StagedTag>,
+    new_terminals: usize,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct StagedTag {
+    path: Vec<Vec<u8>>,
+    value: Vec<u8>,
+}
+
+impl StagedDocument {
+    /// Each numeric terminal written, in increasing order of id, with the document's values for
+    /// it.
+    pub fn numeric(&self) -> &[(TerminalId, Vec<f64>)] {
+        &self.numeric
+    }
+
+    /// The disk key of each tag posting written, once each: its terminal's routing values and
+    /// the value, joined with `0x00`, as [`Terminal::disk_key_prefix`] describes.
+    pub fn tag_keys(&self) -> impl Iterator<Item = Vec<u8>> + '_ {
+        self.tags.iter().map(|tag| {
+            let mut key = Vec::new();
+            for value in &tag.path {
+                key.extend_from_slice(value);
+                key.push(0);
+            }
+            key.extend_from_slice(&tag.value);
+            key
+        })
+    }
+
+    /// The terminals the document created.
+    pub const fn new_terminals(&self) -> usize {
+        self.new_terminals
     }
 }
 

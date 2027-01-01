@@ -137,7 +137,7 @@ NestedTerminalKind FieldSpec_NestedTerminalKind(const FieldSpec *fs) {
 bool FieldSpec_BuildCompoundIndex(FieldSpec *fs, char *err, size_t errLen) {
   struct CompoundFieldIndex *index =
       CompoundFieldIndex_New(FieldSpec_NestedNumLevels(fs), FieldSpec_NestedTerminalKind(fs),
-                      RSGlobalConfig.numericCompress, err, errLen);
+                      RSGlobalConfig.numericCompress, SearchDisk_IsEnabled(), err, errLen);
   if (!index) {
     return false;
   }
@@ -146,21 +146,41 @@ bool FieldSpec_BuildCompoundIndex(FieldSpec *fs, char *err, size_t errLen) {
   return true;
 }
 
-/* Save one terminal of a NESTED field: its id, then its routing values. */
+typedef struct {
+  RedisModuleIO *rdb;
+  const struct CompoundFieldIndex *index;
+  // Whether each terminal keeps the value counts of a disk tag terminal, saved after its path.
+  bool tagCounts;
+} NestedTerminalSaver;
+
+/* True when the terminals of `index` keep the value counts of disk tag terminals. */
+static bool nestedTerminalsKeepTagCounts(const FieldSpec *fs,
+                                         const struct CompoundFieldIndex *index) {
+  return CompoundFieldIndex_IsOnDisk(index) &&
+         FieldSpec_NestedTerminalKind(fs) == NestedTerminalKind_Tag;
+}
+
+/* Save one terminal of a NESTED field: its id, then its routing values, then a disk tag
+ * terminal's value counts. */
 static void saveNestedTerminal(void *ctx, uint64_t id, const char *const *keys,
                                  const size_t *keyLens, size_t numKeys) {
-  RedisModuleIO *rdb = ctx;
-  RedisModule_SaveUnsigned(rdb, id);
+  NestedTerminalSaver *saver = ctx;
+  RedisModule_SaveUnsigned(saver->rdb, id);
   for (size_t i = 0; i < numKeys; i++) {
-    RedisModule_SaveStringBuffer(rdb, keys[i], keyLens[i]);
+    RedisModule_SaveStringBuffer(saver->rdb, keys[i], keyLens[i]);
+  }
+  if (saver->tagCounts) {
+    CompoundFieldIndex_RdbSaveTagCounts(saver->index, keys, keyLens, numKeys, saver->rdb);
   }
 }
 
 void FieldSpec_RdbSaveNestedTerminals(RedisModuleIO *rdb, const FieldSpec *fs) {
   RS_ASSERT(FIELD_IS(fs, INDEXFLD_T_NESTED));
   const struct CompoundFieldIndex *index = fs->nestedOpts.compoundIndex;
+  NestedTerminalSaver saver = {
+      .rdb = rdb, .index = index, .tagCounts = nestedTerminalsKeepTagCounts(fs, index)};
   RedisModule_SaveUnsigned(rdb, CompoundFieldIndex_NumTerminals(index));
-  CompoundFieldIndex_ForEachTerminalById(index, saveNestedTerminal, rdb);
+  CompoundFieldIndex_ForEachTerminalById(index, saveNestedTerminal, &saver);
   RedisModule_SaveUnsigned(rdb, CompoundFieldIndex_NextTerminalId(index));
 }
 
@@ -177,6 +197,7 @@ int FieldSpec_RdbLoadNestedTerminals(RedisModuleIO *rdb, FieldSpec *fs) {
   // Declared before the first jump to cleanup, which must not skip an initialization.
   uint64_t id, next;
   bool ok;
+  const bool tagCounts = nestedTerminalsKeepTagCounts(fs, index);
 
   uint64_t numTerminals = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR);
   for (uint64_t t = 0; t < numTerminals; t++) {
@@ -188,7 +209,9 @@ int FieldSpec_RdbLoadNestedTerminals(RedisModuleIO *rdb, FieldSpec *fs) {
       loaded++;
       if (RedisModule_IsIOError(rdb)) goto cleanup;
     }
-    ok = CompoundFieldIndex_RestoreTerminal(index, keys, keyLens, numKeys, id, err, sizeof(err));
+    ok = CompoundFieldIndex_RestoreTerminal(index, keys, keyLens, numKeys, id, err, sizeof(err)) &&
+         (!tagCounts || CompoundFieldIndex_RdbLoadTagCounts(index, keys, keyLens, numKeys, rdb,
+                                                            err, sizeof(err)));
     for (size_t i = 0; i < loaded; i++) {
       RedisModule_Free((char *)keys[i]);
     }

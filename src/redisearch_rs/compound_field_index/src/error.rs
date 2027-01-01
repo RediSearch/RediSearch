@@ -19,6 +19,12 @@ pub enum IndexError {
         /// The position of the element in the document.
         element: usize,
     },
+    /// An element's routing value holds a NUL byte, which separates the values of a disk key.
+    #[error("element {element} has a routing value holding a NUL byte, which a disk key cannot")]
+    NulInRoutingValue {
+        /// The element's position in the document.
+        element: usize,
+    },
     /// An element's numeric terminal value is NaN.
     #[error("element {element} has a NaN value")]
     NotANumber {
@@ -67,6 +73,15 @@ pub enum RestoreError {
         /// The rejected id.
         id: u64,
     },
+    /// Saved tag counts name a path with no terminal.
+    #[error("saved tag counts name a path with no terminal")]
+    NoSuchTerminal,
+    /// Saved tag counts name a terminal that keeps none: a numeric one, or one held in RAM.
+    #[error("saved tag counts name a terminal that keeps no counts")]
+    NotADiskTagTerminal,
+    /// A terminal's tag counts were saved twice.
+    #[error("a terminal's tag counts were saved twice")]
+    CountsAlreadyRestored,
     /// The saved next id is below an id already in use, so it would be given out again.
     #[error("the next terminal id {next} is below {next_free}, the next free id")]
     NextIdBehind {

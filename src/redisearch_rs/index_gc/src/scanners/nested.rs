@@ -172,6 +172,10 @@ pub fn scan_terminal(terminal: &Terminal, live: impl DocLiveness + Copy) -> Term
             scan.lists_scanned = tags.values_visited;
             scan.work = (!tags.deltas.is_empty()).then_some(TerminalWork::Tag(tags.deltas));
         }
+        // A disk index runs the disk GC (`GCPolicy_Disk`), never this fork GC.
+        PostingsRef::NumericOnDisk | PostingsRef::TagOnDisk(_) => {
+            unreachable!("the fork GC never collects a disk index")
+        }
     }
     scan
 }
@@ -392,6 +396,10 @@ pub fn snapshot_nested_chunk(
             let copies = (!values.is_empty()).then_some(TerminalCopies::Tag(values));
             (copies, walk.visited, walk.stopped)
         }
+        // A disk index runs the disk GC (`GCPolicy_Disk`), never this fork GC.
+        PostingsRef::NumericOnDisk | PostingsRef::TagOnDisk(_) => {
+            unreachable!("the fork GC never collects a disk index")
+        }
     };
     // A terminal with no list still costs its lookup.
     let stopped = if visited == 0 { should_stop() } else { stopped };
@@ -443,6 +451,10 @@ fn terminal_ranges(terminal: &Terminal) -> Vec<RangeInclusive<DocId>> {
             .filter_map(|(_, node)| node.range()?.entries().doc_id_range())
             .collect(),
         PostingsRef::Tag(tags) => tags.doc_id_ranges(),
+        // A disk index runs the disk GC (`GCPolicy_Disk`), never this fork GC.
+        PostingsRef::NumericOnDisk | PostingsRef::TagOnDisk(_) => {
+            unreachable!("the fork GC never collects a disk index")
+        }
     }
 }
 

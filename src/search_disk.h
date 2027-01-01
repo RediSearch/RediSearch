@@ -325,8 +325,8 @@ bool SearchDisk_IndexNumerics(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *ind
                               size_t numValues, t_docId docId, t_fieldIndex fieldIndex,
                               FieldType fieldType);
 
-/** Stage a document's keys for one tag terminal of a NESTED field of `levels` levels; false
- * requires aborting the batch. See IndexDiskAPI.indexTagsWithLengths. */
+/** Stage a document's keys for the tag terminals of a NESTED field, each key of `levels` parts;
+ * false requires aborting the batch. See IndexDiskAPI.indexTagsWithLengths. */
 bool SearchDisk_IndexTagsWithLengths(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index,
                                      SearchDiskWriteBatchHandle *batch, const char *const *values,
                                      const size_t *lengths, size_t numValues, t_docId docId,
@@ -478,8 +478,8 @@ QueryIterator* SearchDisk_NewTermIterator(RedisSearchDiskIndexSpec *index, const
  */
 QueryIterator* SearchDisk_NewTagIterator(RedisSearchDiskIndexSpec *index, const RedisSearchCtx *sctx, const RSToken *tok, int yieldRequestIdx, int yieldTagTermValueIdx, t_fieldIndex fieldIndex, double weight, size_t numDocs, QueryError *status);
 
-/** Open one tag terminal of a NESTED field of `levels` levels through sctx's query read view;
- * `tok` is the terminal's full key. See IndexDiskAPI.newNestedTagIterator. */
+/** Open one key of a NESTED field's tag terminals, of `levels` parts, through sctx's query read
+ * view; `tok` is the full key. See IndexDiskAPI.newNestedTagIterator. */
 QueryIterator *SearchDisk_NewNestedTagIterator(RedisSearchDiskIndexSpec *index,
                                                const RedisSearchCtx *sctx, const RSToken *tok,
                                                int yieldRequestIdx, int yieldTagTermValueIdx,

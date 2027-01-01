@@ -35,8 +35,12 @@ use rqe_core::FieldIndex;
 use rqe_iterators::utils::{
     NoTimeoutChecker, TimeoutCheckResult, TimeoutChecker, TimeoutContextRequest,
 };
-use rqe_iterators::{NumericIteratorVariant, c2rust::CRQEIterator, union_opaque::build_union};
-use tag_index::{IterMode, Tag, TrieLookup};
+use rqe_iterators::{
+    NumericIteratorVariant, c2rust::CRQEIterator, interop::RQEIteratorWrapper,
+    union_opaque::build_union,
+};
+use search_disk::SearchDiskHandle;
+use tag_index::{IterMode, Tag, TagIndex, TagIndexMode, TrieLookup};
 
 use crate::{
     Config, Evaluated, QueryEvalContext, QueryNodeMut, expansion::memory_stop, index_load,
@@ -58,6 +62,9 @@ enum GroupError {
     /// readers.
     #[error("NESTED group: {0}")]
     Walk(CollectError),
+    /// The disk index could not open a terminal's reader.
+    #[error("NESTED group: {0}")]
+    Disk(String),
 }
 
 impl GroupError {
@@ -69,6 +76,7 @@ impl GroupError {
             // answers as for any timeout before the first read (`AREQ_EmptyTreeOnBuildTimeout`).
             Self::Walk(CollectError::TimedOut) => QueryErrorCode::TimedOut,
             Self::Walk(_) => QueryErrorCode::Limit,
+            Self::Disk(_) => QueryErrorCode::DiskIteratorCreation,
         }
     }
 }
@@ -223,9 +231,23 @@ fn open(
     let node_ptr = node.as_non_null();
     let pending = gather(index, &branches, timeout)?;
 
+    // SAFETY: the search context is live for the query.
+    let sctx_ref = unsafe { sctx.as_ref() };
+    // SAFETY: 1. a non-null `spec` points to the context's spec, which outlives the query;
+    // 2. the query's spec read lock keeps it unwritten while this reads it.
+    let disk_spec = unsafe { sctx_ref.spec.as_ref() }
+        .expect("a search context names its spec")
+        .diskSpec;
+    let disk = NonNull::new(disk_spec).map(|disk_spec| DiskReaders {
+        disk_spec,
+        view: NonNull::new(sctx_ref.diskQueryView).expect("a disk-backed query takes a disk view"),
+        // A disk key holds every routing value and the tag.
+        key_levels: index.routing().levels().len() + 1,
+    });
     let mut readers = Readers {
         out: Vec::new(),
         sctx,
+        disk,
         field_index,
         tag_weight,
         reached_max_prefix_expansions: false,
@@ -368,10 +390,20 @@ fn check_deadline(timeout: &mut impl TimeoutChecker) -> Result<(), GroupError> {
     }
 }
 
+/// What a group needs to open a disk index's readers.
+struct DiskReaders {
+    disk_spec: NonNull<ffi::RedisSearchDiskIndexSpec>,
+    view: NonNull<ffi::RedisSearchDiskQueryView>,
+    /// The levels of a tag terminal's disk key, as `newNestedTagIterator` checks them.
+    key_levels: usize,
+}
+
 /// The iterators a group opens, one per numeric range or tag value of each terminal reached.
 struct Readers {
     out: Vec<CRQEIterator>,
     sctx: NonNull<ffi::RedisSearchCtx>,
+    /// Set when the spec keeps its postings on disk.
+    disk: Option<DiskReaders>,
     field_index: FieldIndex,
     /// The weight of a tag terminal's readers: 0 in a hybrid request, which leaves tags out of
     /// its scores.
@@ -436,6 +468,10 @@ impl Readers {
             }
             // SAFETY: guaranteed by 1.
             let filter = unsafe { self.numeric_filter(range, node) };
+            if terminal.is_on_disk() {
+                self.open_disk_numeric(terminal, filter)?;
+                continue;
+            }
             let tree = terminal
                 .numeric_ptr()
                 .expect("a numeric terminal has a numeric tree");
@@ -479,9 +515,50 @@ impl Readers {
         timeout: &mut impl TimeoutChecker,
         memory_stop: &mut impl FnMut() -> bool,
     ) -> Result<Opened, GroupError> {
-        let PostingsRef::Tag(tags) = terminal.postings() else {
-            unreachable!("tag conditions are gathered only on a tag terminal");
-        };
+        match terminal.postings() {
+            PostingsRef::Tag(tags) => self.select_tags(
+                tags,
+                conditions,
+                expansions_left,
+                timeout,
+                memory_stop,
+                |readers, tag| {
+                    readers.open_tag(terminal, tag);
+                    Ok(())
+                },
+            ),
+            PostingsRef::TagOnDisk(tags) => {
+                let prefix = terminal
+                    .disk_key_prefix()
+                    .expect("a disk tag terminal has a key prefix");
+                self.select_tags(
+                    tags,
+                    conditions,
+                    expansions_left,
+                    timeout,
+                    memory_stop,
+                    |readers, tag| {
+                        readers.open_disk_tag(prefix, tag.as_bytes(), tags.count(tag.as_bytes()))
+                    },
+                )
+            }
+            PostingsRef::Numeric(_) | PostingsRef::NumericOnDisk => {
+                unreachable!("tag conditions are gathered only on a tag terminal")
+            }
+        }
+    }
+
+    /// Opens, through `open`, each distinct value of `tags` that the `conditions` admit, as
+    /// [`Readers::open_tags`] describes, for a terminal kept in RAM or on disk alike.
+    fn select_tags<M: TagIndexMode>(
+        &mut self,
+        tags: &TagIndex<M>,
+        conditions: &[(usize, &Constraint<'_>)],
+        expansions_left: &mut [usize],
+        timeout: &mut impl TimeoutChecker,
+        memory_stop: &mut impl FnMut() -> bool,
+        mut open: impl FnMut(&mut Self, Tag<'_>) -> Result<(), GroupError>,
+    ) -> Result<Opened, GroupError> {
         // The values already opened, kept only when several conditions could admit one value.
         let mut opened: Option<HashSet<Vec<u8>>> = (conditions.len() > 1).then(HashSet::new);
         let mut is_new = |tag: Tag<'_>| match &mut opened {
@@ -500,7 +577,7 @@ impl Readers {
                         if memory_stop() {
                             return Ok(Opened::MemoryStopped);
                         }
-                        self.open_tag(terminal, tag);
+                        open(self, tag)?;
                     }
                 }
                 Constraint::Any | Constraint::TagNotIn(_) => {
@@ -523,7 +600,7 @@ impl Readers {
                         if memory_stop() {
                             return Ok(Opened::MemoryStopped);
                         }
-                        self.open_tag(terminal, tag);
+                        open(self, tag)?;
                     }
                 }
                 Constraint::TagPrefix(prefix) => {
@@ -544,12 +621,94 @@ impl Readers {
                         if memory_stop() {
                             return Ok(Opened::MemoryStopped);
                         }
-                        self.open_tag(terminal, tag);
+                        open(self, tag)?;
                     }
                 }
             }
         }
         Ok(Opened::All)
+    }
+
+    /// Opens the disk reader of a numeric terminal of a disk index.
+    fn open_disk_numeric(
+        &mut self,
+        terminal: &Terminal,
+        filter: &NumericFilter,
+    ) -> Result<(), GroupError> {
+        let disk = self
+            .disk
+            .as_ref()
+            .expect("a disk terminal lives in a disk spec");
+        // SAFETY: the spec's disk index lives as long as the query.
+        let handle = unsafe { SearchDiskHandle::new(disk.disk_spec.as_ptr()) }
+            .expect("the disk spec is non-null");
+        // SAFETY: the disk index and the query's view outlive the iterator, the enterprise
+        // iterators are registered for a disk spec, and evaluation runs on one thread. `filter`
+        // lives with the group's node, which outlives the request's iterators.
+        let it = unsafe {
+            handle.new_nested_numeric_iterator(
+                filter,
+                self.field_index,
+                terminal.id().get(),
+                disk.view,
+            )
+        }
+        .map_err(|err| GroupError::Disk(err.to_string()))?;
+        let ptr = RQEIteratorWrapper::boxed_new(it);
+        // SAFETY: `ptr` is a valid, owning C `QueryIterator`.
+        self.out.push(unsafe { CRQEIterator::new(ptr) });
+        Ok(())
+    }
+
+    /// Opens the disk reader of `value` of the tag terminal whose keys start with `prefix`, if
+    /// any document may hold it: `count` documents, as the terminal counts them.
+    ///
+    /// The count dictionary cannot key a value longer than [`u16::MAX`] bytes, so such a value
+    /// counts 0 yet may be on disk. As for a TAG field, its reader opens with that estimate.
+    fn open_disk_tag(
+        &mut self,
+        prefix: &[u8],
+        value: &[u8],
+        count: usize,
+    ) -> Result<(), GroupError> {
+        if count == 0 && u16::try_from(value.len()).is_ok() {
+            return Ok(());
+        }
+        let disk = self
+            .disk
+            .as_ref()
+            .expect("a disk terminal lives in a disk spec");
+        let mut key = Vec::with_capacity(prefix.len() + value.len());
+        key.extend_from_slice(prefix);
+        key.extend_from_slice(value);
+        // SAFETY: `RSToken` is plain data whose all-zero pattern is valid: no flags.
+        let mut tok: ffi::RSToken = unsafe { std::mem::zeroed() };
+        tok.str_ = key.as_ptr().cast_mut().cast();
+        tok.len = key.len();
+        // SAFETY: the disk index, the search context and its query view outlive the iterator;
+        // `tok` names `key`, which the call copies and does not keep. A group yields no tag
+        // values, so the reader carries no yield target.
+        let reader = unsafe {
+            ffi::SearchDisk_NewNestedTagIterator(
+                disk.disk_spec.as_ptr(),
+                self.sctx.as_ptr(),
+                &tok,
+                -1,
+                0,
+                self.field_index,
+                disk.key_levels,
+                self.tag_weight,
+                count,
+                std::ptr::null_mut(),
+            )
+        };
+        let reader = NonNull::new(reader).ok_or_else(|| {
+            GroupError::Disk("could not open a tag terminal of the disk index".to_owned())
+        })?;
+        // SAFETY: `SearchDisk_NewNestedTagIterator` returns an owning query iterator with all
+        // the callbacks `CRQEIterator` requires.
+        self.out.push(unsafe { CRQEIterator::new(reader) });
+        Ok(())
     }
 
     /// Opens the reader of one value of a tag terminal, if any document holds it.

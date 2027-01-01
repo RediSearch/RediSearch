@@ -432,6 +432,7 @@ const HEADERS: &[HeaderAllowlist] = &[
             "SearchDisk_GetMaxDocId",
             "SearchDisk_GetMaxDocScore",
             "SearchDisk_DocIdDeleted",
+            "SearchDisk_NewNestedTagIterator",
         ],
         types: &[],
         vars: &[],

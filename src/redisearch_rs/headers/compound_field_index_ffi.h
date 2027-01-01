@@ -36,6 +36,14 @@ typedef struct CompoundFieldIndex CompoundFieldIndex;
 typedef struct NestedRows NestedRows;
 
 /**
+ * The disk writes of one document of a disk index, from [`CompoundFieldIndex_StageDocument`],
+ * with their keys laid out for the disk API.
+ */
+typedef struct NestedStagedDocument NestedStagedDocument;
+
+typedef struct RedisModuleIO RedisModuleIO;
+
+/**
  * What indexing one document changed, for the spec's statistics.
  */
 typedef struct CompoundIndexOutcome {
@@ -67,6 +75,23 @@ typedef void (*CompoundTerminalVisitor)(void *ctx, uint64_t id, const char *cons
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
+
+/**
+ * Record in RAM what `staged` wrote, once the disk batch it was staged into has committed:
+ * each tag terminal counts its values. Writes what changed into `outcome`: the terminals
+ * created and the tag postings added, for `numRecords`, as a TAG field on disk counts them.
+ *
+ * # Safety
+ *
+ * 1. `index` is the [valid] index `staged` was staged on, held exclusively (under the spec
+ *    write lock held since staging).
+ * 2. `staged` is a [valid] pointer returned by [`CompoundFieldIndex_StageDocument`], applied
+ *    at most once.
+ * 3. `outcome` is [valid] for writes.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+void CompoundFieldIndex_ApplyStaged(struct CompoundFieldIndex *index, const struct NestedStagedDocument *staged, struct CompoundIndexOutcome *outcome);
 
 /**
  * Calls `visit` with every terminal's id and path, in increasing order of id, the order
@@ -113,6 +138,18 @@ void CompoundFieldIndex_Free(struct CompoundFieldIndex *index);
 bool CompoundFieldIndex_IndexDocument(struct CompoundFieldIndex *index, t_docId doc_id, const struct NestedRows *rows, size_t max_depth_range, bool raw_doc_ids, struct CompoundIndexOutcome *outcome, char *err, size_t err_len);
 
 /**
+ * Whether the index keeps its terminals' postings in the disk index, as
+ * [`CompoundFieldIndex_New`] was asked to.
+ *
+ * # Safety
+ *
+ * 1. `index` is a [valid] pointer returned by [`CompoundFieldIndex_New`], not written concurrently.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+bool CompoundFieldIndex_IsOnDisk(const struct CompoundFieldIndex *index);
+
+/**
  * Records that a disk index found the numeric terminal `id` holding no values, so the garbage
  * collector can try to drop it. An id recorded twice, or one no terminal has, is harmless.
  *
@@ -130,9 +167,10 @@ void CompoundFieldIndex_MarkNumericTerminalDrained(struct CompoundFieldIndex *in
  * sub-field before the last, and the given terminal kind.
  *
  * `compress_floats` applies to numeric terminals, and is read from the module configuration once,
- * when the index is built. Returns null when `num_levels` is rejected (too few or too many),
- * after writing a NUL-terminated reason into `err`. Free a non-null result with
- * [`CompoundFieldIndex_Free`].
+ * when the index is built. `on_disk` keeps the terminals' postings in the disk index: documents
+ * then go through [`CompoundFieldIndex_StageDocument`]. Returns null when `num_levels` is
+ * rejected (too few or too many), after writing a NUL-terminated reason into `err`. Free a
+ * non-null result with [`CompoundFieldIndex_Free`].
  *
  * # Safety
  *
@@ -140,7 +178,7 @@ void CompoundFieldIndex_MarkNumericTerminalDrained(struct CompoundFieldIndex *in
  *
  * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
  */
-struct CompoundFieldIndex *CompoundFieldIndex_New(size_t num_levels, enum NestedTerminalKind terminal, bool compress_floats, char *err, size_t err_len);
+struct CompoundFieldIndex *CompoundFieldIndex_New(size_t num_levels, enum NestedTerminalKind terminal, bool compress_floats, bool on_disk, char *err, size_t err_len);
 
 /**
  * The id the next terminal created will get. Save it after the terminals, for
@@ -164,6 +202,42 @@ uint64_t CompoundFieldIndex_NextTerminalId(const struct CompoundFieldIndex *inde
  * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
  */
 size_t CompoundFieldIndex_NumTerminals(const struct CompoundFieldIndex *index);
+
+/**
+ * Load the value counts [`CompoundFieldIndex_RdbSaveTagCounts`] saved into the disk tag terminal
+ * at the path of `num_keys` routing values, which [`CompoundFieldIndex_RestoreTerminal`]
+ * recreated empty.
+ *
+ * The saved state is checked, not trusted. Returns false when it cannot be read or is rejected,
+ * after writing a NUL-terminated reason into `err`; the index is then unchanged.
+ *
+ * # Safety
+ *
+ * 1. `index` is a [valid] pointer returned by [`CompoundFieldIndex_New`], not accessed
+ *    concurrently.
+ * 2. `keys`, `key_lens` and `num_keys` are as [`path`] requires them.
+ * 3. `rdb` is a [valid], exclusively accessible Redis RDB reader.
+ * 4. `err` is [valid] for writes of `err_len` bytes, or `err_len` is zero.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+bool CompoundFieldIndex_RdbLoadTagCounts(struct CompoundFieldIndex *index, const char *const *keys, const size_t *key_lens, size_t num_keys, struct RedisModuleIO *rdb, char *err, size_t err_len);
+
+/**
+ * Save the value counts of the disk tag terminal at the path of `num_keys` routing values, in
+ * the layout a TAG field on disk saves its counts in.
+ *
+ * # Safety
+ *
+ * 1. `index` is a [valid] pointer returned by [`CompoundFieldIndex_New`], not written
+ *    concurrently.
+ * 2. `keys`, `key_lens` and `num_keys` name a terminal of `index` that keeps disk tag counts,
+ *    as [`path`] requires them.
+ * 3. `rdb` is a [valid], exclusively accessible Redis RDB writer.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+void CompoundFieldIndex_RdbSaveTagCounts(const struct CompoundFieldIndex *index, const char *const *keys, const size_t *key_lens, size_t num_keys, struct RedisModuleIO *rdb);
 
 /**
  * Restores the id the next terminal created gets, after
@@ -201,6 +275,30 @@ bool CompoundFieldIndex_RestoreNextTerminalId(struct CompoundFieldIndex *index, 
  * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
  */
 bool CompoundFieldIndex_RestoreTerminal(struct CompoundFieldIndex *index, const char *const *keys, const size_t *key_lens, size_t num_keys, uint64_t id, char *err, size_t err_len);
+
+/**
+ * Work out the disk writes that index every element of `rows` for the document `doc_id` in a
+ * disk index, creating the terminals they go to.
+ *
+ * The caller stages them into the document's disk batch: each numeric terminal's values
+ * through `indexNestedNumerics`, the tag keys through `indexTagsWithLengths`. Once the batch
+ * commits, [`CompoundFieldIndex_ApplyStaged`] records them in RAM. Free the result with
+ * [`NestedStagedDocument_Free`] either way.
+ *
+ * The checks are those of [`CompoundFieldIndex_IndexDocument`], and a routing value holding a
+ * NUL byte is rejected too. On a rejection, returns null after writing a NUL-terminated reason
+ * into `err`; the index is then unchanged.
+ *
+ * # Safety
+ *
+ * 1. `index` is a [valid] pointer returned by [`CompoundFieldIndex_New`] with `on_disk`, held
+ *    exclusively (under the spec write lock).
+ * 2. `rows` is a [valid] pointer returned by [`NestedRows_New`], with no unfinished element.
+ * 3. `err` is [valid] for writes of `err_len` bytes, or `err_len` is zero.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+struct NestedStagedDocument *CompoundFieldIndex_StageDocument(struct CompoundFieldIndex *index, t_docId doc_id, const struct NestedRows *rows, char *err, size_t err_len);
 
 /**
  * Check every element of `rows` for a NESTED field with `num_levels` routing levels and the given
@@ -281,6 +379,55 @@ struct NestedRows *NestedRows_New(size_t num_levels);
  * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
  */
 void NestedRows_PushTagKey(struct NestedRows *rows, const char *value, size_t len);
+
+/**
+ * Free a staged document. A null `staged` is a no-op.
+ *
+ * # Safety
+ *
+ * 1. `staged` is null, or was returned by [`CompoundFieldIndex_StageDocument`] and not freed
+ *    yet.
+ */
+void NestedStagedDocument_Free(struct NestedStagedDocument *staged);
+
+/**
+ * The number of numeric terminals the document writes to.
+ *
+ * # Safety
+ *
+ * 1. `staged` is a [valid] pointer returned by [`CompoundFieldIndex_StageDocument`].
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+size_t NestedStagedDocument_NumNumericTerminals(const struct NestedStagedDocument *staged);
+
+/**
+ * The `i`-th numeric terminal the document writes to, in increasing order of id: writes its id
+ * into `terminal_id` and returns its `num_values` values, valid until `staged` is freed.
+ *
+ * # Safety
+ *
+ * 1. `staged` is a [valid] pointer returned by [`CompoundFieldIndex_StageDocument`].
+ * 2. `i` is below [`NestedStagedDocument_NumNumericTerminals`].
+ * 3. `terminal_id` and `num_values` are [valid] for writes.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+const double *NestedStagedDocument_NumericTerminal(const struct NestedStagedDocument *staged, size_t i, uint64_t *terminal_id, size_t *num_values);
+
+/**
+ * The disk keys of the document's tag postings, each once: writes the arrays of `count` key
+ * pointers and lengths into `keys` and `key_lens`, valid until `staged` is freed, and returns
+ * `count`. The arrays are what `indexTagsWithLengths` takes.
+ *
+ * # Safety
+ *
+ * 1. `staged` is a [valid] pointer returned by [`CompoundFieldIndex_StageDocument`].
+ * 2. `keys` and `key_lens` are [valid] for writes.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+size_t NestedStagedDocument_TagKeys(const struct NestedStagedDocument *staged, const char *const * *keys, const size_t * *key_lens);
 
 #ifdef __cplusplus
 }  // extern "C"

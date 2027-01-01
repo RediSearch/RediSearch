@@ -59,6 +59,9 @@ fn collect_postings(terminal: &mut Terminal, live: impl Fn(DocId) -> bool + Copy
                 removed += outcome.info.entries_removed;
             }
         }
+        PostingsMut::NumericOnDisk | PostingsMut::TagOnDisk(_) => {
+            unreachable!("these tests collect RAM indexes")
+        }
     }
     removed
 }

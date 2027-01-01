@@ -12,7 +12,7 @@ use std::ptr::NonNull;
 
 use numeric_range_tree::NumericRangeTree;
 use rqe_iterators::AliveToken;
-use tag_index::{InMemoryMode, Tag, TagIndex};
+use tag_index::{InMemoryMode, OnDiskMode, Tag, TagIndex};
 
 use crate::{Element, IndexError};
 
@@ -67,6 +67,17 @@ impl TerminalKind {
     }
 }
 
+/// Where an index keeps its terminals' postings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Storage {
+    /// In RAM, in the terminals themselves.
+    Memory,
+    /// In a disk index, under each terminal's key. A numeric terminal's postings are keyed by
+    /// its [`TerminalId`], a tag terminal's by its [`Terminal::disk_key_prefix`] and value. RAM
+    /// keeps only a tag terminal's value counts, as for a TAG field on disk.
+    Disk,
+}
+
 /// The postings at the end of one path: the elements whose routing values are exactly that path.
 ///
 /// A numeric terminal holds the [`NumericRangeTree`] a top-level NUMERIC field uses, so the
@@ -111,6 +122,17 @@ impl TerminalId {
 enum Postings {
     Numeric(NonNull<NumericRangeTree>),
     Tag(NonNull<TagIndex<InMemoryMode>>),
+    /// The disk index holds the values, keyed by the terminal's id.
+    NumericOnDisk,
+    /// The disk index holds the postings; RAM keeps each value's document count.
+    TagOnDisk(DiskTags),
+}
+
+/// A disk tag terminal's RAM state.
+struct DiskTags {
+    counts: TagIndex<OnDiskMode>,
+    /// The terminal's routing values, each followed by `0x00`: a value appended makes its key.
+    key_prefix: Box<[u8]>,
 }
 
 /// A terminal's postings, borrowed for reading; see [`Terminal::postings`].
@@ -119,6 +141,10 @@ pub enum PostingsRef<'a> {
     Numeric(&'a NumericRangeTree),
     /// The tag index of a tag terminal.
     Tag(&'a TagIndex<InMemoryMode>),
+    /// A numeric terminal of a disk index, which holds its values.
+    NumericOnDisk,
+    /// The value counts of a tag terminal of a disk index, which holds its postings.
+    TagOnDisk(&'a TagIndex<OnDiskMode>),
 }
 
 /// A terminal's postings, borrowed for writing; see [`Terminal::postings_mut`].
@@ -127,18 +153,33 @@ pub enum PostingsMut<'a> {
     Numeric(&'a mut NumericRangeTree),
     /// The tag index of a tag terminal.
     Tag(&'a mut TagIndex<InMemoryMode>),
+    /// A numeric terminal of a disk index, which holds its values.
+    NumericOnDisk,
+    /// The value counts of a tag terminal of a disk index, which holds its postings.
+    TagOnDisk(&'a mut TagIndex<OnDiskMode>),
 }
 
 impl Terminal {
-    /// An empty terminal of the given kind, with the given id.
-    pub(crate) fn new(kind: TerminalKind, id: TerminalId) -> Self {
-        let postings = match kind {
-            TerminalKind::Numeric(compression) => {
+    /// An empty terminal of the given kind, with the given id, at `path`, keeping its postings
+    /// in `storage`.
+    pub(crate) fn new(
+        kind: TerminalKind,
+        id: TerminalId,
+        storage: Storage,
+        path: &[impl AsRef<[u8]>],
+    ) -> Self {
+        let postings = match (storage, kind) {
+            (Storage::Disk, TerminalKind::Numeric(_)) => Postings::NumericOnDisk,
+            (Storage::Disk, TerminalKind::Tag) => Postings::TagOnDisk(DiskTags {
+                counts: TagIndex::new(false),
+                key_prefix: key_prefix(path),
+            }),
+            (Storage::Memory, TerminalKind::Numeric(compression)) => {
                 let tree = NumericRangeTree::new(matches!(compression, FloatCompression::On));
                 Postings::Numeric(owned(tree))
             }
             // No suffix trie: NESTED sub-fields reject WITHSUFFIXTRIE.
-            TerminalKind::Tag => {
+            (Storage::Memory, TerminalKind::Tag) => {
                 let tags = TagIndex::<InMemoryMode>::new(false);
                 Postings::Tag(owned(tags))
             }
@@ -167,17 +208,42 @@ impl Terminal {
             // SAFETY: the tree is live while the terminal is, and written only through
             // `postings_mut`, which borrows the terminal mutably.
             Postings::Numeric(tree) => Some(unsafe { tree.as_ref() }),
-            Postings::Tag(_) => None,
+            _ => None,
         }
     }
 
     /// The tag index of a tag terminal.
     pub const fn tag(&self) -> Option<&TagIndex<InMemoryMode>> {
         match self.postings {
-            Postings::Numeric(_) => None,
             // SAFETY: as in `numeric`.
             Postings::Tag(tags) => Some(unsafe { tags.as_ref() }),
+            _ => None,
         }
+    }
+
+    /// The value counts of a tag terminal of a disk index.
+    pub const fn disk_tags(&self) -> Option<&TagIndex<OnDiskMode>> {
+        match &self.postings {
+            Postings::TagOnDisk(tags) => Some(&tags.counts),
+            _ => None,
+        }
+    }
+
+    /// A disk tag terminal's routing values, each followed by `0x00`: the key of its value `v`
+    /// in the disk index is this prefix followed by `v`.
+    pub fn disk_key_prefix(&self) -> Option<&[u8]> {
+        match &self.postings {
+            Postings::TagOnDisk(tags) => Some(&tags.key_prefix),
+            _ => None,
+        }
+    }
+
+    /// Whether a disk index holds the terminal's postings.
+    pub const fn is_on_disk(&self) -> bool {
+        matches!(
+            self.postings,
+            Postings::NumericOnDisk | Postings::TagOnDisk(_)
+        )
     }
 
     /// The owner's pointer to a numeric terminal's tree, as the numeric iterators' `RangeSource`
@@ -186,7 +252,7 @@ impl Terminal {
     pub const fn numeric_ptr(&self) -> Option<NonNull<NumericRangeTree>> {
         match self.postings {
             Postings::Numeric(tree) => Some(tree),
-            Postings::Tag(_) => None,
+            _ => None,
         }
     }
 
@@ -195,8 +261,8 @@ impl Terminal {
     /// terminal is dropped, which revokes [`Terminal::alive`] first.
     pub const fn tag_ptr(&self) -> Option<NonNull<TagIndex<InMemoryMode>>> {
         match self.postings {
-            Postings::Numeric(_) => None,
             Postings::Tag(tags) => Some(tags),
+            _ => None,
         }
     }
 
@@ -205,7 +271,7 @@ impl Terminal {
     pub const fn numeric_mut(&mut self) -> Option<&mut NumericRangeTree> {
         match self.postings_mut() {
             PostingsMut::Numeric(tree) => Some(tree),
-            PostingsMut::Tag(_) => None,
+            _ => None,
         }
     }
 
@@ -213,13 +279,17 @@ impl Terminal {
     #[cfg(feature = "unittest")]
     pub const fn tag_mut(&mut self) -> Option<&mut TagIndex<InMemoryMode>> {
         match self.postings_mut() {
-            PostingsMut::Numeric(_) => None,
             PostingsMut::Tag(tags) => Some(tags),
+            _ => None,
         }
     }
 
     /// Whether the terminal holds no records: no range of a numeric terminal's tree holds an
     /// entry (inner ranges included, as records count them), or a tag terminal holds no value.
+    ///
+    /// Always false for a numeric terminal of a disk index: only the disk index knows its values,
+    /// and its compaction reports the terminal once they are gone; see
+    /// [`CompoundFieldIndex::mark_numeric_terminal_drained`](crate::CompoundFieldIndex::mark_numeric_terminal_drained).
     pub fn is_empty(&self) -> bool {
         match self.postings() {
             PostingsRef::Numeric(tree) => tree
@@ -227,13 +297,17 @@ impl Terminal {
                 .filter_map(|node| node.range())
                 .all(|range| range.num_entries() == 0),
             PostingsRef::Tag(tags) => tags.n_tags() == 0,
+            PostingsRef::NumericOnDisk => false,
+            PostingsRef::TagOnDisk(tags) => tags.n_tags() == 0,
         }
     }
 
     /// The bytes the terminal's postings hold, as indexing counted them in
-    /// [`IndexDelta::size_delta`](crate::IndexDelta::size_delta).
+    /// [`IndexDelta::size_delta`](crate::IndexDelta::size_delta): none for a terminal of a disk
+    /// index.
     pub fn postings_size(&self) -> usize {
         match self.postings() {
+            PostingsRef::NumericOnDisk | PostingsRef::TagOnDisk(_) => 0,
             PostingsRef::Numeric(tree) => tree.inverted_indexes_size(),
             PostingsRef::Tag(tags) => {
                 let mut bytes = 0;
@@ -247,9 +321,11 @@ impl Terminal {
     }
 
     /// The posting-list blocks the terminal holds, as indexing counted them in
-    /// [`IndexDelta::block_delta`](crate::IndexDelta::block_delta).
+    /// [`IndexDelta::block_delta`](crate::IndexDelta::block_delta): none for a terminal of a disk
+    /// index.
     pub fn num_blocks(&self) -> usize {
         match self.postings() {
+            PostingsRef::NumericOnDisk | PostingsRef::TagOnDisk(_) => 0,
             PostingsRef::Numeric(tree) => tree
                 .iter()
                 .filter_map(|node| node.range())
@@ -268,11 +344,13 @@ impl Terminal {
 
     /// The postings, for reading.
     pub const fn postings(&self) -> PostingsRef<'_> {
-        match self.postings {
+        match &self.postings {
             // SAFETY: as in `numeric`.
             Postings::Numeric(tree) => PostingsRef::Numeric(unsafe { tree.as_ref() }),
             // SAFETY: as in `tag`.
             Postings::Tag(tags) => PostingsRef::Tag(unsafe { tags.as_ref() }),
+            Postings::NumericOnDisk => PostingsRef::NumericOnDisk,
+            Postings::TagOnDisk(tags) => PostingsRef::TagOnDisk(&tags.counts),
         }
     }
 
@@ -281,27 +359,43 @@ impl Terminal {
     /// [`CompoundFieldIndex::finish_collection`](crate::CompoundFieldIndex::finish_collection), which keep the
     /// index's records counted.
     pub const fn postings_mut(&mut self) -> PostingsMut<'_> {
-        match self.postings {
+        match &mut self.postings {
             // SAFETY: the terminal is borrowed mutably, so nothing else reaches the tree through
             // it; the owner's pointer is reborrowed, raw → `&mut` → raw.
-            Postings::Numeric(mut tree) => PostingsMut::Numeric(unsafe { tree.as_mut() }),
+            Postings::Numeric(tree) => PostingsMut::Numeric(unsafe { tree.as_mut() }),
             // SAFETY: as above.
-            Postings::Tag(mut tags) => PostingsMut::Tag(unsafe { tags.as_mut() }),
+            Postings::Tag(tags) => PostingsMut::Tag(unsafe { tags.as_mut() }),
+            Postings::NumericOnDisk => PostingsMut::NumericOnDisk,
+            Postings::TagOnDisk(tags) => PostingsMut::TagOnDisk(&mut tags.counts),
         }
     }
 
     /// The terminal's overhead, excluding its postings, as `FT.INFO` reports overhead for a
     /// top-level field of the same type: the tree struct for a numeric terminal, the value trie
     /// for a tag terminal. Postings are counted separately, through [`IndexDelta::size_delta`];
-    /// summing both never counts a byte twice.
+    /// summing both never counts a byte twice. A disk numeric terminal keeps nothing in RAM
+    /// here; a disk tag terminal keeps its count trie and key prefix.
     ///
     /// [`IndexDelta::size_delta`]: crate::IndexDelta::size_delta
-    pub const fn mem_usage(&self) -> usize {
-        match self.tag() {
-            None => size_of::<NumericRangeTree>(),
-            Some(tags) => tags.mem_usage(),
+    pub fn mem_usage(&self) -> usize {
+        match &self.postings {
+            Postings::Numeric(_) => size_of::<NumericRangeTree>(),
+            // SAFETY: as in `tag`.
+            Postings::Tag(tags) => unsafe { tags.as_ref() }.mem_usage(),
+            Postings::NumericOnDisk => 0,
+            Postings::TagOnDisk(tags) => tags.counts.mem_usage() + tags.key_prefix.len(),
         }
     }
+}
+
+/// `path`'s values, each followed by `0x00`.
+fn key_prefix(path: &[impl AsRef<[u8]>]) -> Box<[u8]> {
+    let mut prefix = Vec::with_capacity(path.iter().map(|value| value.as_ref().len() + 1).sum());
+    for value in path {
+        prefix.extend_from_slice(value.as_ref());
+        prefix.push(0);
+    }
+    prefix.into_boxed_slice()
 }
 
 /// `value` on the heap, owned through the pointer [`Box::into_raw`] returns.
@@ -319,13 +413,19 @@ impl Drop for Terminal {
             Postings::Numeric(tree) => drop(unsafe { Box::from_raw(tree.as_ptr()) }),
             // SAFETY: as above.
             Postings::Tag(tags) => drop(unsafe { Box::from_raw(tags.as_ptr()) }),
+            Postings::NumericOnDisk | Postings::TagOnDisk(_) => {}
         }
     }
 }
 
 impl fmt::Debug for Terminal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.postings {
+        match &self.postings {
+            Postings::NumericOnDisk => f.debug_struct("NumericOnDisk").finish(),
+            Postings::TagOnDisk(tags) => f
+                .debug_struct("TagOnDisk")
+                .field("values", &tags.counts.n_tags())
+                .finish(),
             Postings::Numeric(tree) => {
                 // SAFETY: as in `Terminal::numeric`.
                 let tree = unsafe { tree.as_ref() };

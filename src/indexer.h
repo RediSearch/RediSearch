@@ -50,6 +50,8 @@ typedef struct FieldIndexerData {
 
     // A NESTED field's elements, taken from the document field; owned
     struct NestedRows *nestedRows;
+    // A disk NESTED field's writes, staged into the batch and applied once it commits; owned
+    struct NestedStagedDocument *nestedStaged;
   };
 
 } FieldIndexerData;
