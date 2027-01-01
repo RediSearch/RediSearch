@@ -176,7 +176,7 @@ impl<'index, Enc: inverted_index::DecodedBy, E>
     /// Swap the underlying inverted index of the reader.
     ///
     /// Used by tests to make a resume find the index gone.
-    pub const fn swap_index(&mut self, index: &mut &'index inverted_index::InvertedIndex<Enc>) {
+    pub fn swap_index(&mut self, index: &mut &'index inverted_index::InvertedIndex<Enc>) {
         self.it.reader.swap_index(index);
     }
 }
@@ -295,7 +295,7 @@ impl<'index, E> Term<'index, TermIndexReader<'index>, E> {
     /// Bound the scores of each block and posting of the term with `scoring`, so the iterator
     /// reports score bounds and its thresholded reads pass over whole blocks and single
     /// postings. Before it first reads.
-    pub const fn set_block_scoring(&mut self, scoring: TermBlockScoring) {
+    pub fn set_block_scoring(&mut self, scoring: TermBlockScoring) {
         self.it.reader.set_block_scoring(scoring);
     }
 }
@@ -490,7 +490,7 @@ impl<'index> IndexReader<'index> for TermIndexReader<'index> {
 impl<'index> TermIndexReader<'index> {
     /// Bound the scores of each block of the postings with `scoring`; see
     /// [`RawIndexReaderCore::set_block_scoring`]. Before the reader first reads.
-    pub const fn set_block_scoring(&mut self, scoring: TermBlockScoring) {
+    pub fn set_block_scoring(&mut self, scoring: TermBlockScoring) {
         term_ir_dispatch!(self, set_block_scoring, scoring)
     }
 }

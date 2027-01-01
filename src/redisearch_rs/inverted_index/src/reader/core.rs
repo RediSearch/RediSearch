@@ -86,9 +86,10 @@ pub struct RawIndexReaderCore<Rf: Ref, E> {
     ii_unique_id: IndexUniqueId,
 
     /// How the scores of each block and posting are bounded, for a reader over term postings
-    /// whose query skips by score; `None` reports no bounds. Plain data, so both modes lay it
-    /// out alike.
-    scoring: Option<ReaderScoring>,
+    /// whose query skips by score; `None` reports no bounds. Boxed so that the readers that do
+    /// not score, which are most of them, carry one pointer rather than the block's kept
+    /// scores. It names no `Rf` type, so both modes lay it out alike.
+    scoring: Option<Box<ReaderScoring>>,
 
     /// The frequency of the record last read, which bounds it more tightly than its block's
     /// highest. Stored on every read, scoring or not, so that reads do not branch on it.
@@ -496,7 +497,7 @@ impl<'index, E: DecodedBy<Decoder = D> + 'index, D: Decoder> IndexReader<'index>
         result: &mut RSIndexResult<'index>,
         min_competitive_score: MinCompetitiveScore,
     ) -> std::io::Result<bool> {
-        let Some(terms) = self.scoring.map(|scoring| scoring.terms) else {
+        let Some(terms) = self.scoring.as_ref().map(|scoring| scoring.terms) else {
             // No bounds: no record can be dropped.
             return self.next_record(result);
         };
@@ -533,7 +534,7 @@ impl<'index, E: DecodedBy<Decoder = D> + 'index, D: Decoder> IndexReader<'index>
         result: &mut RSIndexResult<'index>,
         min_competitive_score: MinCompetitiveScore,
     ) -> std::io::Result<bool> {
-        let Some(terms) = self.scoring.map(|scoring| scoring.terms) else {
+        let Some(terms) = self.scoring.as_ref().map(|scoring| scoring.terms) else {
             return self.seek_record(doc_id, result);
         };
         if !self.skip_to(doc_id) {
@@ -625,11 +626,11 @@ impl<'index, E: DecodedBy<Decoder = D> + 'index, D: Decoder> RawIndexReaderCore<
     /// Bound the scores of each block and posting with `scoring`, so the reader reports score
     /// bounds and its thresholded reads pass over whole blocks and single postings. For a
     /// reader over term postings only, and before it first reads.
-    pub const fn set_block_scoring(&mut self, scoring: TermBlockScoring) {
-        self.scoring = Some(ReaderScoring {
+    pub fn set_block_scoring(&mut self, scoring: TermBlockScoring) {
+        self.scoring = Some(Box::new(ReaderScoring {
             terms: scoring,
             block: None,
-        });
+        }));
     }
 
     /// The scores of the current block: the ones kept when they are the current block's and
@@ -672,7 +673,7 @@ impl<'index, E: DecodedBy<Decoder = D> + 'index, D: Decoder> RawIndexReaderCore<
 
     /// Drop the kept block scores, for when block positions may name other blocks.
     #[inline]
-    const fn forget_scored_block(&mut self) {
+    fn forget_scored_block(&mut self) {
         if let Some(scoring) = &mut self.scoring {
             scoring.block = None;
         }
@@ -717,7 +718,7 @@ impl<'index, E: DecodedBy<Decoder = D> + 'index, D: Decoder> RawIndexReaderCore<
 
     /// Swap the inverted index of the reader with the supplied index. This is only used by the C
     /// tests to trigger a revalidation.
-    pub const fn swap_index(&mut self, index: &mut &'index InvertedIndex<E>) {
+    pub fn swap_index(&mut self, index: &mut &'index InvertedIndex<E>) {
         let current = self.ii.get();
         let new_ii = std::mem::replace(index, current);
         self.ii = SharedPtr::from_ref(new_ii);

@@ -235,7 +235,7 @@ impl<'index, E: DecodedBy<Decoder = D> + 'index, D: Decoder>
     /// Bound the scores of each block of the filtered reader with `scoring`; see
     /// [`IndexReaderCore::set_block_scoring`]. The bounds still hold: the mask only removes
     /// records.
-    pub const fn set_block_scoring(&mut self, scoring: crate::score_bound::TermBlockScoring) {
+    pub fn set_block_scoring(&mut self, scoring: crate::score_bound::TermBlockScoring) {
         self.inner.set_block_scoring(scoring);
     }
 
@@ -252,7 +252,7 @@ impl<'index, E: DecodedBy<Decoder = D> + 'index, D: Decoder>
 
     /// Swap the inverted index of the reader with the supplied index. This is only used by the C
     /// tests to trigger a revalidation.
-    pub const fn swap_index(&mut self, index: &mut &'index InvertedIndex<E>) {
+    pub fn swap_index(&mut self, index: &mut &'index InvertedIndex<E>) {
         self.inner.swap_index(index);
     }
 

@@ -148,7 +148,7 @@ enum FreqSpread {
     /// `1 + trailing_zeros` of a random number below 64, capped at 7: mostly 1, rarely up to 7.
     Geometric,
     /// Every frequency 1.
-    AllOne,
+    Ones,
     /// Uniform over 1..=12.
     Heavy,
 }
@@ -197,7 +197,7 @@ impl CorpusProfile {
         Self {
             name: "score-1-freq-1",
             constant_score: true,
-            freq: FreqSpread::AllOne,
+            freq: FreqSpread::Ones,
             len: LenSpread::Uniform,
         },
         Self {
@@ -241,7 +241,7 @@ fn shaped_corpus(size: u64, profile: CorpusProfile) -> Vec<ScoredDoc> {
                             FreqSpread::Geometric => {
                                 1 + rng.random_range(0..64u32).trailing_zeros().min(6)
                             }
-                            FreqSpread::AllOne => 1,
+                            FreqSpread::Ones => 1,
                             FreqSpread::Heavy => rng.random_range(1..=12u32),
                         }
                     };
