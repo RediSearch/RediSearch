@@ -123,18 +123,11 @@ impl TermBlockScoring {
     /// The bound of a posting with frequency `freq` in a block whose postings `block` bounds:
     /// the block's extremes with the posting's own frequency in place of the block's highest,
     /// and no more than the block's bound.
-    ///
-    /// A document's length and `maxTermFreq` are both at least the frequency of any of its
-    /// terms, saturated alike at [`MAX_NORM`](term_score_bound::MAX_NORM), so the posting's
-    /// frequency also raises the block's lower bounds on both.
     #[inline]
     pub fn posting_bound(&self, block: &BlockScores, freq: u32) -> f64 {
-        let norm = freq.min(term_score_bound::MAX_NORM);
         let extremes = term_score_bound::Extremes {
             max_freq: freq,
-            min_max_term_freq: block.extremes.min_max_term_freq.max(norm),
-            min_doc_len: block.extremes.min_doc_len.max(norm),
-            max_score: block.extremes.max_score,
+            ..block.extremes
         };
         self.bound.bound(extremes).min(block.bound)
     }
