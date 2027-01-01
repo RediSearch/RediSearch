@@ -20,10 +20,16 @@
 #include "sorting_vector_ffi.h"
 #include "hiredis/sds.h"
 #include "doc_table.h"
+#include "indexes.h"
+#include "redismock/redismock.h"
+#include "redismock/util.h"
+#include "spec.h"
+#include "value_ffi.h"
 
 #include <vector>
 #include <string>
 #include <set>
+#include <map>
 #include <algorithm>
 #include <climits>
 
@@ -1564,4 +1570,130 @@ TEST_F(HybridMergerTest, testUpstreamReturnCodes) {
   SearchResult_Destroy(&r);
   CleanupDummyLookupContext(lookupCtx);
   hybridMerger->Free(hybridMerger);
+}
+
+/*
+ * Test that hybrid merger preserves the primary document's sorting vector borrow
+ * on yielded rows so downstream SVSRC keys (APPLY/FILTER/SORTBY/GROUPBY) can
+ * read SORTABLE fields without an explicit LOAD, for both single-branch and
+ * dual-branch matches, without cloning SVSRC values into dynamic slots.
+ */
+TEST_F(HybridMergerTest, testHybridMergerPreservesSortingVector) {
+  struct SpecGuard {
+    RedisModuleCtx *ctx = nullptr;
+    IndexSpec *spec = nullptr;
+    ~SpecGuard() {
+      if (spec) Indexes_RemoveSpecFromGlobals(spec->own_ref, false);
+      if (ctx) RedisModule_FreeThreadSafeContext(ctx);
+    }
+  } guard;
+
+  guard.ctx = RedisModule_GetThreadSafeContext(NULL);
+  QueryError qerr = QueryError_Default();
+  RMCK::ArgvList createArgs(guard.ctx, "FT.CREATE", "hybrid_sv_idx", "ON", "HASH", "SCHEMA",
+                            "price", "NUMERIC", "SORTABLE");
+  guard.spec = Indexes_CreateNewSpec(guard.ctx, createArgs, createArgs.size(), &qerr);
+  ASSERT_NE(guard.spec, nullptr) << QueryError_GetDisplayableError(&qerr, false);
+
+  // Subclass MockUpstream so each yielded row borrows &dmd->sortVector,
+  // matching setSearchResult in real execution.
+  struct SortVectorUpstream : public MockUpstream {
+    using MockUpstream::MockUpstream;
+    static int NextWithSv(ResultProcessor *rp, SearchResult *res) {
+      int rc = MockUpstream::NextFn(rp, res);
+      if (rc == RS_RESULT_OK) {
+        const RSDocumentMetadata *dmd = SearchResult_GetDocumentMetadata(res);
+        if (dmd) {
+          RLookupRow_SetSortingVector(SearchResult_GetRowDataMut(res), &dmd->sortVector);
+        }
+      }
+      return rc;
+    }
+    void enableSortVectorBorrow() { this->Next = NextWithSv; }
+  };
+
+  QueryProcessingCtx qitr = {0};
+
+  // doc1 matches both upstreams; doc2 matches only upstream2.
+  SortVectorUpstream upstream1(0, {0.9}, {1});
+  SortVectorUpstream upstream2(0, {0.8, 0.5}, {1, 2});
+  upstream1.enableSortVectorBorrow();
+  upstream2.enableSortVectorBorrow();
+
+  upstream1.documentMetadata[0]->sortVector = RSSortingVector_New(1);
+  RSSortingVector_PutNum(&upstream1.documentMetadata[0]->sortVector, 0, 42.0);
+  upstream2.documentMetadata[0]->sortVector = RSSortingVector_New(1);
+  RSSortingVector_PutNum(&upstream2.documentMetadata[0]->sortVector, 0, 42.0);
+  upstream2.documentMetadata[1]->sortVector = RSSortingVector_New(1);
+  RSSortingVector_PutNum(&upstream2.documentMetadata[1]->sortVector, 0, 99.0);
+
+  ResultProcessor *rp1 = &upstream1;
+  ResultProcessor *rp2 = &upstream2;
+
+  arrayof(ResultProcessor *) upstreams = NULL;
+  array_ensure_append_1(upstreams, rp1);
+  array_ensure_append_1(upstreams, rp2);
+  HybridLookupContext *lookupCtx = CreateDummyLookupContext(2);
+  RLookup_SetCache(lookupCtx->tailLookup, IndexSpec_GetSpecCache(guard.spec));
+  const RLookupKey *priceKey =
+      RLookup_GetKey_Read(lookupCtx->tailLookup, "price", RLOOKUP_F_NOFLAGS);
+  ASSERT_NE(priceKey, nullptr);
+  ASSERT_TRUE(RLookupKey_GetFlags(priceKey) & RLOOKUP_F_SVSRC);
+
+  double weights[] = {0.5, 0.5};
+  ResultProcessor *hybridMerger = CreateLinearHybridMerger(upstreams, 2, weights, lookupCtx);
+  QITR_PushRP(&qitr, hybridMerger);
+
+  SearchResult r = SearchResult_New();
+  ResultProcessor *rpTail = qitr.endProc;
+  std::map<std::string, double> observedPrices;
+  int lastResult;
+  while ((lastResult = rpTail->Next(rpTail, &r)) == RS_RESULT_OK) {
+    const RSDocumentMetadata *dmd = SearchResult_GetDocumentMetadata(&r);
+    ASSERT_NE(dmd, nullptr);
+    const RLookupRow *row = SearchResult_GetRowData(&r);
+    RSSortingVectorSlice sv = RLookupRow_GetSortingVector(row);
+    ASSERT_EQ(sv.len, 1u);
+    RSValue *val = RLookupRow_Get(priceKey, row);
+    ASSERT_NE(val, nullptr);
+    ASSERT_TRUE(RSValue_IsNumber(val));
+    observedPrices[std::string(dmd->keyPtr, sdslen(dmd->keyPtr))] = RSValue_Number_Get(val);
+    // Clearing the sorting-vector borrow must make the SVSRC lookup return NULL,
+    // proving the value was never cloned into a dynamic slot during merge.
+    RLookupRow_SetSortingVector(SearchResult_GetRowDataMut(&r), NULL);
+    EXPECT_EQ(RLookupRow_Get(priceKey, SearchResult_GetRowData(&r)), nullptr);
+    SearchResult_Clear(&r);
+  }
+
+  ASSERT_EQ(lastResult, RS_RESULT_EOF);
+  ASSERT_EQ(observedPrices.size(), 2u);
+  EXPECT_DOUBLE_EQ(observedPrices["doc1"], 42.0);
+  EXPECT_DOUBLE_EQ(observedPrices["doc2"], 99.0);
+
+  SearchResult_Destroy(&r);
+  CleanupDummyLookupContext(lookupCtx);
+  QITR_FreeChain(&qitr);
+}
+
+TEST_F(HybridMergerTest, testSortingVectorNormalizeStringFfiBoundaries) {
+  // Zero-length input with NULL pointer produces empty string.
+  RSValue *empty = RSSortingVector_NormalizeString(nullptr, 0);
+  ASSERT_NE(empty, nullptr);
+  size_t len = 0;
+  const char *ptr = RSValue_StringPtrLen(empty, &len);
+  ASSERT_NE(ptr, nullptr);
+  EXPECT_EQ(len, 0u);
+  RSValue_DecrRef(empty);
+
+  // Embedded NUL stops normalization at the first NUL, matching PutStrNormalize.
+  const char withNul[] = "Shoes\0Gear";
+  RSValue *folded = RSSortingVector_NormalizeString(withNul, sizeof(withNul) - 1);
+  ASSERT_NE(folded, nullptr);
+  ptr = RSValue_StringPtrLen(folded, &len);
+  EXPECT_EQ(std::string(ptr, len), "shoes");
+  RSValue_DecrRef(folded);
+
+  // Invalid UTF-8 before NUL returns NULL.
+  const char invalidUtf8[] = "\xff\xfe";
+  EXPECT_EQ(RSSortingVector_NormalizeString(invalidUtf8, sizeof(invalidUtf8) - 1), nullptr);
 }

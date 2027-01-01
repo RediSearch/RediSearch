@@ -23,6 +23,8 @@
 #include "hybrid/hybrid_cursor_mappings.h"
 
 #include "dist_hybrid.h"
+#include "concurrent_ctx.h"
+#include "hybrid/dist_hybrid_plan.h"
 #include "hybrid/hybrid_scoring.h"
 #include "param.h"
 #include "config.h"
@@ -1435,4 +1437,257 @@ TEST_F(HybridBuildMRCommandTest, testCombineLinearZeroWindowWithAliasOmitsWindow
         "COMBINE", "LINEAR", "6", "ALPHA", fmtWireDouble(0.3),
         "BETA", fmtWireDouble(0.7), "YIELD_SCORE_AS", "s"};
     EXPECT_EQ(clause, expected);
+}
+
+// Verify that coordinator pipeline construction requests SORTABLE fields
+// referenced in APPLY/FILTER/SORTBY/GROUPBY from shards via LOAD, because
+// coordinator rows have no local sorting vector.
+class HybridDistributedPlanSortableTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        ConcurrentSearch_CreatePool(1);
+        ctx = RedisModule_GetThreadSafeContext(NULL);
+        QueryError qerr = QueryError_Default();
+        RMCK::ArgvList createArgs(ctx, "FT.CREATE", "sortable_idx", "ON", "HASH",
+                                  "LANGUAGE_FIELD", "my_lang",
+                                  "SCHEMA", "title", "TEXT",
+                                  "price", "NUMERIC", "SORTABLE",
+                                  "raw_price", "AS", "aliased_price", "NUMERIC", "SORTABLE",
+                                  "category", "TAG", "SORTABLE",
+                                  "my_lang", "TAG", "SORTABLE",
+                                  "vector_field", "VECTOR", "FLAT", "6",
+                                  "TYPE", "FLOAT32", "DIM", "3", "DISTANCE_METRIC", "COSINE");
+        indexSpec = Indexes_CreateNewSpec(ctx, createArgs, createArgs.size(), &qerr);
+        ASSERT_NE(indexSpec, nullptr)
+            << "Failed to create index: " << QueryError_GetDisplayableError(&qerr, false);
+    }
+
+    void TearDown() override {
+        if (indexSpec) {
+            Indexes_RemoveSpecFromGlobals(indexSpec->own_ref, false);
+        }
+        if (ctx) {
+            RedisModule_FreeThreadSafeContext(ctx);
+        }
+        ConcurrentSearch_ThreadPoolDestroy();
+    }
+
+    // Build the coordinator distributed pipeline for `inputArgs` against `idxName`
+    // and return the serialized shard tokens (including implicit/unresolved LOAD clauses).
+    std::vector<std::string> buildDistributedTokensForIndex(
+        const char *idxName, const std::vector<const char *> &inputArgs) {
+        std::vector<const char *> argsWithNull = inputArgs;
+        argsWithNull.push_back(nullptr);
+        RMCK::ArgvList args(ctx, argsWithNull.data(), inputArgs.size());
+
+        RedisSearchCtx *sctx = NewSearchCtxC(ctx, idxName, true);
+        EXPECT_NE(sctx, nullptr);
+        if (!sctx) {
+            return {};
+        }
+        HybridRequest *hreq = MakeDefaultHybridRequest(sctx, args, args.size());
+        EXPECT_NE(hreq, nullptr);
+        if (!hreq) {
+            SearchCtx_Free(sctx);
+            return {};
+        }
+
+        HybridPipelineParams hybridParams = {};
+        ParseHybridCommandCtx cmd = {};
+        cmd.search = hreq->requests[0];
+        cmd.vector = hreq->requests[1];
+        cmd.tailPlan = &hreq->tailPipeline->ap;
+        cmd.hybridParams = &hybridParams;
+        cmd.reqConfig = &hreq->base.reqConfig;
+        cmd.timeoutConfig = &hreq->base.limits.timeout.config;
+        cmd.cursorConfig = &hreq->base.cursorConfig;
+        cmd.coordDispatchTime = &hreq->profileClocks.coordDispatchTime;
+
+        ArgsCursor ac = {};
+        HybridRequest_InitArgsCursor(hreq, &ac, args.size());
+        QueryError status = QueryError_Default();
+        int rc = parseHybridCommand(ctx, &ac, sctx, &cmd, &status, false, EXEC_NO_FLAGS);
+        EXPECT_EQ(rc, REDISMODULE_OK) << QueryError_GetDisplayableError(&status, false);
+
+        // Mirror HybridRequest_prepareForExecution: propagate parsed flags onto hreq
+        // before HybridRequest_BuildDistributedPipeline inspects QEXEC_AGG_LOAD_ALL.
+        hreq->reqflags =
+            (QEFlags)hybridParams.aggregationParams.common.reqflags | QEXEC_F_IS_COORDINATOR;
+
+        for (size_t i = 0; i < hreq->nrequests; i++) {
+            EXPECT_EQ(AGGPLN_Distribute(AREQ_AGGPlan(hreq->requests[i]), &status), REDISMODULE_OK)
+                << QueryError_GetDisplayableError(&status, false);
+        }
+
+        RLookup *lookups[HYBRID_REQUEST_NUM_SUBQUERIES] = {0};
+        arrayof(char *) serialized =
+            HybridRequest_BuildDistributedPipeline(hreq, &hybridParams, lookups, &status);
+        EXPECT_NE(serialized, nullptr) << QueryError_GetDisplayableError(&status, false);
+
+        std::vector<std::string> out;
+        if (serialized) {
+            for (size_t i = 0; i < array_len(serialized); i++) {
+                out.emplace_back(serialized[i]);
+            }
+        }
+
+        HybridPipelineParams_Cleanup(&hybridParams);
+        HybridRequest_Free(hreq);
+        return out;
+    }
+
+    std::vector<std::string> buildDistributedTokens(const std::vector<const char *> &inputArgs) {
+        return buildDistributedTokensForIndex("sortable_idx", inputArgs);
+    }
+
+    // Parse all `LOAD <n> <arg1> ... <argn>` and `LOAD *` clauses out of `toks`,
+    // asserting well-formed counts and returning all loaded field tokens in order.
+    static std::vector<std::string> extractLoadedFieldTokens(const std::vector<std::string> &toks) {
+        std::vector<std::string> loaded;
+        for (size_t i = 0; i < toks.size(); i++) {
+            if (toks[i] != "LOAD") {
+                continue;
+            }
+            EXPECT_LT(i + 1, toks.size()) << "LOAD missing argument";
+            if (i + 1 >= toks.size()) {
+                break;
+            }
+            if (toks[i + 1] == "*") {
+                loaded.push_back("*");
+                i += 1;
+                continue;
+            }
+            long count = atol(toks[i + 1].c_str());
+            EXPECT_GT(count, 0);
+            EXPECT_LE(i + 1 + (size_t)count, toks.size()) << "LOAD count exceeds token stream";
+            for (long j = 0; j < count && i + 2 + (size_t)j < toks.size(); j++) {
+                loaded.push_back(toks[i + 2 + j]);
+            }
+            i += 1 + (size_t)count;
+        }
+        return loaded;
+    }
+
+    RedisModuleCtx *ctx = nullptr;
+    IndexSpec *indexSpec = nullptr;
+};
+
+TEST_F(HybridDistributedPlanSortableTest, testApplyRequestsSortableFieldFromShards) {
+    auto loaded = extractLoadedFieldTokens(buildDistributedTokens({
+        "FT.HYBRID", "sortable_idx",
+        "SEARCH", "*",
+        "VSIM", "@vector_field", "$BLOB",
+        "APPLY", "@price * 2", "AS", "doubled",
+        "PARAMS", "2", "BLOB", TEST_BLOB_DATA
+    }));
+    EXPECT_EQ(countTok(loaded, "@price"), 1);
+}
+
+TEST_F(HybridDistributedPlanSortableTest, testFilterRequestsSortableFieldFromShards) {
+    auto loaded = extractLoadedFieldTokens(buildDistributedTokens({
+        "FT.HYBRID", "sortable_idx",
+        "SEARCH", "*",
+        "VSIM", "@vector_field", "$BLOB",
+        "COMBINE", "RRF", "2", "CONSTANT", "60",
+        "FILTER", "@price > 10",
+        "PARAMS", "2", "BLOB", TEST_BLOB_DATA
+    }));
+    EXPECT_EQ(countTok(loaded, "@price"), 1);
+}
+
+TEST_F(HybridDistributedPlanSortableTest, testSortbyRequestsSortableFieldFromShards) {
+    auto loaded = extractLoadedFieldTokens(buildDistributedTokens({
+        "FT.HYBRID", "sortable_idx",
+        "SEARCH", "*",
+        "VSIM", "@vector_field", "$BLOB",
+        "SORTBY", "2", "@price", "DESC",
+        "PARAMS", "2", "BLOB", TEST_BLOB_DATA
+    }));
+    EXPECT_EQ(countTok(loaded, "@price"), 1);
+}
+
+TEST_F(HybridDistributedPlanSortableTest, testGroupbyAndReduceRequestSortableFieldsFromShards) {
+    auto loaded = extractLoadedFieldTokens(buildDistributedTokens({
+        "FT.HYBRID", "sortable_idx",
+        "SEARCH", "*",
+        "VSIM", "@vector_field", "$BLOB",
+        "GROUPBY", "1", "@category", "REDUCE", "SUM", "1", "@price", "AS", "total",
+        "PARAMS", "2", "BLOB", TEST_BLOB_DATA
+    }));
+    EXPECT_EQ(countTok(loaded, "@category"), 1);
+    EXPECT_EQ(countTok(loaded, "@price"), 1);
+}
+
+TEST_F(HybridDistributedPlanSortableTest, testExplicitLoadDoesNotDuplicateSortableField) {
+    auto loaded = extractLoadedFieldTokens(buildDistributedTokens({
+        "FT.HYBRID", "sortable_idx",
+        "SEARCH", "*",
+        "VSIM", "@vector_field", "$BLOB",
+        "LOAD", "2", "@__key", "@price",
+        "APPLY", "@price * 2", "AS", "doubled",
+        "PARAMS", "2", "BLOB", TEST_BLOB_DATA
+    }));
+    EXPECT_EQ(countTok(loaded, "@price"), 1);
+}
+
+TEST_F(HybridDistributedPlanSortableTest, testApplyOverridingSortableFieldStillRequestsFromShards) {
+    auto loaded = extractLoadedFieldTokens(buildDistributedTokens({
+        "FT.HYBRID", "sortable_idx",
+        "SEARCH", "*",
+        "VSIM", "@vector_field", "$BLOB",
+        "APPLY", "@price * 2", "AS", "price",
+        "PARAMS", "2", "BLOB", TEST_BLOB_DATA
+    }));
+    EXPECT_EQ(countTok(loaded, "@price"), 1);
+}
+
+TEST_F(HybridDistributedPlanSortableTest, testFilterThenApplyOverrideStillRequestsFromShards) {
+    auto loaded = extractLoadedFieldTokens(buildDistributedTokens({
+        "FT.HYBRID", "sortable_idx",
+        "SEARCH", "*",
+        "VSIM", "@vector_field", "$BLOB",
+        "COMBINE", "RRF", "2", "CONSTANT", "60",
+        "FILTER", "@price > 10",
+        "APPLY", "0", "AS", "price",
+        "PARAMS", "2", "BLOB", TEST_BLOB_DATA
+    }));
+    EXPECT_EQ(countTok(loaded, "@price"), 1);
+}
+
+TEST_F(HybridDistributedPlanSortableTest, testLoadStarOnHashDoesNotAppendSortableFields) {
+    auto loaded = extractLoadedFieldTokens(buildDistributedTokens({
+        "FT.HYBRID", "sortable_idx",
+        "SEARCH", "*",
+        "VSIM", "@vector_field", "$BLOB",
+        "LOAD", "*",
+        "APPLY", "@price * 2", "AS", "doubled",
+        "PARAMS", "2", "BLOB", TEST_BLOB_DATA
+    }));
+    EXPECT_EQ(loaded, (std::vector<std::string>{"*", "@__key"}));
+}
+
+TEST_F(HybridDistributedPlanSortableTest, testLoadStarOnHashStillLoadsAliasedSchemaField) {
+    auto loaded = extractLoadedFieldTokens(buildDistributedTokens({
+        "FT.HYBRID", "sortable_idx",
+        "SEARCH", "*",
+        "VSIM", "@vector_field", "$BLOB",
+        "LOAD", "*",
+        "APPLY", "@aliased_price * 2", "AS", "doubled",
+        "PARAMS", "2", "BLOB", TEST_BLOB_DATA
+    }));
+    EXPECT_EQ(countTok(loaded, "*"), 1);
+    EXPECT_EQ(countTok(loaded, "@aliased_price"), 1);
+}
+
+TEST_F(HybridDistributedPlanSortableTest, testHiddenSortableControlFieldUsesWireAlias) {
+    auto loaded = extractLoadedFieldTokens(buildDistributedTokens({
+        "FT.HYBRID", "sortable_idx",
+        "SEARCH", "*",
+        "VSIM", "@vector_field", "$BLOB",
+        "APPLY", "exists(@my_lang)", "AS", "has_lang",
+        "PARAMS", "2", "BLOB", TEST_BLOB_DATA
+    }));
+    EXPECT_EQ(countTok(loaded, "@my_lang"), 1);
+    EXPECT_EQ(countTok(loaded, "AS"), 1);
+    EXPECT_EQ(countTok(loaded, "__rs_hybrid_hidden_0"), 1);
 }

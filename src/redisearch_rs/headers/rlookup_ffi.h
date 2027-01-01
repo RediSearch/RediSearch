@@ -154,6 +154,20 @@ void LoaderCache_Free(struct LoaderCache *cache);
 struct LoaderCache *LoaderCache_New(enum DocumentType doc_type, const RLookupKey *const *keys, size_t nkeys);
 
 /**
+ * Clears any dynamic value stored for `key` in `row`.
+ *
+ * # Safety
+ *
+ * 1. `key` must be a [valid], non-null, properly aligned pointer to an initialized [`RLookupKey`]
+ *    that is not mutated for the duration of this call.
+ * 2. `row` must be a [valid], non-null, properly aligned pointer to an initialized [`RLookupRow`]
+ *    that is exclusively accessible for the duration of this call.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+void RLookupRow_ClearDynamicKey(const RLookupKey *key, struct RLookupRow *row);
+
+/**
  * Retrieves an item from the given `RLookupRow` based on the provided `RLookupKey`.
  *
  * The function first checks for dynamic values, and if not found, it checks the sorting vector

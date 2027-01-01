@@ -336,11 +336,19 @@ impl<'a> RLookup<'a> {
 
         // If we didn't find the key at the lookup table, check if it exists in
         // the schema as SORTABLE, and create only if so.
-        let name = match self.gen_key_from_spec(name, flags) {
-            Ok(key) => {
-                return self.keys.push(key);
+        // When `AllowUnresolved` is enabled (coordinator lookups), rows arrive
+        // from shards without a local sorting vector, so SORTABLE fields must
+        // stay unresolved and be requested from shards while keeping
+        // `index_spec_cache` attached for `hidden_if_schema_special`.
+        let name = if self.options.contains(RLookupOption::AllowUnresolved) {
+            name
+        } else {
+            match self.gen_key_from_spec(name, flags) {
+                Ok(key) => {
+                    return self.keys.push(key);
+                }
+                Err(name) => name,
             }
-            Err(name) => name,
         };
 
         // If we didn't find the key in the schema (there is no schema) and unresolved is OK, create an unresolved key.
@@ -437,10 +445,16 @@ impl<'a> RLookup<'a> {
         let key = if let Some(slot) = self.keys.find_slot(&name) {
             // A. we found the key in the lookup table:
             if flags.contains(RLookupKeyFlag::Override) {
+                // Preserve `Unresolved` when overriding a key an earlier read marked
+                // unresolved: the coordinator still needs shards to supply the initial
+                // value in this slot before this write overwrites it.
+                let inherited = self.keys.get(slot).map_or(RLookupKeyFlags::empty(), |k| {
+                    k.flags & RLookupKeyFlag::Unresolved
+                });
                 // We are in create mode, overwrite the key (remove schema related data, mark with new flags).
                 self.keys
                     .cursor_at_mut(slot)
-                    .override_current(flags | RLookupKeyFlag::QuerySrc)
+                    .override_current(flags | RLookupKeyFlag::QuerySrc | inherited)
                     .unwrap();
                 slot
             } else {
@@ -1854,5 +1868,81 @@ mod tests {
             selected_names(&rlookup, false, false),
             vec![c"schema_no_sv".to_owned(), c"schema_sv".to_owned()]
         );
+    }
+
+    // With `AllowUnresolved` enabled, SORTABLE schema fields are marked `Unresolved`
+    // (not `SvSrc`) so a coordinator still requests them from shards, while schema
+    // special fields remain `Hidden` via the attached `IndexSpecCache`.
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "extern static `RedisModule_Alloc` is not supported by Miri"
+    )]
+    fn allow_unresolved_marks_sortable_field_unresolved_and_preserves_special_hiding() {
+        let mut rlookup = RLookup::new();
+        let spcache = IndexSpecCache::from_fields_and_rule(
+            [
+                FieldSpecBuilder::new(c"price")
+                    .with_options(FieldSpecOption::Sortable.into())
+                    .finish(),
+                FieldSpecBuilder::new(c"my_lang")
+                    .with_options(FieldSpecOption::Sortable.into())
+                    .finish(),
+            ],
+            Some(c"my_lang"),
+            None,
+            None,
+        );
+        rlookup.set_cache(Some(spcache));
+        rlookup.enable_options(RLookupOption::AllowUnresolved.into());
+
+        let price = rlookup
+            .get_key_read(c"price", RLookupKeyFlags::empty())
+            .unwrap();
+        assert!(price.flags.contains(RLookupKeyFlag::Unresolved));
+        assert!(!price.flags.contains(RLookupKeyFlag::SvSrc));
+        assert!(!price.flags.contains(RLookupKeyFlag::Hidden));
+
+        let lang = rlookup
+            .get_key_read(c"my_lang", RLookupKeyFlags::empty())
+            .unwrap();
+        assert!(lang.flags.contains(RLookupKeyFlag::Unresolved));
+        assert!(!lang.flags.contains(RLookupKeyFlag::SvSrc));
+        assert!(lang.flags.contains(RLookupKeyFlag::Hidden));
+    }
+
+    // Overriding an unresolved key preserves `Unresolved` so the coordinator still
+    // fetches the initial value read by earlier expressions in the same slot, while
+    // fresh writes and non-unresolved overrides stay resolved.
+    #[test]
+    fn get_key_write_override_preserves_unresolved_flag() {
+        let mut rlookup = RLookup::new();
+        rlookup.enable_options(RLookupOption::AllowUnresolved.into());
+
+        // Read marks `price` unresolved, then APPLY overrides it.
+        let read_key = rlookup
+            .get_key_read(c"price", RLookupKeyFlags::empty())
+            .unwrap();
+        let dstidx = read_key.dstidx;
+        assert!(read_key.flags.contains(RLookupKeyFlag::Unresolved));
+
+        let write_key = rlookup
+            .get_key_write(c"price", RLookupKeyFlag::Override.into())
+            .unwrap();
+        assert_eq!(write_key.dstidx, dstidx);
+        assert!(write_key.flags.contains(RLookupKeyFlag::Unresolved));
+        assert!(write_key.flags.contains(RLookupKeyFlag::QuerySrc));
+
+        // Fresh write (not previously read) is not marked unresolved.
+        let fresh = rlookup
+            .get_key_write(c"computed", RLookupKeyFlag::Override.into())
+            .unwrap();
+        assert!(!fresh.flags.contains(RLookupKeyFlag::Unresolved));
+
+        // Overriding an already-resolved key stays resolved.
+        let overwritten = rlookup
+            .get_key_write(c"computed", RLookupKeyFlag::Override.into())
+            .unwrap();
+        assert!(!overwritten.flags.contains(RLookupKeyFlag::Unresolved));
     }
 }

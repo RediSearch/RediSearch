@@ -88,6 +88,28 @@ RSSortingVector RSSortingVector_LegacyRdbLoad(struct RedisModuleIO *rdb);
 RSSortingVector RSSortingVector_New(size_t len);
 
 /**
+ * Normalizes a raw field byte slice using the same contract as
+ * [`RSSortingVector_PutStrNormalize`] — stopping at the first embedded NUL byte
+ * (`0x00`) and applying Unicode case folding — and returns a newly allocated
+ * [`RSValue`] string.
+ *
+ * Returns null if the bytes before the first NUL byte are not valid UTF-8.
+ *
+ * # Safety
+ *
+ * When `len > 0`:
+ * 1. `str` must be non-null and [valid] for reads of `len` contiguous initialized bytes within a
+ *    single allocated object.
+ * 2. `len` must not exceed `isize::MAX`.
+ * 3. The memory referenced by `str` must not be mutated for the duration of this call.
+ *
+ * When `len == 0`, `str` is not dereferenced and may be null.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+struct RSValue *RSSortingVector_NormalizeString(const char *str, size_t len);
+
+/**
  * Puts a null at the given index in the sorting vector.  If a out of bounds occurs it returns silently.
  *
  * # Panics

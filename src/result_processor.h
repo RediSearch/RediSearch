@@ -494,6 +494,7 @@ ResultProcessor *RPHybridMerger_New(RedisSearchCtx *sctx,
  * Returns NULL if the processor is not a HybridMerger or if scoreKey is NULL.
  */
 const RLookupKey *RPHybridMerger_GetScoreKey(ResultProcessor *rp);
+HybridLookupContext *RPHybridMerger_GetLookupCtx(ResultProcessor *rp);
 
 // Return string for RPType
 const char *RPTypeToString(ResultProcessorType type);

@@ -38,8 +38,16 @@ HybridLookupContext* HybridLookupContext_New(arrayof(AREQ*) requests, RLookup *t
     return lookupCtx;
 }
 
+void HybridLookupContext_AddImplicitSortableField(HybridLookupContext *lookupCtx,
+                                                  const HybridImplicitSortableField *field) {
+    RS_ASSERT(lookupCtx && field && field->key);
+    lookupCtx->implicitSortableFields =
+        array_ensure_append_1(lookupCtx->implicitSortableFields, *field);
+}
+
 void HybridLookupContext_Free(HybridLookupContext *lookupCtx) {
     array_free(lookupCtx->sourceLookups);
+    array_free(lookupCtx->implicitSortableFields);
     rm_free(lookupCtx);
 }
 

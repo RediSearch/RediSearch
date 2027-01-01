@@ -172,6 +172,18 @@ impl<'a> RLookupRow<'a> {
         }
     }
 
+    /// Clears any dynamic value stored for `key`, decrementing [`Self::num_dyn_values`] if one was present.
+    pub fn clear_dynamic_key(&mut self, key: &RLookupKey) {
+        if self
+            .dyn_values
+            .get_mut(key.dstidx as usize)
+            .and_then(Option::take)
+            .is_some()
+        {
+            self.num_dyn_values -= 1;
+        }
+    }
+
     /// Write a value to the lookup table *by-name*. This is useful for 'dynamic' keys
     /// for which it is not necessary to use the boilerplate of getting an explicit
     /// key.
