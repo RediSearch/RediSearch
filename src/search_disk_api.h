@@ -473,7 +473,8 @@ typedef struct IndexDiskAPI {
    * Call from the disk GC thread, the one that runs `runGC`, without holding the spec lock: the
    * call takes the spec write lock itself. The terminal stays while any of its values is still
    * counted, while a split is creating one of its buckets, or while any of its keys is still on
-   * disk. No write for `terminalId` may be staged after a call that returns true.
+   * disk. A write for `terminalId` staged after a call that returns true creates its storage
+   * anew, so the caller keeps the terminal it wrote to.
    *
    * @param index Pointer to the index
    * @param fieldIndex Field index of the NESTED field

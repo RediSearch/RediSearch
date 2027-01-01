@@ -12,6 +12,7 @@
 #include "indexer_internal.h"
 
 #include "doc_id_meta.h"
+#include "compound_field_index_ffi.h"
 #include "forward_index.h"
 #include "gc/gc.h"
 #include "info/global_stats.h"
@@ -288,6 +289,21 @@ static void bulkApplyFields(RSAddDocumentCtx *aCtx) {
 }
 
 /**
+ * Disk-mode undo for an aborted batch: a NESTED field changed RAM while staging, creating the
+ * terminals its writes go to, so it takes back what the aborted writes left behind.
+ */
+static void discardStagedFields(RSAddDocumentCtx *aCtx) {
+  const Document *doc = aCtx->doc;
+  for (size_t ii = 0; ii < doc->numFields; ++ii) {
+    const FieldSpec *fs = &aCtx->spec->fields[doc->fields[ii].schemaIndex];
+    FieldIndexerData *fdata = aCtx->fdatas + ii;
+    if (FIELD_IS(fs, INDEXFLD_T_NESTED) && fdata->nestedStaged) {
+      CompoundFieldIndex_DiscardStaged(fs->nestedOpts.compoundIndex, fdata->nestedStaged);
+    }
+  }
+}
+
+/**
  * Disk-mode counterpart to memory-mode `vectorIndexer`. Runs after the
  * per-document disk batch has committed so a failed commit never leaves
  * the VecSim index referencing a doc-id that was not persisted on disk.
@@ -369,7 +385,10 @@ void DiskIndexer_IndexDocument(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx) {
 
   // Commit fence — returns false if the batch was aborted or the commit
   // failed; in either case the apply step must not run.
-  if (!commitDocument(aCtx, ctx)) return;
+  if (!commitDocument(aCtx, ctx)) {
+    discardStagedFields(aCtx);
+    return;
+  }
 
   // Apply RAM bookkeeping for the durably-committed writes.
   applyDocTable(aCtx, ctx);

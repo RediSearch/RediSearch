@@ -326,7 +326,12 @@ static bool Compaction_DecrementTagValueCount(void *update_ctx, t_fieldIndex fie
                                               const char *tag, size_t tag_len, size_t count) {
   IndexSpec *sp = update_ctx;
   RS_ASSERT(sp && sp->diskSpec && field_index < sp->numFields);
-  TagIndex *idx = TagIndex_Open(&sp->fields[field_index]);
+  FieldSpec *fs = &sp->fields[field_index];
+  if (FIELD_IS(fs, INDEXFLD_T_NESTED)) {
+    // The key holds the terminal's routing values and the tag, as ingest staged it.
+    return CompoundFieldIndex_DecrementDiskTag(fs->nestedOpts.compoundIndex, tag, tag_len, count);
+  }
+  TagIndex *idx = TagIndex_Open(fs);
   RS_ASSERT(idx);
   return TagIndex_DecrementValueCount(idx, tag, tag_len, count);
 }

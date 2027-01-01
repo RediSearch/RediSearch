@@ -12,8 +12,10 @@
 #include <pthread.h>
 #include <stdbool.h>
 
+#include "compound_field_index_ffi.h"
 #include "config.h"
 #include "module.h"
+#include "nested_field.h"
 #include "spec.h"
 #include "search_disk.h"
 #include "vector_index.h"
@@ -93,6 +95,49 @@ static void accumulateCycleStats(DiskGC *gc, const DiskGCRunStats *stats) {
   retireLogicalDeletes(gc, stats->num_cleaned_docs);
 }
 
+// A NESTED field whose numeric terminals compaction may have emptied, for `dropDrainedTerminals`.
+static bool hasDiskNumericTerminals(const FieldSpec *fs) {
+  return FIELD_IS(fs, INDEXFLD_T_NESTED) && fs->nestedOpts.compoundIndex &&
+         CompoundFieldIndex_IsOnDisk(fs->nestedOpts.compoundIndex) &&
+         FieldSpec_NestedTerminalKind(fs) == NestedTerminalKind_Numeric;
+}
+
+// Drop the NESTED numeric terminals compaction reported drained: their storage from the disk
+// index, without the spec lock, since the drop reads the disk and takes the lock itself; then the
+// dropped terminals from RAM, unless a document wrote to one in between.
+static void dropDrainedTerminals(IndexSpec *sp) {
+  IndexSpec_LockWrite(sp);
+  const t_fieldIndex numFields = sp->numFields;
+  struct NestedNumericDrop **drops = NULL;
+  for (t_fieldIndex i = 0; i < numFields; i++) {
+    if (!hasDiskNumericTerminals(&sp->fields[i])) continue;
+    if (!drops) drops = rm_calloc(numFields, sizeof(*drops));
+    drops[i] = CompoundFieldIndex_BeginNumericDrop(sp->fields[i].nestedOpts.compoundIndex);
+  }
+  IndexSpec_Unlock(sp);
+  if (!drops) return;
+
+  for (t_fieldIndex i = 0; i < numFields; i++) {
+    if (!drops[i]) continue;
+    for (size_t k = 0; k < NestedNumericDrop_Len(drops[i]); k++) {
+      const uint64_t id = NestedNumericDrop_Id(drops[i], k);
+      if (SearchDisk_DropNestedNumericTerminal(sp->diskSpec, i, id)) {
+        NestedNumericDrop_MarkDropped(drops[i], k);
+      }
+    }
+  }
+
+  IndexSpec_LockWrite(sp);
+  for (t_fieldIndex i = 0; i < numFields; i++) {
+    // FT.ALTER only appends fields, so field `i` is the one the drop began on.
+    if (drops[i]) {
+      CompoundFieldIndex_FinishNumericDrop(sp->fields[i].nestedOpts.compoundIndex, drops[i]);
+    }
+  }
+  IndexSpec_Unlock(sp);
+  rm_free(drops);
+}
+
 static bool periodicCb(void *privdata, GCForcedRun *forced) {
   DiskGC *gc = privdata;
   StrongRef spec_ref = IndexSpecRef_Promote(gc->index);
@@ -152,6 +197,9 @@ static bool periodicCb(void *privdata, GCForcedRun *forced) {
     // spec read lock itself, and that lock is not recursive, so the lock above is already released.
     // The tiered disk index only plans moves in memory and queues them, so this does no storage IO.
     VecSim_CallTieredIndexesGC(gc->index);
+
+    // After the cycle's compaction reported which terminals it emptied.
+    dropDrainedTerminals(sp);
 
     // After the cycle, which itself writes to that storage, and here rather than on the main
     // thread, which must not wait on the disk I/O. No separate flush: the compaction flushes the

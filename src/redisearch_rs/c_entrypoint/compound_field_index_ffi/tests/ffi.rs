@@ -14,12 +14,15 @@ use std::ffi::{CStr, c_char, c_void};
 use inverted_index::opaque::InvertedIndex;
 
 use compound_field_index_ffi::{
-    CompoundFieldIndex_ApplyStaged, CompoundFieldIndex_ForEachTerminalById,
+    CompoundFieldIndex_ApplyStaged, CompoundFieldIndex_BeginNumericDrop,
+    CompoundFieldIndex_DecrementDiskTag, CompoundFieldIndex_DiscardStaged,
+    CompoundFieldIndex_FinishNumericDrop, CompoundFieldIndex_ForEachTerminalById,
     CompoundFieldIndex_Free, CompoundFieldIndex_IndexDocument, CompoundFieldIndex_IsOnDisk,
     CompoundFieldIndex_MarkNumericTerminalDrained, CompoundFieldIndex_New,
     CompoundFieldIndex_NextTerminalId, CompoundFieldIndex_NumTerminals,
     CompoundFieldIndex_RestoreNextTerminalId, CompoundFieldIndex_RestoreTerminal,
-    CompoundFieldIndex_StageDocument, CompoundIndexOutcome, NestedRows_Check,
+    CompoundFieldIndex_StageDocument, CompoundIndexOutcome, NestedNumericDrop_Id,
+    NestedNumericDrop_Len, NestedNumericDrop_MarkDropped, NestedRows_Check,
     NestedRows_DiscardElement, NestedRows_FinishNumeric, NestedRows_FinishTag, NestedRows_Free,
     NestedRows_New, NestedRows_PushTagKey, NestedStagedDocument_Free,
     NestedStagedDocument_NumNumericTerminals, NestedStagedDocument_NumericTerminal,
@@ -644,6 +647,106 @@ fn staging_tags_lays_out_each_key_once_with_its_routing_prefix() {
     assert_eq!(outcome.records, 3);
     // SAFETY: every pointer is live, and freed once.
     unsafe {
+        NestedStagedDocument_Free(staged);
+        NestedRows_Free(rows);
+        CompoundFieldIndex_Free(index);
+    }
+}
+
+/// Stage and apply `prices`, each under its color, as one document of a disk numeric index.
+fn commit_prices(
+    index: *mut compound_field_index::CompoundFieldIndex,
+    doc_id: u64,
+    prices: &[(&str, f64)],
+) {
+    let rows = NestedRows_New(1);
+    for &(color, price) in prices {
+        push_tag(rows, color);
+        // SAFETY: `rows` is live.
+        unsafe { NestedRows_FinishNumeric(rows, price) };
+    }
+    let staged = stage_document(index, doc_id, rows).unwrap();
+    let mut outcome = CompoundIndexOutcome::default();
+    // SAFETY: every pointer is live, and freed once.
+    unsafe {
+        CompoundFieldIndex_ApplyStaged(index, staged, &mut outcome);
+        NestedStagedDocument_Free(staged);
+        NestedRows_Free(rows);
+    }
+}
+
+#[test]
+fn a_numeric_drop_removes_the_terminals_the_disk_index_dropped() {
+    let index = new_disk_index(NestedTerminalKind::Numeric);
+    commit_prices(index, 1, &[("red", 1.0), ("blue", 2.0)]);
+    // SAFETY: `index` is live.
+    unsafe {
+        CompoundFieldIndex_MarkNumericTerminalDrained(index, 0);
+        CompoundFieldIndex_MarkNumericTerminalDrained(index, 1);
+    }
+
+    // SAFETY: `index` is live.
+    let drop = unsafe { CompoundFieldIndex_BeginNumericDrop(index) };
+    // SAFETY: `drop` is live, and every index is below its length.
+    let ids: Vec<u64> = unsafe {
+        (0..NestedNumericDrop_Len(drop))
+            .map(|i| NestedNumericDrop_Id(drop, i))
+            .collect()
+    };
+    assert_eq!(ids, [0, 1]);
+    // The disk index frees red's storage and keeps blue's.
+    // SAFETY: `drop` is live, and 0 is below its length.
+    unsafe { NestedNumericDrop_MarkDropped(drop, 0) };
+    // SAFETY: `drop` began on `index`, and is finished once.
+    let removed = unsafe { CompoundFieldIndex_FinishNumericDrop(index, drop) };
+
+    assert_eq!(removed, 1);
+    // SAFETY: `index` is live, and freed once.
+    unsafe {
+        assert_eq!(CompoundFieldIndex_NumTerminals(index), 1);
+        CompoundFieldIndex_Free(index);
+    }
+}
+
+#[test]
+fn compaction_counts_a_disk_tag_down_and_drops_its_emptied_terminal() {
+    let index = new_disk_index(NestedTerminalKind::Tag);
+    let rows = NestedRows_New(1);
+    push_tag(rows, "red");
+    // SAFETY: `rows` is live.
+    unsafe { NestedRows_FinishTag(rows, c"silk".as_ptr(), 4) };
+    let staged = stage_document(index, 1, rows).unwrap();
+    let mut outcome = CompoundIndexOutcome::default();
+    let key = b"red\0silk";
+    // SAFETY: every pointer is live, valid for its length, and freed once.
+    unsafe {
+        CompoundFieldIndex_ApplyStaged(index, staged, &mut outcome);
+        assert!(CompoundFieldIndex_DecrementDiskTag(
+            index,
+            key.as_ptr().cast(),
+            key.len(),
+            1
+        ));
+        assert_eq!(CompoundFieldIndex_NumTerminals(index), 0);
+        NestedStagedDocument_Free(staged);
+        NestedRows_Free(rows);
+        CompoundFieldIndex_Free(index);
+    }
+}
+
+#[test]
+fn discarding_an_aborted_document_removes_the_tag_terminals_it_created() {
+    let index = new_disk_index(NestedTerminalKind::Tag);
+    let rows = NestedRows_New(1);
+    push_tag(rows, "red");
+    // SAFETY: `rows` is live.
+    unsafe { NestedRows_FinishTag(rows, c"silk".as_ptr(), 4) };
+    let staged = stage_document(index, 1, rows).unwrap();
+    // SAFETY: every pointer is live, and freed once.
+    unsafe {
+        assert_eq!(CompoundFieldIndex_NumTerminals(index), 1);
+        CompoundFieldIndex_DiscardStaged(index, staged);
+        assert_eq!(CompoundFieldIndex_NumTerminals(index), 0);
         NestedStagedDocument_Free(staged);
         NestedRows_Free(rows);
         CompoundFieldIndex_Free(index);

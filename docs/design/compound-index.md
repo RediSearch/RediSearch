@@ -427,8 +427,22 @@ staged document counts each TAG value and adds the TAG postings to `numRecords`.
 the checks reject changes nothing.
 
 A query walks the tree in RAM as in §5, then opens a disk iterator per matched terminal: by id
-for NUMERIC, by key and its count for each matched TAG value. The fork GC never runs on a disk
-index; the disk GC reports which numeric terminals it emptied, so they can be dropped.
+for NUMERIC, by key and its count for each matched TAG value.
+
+The fork GC never runs on a disk index. The disk index's compaction removes deleted postings
+and reports them:
+
+- **TAG.** Each value's removed postings come back with its key; the value's count goes down,
+  and a terminal left without values is dropped.
+- **NUMERIC.** Compaction reports a terminal left without values. After the cycle the disk GC
+  takes the reported ids under the write lock and asks the disk index to free each one's
+  storage without the lock, since that reads the disk. Then, under the lock again, it removes
+  each freed terminal from RAM, unless a document wrote to it in between: that write re-created
+  its storage, so the terminal stays. Which terminals were reported is not saved, so on load
+  every numeric terminal is a candidate.
+
+Staging creates terminals before the batch commits. If the batch is aborted, the TAG terminals
+it created without values are dropped, and its NUMERIC terminals become candidates.
 
 ---
 
