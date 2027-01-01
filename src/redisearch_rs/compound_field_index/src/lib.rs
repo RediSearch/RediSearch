@@ -25,9 +25,12 @@ pub use compound_index::{
     CollectError, CompoundIndex, Constraint, MAX_LEVELS, SchemaError, TagLevel, TagSet,
 };
 pub use error::{IndexError, RestoreError};
-pub use index::{CompoundFieldIndex, Element, IndexDelta, IndexParams, PrunedTerminals};
+pub use index::{
+    CompoundFieldIndex, Element, IndexDelta, IndexParams, PrunedTerminals, StagedDocument,
+};
 // The value type of a tag terminal.
 pub use tag_index::Tag;
 pub use terminal::{
-    FloatCompression, PostingsMut, PostingsRef, Terminal, TerminalId, TerminalKind, TerminalValue,
+    FloatCompression, PostingsMut, PostingsRef, Storage, Terminal, TerminalId, TerminalKind,
+    TerminalValue,
 };

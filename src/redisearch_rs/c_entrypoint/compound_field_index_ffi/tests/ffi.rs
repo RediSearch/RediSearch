@@ -14,13 +14,16 @@ use std::ffi::{CStr, c_char, c_void};
 use inverted_index::opaque::InvertedIndex;
 
 use compound_field_index_ffi::{
-    CompoundFieldIndex_ForEachTerminalById, CompoundFieldIndex_Free,
-    CompoundFieldIndex_IndexDocument, CompoundFieldIndex_MarkNumericTerminalDrained,
-    CompoundFieldIndex_New, CompoundFieldIndex_NextTerminalId, CompoundFieldIndex_NumTerminals,
+    CompoundFieldIndex_ApplyStaged, CompoundFieldIndex_ForEachTerminalById,
+    CompoundFieldIndex_Free, CompoundFieldIndex_IndexDocument, CompoundFieldIndex_IsOnDisk,
+    CompoundFieldIndex_MarkNumericTerminalDrained, CompoundFieldIndex_New,
+    CompoundFieldIndex_NextTerminalId, CompoundFieldIndex_NumTerminals,
     CompoundFieldIndex_RestoreNextTerminalId, CompoundFieldIndex_RestoreTerminal,
-    CompoundIndexOutcome, NestedRows_Check, NestedRows_DiscardElement, NestedRows_FinishNumeric,
-    NestedRows_FinishTag, NestedRows_Free, NestedRows_New, NestedRows_PushTagKey,
-    NestedTerminalKind,
+    CompoundFieldIndex_StageDocument, CompoundIndexOutcome, NestedRows_Check,
+    NestedRows_DiscardElement, NestedRows_FinishNumeric, NestedRows_FinishTag, NestedRows_Free,
+    NestedRows_New, NestedRows_PushTagKey, NestedStagedDocument_Free,
+    NestedStagedDocument_NumNumericTerminals, NestedStagedDocument_NumericTerminal,
+    NestedStagedDocument_TagKeys, NestedTerminalKind,
 };
 
 extern crate redisearch_rs;
@@ -31,7 +34,8 @@ redis_mock::mock_or_stub_missing_redis_c_symbols!();
 fn new_index(terminal: NestedTerminalKind) -> *mut compound_field_index::CompoundFieldIndex {
     let mut err = [0 as c_char; 64];
     // SAFETY: the error buffer is valid for its length.
-    let index = unsafe { CompoundFieldIndex_New(1, terminal, false, err.as_mut_ptr(), err.len()) };
+    let index =
+        unsafe { CompoundFieldIndex_New(1, terminal, false, false, err.as_mut_ptr(), err.len()) };
     assert!(!index.is_null());
     index
 }
@@ -206,6 +210,7 @@ fn invalid_levels_are_rejected_with_a_reason() {
             CompoundFieldIndex_New(
                 num_levels,
                 NestedTerminalKind::Numeric,
+                false,
                 false,
                 err.as_mut_ptr(),
                 err.len(),
@@ -524,4 +529,123 @@ fn a_drained_numeric_terminal_is_recorded_for_the_collector() {
     let drained = unsafe { &mut *index }.take_drained_numeric_terminals();
     assert_eq!(drained, [compound_field_index::TerminalId::new(4)]);
     free_index(index);
+}
+
+/// A `color` tag level over a `terminal`, keeping its postings on disk.
+fn new_disk_index(terminal: NestedTerminalKind) -> *mut compound_field_index::CompoundFieldIndex {
+    let mut err = [0 as c_char; 64];
+    // SAFETY: the error buffer is valid for its length.
+    let index =
+        unsafe { CompoundFieldIndex_New(1, terminal, false, true, err.as_mut_ptr(), err.len()) };
+    assert!(!index.is_null());
+    index
+}
+
+/// Stage `rows` as document `doc_id`, returning the staged writes or the error text.
+fn stage_document(
+    index: *mut compound_field_index::CompoundFieldIndex,
+    doc_id: u64,
+    rows: *const compound_field_index_ffi::NestedRows,
+) -> Result<*mut compound_field_index_ffi::NestedStagedDocument, String> {
+    let mut err = [0 as c_char; 128];
+    // SAFETY: every pointer is live and valid for its length.
+    let staged = unsafe {
+        CompoundFieldIndex_StageDocument(index, doc_id, rows, err.as_mut_ptr(), err.len())
+    };
+    if staged.is_null() {
+        Err(error_text(&err))
+    } else {
+        Ok(staged)
+    }
+}
+
+#[test]
+fn a_disk_index_reports_its_storage() {
+    let memory = new_index(NestedTerminalKind::Numeric);
+    let disk = new_disk_index(NestedTerminalKind::Numeric);
+    // SAFETY: both indexes are live.
+    unsafe {
+        assert!(!CompoundFieldIndex_IsOnDisk(memory));
+        assert!(CompoundFieldIndex_IsOnDisk(disk));
+        CompoundFieldIndex_Free(memory);
+        CompoundFieldIndex_Free(disk);
+    }
+}
+
+#[test]
+fn staging_numerics_groups_the_values_per_terminal() {
+    let index = new_disk_index(NestedTerminalKind::Numeric);
+    let rows = NestedRows_New(1);
+    for (color, value) in [("red", 1.0), ("blue", 2.0), ("red", 3.0)] {
+        push_tag(rows, color);
+        // SAFETY: `rows` is live.
+        unsafe { NestedRows_FinishNumeric(rows, value) };
+    }
+    let staged = stage_document(index, 1, rows).unwrap();
+
+    // SAFETY: `staged` is live, and every index is below the count.
+    let terminals: Vec<(u64, Vec<f64>)> = unsafe {
+        (0..NestedStagedDocument_NumNumericTerminals(staged))
+            .map(|i| {
+                let mut id = 0;
+                let mut len = 0;
+                let values = NestedStagedDocument_NumericTerminal(staged, i, &mut id, &mut len);
+                (id, std::slice::from_raw_parts(values, len).to_vec())
+            })
+            .collect()
+    };
+    // `red` was routed first, so it holds the first id.
+    assert_eq!(terminals, [(0, vec![1.0, 3.0]), (1, vec![2.0])]);
+
+    let mut outcome = CompoundIndexOutcome::default();
+    // SAFETY: every pointer is live.
+    unsafe { CompoundFieldIndex_ApplyStaged(index, staged, &mut outcome) };
+    // Numeric postings live on disk only, so they add no record in RAM.
+    assert_eq!(outcome.records, 0);
+    // SAFETY: every pointer is live, and freed once.
+    unsafe {
+        assert_eq!(CompoundFieldIndex_NumTerminals(index), 2);
+        NestedStagedDocument_Free(staged);
+        NestedRows_Free(rows);
+        CompoundFieldIndex_Free(index);
+    }
+}
+
+#[test]
+fn staging_tags_lays_out_each_key_once_with_its_routing_prefix() {
+    let index = new_disk_index(NestedTerminalKind::Tag);
+    let rows = NestedRows_New(1);
+    for (color, value) in [("red", "s"), ("red", "s"), ("red", "m"), ("blue", "s")] {
+        push_tag(rows, color);
+        // SAFETY: `rows` is live, and `value` is valid for its length.
+        unsafe { NestedRows_FinishTag(rows, value.as_ptr().cast(), value.len()) };
+    }
+    let staged = stage_document(index, 1, rows).unwrap();
+
+    let mut keys = std::ptr::null();
+    let mut lens = std::ptr::null();
+    // SAFETY: `staged` is live, and the returned arrays hold `count` entries.
+    let mut tag_keys: Vec<Vec<u8>> = unsafe {
+        let count = NestedStagedDocument_TagKeys(staged, &mut keys, &mut lens);
+        (0..count)
+            .map(|i| std::slice::from_raw_parts((*keys.add(i)).cast::<u8>(), *lens.add(i)).to_vec())
+            .collect()
+    };
+    tag_keys.sort();
+    assert_eq!(
+        tag_keys,
+        [b"blue\0s".to_vec(), b"red\0m".to_vec(), b"red\0s".to_vec()]
+    );
+
+    let mut outcome = CompoundIndexOutcome::default();
+    // SAFETY: every pointer is live.
+    unsafe { CompoundFieldIndex_ApplyStaged(index, staged, &mut outcome) };
+    assert_eq!(outcome.new_terminals, 2);
+    assert_eq!(outcome.records, 3);
+    // SAFETY: every pointer is live, and freed once.
+    unsafe {
+        NestedStagedDocument_Free(staged);
+        NestedRows_Free(rows);
+        CompoundFieldIndex_Free(index);
+    }
 }

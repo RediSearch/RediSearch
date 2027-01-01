@@ -499,6 +499,7 @@ dependencies = [
  "compound_field_index",
  "ffi",
  "inverted_index",
+ "redis-module",
  "redis_mock",
  "redisearch_rs",
  "tag_index",
