@@ -638,6 +638,13 @@ bool RPNet_MemoryShouldStop(RPNet *nc) {
   return true;
 }
 
+static int rejectDroppedAggregateIndex(RPNet *nc) {
+  QueryError_SetCode(AREQ_QueryProcessingCtx(nc->areq)->err, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
+  // RETURN-STRICT can drain the pipeline again after the worker stores this error.
+  nc->base.Next = rpnetNext_EOF;
+  return RS_RESULT_ERROR;
+}
+
 int rpnetNext(ResultProcessor *self, SearchResult *r) {
   RPNet *nc = (RPNet *)self;
   AREQ *areq = nc->areq;
@@ -733,7 +740,11 @@ int rpnetNext(ResultProcessor *self, SearchResult *r) {
 
     // If an error was returned, propagate it
     if (nc->current.root && MRReply_Type(nc->current.root) == MR_REPLY_ERROR) {
-      QueryErrorCode errCode = QueryError_GetCodeFromMessage(MRReply_String(nc->current.root, NULL));
+      const char *shardError = MRReply_String(nc->current.root, NULL);
+      if (IndexDefEntry_MatchesMissingError(areq->definitionEntry, shardError)) {
+        return rejectDroppedAggregateIndex(nc);
+      }
+      QueryErrorCode errCode = QueryError_GetCodeFromMessage(shardError);
       if (errCode == QUERY_ERROR_CODE_TIMED_OUT &&
           nc->areq->base.limits.timeout.config.timeoutPolicy == TimeoutPolicy_Fail &&
           shardOomFails(nc)) {
@@ -753,8 +764,7 @@ int rpnetNext(ResultProcessor *self, SearchResult *r) {
         // phrasing (e.g. "Depleting timed out"); reply the canonical timeout
         // text instead, as the pre-arming-fan-out coordinator did.
         if (nc->hybridSubquery == RPNET_HYBRID_NONE || errCode != QUERY_ERROR_CODE_TIMED_OUT) {
-          QueryError_SetDetail(AREQ_QueryProcessingCtx(nc->areq)->err,
-                               MRReply_String(nc->current.root, NULL));
+          QueryError_SetDetail(AREQ_QueryProcessingCtx(nc->areq)->err, shardError);
         }
         return RS_RESULT_ERROR;
       } else {
@@ -774,8 +784,7 @@ int rpnetNext(ResultProcessor *self, SearchResult *r) {
             // pre-arming-fan-out coordinator; dropping it would silently
             // return incomplete results.
             QueryError_SetCode(AREQ_QueryProcessingCtx(nc->areq)->err, errCode);
-            QueryError_SetDetail(AREQ_QueryProcessingCtx(nc->areq)->err,
-                                 MRReply_String(nc->current.root, NULL));
+            QueryError_SetDetail(AREQ_QueryProcessingCtx(nc->areq)->err, shardError);
             return RS_RESULT_ERROR;
           }
         }

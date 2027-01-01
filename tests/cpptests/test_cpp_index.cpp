@@ -1457,16 +1457,32 @@ TEST_F(IndexTest, testMetadataRegistryLoadsDefinitionsWithoutIndexStorage) {
   const HiddenString *aliases[] = {alias.get()};
   ASSERT_TRUE(IndexDefRegistry_Load(registry.get(), definition.get(), aliases, std::size(aliases)));
   EXPECT_FALSE(IndexDefRegistry_Load(registry.get(), collision.get(), aliases, std::size(aliases)));
-  EXPECT_EQ(IndexDefRegistry_Get(registry.get(), other.get()), nullptr);
+  EXPECT_EQ(IndexDefRegistry_Get(registry.get(), other.get(), nullptr), nullptr);
   std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> byName(
-      IndexDefRegistry_Get(registry.get(), name.get()), IndexSpecCache_Decref);
+      IndexDefRegistry_Get(registry.get(), name.get(), nullptr), IndexSpecCache_Decref);
+  IndexDefEntry *borrowedEntry;
   std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> byAlias(
-      IndexDefRegistry_Get(registry.get(), alias.get()), IndexSpecCache_Decref);
+      IndexDefRegistry_Get(registry.get(), alias.get(), &borrowedEntry), IndexSpecCache_Decref);
   EXPECT_EQ(byName.get(), definition.get());
   ASSERT_EQ(byAlias.get(), definition.get());
+  ASSERT_NE(borrowedEntry, nullptr);
+
+  std::unique_ptr<IndexDefEntry, decltype(&IndexDefEntry_Release)> entry(
+      IndexDefEntry_Retain(borrowedEntry), IndexDefEntry_Release);
+  params.name = name.get();
+  params.schema_version++;
+  params.fields = nullptr;
+  params.prefixes = nullptr;
+  params.num_prefixes = 0;
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> updated(
+      IndexDefinition_New(&params), IndexSpecCache_Decref);
+  ASSERT_TRUE(IndexDefRegistry_Replace(registry.get(), updated.get()));
+  EXPECT_FALSE(IndexDefEntry_IsDropped(entry.get()));
+
   registry.reset();
   definition.reset();
 
+  EXPECT_TRUE(IndexDefEntry_IsDropped(entry.get()));
   EXPECT_EQ(byAlias->generation, 37u);
   EXPECT_EQ(byAlias->schema_version, 2u);
   ASSERT_EQ(byAlias->nfields, 1u);
@@ -1505,8 +1521,9 @@ TEST_F(IndexTest, testCoordinatorResolvesDefinitionWithoutLocalSpec) {
   dict *localSpecs = specDict_g;
   specDict_g = nullptr;
   const auto localLookup = Indexes_LoadIndexSpecUnsafe(canonical.c_str());
+  IndexDefEntry *borrowedEntry;
   std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> byAlias(
-      Indexes_GetDefinition(aliasName.get()), IndexSpecCache_Decref);
+      Indexes_GetDefinitionWithEntry(aliasName.get(), &borrowedEntry), IndexSpecCache_Decref);
   specDict_g = localSpecs;
   EXPECT_EQ(localLookup.rm, nullptr);
   EXPECT_EQ(Indexes_LoadIndexSpecUnsafe(alias.c_str()).rm, nullptr);
@@ -1514,6 +1531,31 @@ TEST_F(IndexTest, testCoordinatorResolvesDefinitionWithoutLocalSpec) {
   std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> byName(
       Indexes_GetDefinition(name.get()), IndexSpecCache_Decref);
   EXPECT_EQ(byName.get(), definition.get());
+
+  ASSERT_NE(borrowedEntry, nullptr);
+  std::unique_ptr<IndexDefEntry, decltype(&IndexDefEntry_Release)> inFlight(
+      IndexDefEntry_Retain(borrowedEntry), IndexDefEntry_Release);
+  const char *missingError = "SEARCH_INDEX_NOT_FOUND Index not found: metadata";
+  EXPECT_FALSE(IndexDefEntry_IsDropped(inFlight.get()));
+  EXPECT_FALSE(IndexDefEntry_MatchesMissingError(inFlight.get(), missingError));
+
+  Indexes_RemoveDefinition(name.get());
+  EXPECT_TRUE(IndexDefEntry_IsDropped(inFlight.get()));
+  EXPECT_TRUE(IndexDefEntry_MatchesMissingError(inFlight.get(), missingError));
+  EXPECT_FALSE(IndexDefEntry_MatchesMissingError(inFlight.get(), "ERR shard failure"));
+  EXPECT_EQ(Indexes_GetDefinition(aliasName.get()), nullptr);
+
+  // A restored definition can reuse both the canonical name and the saved generation.
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> restored(
+      IndexDefinition_New(&params), IndexSpecCache_Decref);
+  ASSERT_TRUE(Indexes_RegisterDefinition(restored.get(), aliases, std::size(aliases)));
+  std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> current(
+      Indexes_GetDefinitionWithEntry(aliasName.get(), &borrowedEntry), IndexSpecCache_Decref);
+  EXPECT_EQ(current.get(), restored.get());
+  ASSERT_NE(borrowedEntry, nullptr);
+  EXPECT_TRUE(IndexDefEntry_IsDropped(inFlight.get()));
+  EXPECT_FALSE(IndexDefEntry_IsDropped(borrowedEntry));
+  EXPECT_FALSE(IndexDefEntry_MatchesMissingError(borrowedEntry, missingError));
 }
 
 TEST_F(IndexTest, testCombinedIndexSharesDefinitionAndPublishesAlter) {

@@ -116,6 +116,10 @@ static void Cursor_FreeInternal(Cursor *cur) {
     WeakRef_Release(cur->spec_ref);
 
   }
+  if (cur->definitionEntry) {
+    --*IndexDefEntry_ActiveCoordCursors(cur->definitionEntry);
+    IndexDefEntry_Release(cur->definitionEntry);
+  }
   rm_free(cur);
 }
 
@@ -364,8 +368,8 @@ void CursorList_MarkASMInaccuracy() {
   CursorList_Unlock(cl);
 }
 
-Cursor *Cursors_Reserve(CursorList *cl, StrongRef global_spec_ref, unsigned interval,
-                        QueryError *status) {
+static Cursor *reserveCursor(CursorList *cl, StrongRef global_spec_ref, IndexDefEntry *entry,
+                             unsigned interval, QueryError *status) {
   Cursor *cur = NULL;
   IndexSpec *spec = NULL;
   size_t *activeCursors = NULL;
@@ -375,11 +379,11 @@ Cursor *Cursors_Reserve(CursorList *cl, StrongRef global_spec_ref, unsigned inte
   CursorList_Lock(cl);
   CursorList_IncrCounter(cl);
 
-  // If the cursor should be associated with a spec,
-  // we assume that global_spec_ref points to a valid spec, else the function returns NULL.
   spec = StrongRef_Get(global_spec_ref);
   if (spec) {
     activeCursors = activeCursorsRef(spec, cl->is_coord);
+  } else if (entry) {
+    activeCursors = IndexDefEntry_ActiveCoordCursors(entry);
   }
   if (activeCursors && *activeCursors >= RSGlobalConfig.indexCursorLimit) {
     /** Collect idle cursors now */
@@ -394,10 +398,14 @@ Cursor *Cursors_Reserve(CursorList *cl, StrongRef global_spec_ref, unsigned inte
   cur->id = CursorList_GenerateId(cl);
   cur->pos = -1;
   cur->timeoutIntervalMs = interval;
-  if(spec) {
+  if (spec) {
     // Get a a weak reference to the spec out of the strong ref, and save it in the
     // cursor's struct.
     cur->spec_ref = StrongRef_Demote(global_spec_ref);
+  } else if (entry) {
+    cur->definitionEntry = IndexDefEntry_Retain(entry);
+  }
+  if (activeCursors) {
     (*activeCursors)++;
   }
 
@@ -407,6 +415,15 @@ Cursor *Cursors_Reserve(CursorList *cl, StrongRef global_spec_ref, unsigned inte
 done:
   CursorList_Unlock(cl);
   return cur;
+}
+
+Cursor *Cursors_Reserve(CursorList *cl, StrongRef global_spec_ref, unsigned interval,
+                        QueryError *status) {
+  return reserveCursor(cl, global_spec_ref, NULL, interval, status);
+}
+
+Cursor *Cursors_ReserveForDefinition(IndexDefEntry *entry, unsigned interval, QueryError *status) {
+  return reserveCursor(&g_CursorsListCoord, INVALID_STRONG_REF, entry, interval, status);
 }
 
 int Cursor_Pause(Cursor *cur) {

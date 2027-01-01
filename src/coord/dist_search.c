@@ -127,14 +127,11 @@ static int prepareCommand(MRCommand *cmd, const searchRequestCtx *req, RedisModu
   // Append required fields if any
   sendRequiredFields(req, cmd);
 
-  StrongRef localSpec = INVALID_STRONG_REF;
-  if (req->spec_ref.rm) {
-    localSpec = IndexSpecRef_Promote(req->spec_ref);
-    if (!localSpec.rm) {
-      MRCommand_Free(cmd);
-      QueryError_SetCode(status, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
-      return REDISMODULE_ERR;
-    }
+  StrongRef localSpec = req->spec_ref.rm ? IndexSpecRef_Promote(req->spec_ref) : INVALID_STRONG_REF;
+  if ((req->spec_ref.rm && !localSpec.rm) || IndexDefEntry_IsDropped(req->definitionEntry)) {
+    MRCommand_Free(cmd);
+    QueryError_SetCode(status, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
+    return REDISMODULE_ERR;
   }
   size_t count;
   HiddenUnicodeString *const *prefixes = IndexDefinition_GetPrefixes(req->definition, &count);

@@ -67,6 +67,7 @@ void IndexSpecCache_Decref(IndexSpecCache *cache);
 // The registry retains immutable index definitions. Serialize registry access on the owning
 // thread or under the caller's lock. A retained definition can be read outside that lock.
 typedef struct IndexDefRegistry IndexDefRegistry;
+typedef struct IndexDefEntry IndexDefEntry;
 
 IndexDefRegistry *IndexDefRegistry_New(void);
 void IndexDefRegistry_Free(IndexDefRegistry *registry);
@@ -85,8 +86,20 @@ bool IndexDefRegistry_AddAlias(IndexDefRegistry *registry, const HiddenString *n
                                const HiddenString *alias);
 void IndexDefRegistry_RemoveAlias(IndexDefRegistry *registry, const HiddenString *alias);
 
-// Returns an owning reference. Canonical names take precedence over aliases.
-IndexSpecCache *IndexDefRegistry_Get(const IndexDefRegistry *registry, const HiddenString *name);
+// Returns an owning definition reference. Canonical names take precedence over aliases.
+// If entry is supplied, it receives a borrowed entry valid under the registry's lock.
+IndexSpecCache *IndexDefRegistry_Get(const IndexDefRegistry *registry, const HiddenString *name,
+                                     IndexDefEntry **entry);
+
+// Retain a borrowed entry under the registry's lock. Schema replacements preserve the entry.
+IndexDefEntry *IndexDefEntry_Retain(IndexDefEntry *entry);
+// These operations are safe outside the registry lock. NULL represents no tracked entry.
+bool IndexDefEntry_IsDropped(const IndexDefEntry *entry);
+// The returned counter is guarded by the coordinator cursor list lock.
+size_t *IndexDefEntry_ActiveCoordCursors(IndexDefEntry *entry);
+// A missing-index shard error represents a drop only when the original entry is gone.
+bool IndexDefEntry_MatchesMissingError(const IndexDefEntry *entry, const char *message);
+void IndexDefEntry_Release(IndexDefEntry *entry);
 
 #ifdef __cplusplus
 }

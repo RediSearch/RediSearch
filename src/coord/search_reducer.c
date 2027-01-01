@@ -64,6 +64,7 @@ typedef struct searchReducerCtx {
   heap_t *pq;
   size_t totalReplies;
   bool errorOccurred;
+  bool hasShardResults;
   searchReplyOffsets offsets;
 
   processReplyCB processReply;
@@ -1198,6 +1199,20 @@ void sendSearchResults_EmptyResults(RedisModule_Reply *reply, searchRequestCtx *
   }
 }
 
+static bool searchResultsUseDroppedDefinition(const searchRequestCtx *req) {
+  // Shards may have replied against a replacement index with the same name.
+  return req->rctx && req->rctx->hasShardResults && IndexDefEntry_IsDropped(req->definitionEntry);
+}
+
+static void normalizeDroppedIndexError(searchRequestCtx *req) {
+  QueryError *err = &req->base.reply.err;
+  if (IndexDefEntry_MatchesMissingError(req->definitionEntry, QueryError_GetUserError(err))) {
+    // A shard may have looked up the index after the coordinator's registration was dropped.
+    QueryError_ClearError(err);
+    QueryError_SetCode(err, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
+  }
+}
+
 // Replies with the request's stored error, or with its reduced results, which it consumes.
 // The error stays stored for the reply callback's accounting.
 // ctx must target the client or its blocked-client reply buffer.
@@ -1205,6 +1220,7 @@ static void serializeSearchReply(RedisModuleCtx *ctx, searchRequestCtx *req) {
   struct MRCtx *mrctx = req->mrctx;
   QueryError *err = &req->base.reply.err;
   if (QueryError_HasError(err)) {
+    normalizeDroppedIndexError(req);
     RedisModule_ReplyWithError(ctx, QueryError_GetUserError(err));
     return;
   }
@@ -1218,6 +1234,11 @@ static void serializeSearchReply(RedisModuleCtx *ctx, searchRequestCtx *req) {
   if (req->base.reqConfig.oomPolicy == OomPolicy_Fail &&
       QueryMemory_CheckBeforeExecution(&req->base.limits, OomPolicy_Fail, err) ==
           REDISMODULE_ERR) {
+    RedisModule_ReplyWithError(ctx, QueryError_GetUserError(err));
+    return;
+  }
+  if (searchResultsUseDroppedDefinition(req)) {
+    QueryError_SetCode(err, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
     RedisModule_ReplyWithError(ctx, QueryError_GetUserError(err));
     return;
   }
@@ -1367,17 +1388,19 @@ static int searchResultReducer(searchRequestCtx *req, bool fromTimeout) {
   // returned the first wins, except that an OOM error replaces a timeout one.
   for (int i = 0; i < count; i++) {
     MRReply *curr_rep = replies[i];
-    if (MRReply_Type(curr_rep) == MR_REPLY_ERROR) {
-      rCtx->errorOccurred = true;
-      rCtx->lastError = curr_rep;
-      const char *errStr = MRReply_String(curr_rep, NULL);
-      QueryErrorCode errCode = QueryError_GetCodeFromMessage(errStr);
-      if (should_return_error(req, errCode) &&
-          (!returnedReply || (returnedCode == QUERY_ERROR_CODE_TIMED_OUT &&
-                              errCode == QUERY_ERROR_CODE_OUT_OF_MEMORY))) {
-        returnedReply = curr_rep;
-        returnedCode = errCode;
-      }
+    if (MRReply_Type(curr_rep) != MR_REPLY_ERROR) {
+      rCtx->hasShardResults = true;
+      continue;
+    }
+    rCtx->errorOccurred = true;
+    rCtx->lastError = curr_rep;
+    const char *errStr = MRReply_String(curr_rep, NULL);
+    QueryErrorCode errCode = QueryError_GetCodeFromMessage(errStr);
+    if (should_return_error(req, errCode) &&
+        (!returnedReply || (returnedCode == QUERY_ERROR_CODE_TIMED_OUT &&
+                            errCode == QUERY_ERROR_CODE_OUT_OF_MEMORY))) {
+      returnedReply = curr_rep;
+      returnedCode = errCode;
     }
   }
   if (returnedReply) {
@@ -1601,9 +1624,12 @@ int CoordSearchReducer_TimeoutPartial(RedisModuleCtx *ctx, RedisModuleString **a
     }
   }
 
-  // Check if bailout set an error (e.g., index dropped before fanout)
-  // In this case, reply with the error instead of partial results
+  if (!QueryError_HasError(&request->reply.err) && searchResultsUseDroppedDefinition(req)) {
+    QueryError_SetCode(&request->reply.err, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
+  }
+  // A stored error takes precedence over partial results.
   if (QueryError_HasError(&request->reply.err)) {
+    normalizeDroppedIndexError(req);
     QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(&request->reply.err), 1, COORD_ERR_WARN);
     QueryError_ReplyAndClear(ctx, &request->reply.err);
     return REDISMODULE_OK;

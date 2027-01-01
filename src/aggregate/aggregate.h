@@ -29,6 +29,7 @@
 #include "profile/profile.h"
 #include "rs_wall_clock.h"
 #include "info/global_stats.h" // QueryTimeoutStage (execution-phase marker + timeout breakdown)
+#include "index_definition.h"
 
 #include "rmutil/rm_assert.h"
 #include "util/rs_atomic.h"
@@ -166,6 +167,9 @@ typedef struct AREQ {
 
   /** Context, owned by request */
   RedisSearchCtx *sctx;
+
+  /** Original index registration retained by coordinator-only aggregation. */
+  IndexDefEntry *definitionEntry;
 
   /** Local slots info for this request */
   const RedisModuleSlotRangeArray *querySlots;

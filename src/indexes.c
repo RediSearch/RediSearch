@@ -233,14 +233,30 @@ void Indexes_RemoveDefinition(const HiddenString *name) {
   if (definitionRegistry) {
     IndexDefRegistry_Remove(definitionRegistry, name);
     if (IndexDefRegistry_IsEmpty(definitionRegistry)) {
-      IndexDefRegistry_Free(definitionRegistry);
-      definitionRegistry = NULL;
+      Indexes_ClearDefinitions();
     }
   }
 }
 
 IndexSpecCache *Indexes_GetDefinition(const HiddenString *name) {
-  return definitionRegistry ? IndexDefRegistry_Get(definitionRegistry, name) : NULL;
+  return Indexes_GetDefinitionWithEntry(name, NULL);
+}
+
+IndexSpecCache *Indexes_GetDefinitionWithEntry(const HiddenString *name, IndexDefEntry **entry) {
+  if (definitionRegistry) {
+    return IndexDefRegistry_Get(definitionRegistry, name, entry);
+  }
+  if (entry) {
+    *entry = NULL;
+  }
+  return NULL;
+}
+
+void Indexes_ClearDefinitions(void) {
+  if (definitionRegistry) {
+    IndexDefRegistry_Free(definitionRegistry);
+    definitionRegistry = NULL;
+  }
 }
 
 // Look up a spec by name (or alias) in the global registry - the specDict_g
@@ -327,10 +343,7 @@ void Indexes_Free(RedisModuleCtx *ctx, dict *d, bool deleteDiskData) {
     Indexes_RemoveSpecFromGlobals(specs[i], false);
   }
   array_free(specs);
-  if (definitionRegistry) {
-    IndexDefRegistry_Free(definitionRegistry);
-    definitionRegistry = NULL;
-  }
+  Indexes_ClearDefinitions();
 }
 
 // Load one spec from the RDB stream and resolve its registry-dependent state:

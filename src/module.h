@@ -118,6 +118,7 @@ typedef struct {
   struct MRCtx *mrctx;
   IndexSpecCache *definition;  // Retained for prefix forwarding.
   WeakRef spec_ref;  // Local index lifetime, when the coordinator also owns the index.
+  IndexDefEntry *definitionEntry;  // Index lifetime in coordinator-only mode.
   rs_wall_clock_ns_t coordStartTime;
 
   long long offset;
@@ -190,9 +191,9 @@ void processResultFormat(uint32_t *flags, MRReply *map);
 int SpellCheckCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 int DistAggregateCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 // A supplied definition must already be authorized under the GIL.
-int DistAggregateCommandImpl(RedisModuleCtx *ctx, RedisModuleString **argv,
-                             int argc, bool isDebug,
-                             IndexSpecCache *profileDefinition, StrongRef spec_ref);
+int DistAggregateCommandImpl(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug,
+                             IndexSpecCache *profileDefinition, StrongRef spec_ref,
+                             IndexDefEntry *definitionEntry);
 int DistSearchCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 int DistSearchCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, bool isDebug);
 int DistHybridCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);

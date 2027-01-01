@@ -18,7 +18,7 @@ typedef struct AREQ AREQ;
 
 // Transfers the prepared request and retained definition to the coordinator.
 int Coord_DispatchAggregate(RedisModuleCtx *ctx, AREQ *r, StrongRef spec_ref,
-                            IndexSpecCache *definition, bool isDebug, size_t queryTimeoutMS,
-                            bool timeoutWasCapped);
+                            IndexSpecCache *definition, IndexDefEntry *definitionEntry,
+                            bool isDebug, size_t queryTimeoutMS, bool timeoutWasCapped);
 
 #endif

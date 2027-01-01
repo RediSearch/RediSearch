@@ -310,6 +310,7 @@ void searchRequestCtx_Free(searchRequestCtx *r) {
     array_free(r->requiredFields);
   }
   IndexSpecCache_Decref(r->definition);
+  IndexDefEntry_Release(r->definitionEntry);
   if (r->spec_ref.rm) {
     WeakRef_Release(r->spec_ref);
   }
@@ -854,15 +855,28 @@ static inline int CursorCommand(RedisModuleCtx *ctx, RedisModuleString **argv, i
   RS_ASSERT(strcasecmp(RedisModule_StringPtrLen(argv[1], NULL), kCursorSubNames[sub]) == 0);
 #endif
 
-  VERIFY_ACL(ctx, argv[2])
+  const bool hasLocalShard = specDict_g != NULL;
+  if (hasLocalShard) {
+    VERIFY_ACL(ctx, argv[2])
+  } else {
+    const char *indexName = RedisModule_StringPtrLen(argv[2], NULL);
+    HiddenString *name = NewHiddenString(indexName, strlen(indexName), false);
+    IndexSpecCache *definition = Indexes_GetDefinition(name);
+    HiddenString_Free(name, false);
+    if (!definition) {
+      return RedisModule_ReplyWithErrorFormat(
+          ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), indexName);
+    }
+    bool allowed = ACLUserMayAccessDefinition(ctx, definition);
+    IndexSpecCache_Decref(definition);
+    if (!allowed) {
+      return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+    }
+  }
 
-  // Only a multi-shard READ ever blocks (RSCursorReadCommand parses COUNT and
-  // takes the cursor on the main thread, then dispatches coordinator-list
-  // cursors to the coordinator pool). DEL / GC are cursor-list operations that
-  // run entirely on the main thread — freeing a coordinator cursor posts the
-  // shards' cleanup to the IO runtime asynchronously — so they are served from
-  // any context, like on a single shard.
-  if (sub == CURSOR_SUBCMD_READ && NumShards != 1 && cannotBlockCtx(ctx)) {
+  // A distributed READ can wait for shards, including on a coordinator with one remote shard.
+  // DEL and GC only operate on cursor lists and schedule shard cleanup asynchronously.
+  if (sub == CURSOR_SUBCMD_READ && (!hasLocalShard || NumShards != 1) && cannotBlockCtx(ctx)) {
     return ReplyBlockDeny(ctx, argv[0]);
   }
   return subcmd(ctx, argv, argc);

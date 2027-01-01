@@ -2311,9 +2311,12 @@ char *RS_GetExplainOutput(RedisModuleCtx *ctx, RedisModuleString **argv, int arg
   return ret;
 }
 
-// Assumes that the cursor has a strong ref to the relevant spec and that it is already locked.
+// A local spec is pinned by the caller. A coordinator-only request retains its registry entry.
 int AREQ_StartCursor(AREQ *r, RedisModule_Reply *reply, StrongRef spec_ref, QueryError *err, bool coord) {
-  Cursor *cursor = Cursors_Reserve(getCursorList(coord), spec_ref, r->base.cursorConfig.maxIdle, err);
+  const unsigned maxIdle = r->base.cursorConfig.maxIdle;
+  Cursor *cursor = coord && r->definitionEntry
+                       ? Cursors_ReserveForDefinition(r->definitionEntry, maxIdle, err)
+                       : Cursors_Reserve(getCursorList(coord), spec_ref, maxIdle, err);
   if (cursor == NULL) {
     return REDISMODULE_ERR;
   }
@@ -2341,7 +2344,7 @@ void AREQ_CursorEndOfCycle(AREQ *req, Cursor *cursor, bool free_it) {
   }
 }
 
-// Assumes that the cursor has a strong ref to the relevant spec and that it is already locked.
+// Shard callers pin and lock the local spec before running the cursor.
 static void runCursor(RedisModule_Reply *reply, Cursor *cursor, size_t num) {
   AREQ *req = Cursor_AREQ(cursor);
   AREQ_ProfilePrinterCtx(req)->cursor_reads++;
@@ -2397,23 +2400,19 @@ static void cursorRead(RedisModuleCtx *ctx, Cursor *cursor, size_t count, bool b
   RS_LOG_ASSERT(req, "cursorRead reached with no cursor-carried AREQ");
   QueryError *status = &req->base.reply.err;
   QueryProcessingCtx *qctx = prepareForCursorRead(cursor, &hasLoader, &initClock, &reqFlags);
-  StrongRef execution_ref;
   bool has_spec = cursor_HasSpecWeakRef(cursor);
-  // If the cursor is associated with a spec, e.g a coordinator ctx.
-  if (has_spec) {
-    execution_ref = IndexSpecRef_Promote(cursor->spec_ref);
-    IndexSpec *execution_spec = StrongRef_Get(execution_ref);
-    if (!execution_spec) {
-      QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_DROPPED_BACKGROUND,
-                                       "The index was dropped while the cursor was idle");
-      // Reply before disposing: the cursor may hold the only request ref, so
-      // freeing first would UAF the QueryRequest reply-mode read inside
-      // AREQ_ReplyErrorOrDefer.
-      AREQ_ReplyErrorOrDefer(req, ctx);
-      AREQ_CursorEndOfCycle(req, cursor, true);
-      return;
-    }
+  StrongRef execution_ref = has_spec ? IndexSpecRef_Promote(cursor->spec_ref) : INVALID_STRONG_REF;
+  IndexSpec *execution_spec = StrongRef_Get(execution_ref);
+  if ((has_spec && !execution_spec) || IndexDefEntry_IsDropped(cursor->definitionEntry)) {
+    QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_DROPPED_BACKGROUND,
+                                     "The index was dropped while the cursor was idle");
+    // The cursor may hold the last request reference, so reply before disposing of it.
+    AREQ_ReplyErrorOrDefer(req, ctx);
+    AREQ_CursorEndOfCycle(req, cursor, true);
+    return;
+  }
 
+  if (execution_spec) {
     if (!IsInternal(req)) {
       IndexSpec_IncrQueryCounter(execution_spec);
     }

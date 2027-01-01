@@ -32,6 +32,10 @@ bool Indexes_RegisterDefinition(IndexSpecCache *definition,
 // Use Indexes_RemoveSpecFromGlobals for a definition attached to a local spec.
 void Indexes_RemoveDefinition(const HiddenString *name);
 IndexSpecCache *Indexes_GetDefinition(const HiddenString *name);
+// Retrieve the definition and optionally borrow its entry while holding the GIL.
+IndexSpecCache *Indexes_GetDefinitionWithEntry(const HiddenString *name, IndexDefEntry **entry);
+// Invalidate all entries under the GIL after local specs have been unlinked.
+void Indexes_ClearDefinitions(void);
 
 //---------------------------------------------------------------------------------------------
 

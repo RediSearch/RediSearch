@@ -10,6 +10,7 @@
 
 #include "gtest/gtest.h"
 #include "cursor.h"
+#include "config.h"
 #include "aggregate/aggregate.h"
 #include "info/info_redis/block_client.h"
 #include "info/info_redis/threads/main_thread.h"
@@ -17,10 +18,72 @@
 #include <vector>
 #include <stdexcept>
 #include <algorithm>
+#include <memory>
 
 #define is_Idle(cur) ((cur)->pos != -1)
 
 class CursorsTest : public ::testing::Test {};
+
+TEST_F(CursorsTest, RegistryCursorLimitAndIndexRecreation) {
+  struct RestoreLimit {
+    long long original = RSGlobalConfig.indexCursorLimit;
+    ~RestoreLimit() {
+      RSGlobalConfig.indexCursorLimit = original;
+    }
+  } restoreLimit;
+  RSGlobalConfig.indexCursorLimit = 1;
+
+  auto freeName = [](HiddenString *name) { HiddenString_Free(name, true); };
+  std::unique_ptr<HiddenString, decltype(freeName)> name(
+      NewHiddenString("cursor_idx", sizeof("cursor_idx") - 1, true), freeName);
+  std::unique_ptr<IndexDefRegistry, decltype(&IndexDefRegistry_Free)> registry(
+      IndexDefRegistry_New(), IndexDefRegistry_Free);
+  IndexDefinitionParams params{};
+  params.name = name.get();
+  params.document_type = DocumentType_Hash;
+  auto registerIndex = [&]() -> IndexDefEntry * {
+    std::unique_ptr<IndexSpecCache, decltype(&IndexSpecCache_Decref)> definition(
+        IndexDefinition_New(&params), IndexSpecCache_Decref);
+    if (!IndexDefRegistry_Load(registry.get(), definition.get(), nullptr, 0)) {
+      return nullptr;
+    }
+    IndexDefEntry *entry;
+    IndexSpecCache_Decref(IndexDefRegistry_Get(registry.get(), name.get(), &entry));
+    return entry;
+  };
+
+  IndexDefEntry *original = registerIndex();
+  ASSERT_NE(original, nullptr);
+  std::unique_ptr<Cursor, decltype(&Cursor_Free)> oldCursor(
+      Cursors_ReserveForDefinition(original, 1000, nullptr), Cursor_Free);
+  ASSERT_NE(oldCursor, nullptr);
+  EXPECT_TRUE(CURSOR_IS_COORD(oldCursor->id));
+  EXPECT_EQ(oldCursor->definitionEntry, original);
+
+  QueryError status = QueryError_Default();
+  std::unique_ptr<Cursor, decltype(&Cursor_Free)> rejected(
+      Cursors_ReserveForDefinition(original, 1000, &status), Cursor_Free);
+  EXPECT_EQ(rejected, nullptr);
+  EXPECT_EQ(QueryError_GetCode(&status), QUERY_ERROR_CODE_LIMIT);
+  QueryError_ClearError(&status);
+
+  IndexDefRegistry_Remove(registry.get(), name.get());
+  EXPECT_TRUE(IndexDefEntry_IsDropped(oldCursor->definitionEntry));
+  IndexDefEntry *replacement = registerIndex();
+  ASSERT_NE(replacement, nullptr);
+  std::unique_ptr<Cursor, decltype(&Cursor_Free)> newCursor(
+      Cursors_ReserveForDefinition(replacement, 1000, nullptr), Cursor_Free);
+  ASSERT_NE(newCursor, nullptr);
+  EXPECT_FALSE(IndexDefEntry_IsDropped(newCursor->definitionEntry));
+
+  oldCursor.reset();
+  rejected.reset(Cursors_ReserveForDefinition(replacement, 1000, &status));
+  EXPECT_EQ(rejected, nullptr);
+  QueryError_ClearError(&status);
+  newCursor.reset();
+  newCursor.reset(Cursors_ReserveForDefinition(replacement, 1000, nullptr));
+  EXPECT_NE(newCursor, nullptr);
+}
 
 bool IdInArray(uint64_t id, const uint64_t *arr, int size) {
   return std::find(arr, arr + size, id) != arr + size;

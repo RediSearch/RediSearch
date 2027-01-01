@@ -9,16 +9,22 @@
 
 #include "index_definition.h"
 
+#include <string.h>
+
+#include "query_error_ffi.h"
 #include "rmalloc.h"
 #include "util/arr/arr.h"
 #include "util/dict.h"
 
 // Both dictionaries point to this entry, so an alias follows definition replacements.
-typedef struct {
+struct IndexDefEntry {
   IndexSpecCache *definition;  // One reference owned by the entry.
   // Borrowed keys let removal unlink this index's aliases directly.
   arrayof(const HiddenString *) aliases;
-} IndexDefEntry;
+  size_t refcount;
+  bool dropped;
+  size_t activeCoordCursors;  // Guarded by the coordinator cursor list lock.
+};
 
 struct IndexDefRegistry {
   // A canonical name can shadow an alias. Removing that name reveals the alias again.
@@ -154,17 +160,45 @@ IndexDefRegistry *IndexDefRegistry_New(void) {
   return registry;
 }
 
-static void freeEntry(IndexDefEntry *entry) {
+IndexDefEntry *IndexDefEntry_Retain(IndexDefEntry *entry) {
+  __atomic_fetch_add(&entry->refcount, 1, __ATOMIC_RELAXED);
+  return entry;
+}
+
+void IndexDefEntry_Release(IndexDefEntry *entry) {
+  if (entry && __atomic_sub_fetch(&entry->refcount, 1, __ATOMIC_ACQ_REL) == 0) {
+    rm_free(entry);
+  }
+}
+
+bool IndexDefEntry_IsDropped(const IndexDefEntry *entry) {
+  return entry && __atomic_load_n(&entry->dropped, __ATOMIC_ACQUIRE);
+}
+
+size_t *IndexDefEntry_ActiveCoordCursors(IndexDefEntry *entry) {
+  return &entry->activeCoordCursors;
+}
+
+bool IndexDefEntry_MatchesMissingError(const IndexDefEntry *entry, const char *message) {
+  if (!message || !IndexDefEntry_IsDropped(entry)) {
+    return false;
+  }
+  const char *prefix = QueryError_StrerrorPrefix(QUERY_ERROR_CODE_NO_INDEX);
+  return strncmp(message, prefix, strlen(prefix)) == 0;
+}
+
+static void dropEntry(IndexDefEntry *entry) {
+  __atomic_store_n(&entry->dropped, true, __ATOMIC_RELEASE);
   IndexSpecCache_Decref(entry->definition);
   array_free(entry->aliases);
-  rm_free(entry);
+  IndexDefEntry_Release(entry);
 }
 
 void IndexDefRegistry_Free(IndexDefRegistry *registry) {
   dictIterator *iter = dictGetIterator(registry->by_name);
   dictEntry *entry;
   while ((entry = dictNext(iter))) {
-    freeEntry(dictGetVal(entry));
+    dropEntry(dictGetVal(entry));
   }
   dictReleaseIterator(iter);
   dictRelease(registry->by_alias);
@@ -215,6 +249,7 @@ bool IndexDefRegistry_Load(IndexDefRegistry *registry, IndexSpecCache *definitio
   }
   IndexDefEntry *entry = rm_calloc(1, sizeof(*entry));
   entry->definition = IndexSpecCache_Incref(definition);
+  entry->refcount = 1;
   dictSetVal(registry->by_name, slot, entry);
   for (size_t i = 0; i < num_aliases; ++i) {
     if (!IndexDefRegistry_AddAlias(registry, definition->name, aliases[i])) {
@@ -234,7 +269,7 @@ void IndexDefRegistry_Remove(IndexDefRegistry *registry, const HiddenString *nam
     dictDelete(registry->by_alias, entry->aliases[i]);
   }
   dictDelete(registry->by_name, name);
-  freeEntry(entry);
+  dropEntry(entry);
 }
 
 bool IndexDefRegistry_Replace(IndexDefRegistry *registry, IndexSpecCache *definition) {
@@ -249,10 +284,14 @@ bool IndexDefRegistry_Replace(IndexDefRegistry *registry, IndexSpecCache *defini
   return true;
 }
 
-IndexSpecCache *IndexDefRegistry_Get(const IndexDefRegistry *registry, const HiddenString *name) {
-  IndexDefEntry *entry = dictFetchValue(registry->by_name, name);
-  if (!entry) {
-    entry = dictFetchValue(registry->by_alias, name);
+IndexSpecCache *IndexDefRegistry_Get(const IndexDefRegistry *registry, const HiddenString *name,
+                                     IndexDefEntry **entry) {
+  IndexDefEntry *found = dictFetchValue(registry->by_name, name);
+  if (!found) {
+    found = dictFetchValue(registry->by_alias, name);
   }
-  return entry ? IndexSpecCache_Incref(entry->definition) : NULL;
+  if (entry) {
+    *entry = found;
+  }
+  return found ? IndexSpecCache_Incref(found->definition) : NULL;
 }

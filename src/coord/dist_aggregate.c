@@ -127,10 +127,8 @@ typedef struct {
 // IO-thread events never re-enter the aggregate callbacks, so dispatch happens
 // exactly once and stragglers cannot observe a partially-freed iterCtx.
 //
-// `spec_ref` is a WeakRef so the IndexSpec is not pinned across the async wait.
-// executeAggregateDeferred re-promotes it; if the spec was dropped meanwhile
-// (FT.DROPINDEX, RDB load, server reset) it replies with DROPPED_BACKGROUND
-// instead.
+// The request retains the registry entry on a coordinator-only node. A combined node keeps
+// a WeakRef so it can re-promote the local spec without pinning it across the async wait.
 typedef struct {
   long long totalResults;           // Sum of each shard's WITHCOUNT total_results
   size_t numResponded;              // How many shards delivered their first response
@@ -142,6 +140,12 @@ typedef struct {
   WeakRef spec_ref;                // weak ref; re-promoted in executeAggregateDeferred
   specialCaseCtx *knnSpecialCtx;   // freed by executeAggregateDeferred
 } AggregateIteratorContext;
+
+static bool acquireAggregateIndex(WeakRef weakRef, const IndexDefEntry *definitionEntry,
+                                  StrongRef *specRef) {
+  *specRef = weakRef.rm ? IndexSpecRef_Promote(weakRef) : INVALID_STRONG_REF;
+  return specRef->rm || (definitionEntry && !IndexDefEntry_IsDropped(definitionEntry));
+}
 
 // Free the AggregateIteratorContext. Deferred-execution fields (bc, areq,
 // spec_ref, knnSpecialCtx) are owned by executeAggregateDeferred.
@@ -379,12 +383,10 @@ static void executeAggregateDeferred(void *arg) {
   WeakRef weak_ref = iterCtx->spec_ref;
   specialCaseCtx *knnCtx = iterCtx->knnSpecialCtx;
 
-  // Re-promote the WeakRef that the dispatcher stashed in iterCtx. The spec may
-  // have been dropped while first-reply collection was running (FT.DROPINDEX,
-  // RDB load, server reset); in that case we skip plan execution and reply with
-  // DROPPED_BACKGROUND so the client doesn't hang on the blocked reply.
-  StrongRef spec_ref = IndexSpecRef_Promote(weak_ref);
-  IndexSpec *sp = StrongRef_Get(spec_ref);
+  // Check the same index again after first-reply collection. A drop, RDB load, or server reset
+  // may have removed it while the worker was waiting for shards.
+  StrongRef spec_ref;
+  bool indexExists = acquireAggregateIndex(weak_ref, r->definitionEntry, &spec_ref);
 
   // Capture totalResults before executePlan may free AREQ (and with it nc / iterCtx).
   RS_LOG_ASSERT(AREQ_QueryProcessingCtx(r)->rootProc->type == RP_NETWORK,
@@ -394,7 +396,7 @@ static void executeAggregateDeferred(void *arg) {
 
   bool timedOut = QueryRequestLimits_IsBlockedClientTimedOut(&r->base.limits);
 
-  if (sp && !timedOut) {
+  if (indexExists && !timedOut) {
     // Dedicated thread-safe context for this worker, lent to sctx->redisCtx
     // so any pipeline step that reads it sees a live ctx on this thread. The
     // loan ends with this cycle (runCursor returns it for cursors; non-cursor
@@ -426,9 +428,8 @@ static void executeAggregateDeferred(void *arg) {
       // Cursor path: AREQ_StartCursor stashes the AREQ on the new Cursor and
       // emits the first chunk via runCursor. Not routed through executePlan
       // because the initial dispatch job already returned.
-      // Hand over the promoted spec ref so the cursor is counted against this
-      // index's coordinator cursor budget (INDEX_CURSOR_LIMIT). Cursors_Reserve
-      // demotes it to a weak ref; ownership of `spec_ref` stays here.
+      // Reserve from the original index's coordinator cursor budget. The caller keeps
+      // ownership of the strong spec reference; coordinator-only requests use their entry.
       if (AREQ_StartCursor(r, reply, spec_ref, status, true) != REDISMODULE_OK) {
         AREQ_ReplyErrorOrDefer(r, replyCtx);
         // Cursor reservation failed before runCursor could return the loan.
@@ -441,7 +442,7 @@ static void executeAggregateDeferred(void *arg) {
     }
     RedisModule_EndReply(reply);
     RedisModule_FreeThreadSafeContext(replyCtx);
-  } else if (!sp && !timedOut) {
+  } else if (!timedOut) {
     // Spec dropped between first-reply collection and deferred execution. Reply
     // DROPPED_BACKGROUND and release the AREQ so rpnetFree drops the iterator's
     // reader ref.
@@ -454,12 +455,13 @@ static void executeAggregateDeferred(void *arg) {
     // OnFree, whose free lets rpnetFree drop the iterator's reader ref.
   }
 
-  if (sp) {
-    CurrentThread_ClearIndexSpec();
+  if (spec_ref.rm) {
     IndexSpecRef_Release(spec_ref);
   }
   SpecialCaseCtx_Free(knnCtx);
-  WeakRef_Release(weak_ref);
+  if (weak_ref.rm) {
+    WeakRef_Release(weak_ref);
+  }
   RedisModule_BlockedClientMeasureTimeEnd(bc);
   void *privdata = RedisModule_BlockClientGetPrivateData(bc);
   RedisModule_UnblockClient(bc, privdata);
@@ -785,8 +787,8 @@ int parseProfileArgs(RedisModuleString **argv, int argc, AREQ *r) {
 }
 
 static int prepareForExecution(AREQ *r, RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
-                               const IndexSpecCache *definition, specialCaseCtx **knnCtx_ptr, size_t numShards,
-                               QueryError *status) {
+                               const IndexSpecCache *definition, specialCaseCtx **knnCtx_ptr,
+                               size_t numShards, QueryError *status) {
   AREQ_AddRequestFlags(r, QEXEC_F_IS_AGGREGATE | QEXEC_F_IS_COORDINATOR);
   rs_wall_clock_init(&r->profileClocks.initClock);
 
@@ -813,9 +815,8 @@ static int prepareForExecution(AREQ *r, RedisModuleCtx *ctx, RedisModuleString *
   // User-facing cursors are unsupported on disk (flex). Reject before fan-out.
   // The coordinator's own shard fan-out (which always adds WITHCURSOR to the
   // shard `_FT.AGGREGATE`) does not pass through here.
-  // This rejection is also what keeps `cursorIsDiskBacked` from ever seeing a
-  // coordinator cursor: coordinator cursors carry a real spec ref, so without
-  // this early bail a flex index would take the disk read path on the coordinator.
+  // Combined-role coordinator cursors carry a local spec reference. Rejecting a Flex cursor
+  // here keeps `cursorIsDiskBacked` from taking the shard's disk read path on the coordinator.
   if ((AREQ_RequestFlags(r) & QEXEC_F_IS_CURSOR) &&
       !SearchDisk_MarkUnsupportedArgumentIfDiskEnabled("WITHCURSOR", status)) {
     return REDISMODULE_ERR;
@@ -907,8 +908,8 @@ static int executePlan(AREQ *r, StrongRef spec_ref, RedisModule_Reply *reply,
   return REDISMODULE_OK;
 }
 
-static void DistAggregateCleanups(RedisModuleCtx *ctx, IndexSpec *sp, StrongRef *strong_ref,
-                                  specialCaseCtx *knnCtx, AREQ *r, RedisModule_Reply *reply) {
+static void DistAggregateCleanups(RedisModuleCtx *ctx, StrongRef strong_ref, specialCaseCtx *knnCtx,
+                                  AREQ *r, RedisModule_Reply *reply) {
 
   RS_ASSERT(r != NULL);  // the dispatcher allocates the request shell on the main thread
 
@@ -928,8 +929,8 @@ cleanup:
     r->sctx->redisCtx = NULL;
   }
 
-  if (sp) {
-    IndexSpecRef_Release(*strong_ref);
+  if (strong_ref.rm) {
+    IndexSpecRef_Release(strong_ref);
   }
   SpecialCaseCtx_Free(knnCtx);
   RedisModule_EndReply(reply);
@@ -937,13 +938,13 @@ cleanup:
 }
 
 // Eagerly create and start the MR iterator for a WITHCOUNT request, transfer
-// ownership of (areq, knnCtx, weak spec ref, blocked client) into the iterator
+// ownership of (areq, knnCtx, index lifetime reference, blocked client) into the iterator
 // context, and return. The pipeline runs later on the coordinator pool via
 // executeAggregateDeferred, once withCountReplyCb has summed every shard's
 // total_results.
 //
 // On success: releases strong_ref and ends reply; ownership of r, knnCtx, and
-// the dispatcher's weak ref is transferred to iterCtx. On failure: status is
+// the dispatcher's index lifetime reference is transferred to iterCtx. On failure: status is
 // set and the caller cleans up via DistAggregateCleanups (which still owns r,
 // knnCtx, and the refs).
 static int dispatchAggregateDeferred(AREQ *r, DistQueryDispatchCtx *dispatch,
@@ -960,8 +961,7 @@ static int dispatchAggregateDeferred(AREQ *r, DistQueryDispatchCtx *dispatch,
       (AggregateIteratorContext *)MRIterator_GetPrivateData(nc->it);
   iterCtx->bc = dispatch->bc;
   iterCtx->areq = r;
-  // Transfer the dispatcher's WeakRef into iterCtx; executeAggregateDeferred
-  // promotes it back to a StrongRef (or treats the spec as dropped).
+  // Transfer the weak spec reference before the I/O thread can schedule deferred execution.
   iterCtx->spec_ref = dispatch->spec_ref;
   dispatch->spec_ref = (WeakRef){0};
   iterCtx->knnSpecialCtx = knnCtx;
@@ -976,7 +976,9 @@ static int dispatchAggregateDeferred(AREQ *r, DistQueryDispatchCtx *dispatch,
   MR_StartIterator(nc->it, iterStartCb);
   // Release the dispatcher's StrongRef; the spec is no longer pinned across
   // the async wait. executeAggregateDeferred re-promotes iterCtx->spec_ref.
-  IndexSpecRef_Release(strong_ref);
+  if (strong_ref.rm) {
+    IndexSpecRef_Release(strong_ref);
+  }
   RedisModule_EndReply(reply);
   return REDISMODULE_OK;
 }
@@ -1006,9 +1008,8 @@ static void execDistAggregate(RedisModuleCtx *ctx, RedisModuleString **argv, int
   size_t numShards = dispatch->numShards;
 
   // Check if the index still exists, and promote the ref accordingly
-  StrongRef strong_ref = IndexSpecRef_Promote(dispatch->spec_ref);
-  IndexSpec *sp = StrongRef_Get(strong_ref);
-  if (!sp) {
+  StrongRef strong_ref;
+  if (!acquireAggregateIndex(dispatch->spec_ref, r->definitionEntry, &strong_ref)) {
     QueryError_SetCode(status, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
     goto err;
   }
@@ -1036,13 +1037,15 @@ static void execDistAggregate(RedisModuleCtx *ctx, RedisModuleString **argv, int
 
   SpecialCaseCtx_Free(knnCtx);
 
-  IndexSpecRef_Release(strong_ref);
+  if (strong_ref.rm) {
+    IndexSpecRef_Release(strong_ref);
+  }
   RedisModule_EndReply(reply);
   return;
 
 // See if we can distribute the plan...
 err:
-  DistAggregateCleanups(ctx, sp, &strong_ref, knnCtx, r, reply);
+  DistAggregateCleanups(ctx, strong_ref, knnCtx, r, reply);
   return;
 }
 
@@ -1221,9 +1224,8 @@ int DistCursorReadTimeoutReturnStrictCallback(RedisModuleCtx *ctx, RedisModuleSt
     drainPartialResultsAfterTimeout(req);
     AREQ_ReplyWithStoredResults(ctx, req);
   } else {
-    // Pre-pipeline bail through AREQ_ReplyErrorOrDefer. Reachable on
-    // coord+RETURN_STRICT now that coordinator cursors carry a real spec ref:
-    // cursorRead bails here when the index was dropped while the cursor idled.
+    // Pre-pipeline bail through AREQ_ReplyErrorOrDefer, for example when cursorRead finds
+    // that the original index was dropped while the cursor idled.
     QueryError *err = &req->base.reply.err;
     RS_ASSERT(QueryError_HasError(err));
     QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(err), 1, COORD_ERR_WARN);
@@ -1253,7 +1255,6 @@ static void DEBUG_execDistAggregate(RedisModuleCtx *ctx, RedisModuleString **arg
 
   RedisModule_Reply _reply = RedisModule_NewReply(ctx), *reply = &_reply;
 
-  IndexSpec *sp = NULL;
   specialCaseCtx *knnCtx = NULL;
   AREQ_Debug_params debug_params = {0};
   StrongRef strong_ref = {0};
@@ -1267,9 +1268,7 @@ static void DEBUG_execDistAggregate(RedisModuleCtx *ctx, RedisModuleString **arg
   numShards = dispatch->numShards;
   debug_params = debug_req->debug_params;
   // Check if the index still exists, and promote the ref accordingly
-  strong_ref = IndexSpecRef_Promote(dispatch->spec_ref);
-  sp = StrongRef_Get(strong_ref);
-  if (!sp) {
+  if (!acquireAggregateIndex(dispatch->spec_ref, r->definitionEntry, &strong_ref)) {
     QueryError_SetCode(status, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
     goto err;
   }
@@ -1315,13 +1314,15 @@ static void DEBUG_execDistAggregate(RedisModuleCtx *ctx, RedisModuleString **arg
 
   SpecialCaseCtx_Free(knnCtx);
 
-  IndexSpecRef_Release(strong_ref);
+  if (strong_ref.rm) {
+    IndexSpecRef_Release(strong_ref);
+  }
   RedisModule_EndReply(reply);
   return;
 
 // See if we can distribute the plan...
 err:
-  DistAggregateCleanups(ctx, sp, &strong_ref, knnCtx, r, reply);
+  DistAggregateCleanups(ctx, strong_ref, knnCtx, r, reply);
   return;
 }
 
@@ -1345,8 +1346,8 @@ static void DEBUG_RSExecDistAggregate(void *arg) {
 }
 
 int Coord_DispatchAggregate(RedisModuleCtx *ctx, AREQ *r, StrongRef spec_ref,
-                            IndexSpecCache *definition, bool isDebug, size_t queryTimeoutMS,
-                            bool timeoutWasCapped) {
+                            IndexSpecCache *definition, IndexDefEntry *definitionEntry,
+                            bool isDebug, size_t queryTimeoutMS, bool timeoutWasCapped) {
   // Coord callback
   void (*dist_callback)(void *) = RSExecDistAggregate;
 
@@ -1380,10 +1381,11 @@ int Coord_DispatchAggregate(RedisModuleCtx *ctx, AREQ *r, StrongRef spec_ref,
     }
   }
 
+  r->definitionEntry = definitionEntry ? IndexDefEntry_Retain(definitionEntry) : NULL;
   DistQueryDispatchCtx *dispatch = rm_new(DistQueryDispatchCtx);
   *dispatch = (DistQueryDispatchCtx){
       .request = &r->base,
-      .spec_ref = StrongRef_Demote(spec_ref),
+      .spec_ref = spec_ref.rm ? StrongRef_Demote(spec_ref) : (WeakRef){0},
       .definition = definition,
       .numShards = GetNumShards_UnSafe(),
       .bc = BlockQueryClientWithTimeout(ctx, &r->base, reply_cb, timeout_cb, timeout_ms),
