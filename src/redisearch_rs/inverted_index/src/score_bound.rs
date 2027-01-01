@@ -106,8 +106,53 @@ impl TermBlockScoring {
     /// also bounds a block whose stats are unknown.
     #[inline]
     pub fn block_bound(&self, stats: &crate::BlockStats) -> f64 {
+        self.block_scores(stats).bound
+    }
+
+    /// What bounds the postings of a block with `stats`: the block's extremes, and the
+    /// [bound](Self::block_bound) they give every one of its postings.
+    #[inline]
+    pub fn block_scores(&self, stats: &crate::BlockStats) -> BlockScores {
+        let extremes = stats.extremes(self.raised_score);
+        BlockScores {
+            extremes,
+            bound: self.bound.bound(extremes).min(self.list_bound),
+        }
+    }
+
+    /// The bound of a posting with frequency `freq` in a block whose postings `block` bounds:
+    /// the block's extremes with the posting's own frequency in place of the block's highest,
+    /// and no more than the block's bound.
+    ///
+    /// A document's length and `maxTermFreq` are both at least the frequency of any of its
+    /// terms, saturated alike at [`MAX_NORM`](term_score_bound::MAX_NORM), so the posting's
+    /// frequency also raises the block's lower bounds on both.
+    #[inline]
+    pub fn posting_bound(&self, block: &BlockScores, freq: u32) -> f64 {
+        let norm = freq.min(term_score_bound::MAX_NORM);
+        let extremes = term_score_bound::Extremes {
+            max_freq: freq,
+            min_max_term_freq: block.extremes.min_max_term_freq.max(norm),
+            min_doc_len: block.extremes.min_doc_len.max(norm),
+            max_score: block.extremes.max_score,
+        };
+        self.bound.bound(extremes).min(block.bound)
+    }
+}
+
+/// What bounds the postings of one block under a [`TermBlockScoring`], computed once for the
+/// block by [`TermBlockScoring::block_scores`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlockScores {
+    /// The extremes of the block's postings.
+    extremes: term_score_bound::Extremes,
+    /// The bound of every posting of the block.
+    bound: f64,
+}
+
+impl BlockScores {
+    /// The bound of every posting of the block.
+    pub const fn bound(&self) -> f64 {
         self.bound
-            .bound(stats.extremes(self.raised_score))
-            .min(self.list_bound)
     }
 }

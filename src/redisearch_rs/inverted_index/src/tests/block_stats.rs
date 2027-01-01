@@ -373,3 +373,121 @@ fn entries_appended_to_a_skipped_last_block_decode_from_its_last_entry() {
         );
     }
 }
+
+/// The `maxTermFreq` of every doc of [`freqs_index`].
+const FREQS_MAX_TERM_FREQ: u32 = 10;
+
+/// An index of term postings that decode their frequency, one block of docs `1..=count`, with
+/// `freq(doc_id)` and the same doc statistics for every doc.
+fn freqs_index(
+    count: DocId,
+    freq: impl Fn(DocId) -> u32,
+) -> InvertedIndex<crate::freqs_only::FreqsOnly> {
+    let mut ii =
+        InvertedIndex::<crate::freqs_only::FreqsOnly>::new(ffi::IndexFlags_Index_StoreFreqs);
+    let doc = DocStats {
+        doc_len: 100,
+        max_term_freq: FREQS_MAX_TERM_FREQ,
+        score: 1.0,
+    };
+    for doc_id in 1..=count {
+        let rec = RSIndexResult::build_virt()
+            .doc_id(doc_id)
+            .frequency(freq(doc_id))
+            .build();
+        ii.add_term_record(&rec, &doc).unwrap();
+    }
+    assert_eq!(ii.number_of_blocks(), 1);
+    ii
+}
+
+/// Bounds postings by `TFIDF` with an idf and weight of 1: with every doc's `maxTermFreq` at
+/// [`FREQS_MAX_TERM_FREQ`], a posting with frequency `f` is bounded by `f / 10`.
+fn tfidf_scoring() -> TermBlockScoring {
+    let bound = TermBound::new(BuiltInScorer::TfIdf, 1.0, 1.0, 1.0).expect("usable");
+    TermBlockScoring::new(bound, f64::INFINITY, 0.0)
+}
+
+/// Every tenth doc has frequency 8, the others 1.
+fn strong_every_tenth(doc_id: DocId) -> u32 {
+    if doc_id.is_multiple_of(10) { 8 } else { 1 }
+}
+
+#[test]
+fn a_thresholded_read_passes_over_the_postings_of_a_competitive_block_that_cannot_reach_it() {
+    let ii = freqs_index(50, strong_every_tenth);
+    let mut reader = ii.reader();
+    reader.set_block_scoring(tfidf_scoring());
+
+    let min = MinCompetitiveScore::new(0.5).unwrap();
+    let mut result = RSIndexResult::build_virt().build();
+    let mut read = Vec::new();
+    while reader.next_record_with_threshold(&mut result, min).unwrap() {
+        // Each record is bounded by its own frequency, its block by the highest.
+        assert_eq!(reader.current_record_max_score(), 0.8);
+        assert_eq!(reader.current_block_bound().unwrap().max_score, 0.8);
+        read.push(result.doc_id);
+    }
+    assert_eq!(read, [10, 20, 30, 40, 50]);
+
+    // A plain read reports each record's own bound.
+    let mut reader = ii.reader();
+    reader.set_block_scoring(tfidf_scoring());
+    assert!(reader.next_record(&mut result).unwrap());
+    assert_eq!(reader.current_record_max_score(), 0.1);
+}
+
+#[test]
+fn a_thresholded_seek_onto_a_posting_that_cannot_reach_it_lands_on_the_next_that_can() {
+    let ii = freqs_index(50, strong_every_tenth);
+    let mut reader = ii.reader();
+    reader.set_block_scoring(tfidf_scoring());
+    let min = MinCompetitiveScore::new(0.5).unwrap();
+    let mut result = RSIndexResult::build_virt().build();
+
+    assert!(
+        reader
+            .seek_record_with_threshold(11, &mut result, min)
+            .unwrap()
+    );
+    assert_eq!(result.doc_id, 20);
+    assert!(
+        reader
+            .seek_record_with_threshold(30, &mut result, min)
+            .unwrap()
+    );
+    assert_eq!(result.doc_id, 30);
+}
+
+/// The bound a reader keeps for its block is dropped once a write appends to the block, so a
+/// posting appended while the reader is parked is covered by the block bound reported after.
+#[test]
+#[cfg_attr(miri, ignore = "the memory hack below raises error in miri")]
+fn a_kept_block_bound_covers_a_posting_appended_to_the_block() {
+    let mut ii = freqs_index(2, |_| 1);
+    // Spare capacity up front, so the append below cannot move the buffer.
+    crate::test_utils::reserve_block_buffer(&mut ii, 0, 128);
+
+    // SAFETY: mirrors a suspended cursor — the reader is parked and untouched while the index is
+    // written to. The write only appends into the block's spare capacity, leaving the
+    // `InvertedIndex` itself in place.
+    let ii_ptr = &raw mut ii;
+
+    let mut reader = ii.reader();
+    reader.set_block_scoring(tfidf_scoring());
+    let min = MinCompetitiveScore::new(0.05).unwrap();
+    let mut result = RSIndexResult::build_virt().build();
+    assert!(reader.next_record_with_threshold(&mut result, min).unwrap());
+    assert_eq!(reader.current_block_bound().unwrap().max_score, 0.1);
+
+    let doc = DocStats {
+        doc_len: 100,
+        max_term_freq: FREQS_MAX_TERM_FREQ,
+        score: 1.0,
+    };
+    let rec = RSIndexResult::build_virt().doc_id(3).frequency(9).build();
+    // SAFETY: see the `ii_ptr` construction above.
+    unsafe { (*ii_ptr).add_term_record(&rec, &doc).unwrap() };
+
+    assert_eq!(reader.current_block_bound().unwrap().max_score, 0.9);
+}
