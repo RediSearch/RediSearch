@@ -52,6 +52,28 @@ typedef struct AddRecordOutcome {
 } AddRecordOutcome;
 
 /**
+ * What a term score reads from a document besides the posting itself, as the doc table
+ * stores it: given with each term posting written through
+ * [`InvertedIndex::add_term_record`](super::InvertedIndex::add_term_record), so the block
+ * it lands in can bound the scores of its entries.
+ */
+typedef struct DocStats {
+  /**
+   * The document's length, saturated as the doc table saturates it.
+   */
+  uint32_t doc_len;
+  /**
+   * The highest frequency of any term in the document, saturated as the doc table
+   * saturates it.
+   */
+  uint32_t max_term_freq;
+  /**
+   * The document's score.
+   */
+  float score;
+} DocStats;
+
+/**
  * Summary information about the key metrics of a block in an inverted index
  */
 typedef struct IIBlockSummary {

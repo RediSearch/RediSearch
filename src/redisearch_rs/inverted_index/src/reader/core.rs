@@ -17,7 +17,9 @@ use super::{
 };
 use crate::{
     DecodedBy, Decoder, Encoder, HasInnerIndex, InvertedIndex, NumericDecoder, TermDecoder,
-    index::unique_id::IndexUniqueId, opaque::OpaqueEncoding,
+    index::unique_id::IndexUniqueId,
+    opaque::OpaqueEncoding,
+    score_bound::{BlockBound, BlockScores, MinCompetitiveScore, TermBlockScoring, can_drop},
 };
 use ffi::{IndexFlags, IndexFlags_Index_HasMultiValue};
 use index_result::RSIndexResult;
@@ -83,6 +85,16 @@ pub struct RawIndexReaderCore<Rf: Ref, E> {
     /// index is freed and a new one is allocated at the same address, the unique IDs will differ.
     ii_unique_id: IndexUniqueId,
 
+    /// How the scores of each block and posting are bounded, for a reader over term postings
+    /// whose query skips by score; `None` reports no bounds. Boxed so that the readers that do
+    /// not score, which are most of them, carry one pointer rather than the block's kept
+    /// scores. It names no `Rf` type, so both modes lay it out alike.
+    scoring: Option<Box<ReaderScoring>>,
+
+    /// The frequency of the record last read, which bounds it more tightly than its block's
+    /// highest. Stored on every read, scoring or not, so that reads do not branch on it.
+    last_freq: u32,
+
     /// Keeps `E` in the type signature even though it only appears through `ii`.
     _phantom: PhantomData<E>,
 }
@@ -106,9 +118,32 @@ const _: () = {
     assert!(offset_of!(A, last_doc_id) == offset_of!(S, last_doc_id));
     assert!(offset_of!(A, gc_marker) == offset_of!(S, gc_marker));
     assert!(offset_of!(A, ii_unique_id) == offset_of!(S, ii_unique_id));
+    assert!(offset_of!(A, scoring) == offset_of!(S, scoring));
+    assert!(offset_of!(A, last_freq) == offset_of!(S, last_freq));
     assert!(size_of::<A>() == size_of::<S>());
     assert!(align_of::<A>() == align_of::<S>());
 };
+
+/// A reader's [`TermBlockScoring`], with the scores of the block it last bounded.
+#[derive(Debug, Clone, Copy)]
+struct ReaderScoring {
+    terms: TermBlockScoring,
+    /// The scores of the block last bounded, kept so that a reader and the iterators above it
+    /// ask for the same block's bounds without recomputing them; `None` until a block is.
+    block: Option<ScoredBlock>,
+}
+
+/// The [`BlockScores`] of one block, with what identifies the block they were computed for.
+#[derive(Debug, Clone, Copy)]
+struct ScoredBlock {
+    /// The block's position in the index.
+    idx: usize,
+    /// The block's entry count when its scores were computed. Writes append to the last block
+    /// while the reader is suspended, raising its stats without moving the GC marker; they
+    /// also raise the count, which tells the scores are stale.
+    num_entries: u16,
+    scores: BlockScores,
+}
 
 impl<Rf: Ref, E: Encoder> RawIndexReaderCore<Rf, E> {
     /// Check if this reader is reading from the given index by comparing both their pointers and
@@ -305,14 +340,9 @@ impl<'index, E: DecodedBy<Decoder = D> + 'index, D: Decoder> IndexReader<'index>
 {
     #[inline(always)]
     fn next_record(&mut self, result: &mut RSIndexResult<'index>) -> std::io::Result<bool> {
-        // Check if the current buffer is empty or the end of the buffer has been reached
-        if (self.buf.get().len() as u64) <= self.buf_pos {
-            if self.current_block_idx + 1 >= self.ii.get().blocks.len() {
-                // No more blocks to read from
-                return Ok(false);
-            };
-
-            self.set_current_block(self.current_block_idx + 1);
+        if !self.ensure_entry_left() {
+            // No more blocks to read from
+            return Ok(false);
         }
 
         let ii = self.ii.get();
@@ -330,6 +360,7 @@ impl<'index, E: DecodedBy<Decoder = D> + 'index, D: Decoder> IndexReader<'index>
         self.entry_in_block += 1;
 
         self.last_doc_id = result.doc_id;
+        self.last_freq = result.freq;
 
         Ok(true)
     }
@@ -358,6 +389,7 @@ impl<'index, E: DecodedBy<Decoder = D> + 'index, D: Decoder> IndexReader<'index>
                     ii.expiration_bit(self.current_block_idx, self.entry_in_block);
                 self.entry_in_block += 1;
                 self.last_doc_id = result.doc_id;
+                self.last_freq = result.freq;
                 Ok(true)
             }
             None => Ok(false),
@@ -404,6 +436,8 @@ impl<'index, E: DecodedBy<Decoder = D> + 'index, D: Decoder> IndexReader<'index>
     }
 
     fn reset(&mut self) {
+        // A GC pass may have rewritten the blocks, so positions no longer name the same ones.
+        self.forget_scored_block();
         let ii = self.ii.get();
         if !ii.blocks.is_empty() {
             self.set_current_block(0);
@@ -426,6 +460,103 @@ impl<'index, E: DecodedBy<Decoder = D> + 'index, D: Decoder> IndexReader<'index>
 
     fn flags(&self) -> IndexFlags {
         self.ii.get().flags()
+    }
+
+    fn reports_score_bounds(&self) -> bool {
+        self.scoring.is_some() && !self.has_duplicates()
+    }
+
+    fn current_record_max_score(&self) -> f64 {
+        match &self.scoring {
+            Some(scoring) if self.is_positioned() => scoring
+                .terms
+                .posting_bound(&self.block_scores(scoring), self.last_freq),
+            _ => f64::INFINITY,
+        }
+    }
+
+    fn current_block_bound(&self) -> Option<BlockBound> {
+        let scoring = self.scoring.as_ref()?;
+        if !self.is_positioned() {
+            return None;
+        }
+        Some(BlockBound {
+            last_doc_id: self.ii.get().blocks[self.current_block_idx].last_doc_id,
+            max_score: self.block_scores(scoring).bound(),
+        })
+    }
+
+    fn max_score(&self) -> f64 {
+        self.scoring
+            .as_ref()
+            .map_or(f64::INFINITY, |scoring| scoring.terms.list_bound())
+    }
+
+    fn next_record_with_threshold(
+        &mut self,
+        result: &mut RSIndexResult<'index>,
+        min_competitive_score: MinCompetitiveScore,
+    ) -> std::io::Result<bool> {
+        let Some(terms) = self.scoring.as_ref().map(|scoring| scoring.terms) else {
+            // No bounds: no record can be dropped.
+            return self.next_record(result);
+        };
+        loop {
+            if !self.ensure_entry_left() {
+                return Ok(false);
+            }
+            let block = self.score_current_block();
+            if can_drop(block.bound(), min_competitive_score) {
+                self.skip_rest_of_block();
+                continue;
+            }
+            // The block can reach the threshold: pass over its postings that cannot.
+            loop {
+                if !self.next_record(result)? {
+                    return Ok(false);
+                }
+                if !can_drop(
+                    terms.posting_bound(&block, result.freq),
+                    min_competitive_score,
+                ) {
+                    return Ok(true);
+                }
+                if self.at_end_of_block() {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn seek_record_with_threshold(
+        &mut self,
+        doc_id: DocId,
+        result: &mut RSIndexResult<'index>,
+        min_competitive_score: MinCompetitiveScore,
+    ) -> std::io::Result<bool> {
+        let Some(terms) = self.scoring.as_ref().map(|scoring| scoring.terms) else {
+            return self.seek_record(doc_id, result);
+        };
+        if !self.skip_to(doc_id) {
+            return Ok(false);
+        }
+        // The block holding `doc_id` is passed over undecoded when it cannot reach the
+        // threshold, and so is the record found when it cannot.
+        let block = self.score_current_block();
+        if can_drop(block.bound(), min_competitive_score) {
+            self.skip_rest_of_block();
+            return self.next_record_with_threshold(result, min_competitive_score);
+        }
+        if !self.seek_record(doc_id, result)? {
+            return Ok(false);
+        }
+        if can_drop(
+            terms.posting_bound(&block, result.freq),
+            min_competitive_score,
+        ) {
+            return self.next_record_with_threshold(result, min_competitive_score);
+        }
+        Ok(true)
     }
 
     fn needs_revalidation(&self) -> bool {
@@ -486,17 +617,113 @@ impl<'index, E: DecodedBy<Decoder = D> + 'index, D: Decoder> RawIndexReaderCore<
             entry_in_block: 0,
             gc_marker: ii.gc_marker.load(atomic::Ordering::Relaxed),
             ii_unique_id: ii.unique_id(),
+            scoring: None,
+            last_freq: 0,
             _phantom: PhantomData,
         }
     }
 
+    /// Bound the scores of each block and posting with `scoring`, so the reader reports score
+    /// bounds and its thresholded reads pass over whole blocks and single postings. For a
+    /// reader over term postings only, and before it first reads.
+    pub fn set_block_scoring(&mut self, scoring: TermBlockScoring) {
+        self.scoring = Some(Box::new(ReaderScoring {
+            terms: scoring,
+            block: None,
+        }));
+    }
+
+    /// The scores of the current block: the ones kept when they are the current block's and
+    /// no write has appended to it since, else computed afresh.
+    #[inline]
+    fn block_scores(&self, scoring: &ReaderScoring) -> BlockScores {
+        self.scored_block(scoring).scores
+    }
+
+    /// [`Self::block_scores`], with what identifies the block.
+    #[inline]
+    fn scored_block(&self, scoring: &ReaderScoring) -> ScoredBlock {
+        let idx = self.current_block_idx;
+        let ii = self.ii.get();
+        let num_entries = ii.blocks[idx].num_entries;
+        match scoring.block {
+            Some(kept) if kept.idx == idx && kept.num_entries == num_entries => kept,
+            _ => ScoredBlock {
+                idx,
+                num_entries,
+                scores: scoring.terms.block_scores(&ii.block_stats(idx)),
+            },
+        }
+    }
+
+    /// [`Self::block_scores`] for a reader that scores, keeping them for the reads and
+    /// iterators that ask again while the reader stays in the block.
+    #[inline]
+    fn score_current_block(&mut self) -> BlockScores {
+        let scoring = self
+            .scoring
+            .as_ref()
+            .expect("only a reader that scores bounds its blocks");
+        let scored = self.scored_block(scoring);
+        if let Some(scoring) = &mut self.scoring {
+            scoring.block = Some(scored);
+        }
+        scored.scores
+    }
+
+    /// Drop the kept block scores, for when block positions may name other blocks.
+    #[inline]
+    fn forget_scored_block(&mut self) {
+        if let Some(scoring) = &mut self.scoring {
+            scoring.block = None;
+        }
+    }
+
+    /// Whether the reader stands after a record it read: the record whose block the score
+    /// hooks report on.
+    #[inline]
+    const fn is_positioned(&self) -> bool {
+        self.entry_in_block > 0
+    }
+
+    /// Pass over what is left of the current block without decoding it. Leaves the reader as
+    /// if it had read the block's last entry, so that entries a write appends to the block
+    /// later are decoded against the right base and ordinal.
+    #[inline]
+    fn skip_rest_of_block(&mut self) {
+        let block = &self.ii.get().blocks[self.current_block_idx];
+        self.buf_pos = self.buf.get().len() as u64;
+        self.last_doc_id = block.last_doc_id;
+        self.entry_in_block = block.num_entries;
+    }
+
+    /// Whether the reader has read every entry of the current block it holds.
+    #[inline]
+    const fn at_end_of_block(&self) -> bool {
+        (self.buf.get().len() as u64) <= self.buf_pos
+    }
+
+    /// Move to the next block when the current one has no entry left to read. False at the
+    /// end of the index.
+    #[inline]
+    fn ensure_entry_left(&mut self) -> bool {
+        if self.at_end_of_block() {
+            if self.current_block_idx + 1 >= self.ii.get().blocks.len() {
+                return false;
+            }
+            self.set_current_block(self.current_block_idx + 1);
+        }
+        true
+    }
+
     /// Swap the inverted index of the reader with the supplied index. This is only used by the C
     /// tests to trigger a revalidation.
-    pub const fn swap_index(&mut self, index: &mut &'index InvertedIndex<E>) {
+    pub fn swap_index(&mut self, index: &mut &'index InvertedIndex<E>) {
         let current = self.ii.get();
         let new_ii = std::mem::replace(index, current);
         self.ii = SharedPtr::from_ref(new_ii);
         self.ii_unique_id = new_ii.unique_id();
+        self.forget_scored_block();
     }
 
     /// Get the internal index of the reader. This is only used by some C tests.

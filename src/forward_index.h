@@ -98,10 +98,13 @@ ForwardIndexEntry *ForwardIndex_Find(ForwardIndex *i, const char *s, size_t n, u
 
 /* Write a ForwardIndexEntry into an indexWriter. Returns an `AddRecordOutcome` carrying the
  * memory growth and the number of new blocks created — callers maintaining per-spec
- * `total_inverted_index_blocks` should add `.blocks_added` to their counter.
+ * `total_inverted_index_blocks` should add `.blocks_added` to their counter. `docStats`, the
+ * statistics the doc table keeps for the entry's document, lets the block it lands in bound its
+ * scores; NULL leaves the block's scores unbounded.
  */
 AddRecordOutcome InvertedIndex_WriteForwardIndexEntry(InvertedIndex *idx, ForwardIndexEntry *ent,
-                                                      bool hasFieldExpiration);
+                                                      bool hasFieldExpiration,
+                                                      const DocStats *docStats);
 
 #ifdef __cplusplus
 }

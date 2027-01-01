@@ -38,6 +38,7 @@ DocTable NewDocTable(size_t cap, size_t max_size, bool track_deleted) {
       .memsize = 0,
       .sortablesSize = 0,
       .maxDocScore = 0,
+      .maxRaisedScore = 0,
       .maxSize = max_size,
       .deletedDocs = track_deleted ? DeletedDocs_New() : NULL,
   };

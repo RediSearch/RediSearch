@@ -7,6 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
+mod block_stats;
 mod core;
 mod expiration_bits;
 pub mod opaque;
@@ -15,6 +16,8 @@ mod with_entries;
 mod with_mask;
 
 pub use self::core::*;
+pub(crate) use block_stats::BlockExtras;
+pub use block_stats::{BlockStats, DocStats};
 pub(crate) use expiration_bits::ExpirationBits;
 pub use unique_id::IndexUniqueId;
 pub use with_entries::EntriesTrackingIndex;

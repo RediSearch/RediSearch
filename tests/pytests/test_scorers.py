@@ -73,7 +73,9 @@ def testScoreIndex(env):
             res = env.cmd('ft.search', 'idx', 'hello world', 'scorer', scorer, 'nocontent', 'withscores', 'limit', 0, 5)
             res = [round(float(x), 2) if j > 0 and (j - 1) %
                    2 == 1 else x for j, x in enumerate(res)]
-            env.assertEqual(expected_results[i], res, message=scorers[i])
+            # The top results and their scores, not the total: score skipping may leave out
+            # of a plain total the matches it skipped.
+            env.assertEqual(expected_results[i][1:], res[1:], message=scorers[i])
 
 def testDocscoreScorerExplanation(env):
     env.expect('ft.create', 'idx', 'ON', 'HASH', 'SCORE_FIELD', '__score',

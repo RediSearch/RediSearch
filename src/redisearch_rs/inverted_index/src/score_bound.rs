@@ -67,3 +67,85 @@ impl MinCompetitiveScore {
 pub fn can_drop(bound: f64, min_competitive_score: MinCompetitiveScore) -> bool {
     bound < min_competitive_score.0
 }
+
+/// How a reader over term postings bounds the scores of each storage block from the block's
+/// [`BlockStats`](crate::BlockStats), under the query's scorer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TermBlockScoring {
+    /// The bound of a set of postings of the query's term, from their extremes.
+    bound: term_score_bound::TermBound,
+    /// The bound of every posting of the list: of the scores of every document.
+    list_bound: f64,
+    /// The highest score raised in place on a document since the reader was built from; see
+    /// [`BlockStats::extremes`](crate::BlockStats::extremes).
+    raised_score: f32,
+}
+
+impl TermBlockScoring {
+    /// Bound blocks with `bound`, and no block above `list_bound`, the bound of every posting
+    /// of the list. `raised_score` is at least every score raised in place on a document, read
+    /// under the lock the reader is built under.
+    pub const fn new(
+        bound: term_score_bound::TermBound,
+        list_bound: f64,
+        raised_score: f32,
+    ) -> Self {
+        Self {
+            bound,
+            list_bound,
+            raised_score,
+        }
+    }
+
+    /// The bound of every posting of the list.
+    pub const fn list_bound(&self) -> f64 {
+        self.list_bound
+    }
+
+    /// The bound of every posting of a block with `stats`: no more than the list bound, which
+    /// also bounds a block whose stats are unknown.
+    #[inline]
+    pub fn block_bound(&self, stats: &crate::BlockStats) -> f64 {
+        self.block_scores(stats).bound
+    }
+
+    /// What bounds the postings of a block with `stats`: the block's extremes, and the
+    /// [bound](Self::block_bound) they give every one of its postings.
+    #[inline]
+    pub fn block_scores(&self, stats: &crate::BlockStats) -> BlockScores {
+        let extremes = stats.extremes(self.raised_score);
+        BlockScores {
+            extremes,
+            bound: self.bound.bound(extremes).min(self.list_bound),
+        }
+    }
+
+    /// The bound of a posting with frequency `freq` in a block whose postings `block` bounds:
+    /// the block's extremes with the posting's own frequency in place of the block's highest,
+    /// and no more than the block's bound.
+    #[inline]
+    pub fn posting_bound(&self, block: &BlockScores, freq: u32) -> f64 {
+        let extremes = term_score_bound::Extremes {
+            max_freq: freq,
+            ..block.extremes
+        };
+        self.bound.bound(extremes).min(block.bound)
+    }
+}
+
+/// What bounds the postings of one block under a [`TermBlockScoring`], computed once for the
+/// block by [`TermBlockScoring::block_scores`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlockScores {
+    /// The extremes of the block's postings.
+    extremes: term_score_bound::Extremes,
+    /// The bound of every posting of the block.
+    bound: f64,
+}
+
+impl BlockScores {
+    /// The bound of every posting of the block.
+    pub const fn bound(&self) -> f64 {
+        self.bound
+    }
+}

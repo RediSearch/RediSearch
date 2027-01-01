@@ -493,7 +493,8 @@ def testNoStopwords(env):
         con.execute_command('ft.add', 'idx', f'doc{i}', 1.0, 'fields',
                  'title', 'hello world' if i % 2 == 0 else 'hello worlds')
 
-    res = env.cmd('ft.search', 'idx', 'hello a world', 'NOCONTENT')
+    # WITHCOUNT: score skipping may leave out matches it skipped from a plain total.
+    res = env.cmd('ft.search', 'idx', 'hello a world', 'NOCONTENT', 'WITHCOUNT')
     env.assertEqual(100, res[0])
 
     res = env.cmd('ft.search', 'idx', 'hello a world',
@@ -969,9 +970,10 @@ def testPrefix(env):
     for _ in env.reloadingIterator():
         waitForIndex(env, 'idx')
         env.expect('ft.search', 'idx', 'constant term', 'nocontent').equal([0])
-        res = env.cmd('ft.search', 'idx', 'constant term*', 'nocontent')
+        # WITHCOUNT: score skipping may leave out matches it skipped from a plain total.
+        res = env.cmd('ft.search', 'idx', 'constant term*', 'nocontent', 'WITHCOUNT')
         env.assertEqual(N, res[0])
-        res = env.cmd('ft.search', 'idx', 'const* term*', 'nocontent')
+        res = env.cmd('ft.search', 'idx', 'const* term*', 'nocontent', 'WITHCOUNT')
         env.assertEqual(N, res[0])
         res = env.cmd('ft.search', 'idx', 'constant term1*', 'nocontent')
         env.assertGreater(res[0], 2)
@@ -1401,7 +1403,8 @@ def testGeo(env):
 
     for _ in env.reloadingIterator():
         waitForIndex(env, 'idx')
-        res = env.cmd('ft.search', 'idx', 'hilton')
+        # WITHCOUNT: score skipping may leave out matches it skipped from a plain total.
+        res = env.cmd('ft.search', 'idx', 'hilton', 'WITHCOUNT')
         env.assertEqual(len(hotels), res[0])
 
         res = gsearch('hilton', "-0.1757", "51.5156", '1')

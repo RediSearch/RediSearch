@@ -1386,12 +1386,14 @@ dependencies = [
  "proptest",
  "qint",
  "query_term",
+ "query_types",
  "redis_reply",
  "ref_mode",
  "rmp-serde",
  "rqe_core",
  "serde",
  "smallvec",
+ "term_score_bound",
  "thin_vec",
  "varint",
  "workspace_hack",
@@ -2912,6 +2914,7 @@ dependencies = [
  "rqe_core",
  "rqe_iterators",
  "rqe_iterators_test_utils",
+ "term_score_bound",
  "workspace_hack",
 ]
 

@@ -124,11 +124,13 @@ typedef struct {
   bool prefetchDmd;
   bool failOnRevalidateAbort;
   // Whether reads take the pipeline's `minCompetitiveScore`: set when the root reports bounds,
-  // and cleared for good if a RAM index's `maxDocScore` rises past `boundsMaxDocScore`.
+  // and cleared for good if a RAM index's `maxDocScore` rises past `boundsMaxDocScore`, or its
+  // `maxRaisedScore` past `boundsMaxRaisedScore`.
   bool readsScoreThreshold;
-  // A RAM index's `maxDocScore` when the tree's bounds were computed from it. The tree and this
-  // processor are built under one spec read lock, so it is read here.
+  // A RAM index's `maxDocScore` and `maxRaisedScore` when the tree's bounds were computed from
+  // them. The tree and this processor are built under one spec read lock, so they are read here.
   double boundsMaxDocScore;
+  double boundsMaxRaisedScore;
 
   // Async disk I/O state (only used when async disk I/O is enabled)
   IndexResultAsyncReadState async;
@@ -501,10 +503,13 @@ static RevalidateOutcome handleSpecLockAndRevalidate(RPQueryIterator *self) {
 
   ValidateStatus rc = it->Revalidate(it, sctx->spec);
 
-  // A document scored above what the bounds assumed was written while the lock was released, and
-  // a bound may be below its score. Plain reads skip nothing, and `ReadWithThreshold` has the same
-  // post-conditions as `Read`, so the query goes on reading plainly.
-  if (self->readsScoreThreshold && !(sctx->spec->docs.maxDocScore <= self->boundsMaxDocScore)) {
+  // A document scored above what the bounds assumed was written, or raised in place, while the
+  // lock was released, and a bound may be below its score. Plain reads skip nothing, and
+  // `ReadWithThreshold` has the same post-conditions as `Read`, so the query goes on reading
+  // plainly.
+  const DocTable *docs = &sctx->spec->docs;
+  if (self->readsScoreThreshold && !(docs->maxDocScore <= self->boundsMaxDocScore &&
+                                     docs->maxRaisedScore <= self->boundsMaxRaisedScore)) {
     self->readsScoreThreshold = false;
     self->base.Next = self->base.parent->isProfile ? rpQueryItNextProfiled : rpQueryItNext;
   }
@@ -796,6 +801,7 @@ ResultProcessor *RPQueryIterator_New(QueryIterator *root,
   // iterator on a revalidate abort, is harmless on the threshold path: it reads plainly.
   ret->readsScoreThreshold = root->ReportsScoreBounds(root);
   ret->boundsMaxDocScore = sctx->spec->docs.maxDocScore;
+  ret->boundsMaxRaisedScore = sctx->spec->docs.maxRaisedScore;
   if (ret->readsScoreThreshold) {
     ret->base.Next = isProfiled ? rpQueryItNextWithThresholdProfiled : rpQueryItNextWithThreshold;
   } else {

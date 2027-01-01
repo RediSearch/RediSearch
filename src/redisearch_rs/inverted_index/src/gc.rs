@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use std::marker::PhantomData;
 
 use crate::{
-    BlockCapacity, DecodedBy, Decoder, Encoder, IndexBlock, InvertedIndex, index::ExpirationBits,
+    BlockCapacity, DecodedBy, Decoder, Encoder, IndexBlock, InvertedIndex,
+    index::{BlockExtras, ExpirationBits},
 };
 use ffi::IndexFlags_Index_DocIdsOnly;
 use index_result::RSIndexResult;
@@ -49,7 +50,7 @@ pub(crate) enum RepairType {
     /// run's entries packed into fewer blocks, gone or not.
     Replace {
         /// The new blocks to replace this block with, each with its field-expiration bitset (see
-        /// [`InvertedIndex::expiration`])
+        /// [`InvertedIndex::extras`])
         blocks: SmallVec<[(IndexBlock, ExpirationBits); 3]>,
 
         /// How many unique documents were removed from the block being replaced.
@@ -160,7 +161,7 @@ impl IndexBlock {
     pub(crate) fn repair<'block, E: Encoder + DecodedBy<Decoder = D>, D: Decoder>(
         &'block self,
         block_idx: usize,
-        expiration: Option<&ExpirationBits>,
+        extras: Option<&BlockExtras>,
         doc_exist: impl Fn(DocId) -> bool,
         repair: Option<impl FnMut(&RSIndexResult<'block>, &RepairContext<'block>)>,
         _encoder: PhantomData<E>,
@@ -176,7 +177,7 @@ impl IndexBlock {
         }
         repair_run(
             std::slice::from_ref(self),
-            expiration.map_or(&[], std::slice::from_ref),
+            extras.map_or(&[], std::slice::from_ref),
             block_idx,
             doc_exist,
             repair,
@@ -186,10 +187,10 @@ impl IndexBlock {
 
     /// An index holding this block's first `entries` entries, which occupy its first `bytes`
     /// bytes and end with the ID `last`, copied rather than re-encoded with their bits of
-    /// `expiration`; see [`repair_run`]. Empty when `entries` is 0.
+    /// `extras`; see [`repair_run`]. Empty when `entries` is 0.
     fn survivors_up_to<E: Encoder>(
         &self,
-        expiration: Option<&ExpirationBits>,
+        extras: Option<&BlockExtras>,
         bytes: usize,
         entries: u16,
         last: Option<DocId>,
@@ -203,8 +204,11 @@ impl IndexBlock {
         prefix.num_entries = entries;
         // The base the next survivor's delta is encoded against.
         prefix.last_doc_id = last;
-        let bits = expiration.map_or_else(ExpirationBits::new, |bits| bits.prefix(entries));
-        survivors.push_block(prefix, bits);
+        let bits = extras.map_or_else(ExpirationBits::new, |extras| {
+            extras.expiration.prefix(entries)
+        });
+        // The block's stats are the apply's to set, from the blocks the survivors replace.
+        survivors.push_block(prefix, BlockExtras::with_expiration(bits));
         survivors
     }
 }
@@ -213,7 +217,7 @@ impl IndexBlock {
 /// entries of gone documents: [`IndexBlock::repair`] for one block, and the GC's block
 /// compaction for a run of under-filled ones, whose survivors are packed into as few
 /// blocks as they fit. Every block carries its data (see [`InvertedIndex::gc_snapshot`]),
-/// and `expiration` holds their bits, in order; a block past its end has none. `repair`
+/// and `extras` holds their extras, in order; a block past its end has none. `repair`
 /// sees each surviving entry with the block it came from.
 ///
 /// The first block's entries before its first dead one are copied rather than re-encoded:
@@ -225,7 +229,7 @@ impl IndexBlock {
 /// as it is: its blocks are chosen to pack into one.
 pub(crate) fn repair_run<'blocks, E: Encoder + DecodedBy<Decoder = D>, D: Decoder>(
     blocks: &'blocks [IndexBlock],
-    expiration: &[ExpirationBits],
+    extras: &[BlockExtras],
     first_block_idx: usize,
     doc_exist: impl Fn(DocId) -> bool,
     repair: Option<impl FnMut(&RSIndexResult<'blocks>, &RepairContext<'blocks>)>,
@@ -235,7 +239,7 @@ pub(crate) fn repair_run<'blocks, E: Encoder + DecodedBy<Decoder = D>, D: Decode
         .split_first()
         .expect("a run holds at least one block");
     let mut run = RunRepair::<E, _, _> {
-        expiration,
+        extras,
         first_block_idx,
         doc_exist,
         repair,
@@ -251,7 +255,7 @@ pub(crate) fn repair_run<'blocks, E: Encoder + DecodedBy<Decoder = D>, D: Decode
         // be in place even when none of its entries is gone.
         run.survivors.get_or_insert_with(|| {
             first.survivors_up_to::<E>(
-                expiration.first(),
+                extras.first(),
                 first.buffer.len(),
                 first.num_entries,
                 Some(first.last_doc_id),
@@ -284,9 +288,9 @@ pub(crate) fn repair_run<'blocks, E: Encoder + DecodedBy<Decoder = D>, D: Decode
     // (the fork parent gets them tight through serde anyway).
     let blocks = survivors
         .take_blocks()
-        .map(|(mut block, bits)| {
+        .map(|(mut block, extras)| {
             block.buffer.shrink_to_fit();
-            (block, bits)
+            (block, extras.expiration)
         })
         .collect();
     Ok(Some(RepairType::Replace {
@@ -297,7 +301,7 @@ pub(crate) fn repair_run<'blocks, E: Encoder + DecodedBy<Decoder = D>, D: Decode
 
 /// The state [`repair_run`] carries across the blocks of one run.
 struct RunRepair<'run, 'blocks, E, F, R> {
-    expiration: &'run [ExpirationBits],
+    extras: &'run [BlockExtras],
     first_block_idx: usize,
     doc_exist: F,
     repair: Option<R>,
@@ -324,7 +328,8 @@ where
         offset: usize,
     ) -> std::io::Result<()> {
         debug_assert!(block.has_data(), "a repaired block carries its data");
-        let bits = self.expiration.get(offset);
+        let extras = self.extras.get(offset);
+        let bits = extras.map(|extras| &extras.expiration);
         let mut cursor = std::io::Cursor::new(&block.buffer[..]);
         let mut last_in_block = None;
         let mut result = D::base_result();
@@ -355,7 +360,7 @@ where
                 }
             } else if self.survivors.is_none() {
                 self.survivors =
-                    Some(block.survivors_up_to::<E>(bits, entry_start, ordinal, last_in_block));
+                    Some(block.survivors_up_to::<E>(extras, entry_start, ordinal, last_in_block));
             }
             if new_doc {
                 self.unique_read += 1;
@@ -449,7 +454,7 @@ impl<E: Encoder + DecodedBy> InvertedIndex<E> {
             let (span, repaired) = if run > 1 {
                 let repaired = repair_run(
                     &self.blocks[i..i + run],
-                    self.expiration.get(i..).unwrap_or(&[]),
+                    self.extras.get(i..).unwrap_or(&[]),
                     i,
                     |id| doc_exist.exists(id),
                     repair.as_mut(),
@@ -463,7 +468,7 @@ impl<E: Encoder + DecodedBy> InvertedIndex<E> {
                 {
                     block.repair(
                         i,
-                        self.expiration.get(i),
+                        self.extras.get(i),
                         |id| doc_exist.exists(id),
                         repair.as_mut(),
                         PhantomData::<E>,
@@ -539,7 +544,7 @@ impl<E: Encoder + DecodedBy> InvertedIndex<E> {
             let rescanned = live.map(|live| {
                 self.blocks[last_block_idx].repair(
                     last_block_idx,
-                    self.expiration.get(last_block_idx),
+                    self.extras.get(last_block_idx),
                     |id| live.exists(id),
                     None::<fn(&RSIndexResult<'_>, &RepairContext<'_>)>,
                     PhantomData::<E>,
@@ -566,19 +571,19 @@ impl<E: Encoder + DecodedBy> InvertedIndex<E> {
             return info;
         }
 
-        let expiration_heap_before = self.expiration_mem_usage();
+        let extras_heap_before = self.extras_mem_usage();
         let n_blocks = self.blocks.len();
-        let had_expiration = !self.expiration.is_empty();
+        let had_extras = !self.extras.is_empty();
         let old_blocks = self.take_blocks();
         self.blocks = ThinVec::with_capacity(n_blocks);
-        if had_expiration {
-            self.expiration = ThinVec::with_capacity(n_blocks);
+        if had_extras {
+            self.extras = ThinVec::with_capacity(n_blocks);
         }
 
         let mut deltas = deltas.into_iter().peekable();
         let mut originals = old_blocks.enumerate();
 
-        while let Some((block_index, (block, bits))) = originals.next() {
+        while let Some((block_index, (block, extras))) = originals.next() {
             match deltas.peek() {
                 Some(delta) if delta.index == block_index => {
                     let Some(delta) = deltas.next() else {
@@ -589,12 +594,18 @@ impl<E: Encoder + DecodedBy> InvertedIndex<E> {
                     // The delta replaces `span` originals; a compacted run spans several.
                     info.entries_removed += block.num_entries as usize;
                     info.bytes_freed += block.mem_usage();
+                    // The survivors are entries of the replaced blocks, so those blocks' stats
+                    // bound them. Taken from the blocks as they are here, not from the scan:
+                    // the same under both GC policies, and current for a last block that grew
+                    // since the scan and was rescanned in place.
+                    let mut stats = extras.stats;
                     for _ in 1..delta.span {
-                        let (_, (dropped, _)) = originals
+                        let (_, (dropped, dropped_extras)) = originals
                             .next()
                             .expect("a delta never spans past the last block");
                         info.entries_removed += dropped.num_entries as usize;
                         info.bytes_freed += dropped.mem_usage();
+                        stats = stats.merge(dropped_extras.stats);
                     }
 
                     match delta.repair {
@@ -608,31 +619,31 @@ impl<E: Encoder + DecodedBy> InvertedIndex<E> {
                             n_unique_docs_removed,
                         } => {
                             self.n_unique_docs -= n_unique_docs_removed;
-                            for (block, bits) in blocks {
+                            for (block, expiration) in blocks {
                                 info.entries_removed -= block.num_entries as usize;
                                 info.bytes_allocated += block.mem_usage();
-                                self.push_block(block, bits);
+                                self.push_block(block, BlockExtras { expiration, stats });
                             }
                         }
                     }
                 }
                 _ => {
-                    self.push_block(block, bits);
+                    self.push_block(block, extras);
                 }
             }
         }
 
-        // Drop the bitsets entirely once no surviving entry has a field-level expiration.
-        if self.expiration.iter().all(ExpirationBits::is_empty) {
-            self.expiration = ThinVec::new();
+        // Drop the extras entirely once no block has any to keep.
+        if self.extras.iter().all(BlockExtras::is_default) {
+            self.extras = ThinVec::new();
         } else {
-            self.expiration.shrink_to_fit();
+            self.extras.shrink_to_fit();
         }
-        let expiration_heap_after = self.expiration_mem_usage();
-        if expiration_heap_after > expiration_heap_before {
-            info.bytes_allocated += expiration_heap_after - expiration_heap_before;
+        let extras_heap_after = self.extras_mem_usage();
+        if extras_heap_after > extras_heap_before {
+            info.bytes_allocated += extras_heap_after - extras_heap_before;
         } else {
-            info.bytes_freed += expiration_heap_before - expiration_heap_after;
+            info.bytes_freed += extras_heap_before - extras_heap_after;
         }
 
         // Remove excess capacity from the blocks vector.

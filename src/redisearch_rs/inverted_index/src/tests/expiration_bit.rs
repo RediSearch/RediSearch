@@ -8,7 +8,7 @@
 */
 
 //! Tests for the per-entry field-expiration bit, which is kept in the index's
-//! per-block bitsets ([`InvertedIndex::expiration`], indexed by block and entry
+//! per-block bitsets (in [`InvertedIndex::extras`], indexed by block and entry
 //! ordinal) rather than inside the encoded entry. These tests exercise the
 //! storage/round-trip layer directly by setting the bit on each record, so they
 //! are agnostic to how producers derive it; they check that reads (sequential and
@@ -92,8 +92,8 @@ fn no_expiration_allocates_nothing() {
         ii.add_record(&numeric(doc_id, false)).unwrap();
     }
     assert_eq!(ii.number_of_blocks(), 3);
-    assert!(ii.expiration.is_empty());
-    assert_eq!(ii.expiration_mem_usage(), 0);
+    assert!(ii.extras.is_empty());
+    assert_eq!(ii.extras_mem_usage(), 0);
 }
 
 /// The first entry with an expiration creates a bitset slot for every block, including the
@@ -110,8 +110,8 @@ fn first_expiration_covers_earlier_blocks() {
         reported += outcome.mem_growth as usize;
     }
     assert_eq!(ii.number_of_blocks(), 3);
-    assert_eq!(ii.expiration.len(), 3);
-    assert!(ii.expiration[..2].iter().all(ExpirationBits::is_empty));
+    assert_eq!(ii.extras.len(), 3);
+    assert!(ii.extras[..2].iter().all(|e| e.expiration.is_empty()));
     assert!(ii.expiration_bit(2, 0));
     assert_eq!(reported, ii.memory_usage());
 
@@ -120,7 +120,7 @@ fn first_expiration_covers_earlier_blocks() {
         reported += ii.add_record(&numeric(doc_id, false)).unwrap().mem_growth as usize;
     }
     assert_eq!(ii.number_of_blocks(), 4);
-    assert_eq!(ii.expiration.len(), 4);
+    assert_eq!(ii.extras.len(), 4);
     assert_eq!(reported, ii.memory_usage());
 }
 
@@ -474,7 +474,7 @@ fn numeric_seek_reports_expiration_bit_across_blocks() {
     assert_eq!(ii.number_of_blocks(), 6);
     for i in 0..ii.number_of_blocks() {
         assert_eq!(
-            ii.expiration[i].mem_usage() > 0,
+            ii.extras[i].expiration.mem_usage() > 0,
             i >= 3,
             "bitset presence of block {i}"
         );
@@ -545,7 +545,7 @@ fn gc_realigns_and_drops_bitsets() {
     // Delete the whole first block: the TTL block moves from index 2 to 1.
     gc(&mut ii, &|doc_id| doc_id > per_block);
     assert_eq!(ii.number_of_blocks(), 2);
-    assert_eq!(ii.expiration.len(), 2);
+    assert_eq!(ii.extras.len(), 2);
     {
         let mut reader = ii.reader();
         let mut result = numeric(0, false);
@@ -560,8 +560,8 @@ fn gc_realigns_and_drops_bitsets() {
 
     // Delete every doc with a TTL: the bitsets go away entirely.
     gc(&mut ii, &|doc_id| !has_exp(doc_id));
-    assert!(ii.expiration.is_empty());
-    assert_eq!(ii.expiration_mem_usage(), 0);
+    assert!(ii.extras.is_empty());
+    assert_eq!(ii.extras_mem_usage(), 0);
 }
 
 /// Scan, then write more records before applying, as the fork GC does when the parent keeps
@@ -584,7 +584,7 @@ fn gc_with_writes_after_scan(
         before + info.bytes_allocated - info.bytes_freed,
         ii.memory_usage()
     );
-    assert!(ii.expiration.is_empty() || ii.expiration.len() == ii.number_of_blocks());
+    assert!(ii.extras.is_empty() || ii.extras.len() == ii.number_of_blocks());
     info
 }
 
@@ -671,8 +671,8 @@ fn expiration_mem_growth_on_delta_overflow_split() {
         assert_eq!(reported, ii.memory_usage(), "after doc {doc_id}");
     }
     assert_eq!(ii.number_of_blocks(), 3);
-    assert_eq!(ii.expiration.len(), 3);
-    assert!(ii.expiration[0].is_empty());
+    assert_eq!(ii.extras.len(), 3);
+    assert!(ii.extras[0].expiration.is_empty());
     assert!(ii.expiration_bit(1, 0));
     assert!(ii.expiration_bit(2, 0));
 }
@@ -734,7 +734,7 @@ fn gc_replace_with_several_blocks_carries_their_bitsets() {
         ii.memory_usage()
     );
     assert_eq!(ii.number_of_blocks(), 2);
-    assert_eq!(ii.expiration.len(), 2);
+    assert_eq!(ii.extras.len(), 2);
 
     let mut reader = ii.reader();
     let mut result = RSIndexResult::build_term().build();

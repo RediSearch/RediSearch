@@ -25,7 +25,7 @@ use gc::{InvertedIndexGCCallback, InvertedIndexGCReader, InvertedIndexGCWriter};
 use index_result::RSIndexResult;
 pub use inverted_index::opaque::InvertedIndex;
 use inverted_index::{
-    AddRecordOutcome, EntriesTrackingIndex, FieldMaskTrackingIndex, FilterMaskReader,
+    AddRecordOutcome, DocStats, EntriesTrackingIndex, FieldMaskTrackingIndex, FilterMaskReader,
     FilterNumericReader, GcApplyInfo, GcScanDelta, IndexBlock, IndexReader as _, ReadFilter,
     debug::{BlockSummary, Summary},
     doc_ids_only::DocIdsOnly,
@@ -238,6 +238,37 @@ pub unsafe extern "C" fn InvertedIndex_WriteEntryGeneric(
     let record = unsafe { &*record };
 
     ii_dispatch!(ii, add_record, record).unwrap()
+}
+
+/// [`InvertedIndex_WriteEntryGeneric`] for a term posting of a document with statistics
+/// `doc_stats`: the block the posting lands in widens its score bounds to cover it. With a NULL
+/// `doc_stats`, the same as [`InvertedIndex_WriteEntryGeneric`], and the block's scores are no
+/// longer bounded.
+///
+/// # Safety
+/// - `ii` must be a valid pointer to an `InvertedIndex` instance and cannot be NULL.
+/// - `record` must be a valid pointer to an `RSIndexResult` instance and cannot be NULL.
+/// - `doc_stats` must be NULL or a valid pointer to a `DocStats` instance.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn InvertedIndex_WriteTermEntry(
+    ii: *mut InvertedIndex,
+    record: *const RSIndexResult,
+    doc_stats: *const DocStats,
+) -> AddRecordOutcome {
+    debug_assert!(!ii.is_null(), "ii must not be null");
+    debug_assert!(!record.is_null(), "record must not be null");
+
+    // SAFETY: The caller must ensure that `ii` is a valid pointer to an `InvertedIndex`
+    let ii = unsafe { &mut *ii };
+
+    // SAFETY: The caller must ensure that `record` is a valid pointer to an `RSIndexResult`
+    let record = unsafe { &*record };
+
+    // SAFETY: The caller must ensure that `doc_stats` is NULL or a valid pointer to a `DocStats`
+    match unsafe { doc_stats.as_ref() } {
+        Some(doc) => ii_dispatch!(ii, add_term_record, record, doc).unwrap(),
+        None => ii_dispatch!(ii, add_record, record).unwrap(),
+    }
 }
 
 /// Return the number of blocks in the inverted index.
@@ -655,7 +686,7 @@ impl<'index> IndexReader<'index> {
 
     /// Swap the inverted index of the reader with the given inverted index. This is only used
     /// by some C tests to trigger revalidation on the reader.
-    pub const fn swap_index(&mut self, ii: &'index InvertedIndex) {
+    pub fn swap_index(&mut self, ii: &'index InvertedIndex) {
         match (self, ii) {
             (IndexReader::Full(ir), InvertedIndex::Full(ii)) => ir.swap_index(&mut ii.inner()),
             (IndexReader::FullWide(ir), InvertedIndex::FullWide(ii)) => {

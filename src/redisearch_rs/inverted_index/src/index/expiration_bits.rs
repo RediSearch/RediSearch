@@ -18,7 +18,7 @@ use thin_vec::ThinVec;
 /// Readers look an entry up by ordinal to set
 /// [`RSIndexResult::has_field_expiration`](index_result::RSIndexResult::has_field_expiration),
 /// letting expiration-aware iterators skip the TTL-table lookup for documents that have no field
-/// TTL. Stored per block in [`InvertedIndex::expiration`](super::InvertedIndex::expiration) and
+/// TTL. Stored per block in [`InvertedIndex::extras`](super::InvertedIndex::extras) and
 /// serialized with the GC's repaired blocks, so the bits survive the fork GC.
 ///
 /// The set reaches only as far as the highest ordinal inserted; ordinals past its end are absent.

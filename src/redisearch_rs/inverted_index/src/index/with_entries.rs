@@ -8,8 +8,8 @@
 */
 
 use crate::{
-    AddRecordOutcome, DecodedBy, Encoder, GcApplyInfo, GcScanDelta, IndexBlock, IndexUniqueId,
-    InvertedIndex,
+    AddRecordOutcome, DecodedBy, DocStats, Encoder, GcApplyInfo, GcScanDelta, IndexBlock,
+    IndexUniqueId, InvertedIndex,
     debug::{BlockSummary, Summary},
     numeric::{NumericEncoder, PreparedValue},
     reader::IndexReaderCore,
@@ -45,6 +45,20 @@ impl<E: Encoder> EntriesTrackingIndex<E> {
     /// The total number of entries in the index is incremented by one.
     pub fn add_record(&mut self, record: &RSIndexResult) -> std::io::Result<AddRecordOutcome> {
         let result = self.index.add_record(record)?;
+
+        self.number_of_entries += 1;
+
+        Ok(result)
+    }
+
+    /// [`Self::add_record`] for a term posting of a document with statistics `doc`; see
+    /// [`InvertedIndex::add_term_record`].
+    pub fn add_term_record(
+        &mut self,
+        record: &RSIndexResult,
+        doc: &DocStats,
+    ) -> std::io::Result<AddRecordOutcome> {
+        let result = self.index.add_term_record(record, doc)?;
 
         self.number_of_entries += 1;
 

@@ -8,8 +8,8 @@
 */
 
 use crate::{
-    AddRecordOutcome, DecodedBy, Encoder, FilterMaskReader, GcApplyInfo, GcScanDelta, IndexBlock,
-    IndexUniqueId, InvertedIndex,
+    AddRecordOutcome, DecodedBy, DocStats, Encoder, FilterMaskReader, GcApplyInfo, GcScanDelta,
+    IndexBlock, IndexUniqueId, InvertedIndex,
     debug::{BlockSummary, Summary},
     reader::IndexReaderCore,
 };
@@ -47,6 +47,20 @@ impl<E: Encoder> FieldMaskTrackingIndex<E> {
     /// returned `(memory_growth, blocks_added)` pair.
     pub fn add_record(&mut self, record: &RSIndexResult) -> std::io::Result<AddRecordOutcome> {
         let result = self.index.add_record(record)?;
+
+        self.field_mask |= record.field_mask;
+
+        Ok(result)
+    }
+
+    /// [`Self::add_record`] for a term posting of a document with statistics `doc`; see
+    /// [`InvertedIndex::add_term_record`].
+    pub fn add_term_record(
+        &mut self,
+        record: &RSIndexResult,
+        doc: &DocStats,
+    ) -> std::io::Result<AddRecordOutcome> {
+        let result = self.index.add_term_record(record, doc)?;
 
         self.field_mask |= record.field_mask;
 

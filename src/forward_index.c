@@ -334,7 +334,8 @@ int forwardIndexTokenFunc(ForwardIndexTokenizerCtx *tokCtx, const Token *tokInfo
  * `total_inverted_index_blocks` should add `.blocks_added` to their counter.
  */
 AddRecordOutcome InvertedIndex_WriteForwardIndexEntry(InvertedIndex *idx, ForwardIndexEntry *ent,
-                                                      bool hasFieldExpiration) {
+                                                      bool hasFieldExpiration,
+                                                      const DocStats *docStats) {
   RSIndexResult rec = {.data.term_tag = RSResultData_Term,
                        .data.term.borrowed.tag = RSTermRecord_Borrowed,
                        .docId = ent->docId,
@@ -351,7 +352,7 @@ AddRecordOutcome InvertedIndex_WriteForwardIndexEntry(InvertedIndex *idx, Forwar
     rec.data.term.borrowed.offsets.data = (uint8_t *)VVW_GetByteData(ent->vw);
     rec.data.term.borrowed.offsets.len = VVW_GetByteLength(ent->vw);
   }
-  return InvertedIndex_WriteEntryGeneric(idx, &rec);
+  return InvertedIndex_WriteTermEntry(idx, &rec, docStats);
 }
 
 ForwardIndexEntry *ForwardIndex_Find(ForwardIndex *i, const char *s, size_t n, uint32_t hash) {

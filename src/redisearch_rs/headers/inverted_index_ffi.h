@@ -336,6 +336,19 @@ struct AddRecordOutcome InvertedIndex_WriteEntryGeneric(struct InvertedIndex *ii
 struct AddRecordOutcome InvertedIndex_WriteNumericEntry(struct InvertedIndex *ii, t_docId doc_id, double value);
 
 /**
+ * [`InvertedIndex_WriteEntryGeneric`] for a term posting of a document with statistics
+ * `doc_stats`: the block the posting lands in widens its score bounds to cover it. With a NULL
+ * `doc_stats`, the same as [`InvertedIndex_WriteEntryGeneric`], and the block's scores are no
+ * longer bounded.
+ *
+ * # Safety
+ * - `ii` must be a valid pointer to an `InvertedIndex` instance and cannot be NULL.
+ * - `record` must be a valid pointer to an `RSIndexResult` instance and cannot be NULL.
+ * - `doc_stats` must be NULL or a valid pointer to a `DocStats` instance.
+ */
+struct AddRecordOutcome InvertedIndex_WriteTermEntry(struct InvertedIndex *ii, const RSIndexResult *record, const struct DocStats *doc_stats);
+
+/**
  * Create a new inverted index reader for the given inverted index and filter. The returned pointer
  * must be freed using [`IndexReader_Free`] when no longer needed.
  *

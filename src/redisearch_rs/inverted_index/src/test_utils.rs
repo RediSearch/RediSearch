@@ -29,7 +29,7 @@ impl<E: crate::Encoder, const ENTRIES: u16> SmallBlocks<E, ENTRIES> {
         inner.blocks = index.blocks;
         inner.n_unique_docs = index.n_unique_docs;
         inner.gc_marker = index.gc_marker;
-        inner.expiration = index.expiration;
+        inner.extras = index.extras;
         inner
     }
 }
