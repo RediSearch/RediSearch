@@ -554,6 +554,25 @@ pub unsafe extern "C" fn CompoundFieldIndex_RestoreNextTerminalId(
     }
 }
 
+/// Records that a disk index found the numeric terminal `id` holding no values, so the garbage
+/// collector can try to drop it. An id recorded twice, or one no terminal has, is harmless.
+///
+/// # Safety
+///
+/// 1. `index` is a [valid] pointer returned by [`CompoundFieldIndex_New`], not accessed
+///    concurrently.
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CompoundFieldIndex_MarkNumericTerminalDrained(
+    index: *mut CompoundFieldIndex,
+    id: u64,
+) {
+    debug_assert!(!index.is_null(), "index must not be null");
+    // SAFETY: guaranteed by 1.
+    unsafe { &mut *index }.mark_numeric_terminal_drained(TerminalId::new(id));
+}
+
 /// The bytes at `ptr`, or an empty slice when `len` is zero.
 ///
 /// # Safety

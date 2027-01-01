@@ -70,6 +70,9 @@ pub struct CompoundFieldIndex {
     /// The terminals a collector reached and has not finished; see
     /// [`CompoundFieldIndex::finish_collection`].
     collected: BTreeSet<Vec<Vec<u8>>>,
+    /// The ids of numeric terminals a disk index reported drained and a collector has not
+    /// taken yet; see [`CompoundFieldIndex::mark_numeric_terminal_drained`].
+    drained: BTreeSet<TerminalId>,
 }
 
 /// What [`CompoundFieldIndex::finish_collection`] freed.
@@ -94,6 +97,7 @@ impl CompoundFieldIndex {
             next_terminal_id: 0,
             last_doc_id: 0,
             collected: BTreeSet::new(),
+            drained: BTreeSet::new(),
         })
     }
 
@@ -115,6 +119,28 @@ impl CompoundFieldIndex {
             self.collected.insert(path.to_vec());
         }
         Some(result)
+    }
+
+    /// Records that a disk index found the numeric terminal `id` holding no values, so a
+    /// collector can try to drop it. A disk numeric terminal keeps its postings in the disk
+    /// index, so its compaction, not a collector walking the terminals, is what sees it empty.
+    /// Recording an id twice, or one no terminal has, is harmless: the drop checks again.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, if the index's terminals are not numeric.
+    pub fn mark_numeric_terminal_drained(&mut self, id: TerminalId) {
+        debug_assert!(
+            matches!(self.terminal_kind, TerminalKind::Numeric(_)),
+            "only numeric terminals are reported drained"
+        );
+        self.drained.insert(id);
+    }
+
+    /// Takes the ids [`CompoundFieldIndex::mark_numeric_terminal_drained`] recorded, in
+    /// increasing order, leaving none recorded.
+    pub fn take_drained_numeric_terminals(&mut self) -> Vec<TerminalId> {
+        std::mem::take(&mut self.drained).into_iter().collect()
     }
 
     /// Whether terminals collected through [`CompoundFieldIndex::collect_terminal`] wait for
