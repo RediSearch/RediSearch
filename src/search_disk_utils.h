@@ -17,29 +17,39 @@
 typedef struct QueryError QueryError;
 
 /**
- * @brief Mark a field as unsupported in Flex indexes
+ * Start of every error that rejects a feature on a disk index; the rejected
+ * feature follows after one space. Use it for every such message, so they stay
+ * aligned.
+ */
+#define SEARCH_DISK_UNSUPPORTED_PREFIX "Disk index does not support"
+
+/**
+ * Set `status` to `SEARCH_DISK_UNSUPPORTED_PREFIX <feature>` with `code`,
+ * whether or not disk mode is enabled. `feature` is not user data.
+ */
+void SearchDisk_SetUnsupportedError(QueryError *status, QueryErrorCode code, const char *feature);
+
+/**
+ * Reply with the raw (code-less) error `SEARCH_DISK_UNSUPPORTED_PREFIX <feature>`,
+ * whether or not disk mode is enabled.
+ */
+int SearchDisk_ReplyWithUnsupported(RedisModuleCtx *ctx, const char *feature);
+
+/**
+ * Reject a field type on a disk index.
  *
- * @param fieldTypeStr Field type string
+ * @param fieldTypeStr Field type string (e.g., "GEOSHAPE")
  * @param fs Field specification
- * @param status Query error status
+ * @param status Set to `SEARCH_FLEX_UNSUPPORTED_FIELD` when rejected
  * @return true if the field type is supported, false otherwise
  */
 bool SearchDisk_MarkUnsupportedFieldIfDiskEnabled(const char *fieldTypeStr, const FieldSpec *fs, QueryError *status);
 
 /**
- * @brief Mark an argument as unsupported in Flex indexes
+ * Reject an argument or feature on a disk index.
  *
- * @param argName Argument name string (e.g., "HIGHLIGHT", "WITHSUFFIXTRIE")
- * @param status Query error status
+ * @param argName Argument or feature (e.g., "HIGHLIGHT", "WITHSUFFIXTRIE")
+ * @param status Set to `SEARCH_FLEX_UNSUPPORTED_ARGUMENT` when rejected
  * @return true if the argument is supported, false otherwise
  */
 bool SearchDisk_MarkUnsupportedArgumentIfDiskEnabled(const char *argName, QueryError *status);
-
-/**
- * @brief Reply with unsupported-command error if disk mode is enabled.
- *
- * @param ctx Redis module context
- * @param command Command name string
- * @return true if the command was blocked, false otherwise
- */
-bool SearchDisk_MarkUnsupportedCommandIfDiskEnabled(RedisModuleCtx *ctx, const char *command);

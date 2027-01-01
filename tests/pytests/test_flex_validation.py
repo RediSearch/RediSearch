@@ -43,12 +43,11 @@ def test_flex_no_fixed_index_limit(env):
     env.assertEqual(len(env.cmd('FT._LIST')), n_indexes)
 
 
-@skip(cluster=True)
 @with_simulate_in_flex(True)
 def test_invalid_field_type(env):
     """Test that creating an index with an invalid field type fails when search-_simulate-in-flex is true"""
     env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA', 'field', 'GEOSHAPE') \
-        .error().contains('GEOSHAPE fields are not supported in Flex indexes')
+        .error().equal('SEARCH_FLEX_UNSUPPORTED_FIELD Disk index does not support GEOSHAPE fields')
 
 
 @skip(cluster=True)
@@ -130,39 +129,37 @@ def test_flex_storage_flag_arguments(env):
         env.assertEqual(sorted(options), sorted(expected), message=name)
 
 
-@skip(cluster=True)
 @with_simulate_in_flex(True)
 def test_unsupported_flex_arguments(env):
     """Test that unsupported FT.CREATE arguments fail in Flex mode"""
     # Test unsupported arguments that are valid in regular mode
     env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SKIPINITIALSCAN', 'NOHL', 'SCHEMA', 'field', 'TEXT') \
-        .error().contains('Unsupported argument for Flex index: `NOHL`')
+        .error().equal('SEARCH_FLEX_UNSUPPORTED_FT_CREATE_ARGUMENT Disk index does not support NOHL')
 
     env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SKIPINITIALSCAN', 'NOFREQS', 'SCHEMA', 'field', 'TEXT') \
-        .error().contains('Unsupported argument for Flex index: `NOFREQS`')
+        .error().equal('SEARCH_FLEX_UNSUPPORTED_FT_CREATE_ARGUMENT Disk index does not support NOFREQS')
 
     env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SKIPINITIALSCAN', 'ASYNC', 'SCHEMA', 'field', 'TEXT') \
-        .error().contains('Unsupported argument for Flex index: `ASYNC`')
+        .error().equal('SEARCH_FLEX_UNSUPPORTED_FT_CREATE_ARGUMENT Disk index does not support ASYNC')
 
     env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SKIPINITIALSCAN', 'MAXTEXTFIELDS', 'SCHEMA', 'field', 'TEXT') \
-        .error().contains('Unsupported argument for Flex index: `MAXTEXTFIELDS`')
+        .error().equal('SEARCH_FLEX_UNSUPPORTED_FT_CREATE_ARGUMENT Disk index does not support MAXTEXTFIELDS')
 
     # Test unsupported arguments that are invalid in RAM, should give same error
     env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SKIPINITIALSCAN', 'RANDOM_NAME', 'payload', 'SCHEMA', 'field', 'TEXT') \
         .error().contains('Unknown argument `RANDOM_NAME`')
 
 
-@skip(cluster=True)
 @with_simulate_in_flex(True)
 def test_unsupported_schema_options(env):
     """Test that unsupported schema field options fail in Flex mode"""
     # Test SORTABLE is not supported
     env.expect('FT.CREATE', 'idx1', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA', 'field', 'TEXT', 'SORTABLE') \
-        .error().contains('Disk index does not support SORTABLE fields')
+        .error().equal('SEARCH_QUERY_BAD Disk index does not support SORTABLE fields')
 
     # Test NOINDEX is not supported
     env.expect('FT.CREATE', 'idx2', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA', 'field', 'TEXT', 'NOINDEX') \
-        .error().contains('Disk index does not support NOINDEX fields')
+        .error().equal('SEARCH_QUERY_BAD Disk index does not support NOINDEX fields')
 
 
 @skip(cluster=True)
@@ -450,7 +447,6 @@ def test_flex_allows_slop_and_inorder(env):
         .equal([0])
 
 
-@skip(cluster=True)
 @with_simulate_in_flex(True)
 def test_flex_aggregate_rejects_withcursor(env):
     """User-facing WITHCURSOR stays blocked on flex; only the coordinator's
@@ -458,26 +454,25 @@ def test_flex_aggregate_rejects_withcursor(env):
     _create_flex_search(env)
 
     env.expect('FT.AGGREGATE', 'idx', '*', 'WITHCURSOR') \
-        .error().contains('WITHCURSOR is not supported in Redis Flex')
+        .error().equal('SEARCH_FLEX_UNSUPPORTED_ARGUMENT Disk index does not support WITHCURSOR')
     env.expect('FT.AGGREGATE', 'idx', '*', 'LOAD', '1', '@t', 'WITHCURSOR', 'COUNT', '10') \
-        .error().contains('WITHCURSOR is not supported in Redis Flex')
+        .error().equal('SEARCH_FLEX_UNSUPPORTED_ARGUMENT Disk index does not support WITHCURSOR')
 
     # PROFILE rejects cursors generically (before the flex check), so only
     # assert rejection, not the flex-specific message.
     env.expect('FT.PROFILE', 'idx', 'AGGREGATE', 'QUERY', '*', 'WITHCURSOR').error()
 
 
-@skip(cluster=True)
 @with_simulate_in_flex(True)
 def test_flex_blocks_dict_commands(env):
     _create_flex_search(env)
 
     env.expect('FT.DICTADD', 'dict', 'foo') \
-        .error().contains('FT.DICTADD is not supported in Redis Flex')
+        .error().equal('Disk index does not support FT.DICTADD')
     env.expect('FT.DICTDEL', 'dict', 'foo') \
-        .error().contains('FT.DICTDEL is not supported in Redis Flex')
+        .error().equal('Disk index does not support FT.DICTDEL')
     env.expect('FT.DICTDUMP', 'dict') \
-        .error().contains('FT.DICTDUMP is not supported in Redis Flex')
+        .error().equal('Disk index does not support FT.DICTDUMP')
 
 
 @skip(cluster=True)
@@ -682,7 +677,6 @@ def test_flex_disk_hnsw_rerank_value(env):
     ).error().contains('Duplicate RERANK parameter')
 
 
-@skip(cluster=True)
 @with_simulate_in_flex(True)
 def test_flex_disk_hnsw_float16(env):
     # Disk HNSW accepts FLOAT16, FLOAT32 and FLOAT64. Creation only.
@@ -711,14 +705,14 @@ def test_flex_disk_hnsw_float16(env):
         'RERANK', 'TRUE',
     ).ok()
 
-    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'yes').ok()
+    verify_command_OK_on_all_shards(env, 'CONFIG', 'SET', 'search-disk-float64-enabled', 'yes')
     env.expect(
         'FT.CREATE', 'idx_fp64', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
         'v', 'VECTOR', 'HNSW', '14',
         'TYPE', 'FLOAT64', 'DIM', '4', 'DISTANCE_METRIC', 'L2',
         'M', '16', 'EF_CONSTRUCTION', '200', 'EF_RUNTIME', '10', 'RERANK', 'TRUE',
     ).ok()
-    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'no').ok()
+    verify_command_OK_on_all_shards(env, 'CONFIG', 'SET', 'search-disk-float64-enabled', 'no')
 
     # Unsupported element types are still rejected on disk.
     for vec_type in ('BFLOAT16', 'INT8', 'UINT8'):
@@ -732,7 +726,7 @@ def test_flex_disk_hnsw_float16(env):
             'EF_CONSTRUCTION', '200',
             'EF_RUNTIME', '10',
             'RERANK', 'TRUE',
-        ).error().contains('Disk index does not support')
+        ).error().equal(f'SEARCH_QUERY_BAD Disk index does not support {vec_type} vector type')
 
 
 @skip(cluster=True)
@@ -827,6 +821,7 @@ def test_flex_disk_hnsw_rerank_rdb_roundtrip(env):
         env.expect('FT.INFO', idx).noError()
 
 
+# A multi-shard coordinator refuses MULTI and Lua (`Cannot block`) before the disk check runs.
 @skip(cluster=True)
 @with_simulate_in_flex(True, module_args='WORKERS 2')
 def test_flex_hybrid_rejects_nonblocking_contexts(env):
@@ -843,8 +838,8 @@ def test_flex_hybrid_rejects_nonblocking_contexts(env):
         ['FT.PROFILE', 'idx', 'HYBRID', 'QUERY', *args[1:]],
         [debug_cmd(), 'FT.HYBRID', *args, 'TIMEOUT_AFTER_N_SEARCH', 100, 'DEBUG_PARAMS_COUNT', 2],
     ]
-    error = ('SEARCH_FLEX_UNSUPPORTED_ARGUMENT FT.HYBRID in a context that cannot block '
-             '(MULTI/EXEC or Lua scripts) is not supported in Redis Flex')
+    error = ('SEARCH_FLEX_UNSUPPORTED_ARGUMENT Disk index does not support FT.HYBRID in a '
+             'context that cannot block (MULTI/EXEC or Lua scripts)')
     option = 'search-_fallback-to-main-thread-when-block-client-unavailable'
     previous = env.cmd('CONFIG', 'GET', option)[1]
     try:
@@ -1073,27 +1068,25 @@ def test_flex_ft_info_reports_vector_index_memory(env):
                                    f'vector_index_sz_mb ({vector_size_mb})')
 
 
-@skip(cluster=True)
 @with_simulate_in_flex(True)
 def test_flex_blocks_alter_command(env):
     _create_flex_search(env)
 
     env.expect('FT.ALTER', 'idx', 'SCHEMA', 'ADD', 't2', 'TEXT') \
-        .error().contains('FT.ALTER is not supported in Redis Flex')
+        .error().equal('Disk index does not support FT.ALTER')
     env.expect('FT._ALTERIFNX', 'idx', 'SCHEMA', 'ADD', 't2', 'TEXT') \
-        .error().contains('FT._ALTERIFNX is not supported in Redis Flex')
+        .error().equal('Disk index does not support FT._ALTERIFNX')
 
 
-@skip(cluster=True)
 @with_simulate_in_flex(True)
 def test_flex_blocks_cursor_commands(env):
     _create_flex_search(env)
     env.expect('FT.CURSOR', 'READ', 'idx', '1') \
-        .error().contains('FT.CURSOR is not supported in Redis Flex')
+        .error().equal('Disk index does not support FT.CURSOR')
     env.expect('FT.CURSOR', 'DEL', 'idx', '1') \
-        .error().contains('FT.CURSOR is not supported in Redis Flex')
+        .error().equal('Disk index does not support FT.CURSOR')
     env.expect('FT.CURSOR', 'GC', 'idx') \
-        .error().contains('FT.CURSOR is not supported in Redis Flex')
+        .error().equal('Disk index does not support FT.CURSOR')
 
 
 @skip(cluster=True)
@@ -1108,22 +1101,25 @@ def test_flex_debug_wrappers_for_aggregate(env):
         .noError()
 
 
-@skip(cluster=True)
+def _expect_keyed_error(env, error, *command):
+    """Send a command that takes a key to the shard that owns it, and assert its whole error."""
+    try:
+        getConnectionByEnv(env).execute_command(*command)
+        env.assertTrue(False, message=f'{command[0]} was accepted')
+    except redis.ResponseError as e:
+        env.assertEqual(str(e), error)
+
+
 @with_simulate_in_flex(True)
 def test_flex_blocks_suggest_commands(env):
     _create_flex_search(env)
 
-    env.expect('FT.SUGADD', 'idx', 'foo', '1') \
-        .error().contains('FT.SUGADD is not supported in Redis Flex')
-    env.expect('FT.SUGGET', 'idx', 'fo') \
-        .error().contains('FT.SUGGET is not supported in Redis Flex')
-    env.expect('FT.SUGDEL', 'idx', 'foo') \
-        .error().contains('FT.SUGDEL is not supported in Redis Flex')
-    env.expect('FT.SUGLEN', 'idx') \
-        .error().contains('FT.SUGLEN is not supported in Redis Flex')
+    _expect_keyed_error(env, 'Disk index does not support FT.SUGADD', 'FT.SUGADD', 'idx', 'foo', '1')
+    _expect_keyed_error(env, 'Disk index does not support FT.SUGGET', 'FT.SUGGET', 'idx', 'fo')
+    _expect_keyed_error(env, 'Disk index does not support FT.SUGDEL', 'FT.SUGDEL', 'idx', 'foo')
+    _expect_keyed_error(env, 'Disk index does not support FT.SUGLEN', 'FT.SUGLEN', 'idx')
 
 
-@skip(cluster=True)
 @with_simulate_in_flex(True)
 def test_flex_blocks_drop_and_dropindex_dd(env):
     """Test that FT.DROP and FT.DROPINDEX with DD are not supported in Flex mode"""
@@ -1131,34 +1127,32 @@ def test_flex_blocks_drop_and_dropindex_dd(env):
 
     # FT.DROP is not supported (deprecated command that deletes docs)
     env.expect('FT.DROP', 'idx') \
-        .error().contains('FT.DROP is not supported in Redis Flex')
+        .error().equal('Disk index does not support FT.DROP')
 
     # FT.DROPINDEX with DD (delete docs) is not supported
     env.expect('FT.DROPINDEX', 'idx', 'DD') \
-        .error().contains('DD is not supported in Redis Flex')
+        .error().equal('Disk index does not support DD')
 
     # FT.DROPINDEX without DD should work
     env.expect('FT.DROPINDEX', 'idx').ok()
 
 
-@skip(cluster=True)
 @with_simulate_in_flex(True)
 def test_flex_blocks_highlight_argument(env):
     """Test that HIGHLIGHT argument is blocked in Redis Flex"""
     _create_flex_search(env)
 
     env.expect('FT.SEARCH', 'idx', 'hello', 'NOCONTENT', 'HIGHLIGHT') \
-        .error().contains('HIGHLIGHT is not supported in Redis Flex')
+        .error().equal('SEARCH_FLEX_UNSUPPORTED_ARGUMENT Disk index does not support HIGHLIGHT')
 
 
-@skip(cluster=True)
 @with_simulate_in_flex(True)
 def test_flex_blocks_summarize_argument(env):
     """Test that SUMMARIZE argument is blocked in Redis Flex"""
     _create_flex_search(env)
 
     env.expect('FT.SEARCH', 'idx', 'hello', 'NOCONTENT', 'SUMMARIZE') \
-        .error().contains('SUMMARIZE is not supported in Redis Flex')
+        .error().equal('SEARCH_FLEX_UNSUPPORTED_ARGUMENT Disk index does not support SUMMARIZE')
 
 
 @skip(cluster=True)
@@ -1218,65 +1212,57 @@ def test_flex_allows_sortby_on_vector_distance_fields(env):
     env.assertEqual(res[0], 3)
 
 
-@skip(cluster=True)
 @with_simulate_in_flex(True)
 def test_flex_blocks_temporary_indexes(env):
     """Test that TEMPORARY indexes are not supported in Flex mode"""
     env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SKIPINITIALSCAN', 'TEMPORARY', '120',
                'SCHEMA', 'field', 'TEXT') \
-        .error().contains('Unsupported argument for Flex index: `TEMPORARY`')
+        .error().equal('SEARCH_FLEX_UNSUPPORTED_FT_CREATE_ARGUMENT Disk index does not support TEMPORARY')
 
 
-@skip(cluster=True)
 @with_simulate_in_flex(True)
 def test_flex_blocks_withsuffixtrie_text_field(env):
     """Test that WITHSUFFIXTRIE on TEXT fields is blocked in Redis Flex"""
     env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SKIPINITIALSCAN',
                'SCHEMA', 'field', 'TEXT', 'WITHSUFFIXTRIE') \
-        .error().contains('WITHSUFFIXTRIE is not supported in Redis Flex')
+        .error().equal('SEARCH_FLEX_UNSUPPORTED_ARGUMENT Disk index does not support WITHSUFFIXTRIE')
 
 
-@skip(cluster=True)
 @with_simulate_in_flex(True)
 def test_flex_blocks_withsuffixtrie_tag_field(env):
     """Test that WITHSUFFIXTRIE on TAG fields is blocked in Redis Flex"""
     env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SKIPINITIALSCAN',
                'SCHEMA', 'field', 'TAG', 'WITHSUFFIXTRIE') \
-        .error().contains('WITHSUFFIXTRIE is not supported in Redis Flex')
+        .error().equal('SEARCH_FLEX_UNSUPPORTED_ARGUMENT Disk index does not support WITHSUFFIXTRIE')
 
 
-@skip(cluster=True)
 @with_simulate_in_flex(True)
 def test_flex_blocks_deprecated_add_commands(env):
     """Test that FT.ADD and FT.SAFEADD are blocked in Redis Flex"""
     _create_flex_search(env)
 
-    env.expect('FT.ADD', 'idx', 'doc:2', '1.0', 'FIELDS', 't', 'test') \
-        .error().contains('FT.ADD is not supported in Redis Flex')
-    env.expect('FT.SAFEADD', 'idx', 'doc:2', '1.0', 'FIELDS', 't', 'test') \
-        .error().contains('FT.SAFEADD is not supported in Redis Flex')
+    _expect_keyed_error(env, 'Disk index does not support FT.ADD', 'FT.ADD', 'idx', 'doc:2', '1.0', 'FIELDS', 't', 'test')
+    _expect_keyed_error(env, 'Disk index does not support FT.SAFEADD', 'FT.SAFEADD', 'idx', 'doc:2', '1.0', 'FIELDS', 't', 'test')
 
 
-@skip(cluster=True)
 @with_simulate_in_flex(True)
 def test_flex_blocks_deprecated_del_command(env):
     """Test that FT.DEL is blocked in Redis Flex"""
     _create_flex_search(env)
 
     env.expect('FT.DEL', 'idx', 'doc:1') \
-        .error().contains('FT.DEL is not supported in Redis Flex')
+        .error().equal('Disk index does not support FT.DEL')
 
 
-@skip(cluster=True)
 @with_simulate_in_flex(True)
 def test_flex_blocks_deprecated_get_commands(env):
     """Test that FT.GET and FT.MGET are blocked in Redis Flex"""
     _create_flex_search(env)
 
     env.expect('FT.GET', 'idx', 'doc:1') \
-        .error().contains('FT.GET is not supported in Redis Flex')
+        .error().equal('Disk index does not support FT.GET')
     env.expect('FT.MGET', 'idx', 'doc:1') \
-        .error().contains('FT.MGET is not supported in Redis Flex')
+        .error().equal('Disk index does not support FT.MGET')
 
 
 @skip(cluster=True)
@@ -1290,14 +1276,13 @@ def test_flex_allows_tagvals_command(env):
     env.expect('FT.TAGVALS', 'idx', 'tag_field').equal(['value1'])
 
 
-@skip(cluster=True)
 @with_simulate_in_flex(True)
 def test_flex_blocks_spellcheck_command(env):
     """Test that FT.SPELLCHECK is blocked in Redis Flex"""
     _create_flex_search(env)
 
     env.expect('FT.SPELLCHECK', 'idx', 'helo') \
-        .error().contains('FT.SPELLCHECK is not supported in Redis Flex')
+        .error().equal('Disk index does not support FT.SPELLCHECK')
 
 
 def _create_flex_tag(env):
@@ -1325,7 +1310,6 @@ def test_flex_allows_tag_wildcard_query(env):
         .equal([1, 'doc:1'])
 
 
-@skip(cluster=True)
 @with_simulate_in_flex(True)
 def test_flex_blocks_synonym_commands(env):
     """Test that FT.SYNUPDATE, FT.SYNDUMP, and FT.SYNADD are blocked in Redis Flex"""
@@ -1333,15 +1317,15 @@ def test_flex_blocks_synonym_commands(env):
 
     # FT.SYNUPDATE is blocked
     env.expect('FT.SYNUPDATE', 'idx', 'group1', 'hello', 'hi', 'hey') \
-        .error().contains('FT.SYNUPDATE is not supported in Redis Flex')
+        .error().equal('Disk index does not support FT.SYNUPDATE')
 
     # FT.SYNDUMP is blocked
     env.expect('FT.SYNDUMP', 'idx') \
-        .error().contains('FT.SYNDUMP is not supported in Redis Flex')
+        .error().equal('Disk index does not support FT.SYNDUMP')
 
     # FT.SYNADD is deprecated and blocked (returns different error but should be blocked)
     env.expect('FT.SYNADD', 'idx', 'hello', 'hi') \
-        .error().contains('FT.SYNADD is not supported in Redis Flex')
+        .error().equal('Disk index does not support FT.SYNADD')
 
 
 @skip(cluster=True)
@@ -1388,8 +1372,8 @@ def test_flex_disk_flat_create_validation(env):
     for data_type in ('BFLOAT16', 'INT8', 'UINT8'):
         params = ['TYPE', data_type, *base]
         env.expect('FT.CREATE', 'flat', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
-                   'v', 'VECTOR', 'FLAT', len(params), *params).error().contains(
-                       'Disk FLAT index does not support')
+                   'v', 'VECTOR', 'FLAT', len(params), *params).error().equal(
+                       f'SEARCH_QUERY_BAD Disk index does not support {data_type} vector type')
     # FLAT has no RERANK and no COMPRESSION; the disk gate must not add either.
     for extra in (['RERANK', 'TRUE'], ['COMPRESSION', 'SQ8']):
         params = ['TYPE', 'FLOAT32', *base, *extra]
@@ -1409,6 +1393,7 @@ def test_ram_flat_create_is_unchanged(env):
         env.expect('FT.DROPINDEX', 'flat').ok()
 
 
+# A multi-shard coordinator refuses MULTI and Lua (`Cannot block`) before the disk check runs.
 @skip(cluster=True)
 @with_simulate_in_flex(True, module_args='WORKERS 2')
 def test_flex_disk_flat_vector_search_rejects_nonblocking_contexts(env):
@@ -1425,9 +1410,9 @@ def test_flex_disk_flat_vector_search_rejects_nonblocking_contexts(env):
         'range': '@v:[VECTOR_RANGE 10 $b]',
         'hybrid': '(@t:hello)=>[KNN 1 @v $b HYBRID_POLICY BATCHES]',
     }
-    error = ('SEARCH_FLEX_UNSUPPORTED_ARGUMENT FT.SEARCH on a disk FLAT vector field in a context '
-             'that cannot block (MULTI/EXEC or Lua scripts) is not supported in Redis Flex: '
-             'disk FLAT vector queries need worker execution')
+    error = ('SEARCH_FLEX_UNSUPPORTED_ARGUMENT Disk index does not support FT.SEARCH on a FLAT '
+             'vector field in a context that cannot block (MULTI/EXEC or Lua scripts): FLAT vector '
+             'queries need worker execution')
     option = 'search-_fallback-to-main-thread-when-block-client-unavailable'
     previous = env.cmd('CONFIG', 'GET', option)[1]
     try:
@@ -1450,7 +1435,10 @@ def test_flex_disk_flat_vector_search_rejects_nonblocking_contexts(env):
         with env.getConnection().pipeline(transaction=True) as pipeline:
             pipeline.execute_command(*aggregate)
             responses = pipeline.execute(raise_on_error=False)
-        env.assertContains('disk FLAT vector queries need worker execution', str(responses[0]))
+        env.assertEqual(str(responses[0]),
+                        'SEARCH_FLEX_UNSUPPORTED_ARGUMENT Disk index does not support FT.AGGREGATE '
+                        'on a FLAT vector field in a context that cannot block (MULTI/EXEC or Lua '
+                        'scripts): FLAT vector queries need worker execution')
     finally:
         env.expect('CONFIG', 'SET', option, previous).ok()
 
@@ -1505,6 +1493,7 @@ def test_flex_disk_flat_accepts_multi_value_vectors(env):
                '$.vec', 'AS', 'vec', 'VECTOR', 'FLAT', len(params), *params).ok()
 
 
+# A multi-shard coordinator refuses MULTI and Lua (`Cannot block`) before the disk check runs.
 @skip(cluster=True)
 @with_simulate_in_flex(True, module_args='WORKERS 2')
 def test_flex_disk_flat_rejection_targets_only_flat_vector_nodes(env):
@@ -1533,8 +1522,11 @@ def test_flex_disk_flat_rejection_targets_only_flat_vector_nodes(env):
         rejected = ['@t:hello | @flatv:[VECTOR_RANGE 10 $b]',
                     '@t:hello @flatv:[VECTOR_RANGE 10 $b]']
         for query in rejected:
-            env.assertContains('disk FLAT vector queries need worker execution',
-                               str(run_in_multi(query)), message=query)
+            env.assertEqual(str(run_in_multi(query)),
+                            'SEARCH_FLEX_UNSUPPORTED_ARGUMENT Disk index does not support FT.SEARCH '
+                            'on a FLAT vector field in a context that cannot block (MULTI/EXEC or '
+                            'Lua scripts): FLAT vector queries need worker execution',
+                            message=query)
         for query in ['@t:hello', '*=>[KNN 1 @hnswv $b]', '@t:hello | @hnswv:[VECTOR_RANGE 10 $b]']:
             result = run_in_multi(query)
             env.assertEqual(result[0], 1, message=f'{query}: {result}')

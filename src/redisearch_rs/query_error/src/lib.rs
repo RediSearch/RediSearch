@@ -467,8 +467,8 @@ impl QueryErrorCode {
             },
             Self::FlexSearchLoadUnsupported => ErrorCodeStrings {
                 prefix: c"SEARCH_FLEX_SEARCH_LOAD_UNSUPPORTED ",
-                default_msg: c"LOAD is not supported in Redis Flex",
-                default_full_msg: c"SEARCH_FLEX_SEARCH_LOAD_UNSUPPORTED LOAD is not supported in Redis Flex",
+                default_msg: c"Disk index does not support LOAD",
+                default_full_msg: c"SEARCH_FLEX_SEARCH_LOAD_UNSUPPORTED Disk index does not support LOAD",
             },
             Self::FlexUnsupportedArgument => ErrorCodeStrings {
                 prefix: c"SEARCH_FLEX_UNSUPPORTED_ARGUMENT ",

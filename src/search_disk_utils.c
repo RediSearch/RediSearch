@@ -14,9 +14,18 @@
 #include "inverted_index.h"
 #include "query_error_ffi.h"
 
+void SearchDisk_SetUnsupportedError(QueryError *status, QueryErrorCode code, const char *feature) {
+  QueryError_SetWithoutUserDataFmt(status, code, SEARCH_DISK_UNSUPPORTED_PREFIX " %s", feature);
+}
+
+int SearchDisk_ReplyWithUnsupported(RedisModuleCtx *ctx, const char *feature) {
+  return RedisModule_ReplyWithErrorFormat(ctx, SEARCH_DISK_UNSUPPORTED_PREFIX " %s", feature);
+}
+
 bool SearchDisk_MarkUnsupportedFieldIfDiskEnabled(const char *fieldTypeStr, const FieldSpec *fs, QueryError *status) {
   if (SearchDisk_IsEnabledForValidation()) {
-    QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_FLEX_UNSUPPORTED_FIELD, "%s fields are not supported in Flex indexes", fieldTypeStr);
+    QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_FLEX_UNSUPPORTED_FIELD,
+                                     SEARCH_DISK_UNSUPPORTED_PREFIX " %s fields", fieldTypeStr);
     return false;
   }
   return true;
@@ -24,17 +33,8 @@ bool SearchDisk_MarkUnsupportedFieldIfDiskEnabled(const char *fieldTypeStr, cons
 
 bool SearchDisk_MarkUnsupportedArgumentIfDiskEnabled(const char *argName, QueryError *status) {
   if (SearchDisk_IsEnabledForValidation()) {
-    QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_FLEX_UNSUPPORTED_ARGUMENT,
-      "%s is not supported in Redis Flex", argName);
+    SearchDisk_SetUnsupportedError(status, QUERY_ERROR_CODE_FLEX_UNSUPPORTED_ARGUMENT, argName);
     return false;
   }
-  return true;
-}
-
-bool SearchDisk_MarkUnsupportedCommandIfDiskEnabled(RedisModuleCtx *ctx, const char *command) {
-  if (!SearchDisk_IsEnabledForValidation()) {
-    return false;
-  }
-  RedisModule_ReplyWithErrorFormat(ctx, "%s is not supported in Redis Flex", command);
   return true;
 }

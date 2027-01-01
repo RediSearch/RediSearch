@@ -27,6 +27,7 @@
 #include "rmalloc.h"
 #include "search_ctx.h"
 #include "search_disk_types.h"
+#include "search_disk_utils.h"
 #include "util/arr/arr.h"
 #include "util/strconv.h"
 #include "compound_field_index_ffi.h"
@@ -1543,8 +1544,7 @@ int JSON_LoadDocumentField(JSONResultsIterator jsonIter, size_t len,
   }
 
   if (rejectMultiValue && len > 1) {
-    QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
-                        "Disk JSON index does not support multi-value JSONPath results");
+    SearchDisk_SetUnsupportedError(status, QUERY_ERROR_CODE_INVAL, "multi-value JSONPath results");
     return REDISMODULE_ERR;
   }
 
@@ -1553,10 +1553,10 @@ int JSON_LoadDocumentField(JSONResultsIterator jsonIter, size_t len,
 
     JSONType jsonType = japi->getType(json);
     if (rejectMultiValue && jsonType == JSONType_Array && fs->types != INDEXFLD_T_VECTOR) {
-      QueryError_SetWithoutUserDataFmt(
-          status, QUERY_ERROR_CODE_INVAL,
-          "Disk JSON index does not support JSON array values for %s fields",
-          FieldSpec_GetTypeNames(INDEXTYPE_TO_POS(fs->types)));
+      QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
+                                       SEARCH_DISK_UNSUPPORTED_PREFIX
+                                       " JSON array values for %s fields",
+                                       FieldSpec_GetTypeNames(INDEXTYPE_TO_POS(fs->types)));
       return REDISMODULE_ERR;
     }
     if (FieldSpec_CheckJsonType(fs->types, jsonType, status) != REDISMODULE_OK) {

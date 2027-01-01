@@ -2040,26 +2040,26 @@ static int rejectDiskLoaderInlineExecution(AREQ *r, const RedisSearchCtx *sctx,
   if (!sctx->spec || !sctx->spec->diskSpec) {
     return REDISMODULE_OK;
   }
-  const char *error = NULL;
+  const char *feature = NULL;
   if (IsAggregate(r)) {
-    error = "FT.AGGREGATE in a context that cannot block (MULTI/EXEC or Lua "
-            "scripts) is not supported in Redis Flex";
+    feature = "FT.AGGREGATE in a context that cannot block (MULTI/EXEC or Lua scripts)";
   } else if (IsSearch(r) && searchSortbyNeedsLoader(r, sctx->spec)) {
     // Precedes the field-return check: NOCONTENT/RETURN 0 is not a sufficient
     // workaround when a sort key still has to load.
-    error = "FT.SEARCH with SORTBY on a schema field in a context that cannot "
-            "block (MULTI/EXEC or Lua scripts) is not supported in Redis Flex";
+    feature =
+        "FT.SEARCH with SORTBY on a schema field in a context that cannot "
+        "block (MULTI/EXEC or Lua scripts)";
   } else if (IsSearch(r) &&
              (!(AREQ_RequestFlags(r) & QEXEC_F_SEND_NOFIELDS) ||
               AGPLN_FindStep(AREQ_AGGPlan(r), NULL, NULL, PLN_T_LOAD))) {
     // Field return or an explicit LOAD step both put the async loader in the
     // pipeline (NOCONTENT/RETURN 0 alone does not).
-    error = "FT.SEARCH with field return in a context that cannot block "
-            "(MULTI/EXEC or Lua scripts) is not supported in Redis Flex; "
-            "use NOCONTENT or RETURN 0";
+    feature =
+        "FT.SEARCH with field return in a context that cannot block "
+        "(MULTI/EXEC or Lua scripts); use NOCONTENT or RETURN 0";
   }
-  if (error) {
-    QueryError_SetError(status, QUERY_ERROR_CODE_FLEX_UNSUPPORTED_ARGUMENT, error);
+  if (feature) {
+    SearchDisk_SetUnsupportedError(status, QUERY_ERROR_CODE_FLEX_UNSUPPORTED_ARGUMENT, feature);
     CurrentThread_ClearIndexSpec();
     return REDISMODULE_ERR;
   }
@@ -2083,14 +2083,14 @@ static int rejectDiskFlatInlineExecution(AREQ *r, const RedisSearchCtx *sctx, Qu
       !queryHasFlatVectorNode(r->ast.root, sctx->spec)) {
     return REDISMODULE_OK;
   }
-  QueryError_SetError(status, QUERY_ERROR_CODE_FLEX_UNSUPPORTED_ARGUMENT,
-                      IsAggregate(r)
-                          ? "FT.AGGREGATE on a disk FLAT vector field in a context that cannot "
-                            "block (MULTI/EXEC or Lua scripts) is not supported in Redis Flex: "
-                            "disk FLAT vector queries need worker execution"
-                          : "FT.SEARCH on a disk FLAT vector field in a context that cannot "
-                            "block (MULTI/EXEC or Lua scripts) is not supported in Redis Flex: "
-                            "disk FLAT vector queries need worker execution");
+  SearchDisk_SetUnsupportedError(status, QUERY_ERROR_CODE_FLEX_UNSUPPORTED_ARGUMENT,
+                                 IsAggregate(r)
+                                     ? "FT.AGGREGATE on a FLAT vector field in a context that "
+                                       "cannot block (MULTI/EXEC or Lua scripts): FLAT vector "
+                                       "queries need worker execution"
+                                     : "FT.SEARCH on a FLAT vector field in a context that "
+                                       "cannot block (MULTI/EXEC or Lua scripts): FLAT vector "
+                                       "queries need worker execution");
   CurrentThread_ClearIndexSpec();
   return REDISMODULE_ERR;
 }
@@ -2780,10 +2780,9 @@ int RSCursorReadCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
       // Keep the cursor valid for a later blockable read; only this read is
       // rejected.
       Cursor_Pause(cursor);
-      return RedisModule_ReplyWithError(
-          ctx,
-          "Cursor READ in a context that cannot block (MULTI/EXEC or Lua scripts) is not "
-          "supported in Redis Flex");
+      // Only the internal command gets here: public FT.CURSOR is disabled on disk.
+      return SearchDisk_ReplyWithUnsupported(
+          ctx, "_FT.CURSOR READ in a context that cannot block (MULTI/EXEC or Lua scripts)");
     }
 
     AREQ *inline_req = Cursor_AREQ(cursor);

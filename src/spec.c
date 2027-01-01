@@ -1002,7 +1002,7 @@ static int parseVectorField_hnsw(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Q
         hnswParams->type != VecSimType_FLOAT64) {
       const char *typeName = VecSimType_ToString(hnswParams->type);
       QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
-        "Disk index does not support %s vector type", typeName);
+                                       SEARCH_DISK_UNSUPPORTED_PREFIX " %s vector type", typeName);
       return 0;
     }
     if (!mandM) {
@@ -1396,7 +1396,8 @@ static int parseVectorField_validate_disk_flat(const BFParams *bfParams, QueryEr
   if (bfParams->type != VecSimType_FLOAT32 && bfParams->type != VecSimType_FLOAT16 &&
       bfParams->type != VecSimType_FLOAT64) {
     QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
-      "Disk FLAT index does not support %s vector type", VecSimType_ToString(bfParams->type));
+                                     SEARCH_DISK_UNSUPPORTED_PREFIX " %s vector type",
+                                     VecSimType_ToString(bfParams->type));
     return 0;
   }
   return 1;
@@ -1478,7 +1479,7 @@ static int parseVectorField(IndexSpec *sp, StrongRef sp_ref, FieldSpec *fs, Args
     // Disk mode does not support SVS algorithm
     if (isSpecOnDiskForValidation(sp)) {
       QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
-        "Disk index does not support SVS algorithm");
+                                       SEARCH_DISK_UNSUPPORTED_PREFIX " SVS algorithm");
       rm_free(logCtx);
       fs->vectorOpts.vecSimParams.logCtx = NULL;  // Prevent double-free in cleanup
       return 0;
@@ -1911,8 +1912,7 @@ static bool validateDiskJsonPath(const IndexSpec *sp, const FieldSpec *fs, Query
 
   bool isSingle = japi->pathIsSingle(fs->compiledPath);
   if (!isSingle) {
-    QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
-                                     "Disk JSON index supports only single-value JSONPath fields");
+    SearchDisk_SetUnsupportedError(status, QUERY_ERROR_CODE_INVAL, "multi-value JSONPath fields");
     return false;
   }
 
@@ -1972,8 +1972,7 @@ static int validateDiskVectorAdmission(RedisModuleCtx *ctx, const FieldSpec *fs,
   const HNSWParams *params = &primary->algoParams.hnswParams;
   // Checked on replay too: this node's engine would fail the first insert anyway.
   if (!SearchDisk_SupportsVectorQuantization(params->quantType)) {
-    QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
-                        "Vector compression is not supported by the disk engine");
+    SearchDisk_SetUnsupportedError(status, QUERY_ERROR_CODE_INVAL, "this vector compression");
     return 0;
   }
 
@@ -2154,15 +2153,19 @@ static int IndexSpec_AddFieldsInternal(IndexSpec *sp, StrongRef spec_ref, RedisM
         goto reset;
       }
       if (!FIELD_IS(fs, INDEXFLD_T_FULLTEXT) && !FIELD_IS(fs, INDEXFLD_T_VECTOR) && !FIELD_IS(fs, INDEXFLD_T_TAG) && !FIELD_IS(fs, INDEXFLD_T_NUMERIC) && !FIELD_IS(fs, INDEXFLD_T_GEO)) {
-        QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL, "Disk index does not support non-TEXT/VECTOR/TAG/NUMERIC/GEO fields");
+        QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
+                                         SEARCH_DISK_UNSUPPORTED_PREFIX
+                                         " non-TEXT/VECTOR/TAG/NUMERIC/GEO fields");
         goto reset;
       }
       if (fs->options & FieldSpec_NotIndexable) {
-        QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL, "Disk index does not support NOINDEX fields");
+        QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
+                                         SEARCH_DISK_UNSUPPORTED_PREFIX " NOINDEX fields");
         goto reset;
       }
       if (fs->options & FieldSpec_Sortable) {
-        QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL, "Disk index does not support SORTABLE fields");
+        QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
+                                         SEARCH_DISK_UNSUPPORTED_PREFIX " SORTABLE fields");
         goto reset;
       }
     }
@@ -2316,7 +2319,7 @@ static bool containsArgument(const char *arg, const ACArgSpec *argopts) {
 static void handleBadArguments(const char *badarg, bool unsupportedOption, QueryError *status) {
   if (unsupportedOption) {
     QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_FLEX_UNSUPPORTED_FT_CREATE_ARGUMENT,
-                                  "Unsupported argument for Flex index:", " `%s`", badarg);
+                                  SEARCH_DISK_UNSUPPORTED_PREFIX, " %s", badarg);
   } else {
     QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_ARG_UNRECOGNIZED, "Unknown argument",
                                   " `%s`", badarg);

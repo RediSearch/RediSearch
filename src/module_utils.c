@@ -24,6 +24,7 @@
 #include "rmutil/util.h"
 #include "rules.h"
 #include "search_disk.h"
+#include "search_disk_utils.h"
 #include "spec.h"
 #include "util/arr/arr.h"
 #include "util/redis_mem_info.h"
@@ -348,8 +349,7 @@ int CreateSearchCommand(RedisModuleCtx *ctx, const SearchCommand *details) {
 
 static int DiskDisabledCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   UNUSED(argc);
-  const char *command = RedisModule_StringPtrLen(argv[0], NULL);
-  return RedisModule_ReplyWithErrorFormat(ctx, "%s is not supported in Redis Flex", command);
+  return SearchDisk_ReplyWithUnsupported(ctx, RedisModule_StringPtrLen(argv[0], NULL));
 }
 
 RedisModuleCmdFunc DiskDisabledCmd(RedisModuleCmdFunc f) {
