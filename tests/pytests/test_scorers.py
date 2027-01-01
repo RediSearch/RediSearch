@@ -70,7 +70,8 @@ def testScoreIndex(env):
     for _ in env.reloadingIterator():
         waitForIndex(env, 'idx')
         for i, scorer in enumerate(scorers):
-            res = env.cmd('ft.search', 'idx', 'hello world', 'scorer', scorer, 'nocontent', 'withscores', 'limit', 0, 5)
+            # WITHCOUNT: score skipping may leave out matches it skipped from a plain total.
+            res = env.cmd('ft.search', 'idx', 'hello world', 'scorer', scorer, 'nocontent', 'withscores', 'WITHCOUNT', 'limit', 0, 5)
             res = [round(float(x), 2) if j > 0 and (j - 1) %
                    2 == 1 else x for j, x in enumerate(res)]
             env.assertEqual(expected_results[i], res, message=scorers[i])
