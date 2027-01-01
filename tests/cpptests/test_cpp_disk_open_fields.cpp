@@ -27,6 +27,8 @@ extern "C" {
 #include "info/field_spec_info.h"
 #include "rules.h"
 #include "search_disk.h"
+#include "compound_field_index_ffi.h"
+#include "json.h"
 #include "spec_id_registry_ffi.h"
 #include "search_disk_api.h"
 #include "tag_index.h"
@@ -1726,4 +1728,137 @@ TEST(DiskMultiValueSupport, OnlySupportedFieldTypes) {
   EXPECT_TRUE(SearchDisk_SupportsMultiValue(INDEXFLD_T_GEO));
   EXPECT_TRUE(SearchDisk_SupportsMultiValue(INDEXFLD_T_VECTOR));
   EXPECT_FALSE(SearchDisk_SupportsMultiValue(INDEXFLD_T_GEOMETRY));
+}
+
+TEST_F(DiskSchemaOpenTest, CompactionReportsADrainedNestedNumericTerminalToTheCollector) {
+  // NESTED needs JSON; only paths are parsed, since nothing here reads a document.
+  Restore<decltype(japi)> savedJson{japi};
+  Restore<decltype(japi_ver)> savedJsonVersion{japi_ver};
+  RedisJSONAPI json = {};
+  json.pathParse = [](const char *path, RedisModuleCtx *, RedisModuleString **) -> JSONPath {
+    return new std::string(path);
+  };
+  json.pathParseNoErrorMsg = [](const char *path) -> JSONPath { return new std::string(path); };
+  json.pathFree = [](JSONPath path) { delete static_cast<const std::string *>(path); };
+  json.pathIsSingle = [](JSONPath) { return 0; };
+  json.pathHasDefinedOrder = [](JSONPath) { return 1; };
+  japi = &json;
+  japi_ver = 10;
+
+  QueryError err = QueryError_Default();
+  IndexSpec *sp = create("nested_drained",
+                         {"$.items[*]", "AS", "items", "NESTED", "2", "$.color", "AS", "color",
+                          "TAG", "$.price", "AS", "price", "NUMERIC"},
+                         &err, {"ON", "JSON"});
+  ASSERT_NE(sp, nullptr) << QueryError_GetUserError(&err);
+  CompoundFieldIndex *index = sp->fields[0].nestedOpts.compoundIndex;
+  ASSERT_NE(index, nullptr);
+
+  ASSERT_NE(compactionCallbacks.markNestedNumericTerminalDrained, nullptr);
+  void *update = compactionCallbacks.beginUpdate(sp);
+  compactionCallbacks.markNestedNumericTerminalDrained(update, 0, 7);
+  compactionCallbacks.endUpdate(update);
+
+  NestedNumericDrop *drop = CompoundFieldIndex_BeginNumericDrop(index);
+  ASSERT_EQ(NestedNumericDrop_Len(drop), 1u);
+  EXPECT_EQ(NestedNumericDrop_Id(drop, 0), 7u);
+  EXPECT_EQ(CompoundFieldIndex_FinishNumericDrop(index, drop), 0u);
+
+  // Freed here, while the stub that frees its paths is still installed.
+  Indexes_RemoveSpecFromGlobals(created.back(), false);
+  created.pop_back();
+}
+
+TEST_F(DiskSchemaOpenTest, NestedTagLongerThanTheCountKeyStillReadsDisk) {
+  // NESTED needs JSON; only paths are parsed, since nothing here reads a document.
+  Restore<decltype(japi)> savedJson{japi};
+  Restore<decltype(japi_ver)> savedJsonVersion{japi_ver};
+  RedisJSONAPI json = {};
+  json.pathParse = [](const char *path, RedisModuleCtx *, RedisModuleString **) -> JSONPath {
+    return new std::string(path);
+  };
+  json.pathParseNoErrorMsg = [](const char *path) -> JSONPath { return new std::string(path); };
+  json.pathFree = [](JSONPath path) { delete static_cast<const std::string *>(path); };
+  json.pathIsSingle = [](JSONPath) { return 0; };
+  json.pathHasDefinedOrder = [](JSONPath) { return 1; };
+  japi = &json;
+  japi_ver = 10;
+
+  QueryError err = QueryError_Default();
+  IndexSpec *sp = create("nested_long_tag",
+                         {"$.items[*]", "AS", "items", "NESTED", "2", "$.color", "AS", "color",
+                          "TAG", "$.size", "AS", "size", "TAG"},
+                         &err, {"ON", "JSON"});
+  ASSERT_NE(sp, nullptr) << QueryError_GetUserError(&err);
+  CompoundFieldIndex *index = sp->fields[0].nestedOpts.compoundIndex;
+  ASSERT_NE(index, nullptr);
+
+  // One document holds (red, s) and (red, a value too long for the count dictionary's key).
+  const std::string longValue(size_t{UINT16_MAX} + 1, 'x');
+  NestedRows *rows = NestedRows_New(1);
+  for (const std::string &size : {std::string("s"), longValue}) {
+    NestedRows_PushTagKey(rows, "red", 3);
+    NestedRows_FinishTag(rows, size.data(), size.size());
+  }
+  char stageErr[256] = {0};
+  NestedStagedDocument *staged =
+      CompoundFieldIndex_StageDocument(index, 1, rows, stageErr, sizeof(stageErr));
+  NestedRows_Free(rows);
+  ASSERT_NE(staged, nullptr) << stageErr;
+  CompoundIndexOutcome outcome{};
+  CompoundFieldIndex_ApplyStaged(index, staged, &outcome);
+  NestedStagedDocument_Free(staged);
+
+  api.index.createQueryView = [](RedisSearchDiskIndexSpec *index) {
+    return reinterpret_cast<RedisSearchDiskQueryView *>(index);
+  };
+  api.index.freeQueryView = [](RedisSearchDiskQueryView *) {};
+  // The value each reader was opened for, past the routing prefix, and its estimate.
+  static std::vector<std::pair<size_t, size_t>> opened;
+  opened.clear();
+  api.index.newNestedTagIterator = [](RedisSearchDiskIndexSpec *, const RSToken *tok, int, int,
+                                      t_fieldIndex, size_t, double, size_t numDocs,
+                                      RedisSearchDiskQueryView *, QueryError *) -> QueryIterator * {
+    opened.emplace_back(tok->len, numDocs);
+    return nullptr;
+  };
+
+  RedisSearchCtx sctx = SEARCH_CTX_STATIC(RSDummyContext, sp);
+  IndexSpec_LockRead(sp);
+  const int viewStatus = SearchCtx_OpenDiskQueryView(&sctx, &err);
+  IndexSpec_Unlock(sp);
+  ASSERT_EQ(viewStatus, REDISMODULE_OK) << QueryError_GetUserError(&err);
+
+  // The routing prefix is the routing value and its separator.
+  const size_t prefix = strlen("red") + 1;
+  const std::pair<std::string, std::vector<std::pair<size_t, size_t>>> cases[] = {
+      {"s", {{prefix + 1, 1}}},
+      // Counts 0 although a document holds it: the reader opens, as for a TAG field.
+      {longValue, {{prefix + longValue.size(), 0}}},
+      // A value no document holds, short enough to be counted, opens nothing.
+      {"absent", {}},
+  };
+  for (const auto &[size, expected] : cases) {
+    SCOPED_TRACE(size.size());
+    const std::string query = "@items:( @color:{red} @size:{" + size + "} )";
+    QASTCXX ast(sctx);
+    if (!ast.parse(query.c_str(), 2)) {
+      ADD_FAILURE() << ast.getError();
+      continue;
+    }
+    opened.clear();
+    iteratorsConfig_init(&ast.config);
+    SearchOptionsCXX opts;
+    IndexSpec_LockRead(sp);
+    QueryIteratorTree *tree = QAST_Iterate(&ast, &opts, &sctx, 0, &err);
+    QueryIteratorTree_Free(tree);
+    IndexSpec_Unlock(sp);
+    EXPECT_EQ(opened, expected);
+    QueryError_ClearError(&err);
+  }
+  SearchCtx_CleanUp(&sctx);
+
+  // Freed here, while the stub that frees its paths is still installed.
+  Indexes_RemoveSpecFromGlobals(created.back(), false);
+  created.pop_back();
 }

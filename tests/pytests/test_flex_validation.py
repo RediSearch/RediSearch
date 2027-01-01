@@ -227,6 +227,32 @@ def test_disk_json_accepts_multi_value_vectors(env):
     env.assertEqual(int(index_errors(env, 'idx_single')['indexing failures']), 1)
 
 
+@skip(no_json=True, cluster=True)
+@with_simulate_in_flex(True)
+def test_disk_json_accepts_nested_fields(env):
+    """Test that disk validation accepts a NESTED field, whose path selects several elements,
+    and indexes each element on its own"""
+    env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'PREFIX', '1', 'doc:', 'SCHEMA',
+               '$.items[*]', 'AS', 'items', 'NESTED', 3,
+               '$.color', 'AS', 'color', 'TAG',
+               '$.size', 'AS', 'size', 'TAG',
+               '$.price', 'AS', 'price', 'NUMERIC').ok()
+    env.expect('JSON.SET', 'doc:1', '$', json.dumps({'items': [
+        {'color': 'red', 'size': 'S', 'price': 10},
+        {'color': 'blue', 'size': 'M', 'price': 20}]})).ok()
+    env.expect('JSON.SET', 'doc:2', '$', json.dumps({'items': [
+        {'color': 'red', 'size': 'M', 'price': 30}]})).ok()
+    env.assertEqual(int(index_errors(env, 'idx')['indexing failures']), 0)
+
+    # Each element matches on its own values, not on another element's.
+    env.expect('FT.SEARCH', 'idx', '@items:( @color:{red} @size:{M} )', 'NOCONTENT',
+               'DIALECT', '2').equal([1, 'doc:2'])
+    env.expect('FT.SEARCH', 'idx', '@items:( @color:{red} @price:[0 15] )', 'NOCONTENT',
+               'DIALECT', '2').equal([1, 'doc:1'])
+    env.expect('FT.SEARCH', 'idx', '@items:( @color:{blue} @size:{S} )', 'NOCONTENT',
+               'DIALECT', '2').equal([0])
+
+
 @skip(cluster=True)
 @with_simulate_in_flex(True)
 def test_disk_json_accepts_multi_value_text_tag_numeric_and_geo_jsonpath(env):

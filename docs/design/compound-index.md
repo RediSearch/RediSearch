@@ -395,12 +395,12 @@ terminal kind, at most one `KEY`), reject strings with an embedded NUL and a NES
 combined with another type or with `Dynamic` (they share the options union), and fail
 `IndexSpec_RdbLoad` with `REDISMODULE_ERR` on any mismatch.
 
-### Flex (in progress)
+### Flex
 
 On Flex the **nested structure stays in memory** (the routing levels and terminals), and only
-the **posting lists** go to disk, in the engine's existing TAG and NUMERIC storage. Flex rejects
-NESTED fields at `FT.CREATE` until that work is done. The routing layer and the planner's walk
-(§5) are unchanged.
+the **posting lists** go to disk, in the engine's existing TAG and NUMERIC storage. The routing
+layer and the planner's walk (§5) are unchanged. A NESTED field's path selects several elements,
+so a disk JSON index accepts it as it accepts a multi-value TAG or NUMERIC path.
 
 A disk index is not rescanned on load, so its SST RDB keeps every terminal's path and id after
 the definition, and the next id. Each terminal gets its id from a counter per field when ingest
@@ -417,8 +417,9 @@ How each part of the index is kept on disk:
 | NUMERIC terminal | its id only | its values, keyed by the terminal id |
 | TAG terminal | the count of documents per value | one posting list per value, keyed by the routing values and the value, each followed by `0x00` |
 
-Because `0x00` separates the parts of a TAG key, a routing value holding it is rejected at
-ingest on a disk index.
+Because `0x00` separates the parts of a TAG key, no value may hold it. The JSON loader already
+rejects a NESTED TAG value holding `0x00`, in RAM and on disk alike, and the disk ingest checks
+the routing values again.
 
 Ingest runs in two steps around the document's disk batch. Staging checks the document as RAM
 mode does, creates its terminals, and lays out the writes: each numeric terminal's values, and
