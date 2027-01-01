@@ -20,6 +20,8 @@
 #include "config.h"
 #include "spec.h"
 #include "tag_index.h"
+#include "compound_field_index_ffi.h"
+#include "nested_field.h"
 #include "indexes.h"
 #include "query_term_ffi.h"
 #include "sorting_vector_ffi.h"
@@ -329,6 +331,16 @@ static bool Compaction_DecrementTagValueCount(void *update_ctx, t_fieldIndex fie
   return TagIndex_DecrementValueCount(idx, tag, tag_len, count);
 }
 
+static void Compaction_MarkNestedNumericTerminalDrained(void *update_ctx, t_fieldIndex field_index,
+                                                        uint64_t terminal_id) {
+  IndexSpec *sp = update_ctx;
+  RS_ASSERT(sp && sp->diskSpec && field_index < sp->numFields);
+  FieldSpec *fs = &sp->fields[field_index];
+  RS_ASSERT(FIELD_IS(fs, INDEXFLD_T_NESTED) && fs->nestedOpts.compoundIndex &&
+            FieldSpec_NestedTerminalKind(fs) == NestedTerminalKind_Numeric);
+  CompoundFieldIndex_MarkNumericTerminalDrained(fs->nestedOpts.compoundIndex, terminal_id);
+}
+
 static void Compaction_EndUpdate(void *update_ctx) {
     IndexSpec *sp = update_ctx;
     RS_ASSERT(sp);
@@ -349,6 +361,7 @@ static SearchDiskCompactionCallbacks SearchDisk_CompactionCallbacks(void) {
       .decrementTrieTermCount = Compaction_DecrementTrieTermCount,
       .decrementNumTerms = Compaction_DecrementNumTerms,
       .decrementTagValueCount = Compaction_DecrementTagValueCount,
+      .markNestedNumericTerminalDrained = Compaction_MarkNestedNumericTerminalDrained,
       .endUpdate = Compaction_EndUpdate,
   };
 }
@@ -564,6 +577,30 @@ bool SearchDisk_IndexNumerics(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *ind
                                    fieldType);
 }
 
+bool SearchDisk_IndexTagsWithLengths(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index,
+                                     SearchDiskWriteBatchHandle *batch, const char *const *values,
+                                     const size_t *lengths, size_t numValues, t_docId docId,
+                                     t_fieldIndex fieldIndex, size_t levels) {
+  RS_ASSERT(disk && index && batch && levels > 0);
+  return disk->index.indexTagsWithLengths(ctx, index, batch, values, lengths, numValues, docId,
+                                          fieldIndex, levels);
+}
+
+bool SearchDisk_IndexNestedNumerics(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index,
+                                    SearchDiskWriteBatchHandle *batch, const double *values,
+                                    size_t numValues, t_docId docId, t_fieldIndex fieldIndex,
+                                    uint64_t terminalId) {
+  RS_ASSERT(disk && index && batch && (values || numValues == 0));
+  return disk->index.indexNestedNumerics(ctx, index, batch, values, numValues, docId, fieldIndex,
+                                         terminalId);
+}
+
+bool SearchDisk_DropNestedNumericTerminal(RedisSearchDiskIndexSpec *index, t_fieldIndex fieldIndex,
+                                          uint64_t terminalId) {
+  RS_ASSERT(disk && index);
+  return disk->index.dropNestedNumericTerminal(index, fieldIndex, terminalId);
+}
+
 QueryIterator* SearchDisk_NewTermIterator(RedisSearchDiskIndexSpec *index, const RedisSearchCtx *sctx, RSToken *tok, int tokenId, t_fieldMask fieldMask, double weight, size_t numDocs, double idf, double bm25_idf, bool needsOffsets, QueryError *status) {
     RS_ASSERT(disk && index && sctx && sctx->diskQueryView && tok);
     RSQueryTerm *term = NewQueryTerm(tok, tokenId);
@@ -575,6 +612,17 @@ QueryIterator* SearchDisk_NewTermIterator(RedisSearchDiskIndexSpec *index, const
 QueryIterator* SearchDisk_NewTagIterator(RedisSearchDiskIndexSpec *index, const RedisSearchCtx *sctx, const RSToken *tok, int yieldRequestIdx, int yieldTagTermValueIdx, t_fieldIndex fieldIndex, double weight, size_t numDocs, QueryError *status) {
     RS_ASSERT(disk && index && sctx && sctx->diskQueryView && tok);
     return disk->index.newTagIterator(index, tok, yieldRequestIdx, yieldTagTermValueIdx, fieldIndex, weight, numDocs, sctx->diskQueryView, status);
+}
+
+QueryIterator *SearchDisk_NewNestedTagIterator(RedisSearchDiskIndexSpec *index,
+                                               const RedisSearchCtx *sctx, const RSToken *tok,
+                                               int yieldRequestIdx, int yieldTagTermValueIdx,
+                                               t_fieldIndex fieldIndex, size_t levels,
+                                               double weight, size_t numDocs, QueryError *status) {
+  RS_ASSERT(disk && index && sctx && sctx->diskQueryView && tok && levels > 0);
+  return disk->index.newNestedTagIterator(index, tok, yieldRequestIdx, yieldTagTermValueIdx,
+                                          fieldIndex, levels, weight, numDocs, sctx->diskQueryView,
+                                          status);
 }
 
 // Read views pin storage resources until freed, so tests need to see whether any outlived their query.

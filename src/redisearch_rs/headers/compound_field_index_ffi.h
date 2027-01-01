@@ -113,6 +113,19 @@ void CompoundFieldIndex_Free(struct CompoundFieldIndex *index);
 bool CompoundFieldIndex_IndexDocument(struct CompoundFieldIndex *index, t_docId doc_id, const struct NestedRows *rows, size_t max_depth_range, bool raw_doc_ids, struct CompoundIndexOutcome *outcome, char *err, size_t err_len);
 
 /**
+ * Records that a disk index found the numeric terminal `id` holding no values, so the garbage
+ * collector can try to drop it. An id recorded twice, or one no terminal has, is harmless.
+ *
+ * # Safety
+ *
+ * 1. `index` is a [valid] pointer returned by [`CompoundFieldIndex_New`], not accessed
+ *    concurrently.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+void CompoundFieldIndex_MarkNumericTerminalDrained(struct CompoundFieldIndex *index, uint64_t id);
+
+/**
  * Build the empty index of a NESTED field with `num_levels` routing levels, one per TAG
  * sub-field before the last, and the given terminal kind.
  *
