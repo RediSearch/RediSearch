@@ -23,6 +23,7 @@ struct IndexDefEntry {
   arrayof(const HiddenString *) aliases;
   size_t refcount;
   bool dropped;
+  size_t activeCoordCursors;  // Guarded by the coordinator cursor list lock.
 };
 
 struct IndexDefRegistry {
@@ -172,6 +173,10 @@ void IndexDefEntry_Release(IndexDefEntry *entry) {
 
 bool IndexDefEntry_IsDropped(const IndexDefEntry *entry) {
   return entry && __atomic_load_n(&entry->dropped, __ATOMIC_ACQUIRE);
+}
+
+size_t *IndexDefEntry_ActiveCoordCursors(IndexDefEntry *entry) {
+  return &entry->activeCoordCursors;
 }
 
 bool IndexDefEntry_MatchesMissingError(const IndexDefEntry *entry, const char *message) {

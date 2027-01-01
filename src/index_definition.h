@@ -95,6 +95,8 @@ IndexSpecCache *IndexDefRegistry_Get(const IndexDefRegistry *registry, const Hid
 IndexDefEntry *IndexDefEntry_Retain(IndexDefEntry *entry);
 // These operations are safe outside the registry lock. NULL represents no tracked entry.
 bool IndexDefEntry_IsDropped(const IndexDefEntry *entry);
+// The returned counter is guarded by the coordinator cursor list lock.
+size_t *IndexDefEntry_ActiveCoordCursors(IndexDefEntry *entry);
 // A missing-index shard error represents a drop only when the original entry is gone.
 bool IndexDefEntry_MatchesMissingError(const IndexDefEntry *entry, const char *message);
 void IndexDefEntry_Release(IndexDefEntry *entry);

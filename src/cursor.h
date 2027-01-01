@@ -31,6 +31,9 @@ typedef struct Cursor {
    */
   WeakRef spec_ref;
 
+  /** Retained registration for a coordinator cursor without a local index spec. */
+  IndexDefEntry *definitionEntry;
+
   /** The parked request — the cursor is its owner between cycles, holding one
    * QueryRequest reference released by Cursor_FreeInternal.
    * Hybrid sub-cursors take theirs at publication (the container handoff). */
@@ -187,6 +190,7 @@ static inline bool cursor_HasSpecWeakRef(const Cursor *cursor) {
  */
 Cursor *Cursors_Reserve(CursorList *cl, StrongRef global_spec_ref, unsigned timeout,
                         QueryError *status);
+Cursor *Cursors_ReserveForDefinition(IndexDefEntry *entry, unsigned timeout, QueryError *status);
 
 /**
  * Retrieve a cursor for execution. This locates the cursor, removes it

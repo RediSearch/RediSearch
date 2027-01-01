@@ -428,9 +428,8 @@ static void executeAggregateDeferred(void *arg) {
       // Cursor path: AREQ_StartCursor stashes the AREQ on the new Cursor and
       // emits the first chunk via runCursor. Not routed through executePlan
       // because the initial dispatch job already returned.
-      // Hand over the promoted spec ref so the cursor is counted against this
-      // index's coordinator cursor budget (INDEX_CURSOR_LIMIT). Cursors_Reserve
-      // demotes it to a weak ref; ownership of `spec_ref` stays here.
+      // Reserve from the original index's coordinator cursor budget. The caller keeps
+      // ownership of the strong spec reference; coordinator-only requests use their entry.
       if (AREQ_StartCursor(r, reply, spec_ref, status, true) != REDISMODULE_OK) {
         AREQ_ReplyErrorOrDefer(r, replyCtx);
         // Cursor reservation failed before runCursor could return the loan.
@@ -789,7 +788,7 @@ int parseProfileArgs(RedisModuleString **argv, int argc, AREQ *r) {
 
 static int prepareForExecution(AREQ *r, RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
                                const IndexSpecCache *definition, specialCaseCtx **knnCtx_ptr,
-                               size_t numShards, bool hasLocalSpec, QueryError *status) {
+                               size_t numShards, QueryError *status) {
   AREQ_AddRequestFlags(r, QEXEC_F_IS_AGGREGATE | QEXEC_F_IS_COORDINATOR);
   rs_wall_clock_init(&r->profileClocks.initClock);
 
@@ -813,20 +812,11 @@ static int prepareForExecution(AREQ *r, RedisModuleCtx *ctx, RedisModuleString *
   rc = AREQ_Compile(r, ctx, ac.offset, SearchDisk_IsEnabledForValidation(), status);
   if (rc != REDISMODULE_OK) return REDISMODULE_ERR;
 
-  // User cursors need a local spec for the per-index cursor limit and idle-drop checks.
-  if (!hasLocalSpec && (AREQ_RequestFlags(r) & QEXEC_F_IS_CURSOR)) {
-    const char *name = RedisModule_StringPtrLen(argv[1], NULL);
-    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_NO_INDEX, "Index not found", ": %s",
-                                  name);
-    return REDISMODULE_ERR;
-  }
-
   // User-facing cursors are unsupported on disk (flex). Reject before fan-out.
   // The coordinator's own shard fan-out (which always adds WITHCURSOR to the
   // shard `_FT.AGGREGATE`) does not pass through here.
-  // This rejection is also what keeps `cursorIsDiskBacked` from ever seeing a
-  // coordinator cursor: coordinator cursors carry a real spec ref, so without
-  // this early bail a flex index would take the disk read path on the coordinator.
+  // Combined-role coordinator cursors carry a local spec reference. Rejecting a Flex cursor
+  // here keeps `cursorIsDiskBacked` from taking the shard's disk read path on the coordinator.
   if ((AREQ_RequestFlags(r) & QEXEC_F_IS_CURSOR) &&
       !SearchDisk_MarkUnsupportedArgumentIfDiskEnabled("WITHCURSOR", status)) {
     return REDISMODULE_ERR;
@@ -1024,8 +1014,8 @@ static void execDistAggregate(RedisModuleCtx *ctx, RedisModuleString **argv, int
     goto err;
   }
 
-  if (prepareForExecution(r, ctx, argv, argc, dispatch->definition, &knnCtx, numShards,
-                          strong_ref.rm != NULL, status) != REDISMODULE_OK) {
+  if (prepareForExecution(r, ctx, argv, argc, dispatch->definition, &knnCtx, numShards, status) !=
+      REDISMODULE_OK) {
     goto err;
   }
 
@@ -1234,9 +1224,8 @@ int DistCursorReadTimeoutReturnStrictCallback(RedisModuleCtx *ctx, RedisModuleSt
     drainPartialResultsAfterTimeout(req);
     AREQ_ReplyWithStoredResults(ctx, req);
   } else {
-    // Pre-pipeline bail through AREQ_ReplyErrorOrDefer. Reachable on
-    // coord+RETURN_STRICT now that coordinator cursors carry a real spec ref:
-    // cursorRead bails here when the index was dropped while the cursor idled.
+    // Pre-pipeline bail through AREQ_ReplyErrorOrDefer, for example when cursorRead finds
+    // that the original index was dropped while the cursor idled.
     QueryError *err = &req->base.reply.err;
     RS_ASSERT(QueryError_HasError(err));
     QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(err), 1, COORD_ERR_WARN);
@@ -1286,7 +1275,7 @@ static void DEBUG_execDistAggregate(RedisModuleCtx *ctx, RedisModuleString **arg
 
   debug_argv_count = debug_params.debug_params_count + 2;  // account for `DEBUG_PARAMS_COUNT` `<count>` strings
   if (prepareForExecution(r, ctx, argv, argc - debug_argv_count, dispatch->definition, &knnCtx,
-                          numShards, strong_ref.rm != NULL, status) != REDISMODULE_OK) {
+                          numShards, status) != REDISMODULE_OK) {
     goto err;
   }
 
