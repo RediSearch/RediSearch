@@ -1904,7 +1904,7 @@ INSTANTIATE_TEST_SUITE_P(FP16OptFuncs, FP16SpacesOptimizationTest,
 /** Since we are handling floats, the order of summation affect on the final result.
  * This is very significant when the entries are half precision floats, since the accumulated
  * error is much higher than in single precision floats.
- * In the following tests the error between the naive calculation to SIMD optimization function
+ * In the L2 test below the error between the naive calculation to SIMD optimization function
  * is allowed to be up to 1%. If we wanted to be accurate, we could have done the baseline
  * calculations accumulating the results in a SIMD size vector and reduce the final result to float,
  * but this is too complicated for the scope of this test.
@@ -1923,12 +1923,10 @@ TEST_P(FP16SpacesOptimizationTestAdvanced, FP16InnerProductTestAdv) {
     std::mt19937 gen(42);
     std::uniform_real_distribution<> dis(-0.99, 0.99);
 
-#if defined(CPU_FEATURES_ARCH_AARCH64) && defined(__GNUC__) && (__GNUC__ < 13)
-    // https://github.com/pytorch/executorch/issues/6844
-    __fp16 baseline = 0;
-#else
-    _Float16 baseline = 0;
-#endif
+    // Sum in single precision, so that the baseline is more exact than the kernels. The rounding
+    // error of a kernel grows with the size of the terms and not with their sum, where positive and
+    // negative terms cancel, so the tolerance is relative to the sum of the absolute terms.
+    float baseline = 1, magnitude = 1;
 
     for (size_t i = 0; i < dim; i++) {
         float val1 = (dis(gen));
@@ -1936,9 +1934,11 @@ TEST_P(FP16SpacesOptimizationTestAdvanced, FP16InnerProductTestAdv) {
         v1[i] = vecsim_types::FP32_to_FP16((val1));
         v2[i] = vecsim_types::FP32_to_FP16((val2));
 
-        baseline += static_cast<decltype(baseline)>(val1) * static_cast<decltype(baseline)>(val2);
+        float term = vecsim_types::FP16_to_FP32(v1[i]) * vecsim_types::FP16_to_FP32(v2[i]);
+        baseline -= term;
+        magnitude += std::abs(term);
     }
-    baseline = decltype(baseline)(1) - baseline;
+    const float tolerance = 0.0005f * magnitude;
 
     auto expected_alignment = [](size_t reg_bit_size, size_t dim) {
         size_t elements_in_reg = reg_bit_size / sizeof(float16) / 8;
@@ -1953,12 +1953,7 @@ TEST_P(FP16SpacesOptimizationTestAdvanced, FP16InnerProductTestAdv) {
         arch_opt_func = IP_FP16_GetDistFunc(dim, &alignment, &optimization);
         ASSERT_EQ(arch_opt_func, Choose_FP16_IP_implementation_AVX512FP16_VL(dim))
             << "Unexpected distance function chosen for dim " << dim;
-        float dist = arch_opt_func(v1, v2, dim);
-        float f_baseline = baseline;
-        float error = std::abs((dist / f_baseline) - 1);
-        // Alow 1% error
-        ASSERT_LE(error, 0.01) << "AVX512 with dim " << dim << ", baseline: " << f_baseline
-                               << ", dist: " << dist;
+        ASSERT_NEAR(baseline, arch_opt_func(v1, v2, dim), tolerance) << "AVX512 with dim " << dim;
         ASSERT_EQ(alignment, expected_alignment(512, dim)) << "AVX512 with dim " << dim;
     }
 #endif
@@ -1968,12 +1963,7 @@ TEST_P(FP16SpacesOptimizationTestAdvanced, FP16InnerProductTestAdv) {
         arch_opt_func = IP_FP16_GetDistFunc(dim, &alignment, &optimization);
         ASSERT_EQ(arch_opt_func, Choose_FP16_IP_implementation_SVE2(dim))
             << "Unexpected distance function chosen for dim " << dim;
-        float dist = arch_opt_func(v1, v2, dim);
-        float f_baseline = baseline;
-        float error = std::abs((dist / f_baseline) - 1);
-        // Alow 1% error
-        ASSERT_LE(error, 0.01) << "SVE2 with dim " << dim << ", baseline: " << f_baseline
-                               << ", dist: " << dist;
+        ASSERT_NEAR(baseline, arch_opt_func(v1, v2, dim), tolerance) << "SVE2 with dim " << dim;
         // ASSERT_EQ(alignment, expected_alignment(512, dim)) << "SVE2 with dim " << dim;
         ASSERT_EQ(alignment, 0) << "SVE2 with dim " << dim;
         // Unset sve2 flag as well, so we'll choose the next option (default).
@@ -1986,12 +1976,7 @@ TEST_P(FP16SpacesOptimizationTestAdvanced, FP16InnerProductTestAdv) {
         arch_opt_func = IP_FP16_GetDistFunc(dim, &alignment, &optimization);
         ASSERT_EQ(arch_opt_func, Choose_FP16_IP_implementation_SVE(dim))
             << "Unexpected distance function chosen for dim " << dim;
-        float dist = arch_opt_func(v1, v2, dim);
-        float f_baseline = baseline;
-        float error = std::abs((dist / f_baseline) - 1);
-        // Alow 1% error
-        ASSERT_LE(error, 0.01) << "SVE with dim " << dim << ", baseline: " << f_baseline
-                               << ", dist: " << dist;
+        ASSERT_NEAR(baseline, arch_opt_func(v1, v2, dim), tolerance) << "SVE with dim " << dim;
         // ASSERT_EQ(alignment, expected_alignment(512, dim)) << "SVE with dim " << dim;
         ASSERT_EQ(alignment, 0) << "SVE with dim " << dim;
         // Unset sve flag as well, so we'll choose the next option (default).
@@ -2004,12 +1989,7 @@ TEST_P(FP16SpacesOptimizationTestAdvanced, FP16InnerProductTestAdv) {
         arch_opt_func = IP_FP16_GetDistFunc(dim, &alignment, &optimization);
         ASSERT_EQ(arch_opt_func, Choose_FP16_IP_implementation_NEON_HP(dim))
             << "Unexpected distance function chosen for dim " << dim;
-        float dist = arch_opt_func(v1, v2, dim);
-        float f_baseline = baseline;
-        float error = std::abs((dist / f_baseline) - 1);
-        // Alow 1% error
-        ASSERT_LE(error, 0.01) << "NEON_HP with dim " << dim << ", baseline: " << f_baseline
-                               << ", dist: " << dist;
+        ASSERT_NEAR(baseline, arch_opt_func(v1, v2, dim), tolerance) << "NEON_HP with dim " << dim;
         // ASSERT_EQ(alignment, expected_alignment(512, dim)) << "NEON_HP with dim " << dim;
         ASSERT_EQ(alignment, 0) << "NEON_HP with dim " << dim;
         // Unset sve flag as well, so we'll choose the next option (default).
