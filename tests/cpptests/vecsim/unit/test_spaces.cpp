@@ -2815,6 +2815,54 @@ TEST_F(SpacesTest, UINT8_DispatcherCapFallback) {
     ASSERT_EQ(static_cast<float>(1 - total), UINT8_InnerProduct(v1.data(), v1.data(), above));
 }
 
+// The int8 choosers hand out a SIMD kernel up to the exact dimension and the scalar kernel above it.
+// The bytes give the largest totals, and each pass checks the next SIMD tier of the host.
+TEST_F(SpacesTest, INT8_DispatcherCapFallback) {
+    constexpr size_t l2_cap = spaces::INT8_MAX_EXACT_L2_SIMD_DIM;
+    constexpr size_t ip_cap = spaces::INT8_MAX_EXACT_IP_SIMD_DIM;
+    constexpr uint64_t int32_max = std::numeric_limits<int32_t>::max();
+    ASSERT_LE(255ULL * 255ULL * l2_cap, int32_max);
+    ASSERT_GT(255ULL * 255ULL * (l2_cap + 1), int32_max);
+    ASSERT_LE(128ULL * 128ULL * ip_cap, int32_max);
+    ASSERT_GT(128ULL * 128ULL * (ip_cap + 1), int32_max);
+
+    // The norm for cosine is stored after the last dimension.
+    std::vector<int8_t> v_min(ip_cap + sizeof(float), -128);
+    std::vector<int8_t> v_max(l2_cap, 127);
+    const float norm = test_utils::integral_compute_norm(v_min.data(), ip_cap);
+    std::memcpy(v_min.data() + ip_cap, &norm, sizeof(norm));
+
+    auto optimization = getCpuOptimizationFeatures();
+    auto check_choosers = [&](const char *tier) {
+        SCOPED_TRACE(tier);
+        unsigned char alignment = 0;
+        EXPECT_EQ(L2_INT8_GetDistFunc(l2_cap + 1, &alignment, &optimization), INT8_L2Sqr);
+        EXPECT_EQ(IP_INT8_GetDistFunc(ip_cap + 1, &alignment, &optimization), INT8_InnerProduct);
+        EXPECT_EQ(Cosine_INT8_GetDistFunc(ip_cap + 1, &alignment, &optimization), INT8_Cosine);
+
+        auto l2 = L2_INT8_GetDistFunc(l2_cap, &alignment, &optimization);
+        EXPECT_EQ(l2(v_min.data(), v_max.data(), l2_cap),
+                  INT8_L2Sqr(v_min.data(), v_max.data(), l2_cap));
+        // Some kernels subtract from 1 in float and others in integers, so allow for the rounding.
+        auto ip = IP_INT8_GetDistFunc(ip_cap, &alignment, &optimization);
+        EXPECT_FLOAT_EQ(ip(v_min.data(), v_min.data(), ip_cap),
+                        INT8_InnerProduct(v_min.data(), v_min.data(), ip_cap));
+        auto cosine = Cosine_INT8_GetDistFunc(ip_cap, &alignment, &optimization);
+        EXPECT_EQ(cosine(v_min.data(), v_min.data(), ip_cap),
+                  INT8_Cosine(v_min.data(), v_min.data(), ip_cap));
+    };
+
+    check_choosers("best tier");
+#ifdef CPU_FEATURES_ARCH_AARCH64
+    optimization.sve2 = 0;
+    check_choosers("without SVE2");
+    optimization.sve = 0;
+    check_choosers("without SVE");
+    optimization.asimddp = 0;
+    check_choosers("without DOTPROD");
+#endif
+}
+
 class SQ8_FP32_SpacesOptimizationTest : public testing::TestWithParam<size_t> {};
 
 TEST_P(SQ8_FP32_SpacesOptimizationTest, SQ8_FP32_L2SqrTest) {

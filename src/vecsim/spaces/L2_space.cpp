@@ -521,6 +521,9 @@ dist_func_t<float> L2_INT8_GetDistFunc(size_t dim, unsigned char *alignment, con
     }
 
     dist_func_t<float> ret_dist_func = INT8_L2Sqr;
+    if (dim > spaces::INT8_MAX_EXACT_L2_SIMD_DIM) {
+        return ret_dist_func;
+    }
 
     [[maybe_unused]] auto features = getCpuOptimizationFeatures(arch_opt);
 

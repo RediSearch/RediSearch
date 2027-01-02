@@ -40,12 +40,8 @@ static float INT8_InnerProductImp(const void *pVect1v, const void *pVect2v, size
     const size_t vl = svcntb();
     const size_t chunk_size = 4 * vl;
 
-    // Each innerProductStep adds maximum 2^8 & 2^8 = 2^16
-    // Therefore, on a single accumulator, we can perform 2^15 steps before overflowing
-    // That scenario will happen only is the dimension of the vector is larger than 16*4*2^15 = 2^21
-    // (16 int8 in 1 SVE register) * (4 accumulators) * (2^15 steps)
-    // We can safely assume that the dimension is smaller than that
-    // So using int32_t is safe
+    // The choosers hand out this kernel up to spaces::INT8_MAX_EXACT_IP_SIMD_DIM, where the whole
+    // total fits in 32 bits.
 
     svint32_t sum0 = svdup_s32(0);
     svint32_t sum1 = svdup_s32(0);
