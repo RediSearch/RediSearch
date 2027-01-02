@@ -38,7 +38,8 @@ pub use disk::DiskRangeIndex;
 pub use order::{NoTieBreak, NumericOrder, TieBreakComparator};
 pub use query::{
     DiskNumericTopKError, NumericTopKSortSpec, new_disk_numeric_top_k_query_iterator,
-    new_numeric_top_k_query_iterator, new_numeric_top_k_query_iterator_with_sort,
+    new_disk_numeric_top_k_query_iterator_with_union, new_numeric_top_k_query_iterator,
+    new_numeric_top_k_query_iterator_with_sort,
 };
 pub use range_index::{FilteredTree, NumericRangeIndex};
 pub use range_iterator::{NumericRangeIterator, NumericTreeRef};
@@ -48,7 +49,8 @@ pub use reducer::{
 };
 pub use score_batch::NumericScoreBatch;
 pub use source::{
-    AllValid, DocValidity, NumericOptimizerMode, NumericScoreSource, UnscoredLiveDocsFn,
+    AllValid, DocValidity, NumericOptimizerMode, NumericRangeBound, NumericScoreSource,
+    UnscoredLiveDocsFn,
 };
 
 use std::num::NonZeroUsize;
